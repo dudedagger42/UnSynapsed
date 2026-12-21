@@ -95,3 +95,5 @@ The brightness lines should show about 50%, and the backlight effect should show
 2. The exe version and SHA-256 hash from setup, the keyboard's layout (ANSI, ISO or JIS), and whether the dongle was tested.
 3. For section 3, a pass or fail for each of steps 2, 3 and 4, plus the per-key table from step 4 (key, then lit, dark or wrong key).
 4. Any stop condition that happened, with the exact message text.
+
+Send it by opening an issue at https://github.com/dudedagger42/UnSynapsed/issues titled `BlackWidow V4 TKL test results`, with the pasted outputs (remove serial numbers and usernames). If `gh` isn't signed in on this PC, save everything to `Desktop\bw-test` and tell the owner to bring the zip home.
