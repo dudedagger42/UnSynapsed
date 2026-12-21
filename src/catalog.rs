@@ -5158,4 +5158,145 @@ mod tests {
         assert!(Session::default().read(0xffff).is_err());
         assert!(Session::default().read(0xe9).is_err());
     }
+
+    // BlackWidow V4 Tenkeyless HyperSpeed. Pins every request that
+    // --read-controls sends on the wired (02D7) and receiver (02D5) links,
+    // plus the lighting writes, against the independent protocol notes.
+    struct Recorder {
+        sent: std::rc::Rc<std::cell::RefCell<Vec<[u8; 90]>>>,
+        last: [u8; 90],
+    }
+    impl crate::link::Transport for Recorder {
+        fn send(&mut self, b: &[u8; 90]) -> Result<()> {
+            assert_eq!(b[88], b[2..88].iter().fold(0, |x, y| x ^ y));
+            self.sent.borrow_mut().push(*b);
+            self.last = *b;
+            Ok(())
+        }
+        fn recv(&mut self) -> Result<[u8; 90]> {
+            let mut b = self.last;
+            b[0] = 2;
+            let reply: Vec<u8> = match (b[6], b[7]) {
+                (5, 0x84) => vec![1],
+                (15, 0x80) => vec![5, 0, 3, 18, 6],
+                (15, 0x81) => vec![b[8], 0, 1, 2, 3, 4, 5, 6, 7, 8],
+                (15, 0x82) => vec![b[8], b[9], 1, 0, 0, 1, 0, 255, 0],
+                (15, 0x84) => vec![b[8], b[9], 0x80],
+                (7, 0x80) => vec![0, 255],
+                (7, 0x84) => vec![0, 1],
+                (7, 0x8b) => vec![0, 1, 0, 120, 50],
+                (7, 0x88) => vec![0, 1],
+                (7, 0x83) => vec![3, 0x84],
+                (0, 0xc0) => vec![b[8], 8],
+                (2, 0x82) => vec![0, 20, 0, 40],
+                (3, 0x80) => vec![b[8], b[9], 1],
+                _ => b[8..8 + b[5] as usize].to_vec(),
+            };
+            b[8..].fill(0);
+            b[8..8 + reply.len()].copy_from_slice(&reply);
+            b[88] = b[2..88].iter().fold(0, |x, y| x ^ y);
+            Ok(b)
+        }
+    }
+    fn recorded(pid: u16) -> (Link, std::rc::Rc<std::cell::RefCell<Vec<[u8; 90]>>>) {
+        let sent = std::rc::Rc::new(std::cell::RefCell::new(vec![]));
+        let io = Recorder {
+            sent: sent.clone(),
+            last: [0; 90],
+        };
+        (
+            Link {
+                pid,
+                io: Box::new(io),
+            },
+            sent,
+        )
+    }
+
+    #[test]
+    fn blackwidow_v4_tkl_reads_are_gets_on_the_documented_addresses() {
+        for (pid, tx, onboard) in [(0x2d7, 0x1f, 0x00), (0x2d5, 0x9f, 0x80)] {
+            let p = &PRODUCTS[&pid];
+            assert_eq!(p.model, 0x2d7);
+            assert_eq!(p.interface, Some(if pid == 0x2d7 { 3 } else { 2 }));
+            let (mut l, sent) = recorded(pid);
+            let rows = read_controls_with(p, &mut l, Control::read);
+            for (c, v) in &rows {
+                assert!(v.is_ok(), "{pid:04X} {} {v:?}", c.label());
+            }
+            for (c, v) in &rows {
+                if matches!(c, Control::Brightness { .. } | Control::Zone { .. }) {
+                    assert_eq!(*v, Ok(Value::Brightness(0x80)), "{}", c.label());
+                }
+            }
+            assert!(
+                rows.iter()
+                    .any(|(_, v)| *v == Ok(Value::Effect(1, [0, 255, 0])))
+            );
+            assert!(
+                rows.iter()
+                    .any(|(_, v)| *v == Ok(Value::Battery(100, true)))
+            );
+            let sent = sent.borrow();
+            assert!(sent.len() > 5);
+            for b in sent.iter() {
+                assert!(b[7] >= 0x80, "{pid:04X} sent a write {:02X?}", &b[..12]);
+                // Onboard profile and the legacy game-mode LED use their own
+                // addresses. Everything else stays on the link's address.
+                let expected = match (b[6], b[7]) {
+                    (5, _) => onboard,
+                    (3, 0x80) => 0xff,
+                    _ => tx,
+                };
+                assert_eq!(b[1], expected, "{pid:04X} {:02X?}", &b[..12]);
+            }
+            // Brightness GET, profile 1, backlight LED 05. On the wired
+            // link this is byte-for-byte the documented probe. The CRC
+            // skips the address byte, so it is 8C on both links.
+            let mut want = [0u8; 90];
+            want[1] = tx;
+            want[5..10].copy_from_slice(&[3, 0x0f, 0x84, 1, 5]);
+            want[88] = 0x8c;
+            assert!(sent.contains(&want), "{pid:04X} brightness request");
+        }
+    }
+
+    #[test]
+    fn blackwidow_v4_tkl_lighting_writes_match_the_protocol_notes() -> Result<()> {
+        // Static colour: live store 00, backlight 05, effect 01, one colour.
+        assert_eq!(
+            presets::data(0, 5, Value::Effect(1, [0x12, 0x34, 0x56]))?,
+            [0, 5, 1, 0, 0, 1, 0x12, 0x34, 0x56]
+        );
+        // Brightness SET on profile 1: 0F/04 [01 05 level].
+        let (mut l, sent) = recorded(0x2d7);
+        let c = Control::Brightness {
+            tx: 0x1f,
+            extended: true,
+            zone: 5,
+        };
+        c.change(&mut l, Value::Brightness(0x80), Value::Brightness(0x40))
+            .ok();
+        let writes: Vec<_> = sent
+            .borrow()
+            .iter()
+            .filter(|b| b[7] < 0x80)
+            .copied()
+            .collect();
+        assert_eq!(writes.len(), 1);
+        let first = writes[0];
+        assert_eq!(first[1], 0x1f);
+        assert_eq!(first[5..11], [3, 0x0f, 0x04, 1, 5, 0x40]);
+        // One full 18-column row of the 6x18 matrix: 0F/03, size 3B,
+        // args 00 00 row 00 11 then 54 colour bytes.
+        let (mut l, sent) = recorded(0x2d7);
+        let rgb: Vec<u8> = (0..54).collect();
+        l.lighting_row(0x1f, 4, &rgb)?;
+        let b = sent.borrow()[0];
+        assert_eq!(b[1], 0x1f);
+        assert_eq!(b[5..13], [0x3b, 0x0f, 0x03, 0, 0, 4, 0, 0x11]);
+        assert_eq!(b[13..67], rgb[..]);
+        assert!(b[67..88].iter().all(|&x| x == 0));
+        Ok(())
+    }
 }
