@@ -522,7 +522,7 @@ On Windows, **X** and **Alt+F4** hide the window when the tray icon is available
 
 On native Wayland with a tray icon, **X**, **Alt+F4** and the taskbar’s **Close** command remove the window from the taskbar. UnSynapsed keeps running with your drafts open. Choose **Show Window** in the tray or launch UnSynapsed again to return. **Minimize** keeps a taskbar entry. Choose **Exit** in the tray to quit. If the tray disappears, the window reopens. Without a tray, closing the window quits after any prompts for unsaved work.
 
-Exit the desktop app to run `--status`, `--probe`, `--check-device` or `--read-controls`. Inventory, catalog queries and offline draft checks can run while the app is open.
+Exit the desktop app to run `--status`, `--probe`, `--check-device`, `--check-lighting` or `--read-controls`. Inventory, catalog queries and offline draft checks can run while the app is open.
 
 ### Verify a download
 
@@ -580,6 +580,7 @@ On Windows, the portable executable opens as a desktop application. PowerShell c
 | `UnSynapsed --inventory` | Lists Razer product IDs, names, controls, interfaces and usages. It sends no configuration commands. |
 | `UnSynapsed --status` | Reads the connected USB list, V2 charge and verified V3 dock pairing. No writes. |
 | `UnSynapsed --check-device PID` | Checks one dedicated route, including the active settings, live bindings, both layers of all five saved profiles and macro references. It refuses USB writes and exits with an error on incomplete reads. Use 00F1 for Mouse Dock V2 Pro, 00E7 for V3 USB or 00E8 for its receiver. |
+| `UnSynapsed --check-lighting PID` | Reads the lighting zones, effects, profile and light map of a catalog connection. Reports why Gamer Room can or cannot play on it. It refuses USB writes. |
 | `UnSynapsed --probe` | Reads supported devices and prints a summary without serials, macro contents or key assignments. |
 | `UnSynapsed --check-drafts FILE` | Parses local drafts and checks their hardware encoding without opening the mouse. |
 | `UnSynapsed --check-buttons PID [DB]` | Previews assignments and supported profile settings for a hexadecimal connection ID. Leaves the library and device unchanged. |

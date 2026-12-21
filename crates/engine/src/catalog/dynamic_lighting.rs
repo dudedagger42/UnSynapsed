@@ -48,6 +48,13 @@ fn read(l: &mut Link, tx: u8) -> Result<Owner> {
     }
 }
 
+/// `Some(true)` when apps control the lighting, `Some(false)` for Windows.
+/// `None` on connections without the readable command.
+pub(crate) fn status(l: &mut Link) -> Option<Result<bool>> {
+    let tx = address(l.pid)?;
+    Some(read(l, tx).map(|owner| owner == Owner::App))
+}
+
 fn change(l: &mut Link, expected: Owner, mut stop: impl FnMut() -> Result<()>) -> Result<Owner> {
     let tx = address(l.pid).context("This connection cannot switch lighting control")?;
     ensure!(

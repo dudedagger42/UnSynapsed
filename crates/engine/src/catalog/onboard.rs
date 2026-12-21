@@ -239,8 +239,9 @@ pub fn mode(l: &mut Link, s: Spec) -> Result<bool> {
 
 pub fn driver_mode(l: &mut Link, tx: u8) -> Result<bool> {
     match l.request(tx, 0, 0x84, 2, &[])?[..] {
-        [0, 0] => Ok(false),
-        [3, 0] => Ok(true),
+        // The Huntsman Elite (0226) leaves out the zero parameter byte.
+        [0] | [0, 0] => Ok(false),
+        [3] | [3, 0] => Ok(true),
         _ => bail!("Unknown device mode. Exit other device software and refresh."),
     }
 }

@@ -15,7 +15,9 @@ pub(super) fn panel() -> Panel {
             ports: None,
             id: 0,
             frames: true,
+            blocked: None,
         }),
+        foreign: BTreeMap::new(),
         zones: ZONES
             .into_iter()
             .map(|id| {

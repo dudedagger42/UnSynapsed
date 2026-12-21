@@ -351,6 +351,22 @@ impl Timeline {
             .filter(|l| l.enabled())
             .find_map(|l| l.pixels.as_ref().map(|p| p.layout))
     }
+    /// Effects whose color depends on where a light is.
+    pub fn spatial(&self) -> bool {
+        self.layers.iter().any(|l| {
+            l.enabled()
+                && matches!(
+                    l.kind,
+                    Kind::Wave
+                        | Kind::Wheel
+                        | Kind::Ripple
+                        | Kind::Starlight
+                        | Kind::Fire
+                        | Kind::Tidal
+                        | Kind::Audio
+                )
+        })
+    }
     /// Identical compositing for the editor and device. The normal zone
     /// layers form the backdrop for layers painted onto individual keys.
     pub fn pixel(
@@ -559,6 +575,8 @@ pub struct Group {
     pub replacing: BTreeMap<Output, u64>,
     pub panels: BTreeMap<u16, crate::catalog::scenes::Panel>,
     pub start: std::time::Instant,
+    /// The user agreed to replace another program's custom lighting.
+    pub takeover: bool,
 }
 impl Group {
     pub fn route(&mut self) -> Result<()> {

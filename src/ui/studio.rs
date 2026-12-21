@@ -44,6 +44,8 @@ pub(super) struct State {
     paused: BTreeMap<Output, Run>,
     pending: Option<Pending>,
     requested: BTreeMap<Output, Link>,
+    // Waiting for consent to replace another app's custom lighting.
+    review: Option<Run>,
 }
 impl State {
     fn running(&self, t: Output) -> Option<(u64, &Run)> {
@@ -288,14 +290,110 @@ impl App {
             start: Instant::now(),
         });
     }
+    /// Start from a visible Play button. If another app's custom lighting
+    /// would be replaced, ask first. Everything else uses `start_scene`,
+    /// which never replaces it.
+    pub(super) fn request_scene(&mut self, title: String, targets: BTreeMap<Output, Program>) {
+        let run = Run {
+            title,
+            targets,
+            game: false,
+            start: Instant::now(),
+        };
+        if self.takeovers(&run).is_empty() {
+            self.play_scene(run);
+        } else if let Some(group) = self.group(&run, true) {
+            self.studio.review = Some(run);
+            self.confirmation = Some(Job::Scene(group));
+        }
+    }
+    /// The confirmation closed. Rebuild the request from the current state.
+    pub(super) fn takeover_answer(&mut self, accepted: bool) {
+        if let Some(mut run) = self.studio.review.take()
+            && accepted
+        {
+            run.start = Instant::now();
+            if let Some(group) = self.group(&run, true) {
+                self.launch(run, group);
+            } else {
+                self.msg = "The lighting device changed. Try again.".into();
+            }
+        }
+    }
+    pub(super) fn takeover_message(&self, group: &Group) -> String {
+        let mut text = String::from("Replace the live lighting?");
+        for panel in group.panels.values() {
+            if let Some(t) = panel.takeover() {
+                text.push_str(&format!(
+                    "\n\n{}\n{}",
+                    PRODUCTS[&panel.pid].name,
+                    t.notice()
+                ));
+            }
+        }
+        text.push_str("\n\nOnboard profiles stay unchanged.");
+        text
+    }
+    /// Devices that need consent for this run. Our own scenes never do.
+    fn takeovers(&self, run: &Run) -> Vec<Output> {
+        run.targets
+            .keys()
+            .copied()
+            .filter(|&t| self.needs_takeover(t).is_some() && self.studio.running(t).is_none())
+            .collect()
+    }
+    pub(super) fn needs_takeover(&self, t: Output) -> Option<scenes::Takeover> {
+        let Output::Product(model) = t else {
+            return None;
+        };
+        self.panel(model)?.takeover()
+    }
+    /// Why a connected device cannot play, or only plays whole zones.
+    /// `None` for a fully available device or one that is not connected.
+    pub(super) fn lighting_problem(&self, t: Output) -> Option<String> {
+        let Output::Product(model) = t else {
+            return None;
+        };
+        let pid = self.hardware.profile_connection(model)?;
+        if self.hardware.lighting_disabled {
+            return Some("Manage device lighting is off in Settings → UnSynapsed.".into());
+        }
+        if !self.hardware.allows_lighting(pid) {
+            return Some(
+                "Windows Dynamic Lighting controls this device. Switch it to UnSynapsed in Settings → UnSynapsed → Device lighting."
+                    .into(),
+            );
+        }
+        if !scenes::candidate(pid) {
+            return Some("This connection has no live lighting.".into());
+        }
+        match self.studio.panels.get(&pid) {
+            None => Some("Checking lighting…".into()),
+            Some(Err(reason)) => Some(reason.clone()),
+            Some(Ok(panel)) => panel
+                .frames_blocked()
+                .map(|why| format!("Only whole zones are available: {why}.")),
+        }
+    }
     fn play_scene(&mut self, run: Run) {
-        if !self.scene_ready() || run.targets.is_empty() {
+        if !self.takeovers(&run).is_empty() {
+            self.msg =
+                "Another app is controlling this lighting. Press Play in Gamer Room to replace it."
+                    .into();
             return;
+        }
+        if let Some(group) = self.group(&run, false) {
+            self.launch(run, group);
+        }
+    }
+    fn group(&mut self, run: &Run, takeover: bool) -> Option<Group> {
+        if !self.scene_ready() || run.targets.is_empty() {
+            return None;
         }
         let mut panels = BTreeMap::new();
         for (&target, p) in &run.targets {
             if !self.can_play_target(target) || !self.scene_supported(p, target) {
-                return;
+                return None;
             }
             if let Output::Product(model) = target
                 && let Some(panel) = self.prepared_panel(model)
@@ -310,7 +408,7 @@ impl App {
             .keys()
             .filter_map(|&t| Some((t, self.studio.running(t)?.0)))
             .collect();
-        self.send(Job::Scene(Group {
+        Some(Group {
             pid: self.pid,
             panels,
             slot: self.snap.slot,
@@ -318,7 +416,12 @@ impl App {
             targets: run.targets.clone(),
             replacing,
             start: run.start,
-        }));
+            takeover,
+        })
+    }
+    fn launch(&mut self, run: Run, group: Group) {
+        let token = group.token;
+        self.send(Job::Scene(group));
         if self.pending.is_some() {
             self.studio.pending = Some(Pending::Start(token, run));
         }
@@ -342,15 +445,38 @@ impl App {
                 self.msg = format!("Playing “{}”", run.title);
                 self.studio.started(token, run);
             }
+            Pending::Start(_, run) => {
+                // Read the device again so a retry starts from its real state.
+                for t in run.targets.into_keys() {
+                    if let Output::Product(model) = t
+                        && let Some(pid) = self.hardware.profile_connection(model)
+                    {
+                        self.studio.panels.remove(&pid);
+                    }
+                }
+            }
             Pending::Stop(token, only) => {
                 self.studio.stopped(token, only);
+                // The next check sees what the device shows now.
+                self.studio
+                    .panels
+                    .retain(|_, p| !matches!(p, Ok(p) if p.takeover().is_some()));
                 self.msg = "Stopped live lighting.".into();
             }
-            _ => {}
         }
         if let Err(e) = result {
             self.info(e);
         }
+    }
+    /// Reasons that connected devices cannot play or only play whole zones.
+    fn lighting_problems(&self) -> Vec<(&'static str, String)> {
+        self.hardware
+            .connected
+            .iter()
+            .filter(|&&pid| scenes::candidate(pid))
+            .filter_map(|pid| PRODUCTS.get(pid))
+            .filter_map(|p| Some((p.name, self.lighting_problem(Output::Product(p.model))?)))
+            .collect()
     }
     pub(super) fn linked_lighting(&mut self, running: &[String]) {
         if self.hardware.lighting_disabled {
@@ -519,6 +645,9 @@ impl App {
             .into_iter()
             .filter(|&t| self.can_play_target(t) && self.scene_supported(&program, t))
             .collect();
+        for (device, reason) in self.lighting_problems() {
+            caption(ui, format!("{device} · {reason}"));
+        }
         if targets.is_empty() {
             return;
         }
@@ -537,18 +666,13 @@ impl App {
                     .add_enabled(self.scene_ready(), Button::new(label))
                     .clicked()
                 {
-                    self.start_scene(
-                        name.into(),
-                        BTreeMap::from([(target, program.clone())]),
-                        false,
-                    );
+                    self.request_scene(name.into(), BTreeMap::from([(target, program.clone())]));
                 }
             }
             if targets.len() > 1 && primary(ui, "Play in sync", self.scene_ready()) {
-                self.start_scene(
+                self.request_scene(
                     name.into(),
                     targets.iter().map(|t| (*t, program.clone())).collect(),
-                    false,
                 );
             }
         });

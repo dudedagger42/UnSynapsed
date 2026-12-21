@@ -1369,7 +1369,9 @@ impl Session {
             Job::Panel(pid) => {
                 return Ok(Reply::Panel(
                     pid,
-                    scenes::Panel::probe(pid, &self.radios).map_err(|e| format!("{e:#}")),
+                    self.panels
+                        .inspect(pid, &self.radios)
+                        .map_err(|e| format!("{e:#}")),
                 ));
             }
             Job::Scene(request) => {

@@ -660,6 +660,7 @@ impl App {
             Some(Job::Memory(r)) => Some(r.pid()),
             Some(Job::Wheel(id, ..)) => Some(*id),
             Some(Job::QuickLighting(v)) => Some(v.pid),
+            Some(Job::Scene(g)) if g.panels.values().any(|p| p.pid == pid) => Some(pid),
             _ => None,
         };
         if confirmed == Some(pid) {
@@ -2010,6 +2011,7 @@ impl eframe::App for App {
                     rule.fullscreen
                 ),
                 Job::QuickLighting(plan) => plan.confirmation(),
+                Job::Scene(group) => self.takeover_message(group),
                 Job::Cooling(r) => r.confirmation(),
                 Job::Fans(r) => r.confirmation(),
                 Job::Screen(r) => r.confirmation(),
@@ -2212,7 +2214,7 @@ impl eframe::App for App {
                     if primary(
                         ui,
                         "Confirm",
-                        if matches!(job, Job::SampleRate(..) | Job::Screen(_) | Job::Cooling(_) | Job::Fans(_) | Job::PowerLight(_) | Job::Change(_) | Job::QuickLighting(_) | Job::Button(..) | Job::LiveButtons(_) | Job::Polling(_) | Job::StopRate(..) | Job::Wheel(..)) {
+                        if matches!(job, Job::SampleRate(..) | Job::Screen(_) | Job::Cooling(_) | Job::Fans(_) | Job::PowerLight(_) | Job::Change(_) | Job::QuickLighting(_) | Job::Scene(_) | Job::Button(..) | Job::LiveButtons(_) | Job::Polling(_) | Job::StopRate(..) | Job::Wheel(..)) {
                             self.pending.is_none()
                         } else {
                             self.ready()
@@ -2230,7 +2232,9 @@ impl eframe::App for App {
             if let Some(yes) = result
                 && let Some(job) = self.confirmation.take()
             {
-                if yes {
+                if matches!(job, Job::Scene(_)) {
+                    self.takeover_answer(yes);
+                } else if yes {
                     if !matches!(job, Job::Tracking(..)) || self.save_profile_tracking() {
                         self.send(job)
                     }

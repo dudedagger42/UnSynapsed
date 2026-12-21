@@ -13,9 +13,11 @@ pub(super) const CUSTOM: Value = Value::Effect(8, [0; 3]);
 pub(super) struct Map {
     pub(super) id: u8,
     pub(super) frames: bool,
+    /// Why frames are off although the model has a map.
+    pub(super) blocked: Option<String>,
     pub(super) ports: Option<strips::Ports>,
 }
-fn edition(l: &mut Link, model: u16, tx: u8) -> Option<u8> {
+pub(super) fn edition(l: &mut Link, model: u16, tx: u8) -> Option<u8> {
     if layout::find(model, 0).is_some() {
         return Some(0);
     }
@@ -40,14 +42,39 @@ pub(super) fn probe(l: &mut Link, zones: &BTreeMap<u8, Region>) -> Option<Map> {
         .then(|| strips::Ports::read(l).ok())
         .flatten()
         .filter(|p| p.limits(l.pid).is_ok() && p.total() > 0);
-    let frames = geometry.frames
-        && (!external
-            || ports.is_some_and(|p| {
-                (0..6).all(|i| p.physical[i] == 0 || zones.contains_key(&(26 + i as u8)))
-            }))
-        && zones.values().all(|z| z.tx == tx && z.mask & (1 << 8) != 0)
-        && verify(l, tx, zones, geometry).is_ok();
-    Some(Map { id, frames, ports })
+    let check = (|| {
+        ensure!(geometry.frames, "This model has no verified frame format");
+        ensure!(
+            !external
+                || ports.is_some_and(|p| {
+                    (0..6).all(|i| p.physical[i] == 0 || zones.contains_key(&(26 + i as u8)))
+                }),
+            "Could not match every lighting port"
+        );
+        ensure!(
+            zones.values().all(|z| z.tx == tx && z.mask & (1 << 8) != 0),
+            "A zone does not list custom frames (mode 8)"
+        );
+        verify(l, tx, zones, geometry)
+    })();
+    Some(Map {
+        id,
+        frames: check.is_ok(),
+        blocked: check.err().map(|e| format!("{e:#}")),
+        ports,
+    })
+}
+
+/// Bytes 3 and 4 of a region record. Captured keyboards send rows first: the
+/// Blade 16 (029F) 06 10 for 6 x 16 and the Huntsman Elite (0226) 0C 17 for
+/// its 9 x 23 map. Columns first is accepted too. Both orders name one grid,
+/// and both numbers must match the compiled layout.
+pub(super) fn dimensions(pid: u16, layout: &Layout, reported: [u8; 2]) -> bool {
+    let (rows, cols) = (layout.rows, layout.cols);
+    reported == [rows, cols]
+        || reported == [cols, rows]
+        // The Huntsman Elite has room for 12 rows. Its lights use the first nine.
+        || (pid == 0x226 && reported == [12, 23] && (rows, cols) == (9, 23))
 }
 
 fn verify(l: &mut Link, tx: u8, zones: &BTreeMap<u8, Region>, layout: &Layout) -> Result<()> {
@@ -66,8 +93,12 @@ fn verify(l: &mut Link, tx: u8, zones: &BTreeMap<u8, Region>, layout: &Layout) -
         );
         if zones.len() == 1 && r[3] != 0 && r[4] != 0 {
             ensure!(
-                r[3..5] == [layout.cols, layout.rows],
-                "Unexpected lighting dimensions"
+                dimensions(l.pid, layout, [r[3], r[4]]),
+                "Unexpected lighting dimensions {} x {}. Expected {} rows x {} columns",
+                r[3],
+                r[4],
+                layout.rows,
+                layout.cols
             );
         }
     }
@@ -113,7 +144,7 @@ impl Stream {
         let Program::Layers(t) = program else {
             return Ok(None);
         };
-        let Some(id) = t.matrix_layout() else {
+        let Some(id) = panel.stream_layout(t) else {
             return Ok(None);
         };
         let model = PRODUCTS[&panel.pid].model;
@@ -161,7 +192,7 @@ impl Stream {
         Ok(image)
     }
     fn activate(&self, l: &mut Link, key: &Profile, zones: &mut BTreeMap<u8, Zone>) -> Result<()> {
-        if zones.values().all(|z| z.last.color == CUSTOM) {
+        if zones.values().all(|z| z.last.color == CUSTOM && !z.foreign) {
             return Ok(());
         }
         key.check(l, true)?;
@@ -184,6 +215,7 @@ impl Stream {
                     }
             }) {
                 z.last.color = CUSTOM;
+                z.foreign = false;
             } else {
                 all = false
             }
@@ -214,6 +246,7 @@ impl Stream {
                     == Some(Map {
                         id: self.id,
                         frames: true,
+                        blocked: None,
                         ports: self.ports.as_ref().map(|(p, _)| *p)
                     }),
                 "Lighting layout changed"
@@ -344,6 +377,9 @@ mod tests {
         }
     }
     fn start(state: &Rc<RefCell<State>>) -> Result<Player> {
+        play(state, false)
+    }
+    fn play(state: &Rc<RefCell<State>>, takeover: bool) -> Result<Player> {
         let mut l = Link {
             pid: 0xc04,
             io: Box::new(Simulator {
@@ -377,6 +413,7 @@ mod tests {
             panels: Default::default(),
             start: Instant::now(),
             replacing: Default::default(),
+            takeover,
         };
         Player::prepare(l, &routes, &panel, &group, program, None)
     }

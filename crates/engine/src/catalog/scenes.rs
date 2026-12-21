@@ -3,9 +3,12 @@
 //! will use, including the exact effect needed to restore the user's colors.
 pub mod adaptive;
 mod ambient;
+pub mod check;
 mod cooler;
 mod matrix;
 mod port;
+#[cfg(test)]
+mod takeover;
 use super::hanbo;
 use super::strips;
 use super::{Control, Link, PRODUCTS, Readings, Session, Value, effect_control, onboard, regions};
@@ -51,6 +54,11 @@ impl Region {
         );
         Ok(Frame { level, color })
     }
+    /// The effect kept in an onboard profile. Never a guess or a default.
+    fn stored(self, l: &mut Link, slot: Option<u8>) -> Option<Value> {
+        let color = self.color().read_at(l, slot?).ok()?;
+        (color != matrix::CUSTOM && super::presets::supported(self.mask, color)).then_some(color)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -60,6 +68,30 @@ pub struct Panel {
     zones: BTreeMap<u8, Region>,
     map: Option<matrix::Map>,
     wiring: Option<Box<strips::Wiring>>,
+    // Zones showing custom lighting (mode 8) that UnSynapsed did not start,
+    // with the effect stored in the active profile when it can be read.
+    foreign: BTreeMap<u8, Option<Value>>,
+}
+/// Another program, or a frame it left behind, owns the live lighting. Its
+/// picture cannot be read back, so replacing it needs the user's consent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Takeover {
+    /// Stopping returns every zone to the effect stored in the active profile.
+    StoredEffect,
+    /// No stored effect can be read. Stopping leaves the last picture.
+    KeepsLast,
+}
+impl Takeover {
+    pub fn notice(self) -> &'static str {
+        match self {
+            Self::StoredEffect => {
+                "This device is showing custom lighting from another app. UnSynapsed cannot read it back or restore it. When you stop, the effect saved in the active onboard profile is shown instead. Close other lighting apps first."
+            }
+            Self::KeepsLast => {
+                "This device is showing custom lighting from another app. UnSynapsed cannot read it back or restore it, and no saved effect could be read. When you stop, the last colors stay until you choose another effect or reconnect the device. Close other lighting apps first."
+            }
+        }
+    }
 }
 fn addresses(pid: u16) -> impl Iterator<Item = u8> {
     PRODUCTS
@@ -107,6 +139,7 @@ impl Panel {
         let key = Profile::current(l)?;
         let mut zones = BTreeMap::new();
         let mut original = BTreeMap::new();
+        let mut foreign = BTreeMap::new();
         for tx in addresses(pid) {
             for region in regions(l, tx)? {
                 let Control::Zone { zone, .. } = region else {
@@ -118,13 +151,13 @@ impl Panel {
                 let r = Region { tx, id: zone, mask };
                 ensure!(zones.insert(zone, r).is_none(), "Ambiguous lighting zone");
                 let frame = r.read(l)?;
-                ensure!(
-                    frame.color != matrix::CUSTOM
-                        || prior
-                            .and_then(|p| p.zones.get(&zone))
-                            .is_some_and(|z| z.last == frame),
-                    "Stop the other lighting controller before using Studio"
-                );
+                if frame.color == matrix::CUSTOM
+                    && prior
+                        .and_then(|p| p.zones.get(&zone))
+                        .is_none_or(|z| z.foreign || z.last != frame)
+                {
+                    foreign.insert(zone, r.stored(l, key.id()));
+                }
                 original.insert(zone, frame);
             }
         }
@@ -137,6 +170,7 @@ impl Panel {
                 receiver: routes.get(&pid).copied(),
                 map,
                 wiring: None,
+                foreign,
                 zones,
             },
             key,
@@ -161,6 +195,34 @@ impl Panel {
     }
     pub fn lighting_map(&self) -> Option<(u8, bool)> {
         self.map.as_ref().map(|m| (m.id, m.frames))
+    }
+    /// The live lighting belongs to another program. Playing needs consent.
+    pub fn takeover(&self) -> Option<Takeover> {
+        (!self.foreign.is_empty()).then(|| {
+            if self.foreign.values().all(Option::is_some) {
+                Takeover::StoredEffect
+            } else {
+                Takeover::KeepsLast
+            }
+        })
+    }
+    /// Why individual lights are unavailable on a device with a known map.
+    pub fn frames_blocked(&self) -> Option<&str> {
+        self.map.as_ref()?.blocked.as_deref()
+    }
+    /// The layout to stream for this timeline. A traveling effect on the
+    /// whole device needs individual lights. A zone has only one color.
+    pub(crate) fn stream_layout(&self, t: &crate::studio::Timeline) -> Option<u8> {
+        t.matrix_layout().or_else(|| {
+            let (id, true) = self.lighting_map()? else {
+                return None;
+            };
+            (strips::spec(self.pid).is_none()
+                && t.spatial()
+                && !t.layers.iter().any(|l| l.quick.is_some())
+                && self.zones.keys().all(|zone| t.uses(*zone)))
+            .then_some(id)
+        })
     }
     pub fn labels(&self) -> impl Iterator<Item = (u8, &'static str)> + '_ {
         self.zones.values().map(|r| {
@@ -189,7 +251,7 @@ impl Panel {
                         .iter()
                         .any(|l| l.enabled() && l.kind == Kind::Battery)
                     && self.zones.keys().any(|id| t.uses(*id))
-                    && if let Some(id) = t.matrix_layout() {
+                    && if let Some(id) = self.stream_layout(t) {
                         self.lighting_map() == Some((id, true))
                             && (strips::spec(self.pid).is_none()
                                 || self.port_map().is_some_and(|m| {
@@ -260,6 +322,9 @@ struct Zone {
     region: Region,
     saved: Frame,
     last: Frame,
+    // Still another program's custom lighting. Cleared by the first
+    // confirmed write, so an abandoned start never replaces it.
+    foreign: bool,
 }
 impl Zone {
     fn put(&mut self, l: &mut Link, key: &Profile, target: Frame) -> Result<()> {
@@ -285,7 +350,10 @@ impl Zone {
             // A lost acknowledgement can still be a confirmed write.
             // Only a complete echo authorizes a later restore.
             match r.read(l) {
-                Ok(current) if current == expected => self.last = expected,
+                Ok(current) if current == expected => {
+                    self.last = expected;
+                    self.foreign &= control != r.color();
+                }
                 reply => {
                     ack?;
                     reply?;
@@ -323,9 +391,22 @@ impl Player {
             w.validate(fresh.pid)?;
             fresh.wiring = Some(w.clone());
         }
+        let foreign = std::mem::take(&mut fresh.foreign);
         ensure!(
-            panel == &fresh && fresh.supports(&program),
+            Panel {
+                foreign: BTreeMap::new(),
+                ..panel.clone()
+            } == fresh
+                && fresh.supports(&program),
             "Lighting capabilities changed. Check the device again."
+        );
+        ensure!(
+            foreign.is_empty() || group.takeover,
+            "Another app is controlling this lighting. Confirm the takeover in Studio first."
+        );
+        ensure!(
+            foreign.is_empty() || foreign == panel.foreign,
+            "The other app's lighting or the saved effect changed. Check the device again."
         );
         if let Some(old) = prior {
             ensure!(
@@ -345,15 +426,20 @@ impl Player {
                 continue;
             }
             let last = original[&id];
-            let saved = prior
-                .and_then(|p| p.zones.get(&id))
-                .map_or(last, |z| z.saved);
+            let saved = prior.and_then(|p| p.zones.get(&id)).map_or(
+                Frame {
+                    color: foreign.get(&id).copied().flatten().unwrap_or(last.color),
+                    ..last
+                },
+                |z| z.saved,
+            );
             zones.insert(
                 id,
                 Zone {
                     region,
                     saved,
                     last,
+                    foreign: foreign.contains_key(&id),
                 },
             );
         }
@@ -430,8 +516,13 @@ impl Player {
         self.key.check(&mut self.link, true)?;
         let mut error = None;
         for zone in self.zones.values_mut() {
-            if zone.saved != zone.last
-                && let Err(e) = zone.put(&mut self.link, &self.key, zone.saved)
+            let mut target = zone.saved;
+            // Custom frames cannot be replayed. Restore the level alone.
+            if zone.foreign || target.color == matrix::CUSTOM {
+                target.color = zone.last.color;
+            }
+            if target != zone.last
+                && let Err(e) = zone.put(&mut self.link, &self.key, target)
             {
                 error = Some(e);
             }
@@ -463,6 +554,16 @@ impl Bank {
             .iter()
             .map(|(t, p)| (*t, p.token))
             .chain(self.1.iter().map(|c| (cooler::TARGET, c.token)))
+    }
+    /// Inspect a device without mistaking our own scene for another app's.
+    pub fn inspect(&self, pid: u16, routes: &radio::Routes) -> Result<Panel> {
+        match self.0.values().find(|p| p.link.pid == pid) {
+            Some(player) => {
+                let mut l = open(pid, routes)?;
+                Ok(Panel::capture_playing(&mut l, routes, Some(player))?.0)
+            }
+            None => Panel::probe(pid, routes),
+        }
     }
     pub fn animated(&self) -> bool {
         self.1.is_some()
@@ -643,6 +744,7 @@ mod tests {
             panels: BTreeMap::from([(l.pid, panel.clone())]),
             start: Instant::now(),
             replacing: BTreeMap::new(),
+            takeover: false,
         };
         let player = Player::prepare(l, &routes, &panel, &group, program, None)?;
         Ok((group, panel, player))
@@ -703,6 +805,7 @@ mod tests {
             region: r,
             last: saved,
             saved,
+            foreign: false,
         };
         z.put(&mut l, &profile, Frame::from_light(Light::default()))?;
         assert_ne!(saved, r.read(&mut l)?);

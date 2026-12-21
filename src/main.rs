@@ -242,6 +242,21 @@ fn main() -> eframe::Result {
             }
             return Ok(());
         }
+        if args[0] == "--check-lighting" {
+            let result = (|| -> anyhow::Result<String> {
+                anyhow::ensure!(args.len() == 2, "Provide one hexadecimal connection ID");
+                let pid = u16::from_str_radix(args[1].trim_start_matches("0x"), 16)?;
+                catalog::scenes::check::run(pid)
+            })();
+            match result {
+                Ok(report) => print!("{report}"),
+                Err(e) => {
+                    eprintln!("Lighting check stopped. {e:#}");
+                    std::process::exit(1);
+                }
+            }
+            return Ok(());
+        }
         if args[0] == "--probe" {
             for r in model::ROUTES {
                 if let Ok(mut link) = link::Link::connect(r.id) {
@@ -269,7 +284,7 @@ fn main() -> eframe::Result {
             return Ok(());
         }
         eprintln!(
-            "{APP_NAME} [--inventory | --status | --probe | --check-device PID | --catalog [FILTER] | --check-catalog [FILE] | --audit-catalog | --read-controls PID | --check-buttons PID [DB] | --import-buttons PID [DB] | --check-profiles [DB] | --import-profiles [DB] | --check-drafts FILE | --check-macros [PATH...] | --import-macros [PATH...]]"
+            "{APP_NAME} [--inventory | --status | --probe | --check-device PID | --check-lighting PID | --catalog [FILTER] | --check-catalog [FILE] | --audit-catalog | --read-controls PID | --check-buttons PID [DB] | --import-buttons PID [DB] | --check-profiles [DB] | --import-profiles [DB] | --check-drafts FILE | --check-macros [PATH...] | --import-macros [PATH...]]"
         );
         return Ok(());
     }
