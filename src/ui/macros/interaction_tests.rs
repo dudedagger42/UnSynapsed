@@ -253,7 +253,7 @@ fn typed_seconds_commit_in_milliseconds_and_inline_loop_edits_use_end_marker() {
         }]);
     }
     assert_eq!(h.app.seq.steps, [LoopStart(7), Delay(95), LoopEnd]);
-    assert_eq!(h.app.seq.duration_ms(), 665);
+    assert_eq!(h.app.seq.duration_range_ms().1, 665);
 }
 #[test]
 fn drag_outside_cancels_and_palette_drop_in_empty_timeline_works() {

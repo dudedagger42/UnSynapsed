@@ -123,7 +123,7 @@ impl Link {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{link::Transport, profile_file::File};
+    use crate::link::Transport;
 
     struct Saved {
         slot: u8,
@@ -200,18 +200,18 @@ mod tests {
     }
 
     #[test]
-    fn inactive_slot_exports_both_layers_and_shared_macro_to_an_importable_file() -> Result<()> {
+    fn inactive_slot_exports_both_layers_and_shared_macro_to_a_portable_library() -> Result<()> {
         let (snapshot, warnings) = mouse(3, false).export_onboard(3)?;
         assert_eq!(warnings.len(), 1);
         assert!(warnings[0].contains("Hypershift"));
-        let dir = tempfile::tempdir()?;
-        let path = File::library(&snapshot, WIRED)?.export(dir.path())?;
-        let (imported, _) =
-            File::open(&path, Some(WIRED))?.merge(&Library::default(), route(DONGLE).model)?;
-        assert_eq!(imported.macros.len(), 1);
-        assert_eq!(imported.macros[0].steps, [Step::Down(4), Step::Up(4)]);
-        assert!(imported.onboard.is_empty() && imported.stored_slots.is_empty());
-        let p = &imported.profiles[0];
+        snapshot.validate(route(DONGLE).model)?;
+        assert_eq!(snapshot.macros.len(), 1);
+        assert_eq!(snapshot.macros[0].name, "Tap");
+        assert_eq!(snapshot.macros[0].steps, [Step::Down(4), Step::Up(4)]);
+        assert!(snapshot.onboard.is_empty() && snapshot.stored_slots.is_empty());
+        assert_eq!(snapshot.profiles.len(), 1);
+        let p = &snapshot.profiles[0];
+        assert_eq!(p.target, Target::Mouse);
         assert_eq!(p.name, "Work");
         assert_eq!(p.hz, 500);
         assert_eq!(p.stages, [[1600, 1800]]);

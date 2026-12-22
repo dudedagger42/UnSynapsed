@@ -1,5 +1,6 @@
 //! Opt-in, link-local lighting. The saved list contains only device identities.
 //! No scan or reconnect on startup, no service running between operations.
+use crate::catalog::room_lights;
 use anyhow::{Context, Result, ensure};
 use protocol::Session;
 use serde::{Deserialize, Serialize};
@@ -15,10 +16,6 @@ pub(crate) mod strip;
 #[cfg(test)]
 mod tests;
 
-pub(crate) fn supported(pid: u16) -> bool {
-    matches!(pid, 0x30c..=0x310 | 0x316 | 0x317)
-}
-
 pub struct Candidate {
     pub ip: Ipv4Addr,
     pub pid: Option<u16>,
@@ -33,7 +30,7 @@ pub struct Light {
 
 impl Light {
     fn valid(self) -> bool {
-        supported(self.pid) && self.mac != [0; 6] && self.mac != [255; 6]
+        room_lights::supported(self.pid) && self.mac != [0; 6] && self.mac != [255; 6]
     }
     fn saved(self) -> bool {
         self.valid() && (self.ip.is_private() || self.ip.is_link_local())
@@ -175,7 +172,7 @@ impl<T: std::io::Read + std::io::Write> Session<T> {
             limits,
             power: status.map(|m| m.power),
             kind: status.map(|m| m.kind),
-            strip: (pid == strip::PID)
+            strip: (pid == room_lights::STRIP)
                 .then(|| self.strip_length().ok())
                 .flatten(),
             temperature: kelvin(pid)

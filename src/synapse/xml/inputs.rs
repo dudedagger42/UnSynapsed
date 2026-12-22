@@ -1,7 +1,10 @@
 //! Synapse 3 migration records carry set-1 scan codes in Makecode. The
 //! version 4 editor stores virtual keys there and has a separate ScanCode.
 use super::{Node, Step, child, text};
-use crate::synapse::{editor_rows, multimedia, scan};
+use crate::{
+    bindings::keycodes::scan,
+    synapse::{editor_rows, multimedia},
+};
 use anyhow::{Context, Result, bail, ensure};
 
 pub(super) struct Format {

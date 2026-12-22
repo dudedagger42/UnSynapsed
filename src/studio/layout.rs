@@ -96,7 +96,7 @@ impl Layout {
                 let key = if scan == 0 {
                     None
                 } else {
-                    crate::synapse::scan(i64::from(scan & 127), scan > 127).ok()
+                    crate::bindings::keycodes::scan(i64::from(scan & 127), scan > 127).ok()
                 };
                 let groups = u32::from_str_radix(input.next().unwrap(), 16).unwrap();
                 let bounds: [u16; 4] = input

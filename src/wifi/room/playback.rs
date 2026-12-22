@@ -71,7 +71,7 @@ impl Player {
                 "Identify sent to the light."
             }
             Action::Flash { segment, expected } => {
-                ensure!(pid == strip::PID, "Select an Aether Light Strip");
+                ensure!(pid == room_lights::STRIP, "Select an Aether Light Strip");
                 let n = out.channel.strip_length()?;
                 ensure!(
                     n == expected,
@@ -112,7 +112,7 @@ impl Player {
                     "Turn on color lighting before starting a Studio effect."
                 );
                 t.positions.clear();
-                self.length = if pid == strip::PID {
+                self.length = if pid == room_lights::STRIP {
                     Some(out.channel.strip_length()?)
                 } else {
                     None

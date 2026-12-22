@@ -82,7 +82,7 @@ pub(super) fn unique_input(
         .enumerate()
         .filter(|(_, b)| {
             row.can_bind(product, b, shift)
-                && synapse::profiles::keyboard_usage(&b.input).ok() == Some(usage)
+                && crate::bindings::keycodes::keyboard_usage(&b.input).ok() == Some(usage)
         });
     let i = candidates.next()?.0;
     candidates.next().is_none().then_some(i)

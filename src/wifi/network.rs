@@ -153,7 +153,7 @@ fn product(metadata: &str) -> Option<u16> {
             _ => (),
         }
     }
-    pid.filter(|p| vid == Some(0x1532) && supported(*p))
+    pid.filter(|p| vid == Some(0x1532) && room_lights::supported(*p))
 }
 
 pub(super) fn discover() -> Result<Vec<Candidate>> {

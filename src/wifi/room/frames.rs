@@ -37,7 +37,7 @@ impl Canvas {
                 points.push([0, 0]);
                 runs.push((5, 1, 1, 0));
             }
-            strip::PID => {
+            room_lights::STRIP => {
                 let n = length
                     .filter(|&v| (1..=strip::LIMIT).contains(&v))
                     .context("Check the strip length before streaming")?;

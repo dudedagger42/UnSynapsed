@@ -322,7 +322,7 @@ impl Settings {
                     return None;
                 }
                 let switch =
-                    |key: &str| crate::synapse::profiles::keyboard_usage(row[key].as_str()?).ok();
+                    |key: &str| crate::bindings::keycodes::keyboard_usage(row[key].as_str()?).ok();
                 entries.push([switch("key1")?, switch("key2")?]);
             }
             let pairs = Pairs(entries);

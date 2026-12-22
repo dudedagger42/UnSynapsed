@@ -5,6 +5,7 @@ use std::collections::BTreeSet;
 
 pub(crate) mod combined;
 pub(crate) mod input;
+pub(crate) mod keycodes;
 pub(crate) mod keymaps;
 mod loops;
 pub(crate) mod motion;

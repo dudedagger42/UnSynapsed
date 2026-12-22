@@ -517,7 +517,7 @@ mod tests {
                 Step::LoopEnd
             ]
         );
-        assert_eq!(seq.duration_ms(), 900);
+        assert_eq!(seq.duration_range_ms().1, 900);
         assert_eq!(seq.encode_and_count()?.1, 15);
         for bad in [
             xml.replace("<Number>2</Number>", ""),

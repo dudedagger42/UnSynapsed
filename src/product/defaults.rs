@@ -136,7 +136,7 @@ fn parse(token: &str) -> Option<Binding> {
             mods: mods.parse().ok()?,
             ..simple(
                 Shortcut,
-                crate::synapse::profiles::keyboard_usage(v).ok()?.into(),
+                crate::bindings::keycodes::keyboard_usage(v).ok()?.into(),
             )
         },
         ["special", v] => simple(NativeDefault, u16::from_str_radix(v, 16).ok()?),

@@ -162,7 +162,10 @@ impl<T: Read + Write> Session<T> {
         let data = self.command(0x12, 0x8d, &[])?;
         ensure!(data.len() >= 2, "Missing product number");
         let pid = u16::from_be_bytes([data[0], data[1]]);
-        ensure!(supported(pid), "Unsupported Wi-Fi light {pid:04X}");
+        ensure!(
+            room_lights::supported(pid),
+            "Unsupported Wi-Fi light {pid:04X}"
+        );
         let data = self.command(0x12, 0x89, &[])?;
         let mac = data
             .try_into()

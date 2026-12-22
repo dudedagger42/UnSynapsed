@@ -2,25 +2,7 @@
 //! Keep macro GUIDs until conversion, so a renamed or colliding macro retains
 //! its original sequence even when two Synapse records have the same name.
 use super::*;
-
-fn modifier(s: &str) -> Option<u8> {
-    let name = s
-        .strip_prefix("KEY_")
-        .unwrap_or(s)
-        .to_ascii_uppercase()
-        .replace('_', "");
-    Some(match name.as_str() {
-        "CTRL" | "CONTROL" | "LEFTCTRL" | "LEFTCONTROL" => 0,
-        "SHIFT" | "LEFTSHIFT" => 1,
-        "ALT" | "LEFTALT" => 2,
-        "WIN" | "WINDOWS" | "LEFTWIN" | "LEFTWINDOWS" | "LEFTGUI" | "GUI" => 3,
-        "RIGHTCTRL" | "RIGHTCONTROL" => 4,
-        "RIGHTSHIFT" => 5,
-        "RIGHTALT" => 6,
-        "RIGHTWIN" | "RIGHTWINDOWS" | "RIGHTGUI" => 7,
-        _ => return None,
-    })
-}
+use crate::bindings::keycodes::modifier;
 
 pub(super) fn shortcut(keyboard: &Value) -> Result<Binding> {
     let mut mods = 0;
@@ -61,42 +43,6 @@ pub(super) fn shortcut(keyboard: &Value) -> Result<Binding> {
         mods,
         ..Default::default()
     })
-}
-
-pub(crate) fn keyboard_usage(input: &str) -> Result<u8> {
-    let key = input.strip_prefix("KEY_").context("Missing key")?;
-    let usage = match key {
-        "ESC" => 41,
-        "SPACEBAR" => 44,
-        "HYPEN" | "HYPHEN" | "MINUS" => 45,
-        "EQUAL" => 46,
-        "OPEN_SQUARE_BRACKET" | "OPEN_BRACKET" => 47,
-        "CLOSE_SQUARE_BRACKET" | "CLOSE_BRACKET" => 48,
-        "BACKSLASH" => 49,
-        "NON_US_POUND" => 50,
-        "SEMICOLON" => 51,
-        "APOSTROPHE" | "QUOTE" => 52,
-        "TILDE" => 53,
-        "COMMA" => 54,
-        "PERIOD" => 55,
-        "SLASH" => 56,
-        "RIGHT_ARROW" => 79,
-        "LEFT_ARROW" => 80,
-        "DOWN_ARROW" => 81,
-        "UP_ARROW" => 82,
-        "NUMPAD_NUM_LOCK" => 83,
-        "NUMPAD_SLASH" => 84,
-        "NUMPAD_ASTERISK" => 85,
-        "NUMPAD_DASH" => 86,
-        "NUMPAD_PLUS" => 87,
-        "NUMPAD_PERIOD" => 99,
-        "NON_US_BACKSLASH" => 100,
-        "APPLICATION" => 101,
-        _ => key_id(&key.replace("NUMPAD_", "PAD ").replace('_', " "))
-            .or_else(|| modifier(key).map(|id| 224 + id))
-            .context("Unknown key")?,
-    };
-    Ok(usage)
 }
 
 fn turbo(mut binding: Binding, group: &Value) -> Result<Binding> {

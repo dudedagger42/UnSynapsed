@@ -28,7 +28,7 @@ impl Editor<'_> {
                     ui,
                     if pid == 0x30c {
                         "Panel light"
-                    } else if pid == strip::PID || pid == 0x317 {
+                    } else if pid == crate::catalog::room_lights::STRIP || pid == 0x317 {
                         "Power"
                     } else {
                         "White light"
@@ -76,7 +76,7 @@ impl Editor<'_> {
                     if pid == 0x30c {
                         self.level(ui, true);
                     }
-                    if (pid == strip::PID || pid == 0x317)
+                    if (pid == crate::catalog::room_lights::STRIP || pid == 0x317)
                         && let Some(n) = c.strip
                     {
                         caption(ui, format!("{n} LEDs detected"));

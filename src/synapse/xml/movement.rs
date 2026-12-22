@@ -192,7 +192,7 @@ mod tests {
         let [Step::Path(p)] = seq.steps.as_slice() else {
             panic!("Expected a single recorded path")
         };
-        assert_eq!(seq.duration_ms(), 17);
+        assert_eq!(seq.duration_range_ms().1, 17);
         Ok(p.events().collect())
     }
     #[test]
@@ -234,7 +234,7 @@ fn migration_points_keep_their_space_and_sample_delay() -> Result<()> {
             scale: 1.,
         })?)?
         .remove(0);
-        assert_eq!(seq.duration_ms(), 17);
+        assert_eq!(seq.duration_range_ms().1, 17);
         let [Step::Path(p)] = seq.steps.as_slice() else {
             panic!("expected a recorded stroke")
         };
