@@ -99,7 +99,7 @@ fn platform() -> Option<Geometry> {
     let p = CGEvent::location(Some(&event));
     Some(Geometry {
         screen: [bounds.size.width as i32, bounds.size.height as i32],
-        window: crate::mac::focused_bounds()?,
+        window: crate::foreground::macos::focused_bounds()?,
         cursor: [p.x.round() as i32, p.y.round() as i32],
     })
 }

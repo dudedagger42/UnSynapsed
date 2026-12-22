@@ -240,8 +240,10 @@ pub(crate) mod x11 {
 }
 
 #[cfg(target_os = "macos")]
+pub(crate) mod macos;
+#[cfg(target_os = "macos")]
 pub fn active() -> Option<(bool, String)> {
-    crate::mac::foreground()
+    macos::foreground()
 }
 
 /// A change of focus invalidates a running local gesture, even when the new
@@ -327,5 +329,5 @@ fn identity() -> Option<u64> {
 }
 #[cfg(target_os = "macos")]
 fn identity() -> Option<u64> {
-    crate::mac::active_window()
+    macos::active_window()
 }

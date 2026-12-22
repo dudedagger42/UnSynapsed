@@ -140,7 +140,7 @@ impl Target {
         match self {
             Self::Window(t) => t.focused(),
             #[cfg(target_os = "macos")]
-            Self::MouseApp(pid) => crate::mac::active_pid() == Some(*pid),
+            Self::MouseApp(pid) => foreground::macos::active_pid() == Some(*pid),
             #[cfg(target_os = "linux")]
             Self::Portal(a) => a.active(),
         }
@@ -310,7 +310,7 @@ impl Session {
         crate::controls::pressed(trigger.usage)?;
         let target = foreground::target().map(Target::Window);
         #[cfg(target_os = "macos")]
-        let target = target.or_else(|| crate::mac::active_pid().map(Target::MouseApp));
+        let target = target.or_else(|| foreground::macos::active_pid().map(Target::MouseApp));
         Self::spawn(
             Program::Direct(Key::Mouse(6)),
             target.context("Focus the target application first.")?,
