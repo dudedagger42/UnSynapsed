@@ -118,11 +118,13 @@ fn custom_lighting_needs_consent_and_restores_the_stored_effect() -> Result<()> 
         {
             let s = state.borrow();
             // Custom mode, the timeline's 10% level, then all six rows.
-            assert_eq!(s.writes.len(), 8);
             assert!(s.writes.iter().all(|b| b[1] == tx));
             assert_eq!(s.writes[0][5..14], [6, 15, 2, 0, 0, 8, 0, 0, 0]);
             assert_eq!(s.writes[1][5..11], [3, 15, 4, 0, 5, 26]);
-            for (row, b) in s.writes[2..].iter().enumerate() {
+            assert_eq!(s.writes.len(), 9);
+            // The rows show once custom mode is selected again.
+            assert_eq!(s.writes[8], s.writes[0]);
+            for (row, b) in s.writes[2..8].iter().enumerate() {
                 assert_eq!(b[5..13], [59, 15, 3, 0, 0, row as u8, 0, 17]);
             }
             // A wave over the whole keyboard is not one flat color.

@@ -111,6 +111,24 @@ fn packet(tx: u8, class: u8, op: u8, len: u8, args: &[u8]) -> Result<[u8; 90]> {
     b[88] = crc(&b);
     Ok(b)
 }
+/// How long to wait for the reply to one volatile lighting report, in
+/// milliseconds. Rows wait once, and longer only while the device is busy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pace {
+    Row,
+    Commit,
+    /// A single picture outside an animation.
+    Still,
+}
+impl Pace {
+    fn waits(self) -> [u64; 3] {
+        match self {
+            Self::Row => [1, 2, 4],
+            Self::Commit => [3, 5, 10],
+            Self::Still => [15; 3],
+        }
+    }
+}
 pub struct Link {
     pub pid: u16,
     pub io: Box<dyn Transport>,
@@ -148,20 +166,59 @@ impl Link {
         Ok(())
     }
 
-    /// One complete RGB row, volatile profile and all regions only. Razer
-    /// does not read an acknowledgement between these reports.
-    pub fn lighting_row(&mut self, tx: u8, row: u8, rgb: &[u8]) -> Result<()> {
+    /// Send one volatile lighting report and look for its reply. Never send
+    /// it again. A refusal is an error. A missing or unrelated reply is
+    /// `false`, because some firmware shows frames without answering.
+    pub fn lighting_report(
+        &mut self,
+        tx: u8,
+        class: u8,
+        op: u8,
+        len: u8,
+        args: &[u8],
+        pace: Pace,
+    ) -> Result<bool> {
+        let cmd = packet(tx, class, op, len, args)?;
+        self.io.send(&cmd)?;
+        for wait in pace.waits() {
+            thread::sleep(Duration::from_millis(wait));
+            let Ok(b) = self.io.recv() else {
+                return Ok(false);
+            };
+            // The standard matrix echoes its row. Ignore an older one.
+            let ours = b[1] == tx
+                && b[6..8] == cmd[6..8]
+                && !((class, op) == (3, 11) && b[5] == cmd[5] && b[9] != cmd[9]);
+            if ours && b[2..5] == [0; 3] && b[88] == crc(&b) {
+                match b[0] {
+                    0 | 1 => {}
+                    2 => return Ok(true),
+                    // A receiver that could not reach the device in time.
+                    4 => return Ok(false),
+                    s => bail!("The device refused lighting {class:02X}/{op:02X} (status {s})"),
+                }
+            }
+            if pace == Pace::Row && !(ours && b[0] == 1) {
+                break;
+            }
+        }
+        Ok(false)
+    }
+    /// One complete RGB row, volatile profile and all regions only.
+    fn row(row: u8, rgb: &[u8]) -> Result<Vec<u8>> {
         ensure!(
             row < 16 && (3..=75).contains(&rgb.len()) && rgb.len().is_multiple_of(3),
             "Invalid RGB row"
         );
-        let mut data = [0; 80];
-        let len = 5 + rgb.len();
-        data[2] = row;
-        data[4] = (rgb.len() / 3 - 1) as u8;
-        data[5..len].copy_from_slice(rgb);
-        self.io.send(&packet(tx, 15, 3, len as u8, &data[..len])?)?;
-        thread::sleep(Duration::from_millis(1));
+        let mut data = vec![0, 0, row, 0, (rgb.len() / 3 - 1) as u8];
+        data.extend_from_slice(rgb);
+        Ok(data)
+    }
+    /// A row of an animated frame. A refused row stops the effect.
+    pub fn lighting_row(&mut self, tx: u8, row: u8, rgb: &[u8]) -> Result<()> {
+        let data = Self::row(row, rgb)?;
+        self.lighting_report(tx, 15, 3, data.len() as u8, &data, Pace::Row)
+            .map_err(|e| e.context(format!("Lighting row {}", row + 1)))?;
         Ok(())
     }
     /// Each 16-LED display row spans two adjacent 8-pixel scanlines.
@@ -169,8 +226,11 @@ impl Link {
     pub fn emote_pixels(&mut self, pixels: &crate::catalog::emote::Picture) -> Result<()> {
         ensure!(self.pid == crate::catalog::emote::PID, "Unexpected display");
         for (row, pair) in pixels.chunks_exact(2).enumerate() {
-            self.lighting_row(0x3f, row as u8, pair.as_flattened().as_flattened())?;
-            thread::sleep(Duration::from_millis(4));
+            let data = Self::row(row as u8, pair.as_flattened().as_flattened())?;
+            // This display is paced without reading replies.
+            self.io
+                .send(&packet(0x3f, 15, 3, data.len() as u8, &data)?)?;
+            thread::sleep(Duration::from_millis(5));
         }
         self.io.send(&packet(0x3f, 0x0f, 2, 12, &[0, 0, 8])?)?;
         thread::sleep(Duration::from_millis(5));

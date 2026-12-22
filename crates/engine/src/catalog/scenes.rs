@@ -8,6 +8,8 @@ mod cooler;
 mod matrix;
 mod port;
 #[cfg(test)]
+mod streams;
+#[cfg(test)]
 mod takeover;
 use super::hanbo;
 use super::strips;

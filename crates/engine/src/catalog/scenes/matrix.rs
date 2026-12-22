@@ -2,6 +2,7 @@
 //! effect on a saved profile. It requires the live all-regions selector,
 //! ownership of every region, and a validated device-specific layout.
 use super::*;
+use crate::link::Pace;
 use crate::studio::{
     Timeline,
     layout::{self, Cell, Layout},
@@ -226,6 +227,21 @@ impl Stream {
         }
         Ok(())
     }
+    /// Show the rows that were just sent. Some firmware keeps the previous
+    /// picture until custom mode (8) is selected again. The Basilisk V3 Pro
+    /// receiver uses the exact report confirmed on a real mouse. The Huntsman
+    /// Elite uses the report of a working app, not yet confirmed by eye with
+    /// frames. Other models repeat the report that started their stream.
+    fn commit(&self, l: &mut Link) -> Result<()> {
+        let (tx, len) = match l.pid {
+            0x0226 => (0xff, 12),
+            0x00ab => (0x1f, 12),
+            _ => (self.tx, 6),
+        };
+        l.lighting_report(tx, 15, 2, len, &[0, 0, 8], Pace::Commit)
+            .context("Lighting frame was not shown")?;
+        Ok(())
+    }
     pub(super) fn update(
         &mut self,
         l: &mut Link,
@@ -276,6 +292,7 @@ impl Stream {
         }
         let stride = self.layout.cols as usize * 3;
         let mut guard = Instant::now();
+        let mut changed = false;
         for (i, row) in image.chunks_exact(stride).enumerate() {
             if !refresh && self.last.get(i * stride..(i + 1) * stride) == Some(row) {
                 continue;
@@ -285,6 +302,10 @@ impl Stream {
                 guard = Instant::now();
             }
             l.lighting_row(self.tx, i as u8, row)?;
+            changed = true;
+        }
+        if changed {
+            self.commit(l)?;
         }
         self.last = image;
         if refresh {
@@ -366,7 +387,7 @@ mod tests {
                     .cloned()
                     .unwrap_or_else(|| vec![0, z, 1, 0, 0, 1, 255, 0, 0]),
                 (15, 0x84) => vec![0, z, s.levels.get(&z).copied().unwrap_or(131)],
-                (15, 2 | 4) => vec![],
+                (15, 2..=4) => vec![],
                 _ => panic!("unexpected read {:?}", &b[5..12]),
             };
             b[0] = 2;
@@ -441,7 +462,9 @@ mod tests {
         let mut player = start(&state)?;
         player.frame()?;
         let sent = state.borrow().writes.len();
-        assert_eq!(sent, 3);
+        // Custom mode, brightness, the row, then custom mode again to show it.
+        assert_eq!(sent, 4);
+        assert_eq!(state.borrow().writes[3], state.borrow().writes[0]);
         let frame = state.borrow().writes[2].clone();
         let address = layout::find(0xc04, 0)
             .unwrap()
