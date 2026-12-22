@@ -295,8 +295,9 @@ impl<T: Wire> Controller<T> {
         ensure!(r[2] == 1, "The cooler declined this {} setting", s.label());
         let mut reported = self.preset(s)?;
         if reported == previous && previous != value {
-            #[cfg(not(any(test, feature = "test-support")))]
-            std::thread::sleep(Duration::from_millis(200));
+            if !crate::TEST_SUPPORT {
+                std::thread::sleep(Duration::from_millis(200));
+            }
             reported = self.preset(s)?;
         }
         ensure!(

@@ -9,10 +9,6 @@ publish = false
 [lib]
 doctest = false
 
-[features]
-# See the same feature in unsynapsed-engine.
-test-support = ["unsynapsed-engine/test-support"]
-
 [lints]
 workspace = true
 

@@ -123,7 +123,6 @@ impl Link {
 #[cfg(any(test, feature = "test-support"))]
 pub use tests::mouse;
 #[cfg(any(test, feature = "test-support"))]
-#[cfg_attr(not(test), allow(dead_code, unused_imports))]
 mod tests {
     use super::*;
     use crate::link::Transport;

@@ -1,7 +1,7 @@
 //! In-memory HID endpoint. These tests never enumerate a real USB bus.
+#[cfg(test)]
+use crate::{bindings::*, device::Area};
 use crate::{
-    bindings::*,
-    device::Area,
     link::{Link, Transport},
     model::*,
 };
@@ -659,6 +659,7 @@ fn full_scale_and_charge_status_are_independent() {
 
 // A charging mouse that accepts one write. Vary the confirmation reads
 // independently of preflight, counting from the first read after the write.
+#[cfg(test)]
 fn wheel_replies(op: u8, reply: impl Fn(usize, u8) -> Result<u8> + 'static) -> Link {
     let mut wrote = false;
     let mut reads = 0;
@@ -878,6 +879,7 @@ fn color_frame_checks_ownership_and_only_reads_back_changed_register() {
     assert_eq!(l.read_light_raw(15, 0).unwrap().1, 99);
 }
 
+#[cfg(test)]
 fn example_macro() -> Sequence {
     Sequence {
         name: "Hold".into(),
@@ -1100,6 +1102,7 @@ fn cleanup_removes_only_a_confirmed_partial_upload_after_full_button_scan() {
     assert!(l.macro_ids().unwrap().is_empty());
 }
 
+#[cfg(test)]
 fn local_macro_pair() -> (Profile, [Sequence; 2]) {
     let mut p = Profile::default();
     let mut second = example_macro();

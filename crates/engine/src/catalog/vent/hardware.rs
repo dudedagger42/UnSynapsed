@@ -387,8 +387,9 @@ impl Driver {
     fn after_write(&mut self, l: &mut Link) -> Result<Reading> {
         let observed = self.observe(l)?;
         if self.pending.is_some() && self.current.same(observed) {
-            #[cfg(not(any(test, feature = "test-support")))]
-            std::thread::sleep(std::time::Duration::from_millis(200));
+            if !crate::TEST_SUPPORT {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+            }
             return self.observe(l);
         }
         Ok(observed)
@@ -498,8 +499,9 @@ impl Driver {
                     l.request(port, CLASS, 2, 4, &[1, id, mode, 0])?;
                     // Allow the mode transition to settle before requesting
                     // a manual duty cycle on this port.
-                    #[cfg(not(any(test, feature = "test-support")))]
-                    std::thread::sleep(std::time::Duration::from_millis(200));
+                    if !crate::TEST_SUPPORT {
+                        std::thread::sleep(std::time::Duration::from_millis(200));
+                    }
                     let v = self.after_write(l)?;
                     ensure!(
                         matches!(v, Reading::Pwm { mode: m, .. } if m == mode),

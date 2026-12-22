@@ -276,7 +276,7 @@ fn put_table(l: &mut Link, bytes: &Table) -> Result<()> {
         let mut page = packet(i * 8);
         page[5..5 + data.len()].copy_from_slice(data);
         l.set(11, 19, 37, &page)?;
-        if data.len() == 32 && !cfg!(any(test, feature = "test-support")) {
+        if data.len() == 32 && !crate::TEST_SUPPORT {
             std::thread::sleep(std::time::Duration::from_millis(15));
         }
     }

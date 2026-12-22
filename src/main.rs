@@ -25,9 +25,15 @@ fn app_name_matches_the_executable() {
     assert_eq!(APP_NAME, env!("CARGO_BIN_NAME"));
 }
 
+// The UI and worker must see the same hardware guards as the engine.
+#[cfg(test)]
+const _: () = assert!(unsynapsed_engine::TEST_SUPPORT);
 // A release that skips hardware settle times and safety reads must not build.
 #[cfg(not(any(test, debug_assertions)))]
-const _: () = assert!(!unsynapsed_engine::TEST_SUPPORT);
+const _: () = assert!(
+    !unsynapsed_engine::TEST_SUPPORT,
+    "test-support disables hardware checks and must stay in dev-dependencies"
+);
 
 fn main() -> eframe::Result {
     // `cargo build --all-targets` builds a debug app with the test features on.

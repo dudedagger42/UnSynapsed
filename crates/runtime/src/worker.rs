@@ -419,7 +419,7 @@ impl Worker {
             let mut state = Session::default();
             let mut input_modes = input_mode::Modes::default();
             #[cfg(target_os = "windows")]
-            if !cfg!(any(test, feature = "test-support"))
+            if !unsynapsed_engine::TEST_SUPPORT
                 && crate::catalog::units::selected().is_none()
                 && let Err(e) = crate::wheel::lines::recover()
             {
