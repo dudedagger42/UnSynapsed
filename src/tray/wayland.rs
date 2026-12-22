@@ -231,7 +231,9 @@ pub(crate) fn run_native(
             context.clone(),
             Box::new(|cc| {
                 if let Some(create) = create.take() {
-                    if WindowMode::for_window(cc) != WindowMode::Wayland {
+                    if WindowMode::for_window(&crate::host::Host::from_eframe(cc))
+                        != WindowMode::Wayland
+                    {
                         return Ok(Box::new(create(cc)?));
                     }
                     install(&cc.egui_ctx);

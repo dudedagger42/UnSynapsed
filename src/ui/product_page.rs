@@ -125,7 +125,7 @@ pub(super) struct Page {
     depth: Option<strokes::Editor>,
     pub(super) pad: Option<analog::Editor>,
     controller: controller::Palette,
-    surfaces: surfaces::Editor,
+    pub(super) surfaces: surfaces::Editor,
     calibration: pad_calibration::Editor,
     shortcuts: settings::instructions::Selection,
     report: Option<Box<settings::report::Viewer>>,

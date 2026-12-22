@@ -6,7 +6,7 @@ use crate::{
     worker::{Job, Reply, RequestId, Worker},
 };
 use eframe::egui::*;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 mod art;
 mod assignment;
 mod automatic;
@@ -29,6 +29,8 @@ mod keyboard;
 mod levels;
 mod macros;
 mod matcher;
+#[cfg(all(test, windows))]
+mod memory;
 mod mixer;
 mod navigation;
 mod notifications;
@@ -200,7 +202,7 @@ pub struct App {
 }
 impl App {
     pub fn new(
-        cc: &eframe::CreationContext<'_>,
+        cc: &crate::host::Host,
         install: std::sync::mpsc::Sender<crate::update::Staged>,
         rollback: bool,
         restart: bool,
@@ -1746,12 +1748,29 @@ impl App {
     }
 }
 
-impl eframe::App for App {
-    fn logic(&mut self, ctx: &Context, _: &mut eframe::Frame) {
-        self.tick(ctx);
+impl App {
+    /// Frees decoded pictures that no page has drawn lately. `shown_since` is
+    /// when this app began the frame now on screen, or `None` if it has none.
+    /// Returns when the next picture is due.
+    fn release_pictures(&mut self, shown_since: Option<Instant>, now: Instant) -> Option<Duration> {
+        let mut next = None;
+        for photos in [
+            &mut self.photos,
+            &mut self.tops,
+            &mut self.boards,
+            &mut self.illustrations,
+            &mut self.sides,
+        ]
+        .into_iter()
+        .chain(&mut self.product.surfaces.photos)
+        {
+            photos.release(shown_since, now, &mut next);
+        }
+        self.games.covers.release(shown_since, now, &mut next);
+        next
     }
 
-    fn ui(&mut self, root: &mut Ui, _: &mut eframe::Frame) {
+    pub(crate) fn frame_ui(&mut self, root: &mut Ui) {
         if self.editor.store_record && !root.input(|i| i.pointer.any_down()) {
             self.editor.store_record = false;
             self.store_record_settings();

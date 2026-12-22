@@ -84,7 +84,7 @@ impl Instance {
         }))
     }
 
-    pub fn attach(&mut self, cc: &eframe::CreationContext<'_>) -> Result<()> {
+    pub fn attach(&mut self, cc: &crate::host::Host) -> Result<()> {
         self.listener = Some(platform::listen(&self.root, cc)?);
         self.starting = None;
         Ok(())
@@ -132,7 +132,7 @@ mod platform {
 
     pub struct Listener;
 
-    pub fn listen(root: &Path, cc: &eframe::CreationContext<'_>) -> Result<Listener> {
+    pub fn listen(root: &Path, cc: &crate::host::Host) -> Result<Listener> {
         let RawWindowHandle::Win32(window) = cc.window_handle()?.as_raw() else {
             bail!("Expected a Windows desktop window");
         };
@@ -191,7 +191,7 @@ mod platform {
         stopping: Arc<AtomicBool>,
     }
 
-    pub fn listen(root: &Path, cc: &eframe::CreationContext<'_>) -> Result<Listener> {
+    pub fn listen(root: &Path, cc: &crate::host::Host) -> Result<Listener> {
         bind(root, cc.egui_ctx.clone(), WindowMode::for_window(cc))
     }
 

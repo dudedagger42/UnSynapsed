@@ -53,7 +53,7 @@ struct State {
 pub(crate) struct Tray(Rc<State>);
 
 impl Tray {
-    pub(crate) fn new(cc: &eframe::CreationContext<'_>) -> Option<Self> {
+    pub(crate) fn new(cc: &crate::host::Host) -> Option<Self> {
         if cfg!(test) {
             return None;
         }
