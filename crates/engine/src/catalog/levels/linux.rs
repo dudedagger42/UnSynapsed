@@ -16,7 +16,7 @@ const NORMAL: f32 = 65536.;
 #[path = "pipewire.rs"]
 mod pipewire;
 
-fn local_socket(relative: &str) -> Result<String> {
+pub(super) fn local_socket(relative: &str) -> Result<String> {
     let uid = unsafe { libc::geteuid() };
     let root = std::env::var("XDG_RUNTIME_DIR")
         .ok()
@@ -118,13 +118,17 @@ fn physical(card: u32, pid: u16) -> Option<String> {
 }
 fn card_id(input: &Value) -> Option<u32> {
     let props = &input["properties"];
-    let card = props
-        .get("alsa.card")
-        .or_else(|| props.get("api.alsa.card"))?;
-    match card.as_str() {
-        Some(s) => s.parse().ok(),
-        None => u32::try_from(card.as_u64()?).ok(),
-    }
+    // PipeWire's Pulse bridge may only expose the PCM card property.
+    // Never pick a device if the available card identities disagree.
+    let mut cards = ["alsa.card", "api.alsa.card", "api.alsa.pcm.card"]
+        .into_iter()
+        .filter_map(|key| props.get(key))
+        .map(|card| match card.as_str() {
+            Some(s) => s.parse().ok(),
+            None => u32::try_from(card.as_u64()?).ok(),
+        });
+    let id = cards.next()??;
+    cards.all(|v| v == Some(id)).then_some(id)
 }
 fn row(
     input: &Value,
@@ -434,6 +438,24 @@ pub(super) fn sampling(pid: u16, edit: Option<&rates::Edit>) -> Result<rates::Fo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pipewire_pcm_card_requires_an_unambiguous_physical_endpoint() {
+        let mut row_data = serde_json::json!({
+            "index":42,"name":"alsa_input.usb-Razer.mono",
+            "properties":{"api.alsa.pcm.card":"3"},
+            "volume":{"mono":{"value":32768}},"channel_map":"mono","mute":false
+        });
+        let physical = |card| (card == 3).then(|| "test".into());
+        assert!(row(&row_data, Flow::Capture, physical).is_some());
+        assert!(row(&row_data, Flow::Playback, physical).is_none());
+        assert!(row(&row_data, Flow::Capture, |_| None).is_none());
+        row_data["properties"]["api.alsa.card"] = 3.into();
+        assert_eq!(card_id(&row_data), Some(3));
+        row_data["properties"]["alsa.card"] = 4.into();
+        assert!(row(&row_data, Flow::Capture, physical).is_none());
+    }
+
     #[test]
     fn requires_physical_adapter_and_channel_order_preserves_balance() {
         let mut entry = serde_json::json!({"index":43,"name":"alsa_output.usb-Razer.stereo","properties":{"alsa.card":"3"},"volume":{"front-left":{"value":16384},"front-right":{"value":32768}},"channel_map":"front-right,front-left","mute":false});

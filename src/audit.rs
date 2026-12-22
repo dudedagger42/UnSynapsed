@@ -20,6 +20,10 @@ fn connection(p: &Product) -> Value {
     let fast = p.switching();
     let mut unreachable = vec![];
     let tabs = p.tabs();
+    #[cfg(target_os = "linux")]
+    let app_audio = crate::ui::product_page::settings::app_audio_routes(p, &tabs);
+    #[cfg(not(target_os = "linux"))]
+    let app_audio: [&str; 0] = [];
     for tab in &p.layout().tabs {
         let list = panels::for_tab(p.model, tab);
         if !tabs.contains(&tab.as_str()) && !matches!(tab.as_str(), "Help" | "Overview") {
@@ -136,7 +140,7 @@ fn connection(p: &Product) -> Value {
         model.buttons.len() + model.plates.iter().map(|v| usize::from(v.1)).sum::<usize>()
     });
     let zones = dedicated.map(|r| r.model.zones.iter().map(|v| v.1).collect::<Vec<_>>());
-    json!({
+    let mut result = json!({
         "pid": format!("{:04X}", p.pid),
         "transport": p.variant,
         "connection": p.connection_id(),
@@ -180,7 +184,11 @@ fn connection(p: &Product) -> Value {
         "tabs_outside_generic_editor": unreachable,
         "polling_rates": rates,
         "dpi_limit": limit
-    })
+    });
+    result["pipewire_app_audio"] = json!(app_audio);
+    result["chroma_game_candidate"] =
+        (dedicated.is_some() || catalog::scenes::game_candidate(p.pid)).into();
+    result
 }
 
 pub fn report() -> Value {
@@ -293,6 +301,31 @@ pub fn report() -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn game_lighting_and_app_audio_follow_the_actual_connection() {
+        for pid in [0x00e8, 0x00f1, 0x052c, 0x052d, 0x055a, 0x055c, 0x0f43] {
+            assert_eq!(
+                connection(&PRODUCTS[&pid])["chroma_game_candidate"],
+                true,
+                "{pid:04X}"
+            );
+        }
+        for pid in [0x02a8, 0x055b, 0x055e] {
+            let c = connection(&PRODUCTS[&pid]);
+            assert_eq!(c["chroma_game_candidate"], false, "{pid:04X}");
+            assert_eq!(c["pipewire_app_audio"], json!([]));
+        }
+        let headset = connection(&PRODUCTS[&0x0555]);
+        assert_eq!(headset["chroma_game_candidate"], false);
+        #[cfg(target_os = "linux")]
+        assert_eq!(
+            headset["pipewire_app_audio"],
+            json!(["playback", "microphone"])
+        );
+        #[cfg(not(target_os = "linux"))]
+        assert_eq!(headset["pipewire_app_audio"], json!([]));
+    }
+
     #[test]
     fn only_the_expected_replacements_require_an_accessory_driver() {
         let report = report();

@@ -97,7 +97,11 @@ impl Link {
         })
     }
 
-    pub fn store_onboard(&mut self, approved: &OnboardReview) -> Result<()> {
+    pub fn store_onboard(
+        &mut self,
+        approved: &OnboardReview,
+        before_write: impl FnOnce(&mut Self) -> Result<()>,
+    ) -> Result<()> {
         let r = &approved.request;
         let slot = r.slot;
         let p = r.prepared();
@@ -116,7 +120,11 @@ impl Link {
                         .is_some_and(|(want, actual)| want.matches(actual)),
                 "Slot {slot} belongs to a different profile"
             );
-        } else {
+        }
+        // A stale confirmation must leave any active lighting session intact.
+        before_write(self)?;
+        ensure!(self.slot()? == active, "Active profile changed");
+        if !approved.slots.contains_key(&slot) {
             self.create_onboard(slot, &p.name, active)?;
         }
         let store = (|| -> Result<()> {

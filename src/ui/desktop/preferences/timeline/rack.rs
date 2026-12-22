@@ -40,6 +40,7 @@ fn badge(ui: &Ui, center: Pos2, kind: Kind) {
         Kind::Battery => [75, 204, 118],
         Kind::Starlight => [255, 227, 107],
         Kind::Wave => [35, 214, 206],
+        Kind::Reactive => [123, 241, 112],
         Kind::Ripple => [107, 150, 238],
         Kind::Gradient => [237, 76, 158],
         Kind::Spectrum => [219, 115, 216],
@@ -50,6 +51,15 @@ fn badge(ui: &Ui, center: Pos2, kind: Kind) {
     match kind {
         Kind::Static => {
             p.circle_filled(center, 4.5, swatch(col));
+        }
+        Kind::Reactive => {
+            p.rect_stroke(
+                Rect::from_center_size(center, vec2(9., 9.)),
+                2,
+                stroke,
+                StrokeKind::Inside,
+            );
+            p.circle_filled(center, 1.7, swatch(col));
         }
         Kind::Ripple | Kind::Breathing => {
             for r in [2., 6.] {

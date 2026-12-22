@@ -142,6 +142,18 @@ impl<T: Read + Write> Board<'_, T> {
     pub(super) fn read(&mut self, q: Query) -> Result<State> {
         State::decode(q, &self.exchange(q, None)?)
     }
+    /// Ordinary editing can display a normalized effect. A temporary
+    /// game frame needs a losslessly restorable original, including the
+    /// palette count, unused RGB channels and meter interval.
+    pub(super) fn lighting(&mut self) -> Result<super::Effect> {
+        let data = self.exchange(Query::Color, None)?;
+        let fx = super::Effect::decode(&data)?;
+        ensure!(
+            data.starts_with(&fx.payload()),
+            "The headset lighting cannot be restored exactly"
+        );
+        Ok(fx)
+    }
     pub(super) fn write(&mut self, q: Query, after: State) -> Result<()> {
         self.exchange(q, Some(after)).map(|_| ())
     }

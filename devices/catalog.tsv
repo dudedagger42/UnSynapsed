@@ -166,6 +166,8 @@
 010F	010F	Other	Keyboard	2	0	SFF05	-	-	-	game	Anansi
 0111	0111	Other	Keyboard	1	0	SFF05	-	-	-	profile-leds	Nostromo
 0113	0113	Other	Keypad	1	0	SFF05	-	-	-	profile-leds	Orbweaver
+0114	0114	Other	Keyboard	-	0	-	-	-	-	-	DeathStalker Ultimate (Switchblade)
+0116	0116	Other	Laptop	-	0	-	-	-	-	-	Blade Pro (2014) Switchblade
 0118	0118	Other	Keyboard	1	0	SFF05	-	-	-	game	Deathstalker (Essential)
 011A	011A	Other	Keyboard	1	0	SFF04	-	-	-	game	BlackWidow Ultimate 2013 / 2014
 011B	011B	Other	Keyboard	1	0	SFF04	-	-	-	game	BlackWidow Stealth 2014 / Classic
@@ -348,7 +350,7 @@
 051A	051A	Main	Audio	5	0	-	-	-	-	sound	Nari Ultimate
 051C	051C	Main	Audio	5	0	-	-	-	-	sound	Nari
 051E	051E	Main	Audio	3	0	-	-	-	-	sound	Nari Essential
-0520	0520	Main	Audio	3	0	-	-	-	-	kraken	USB Audio Controller
+0520	0520	Main	Audio	5	0	-	-	-	-	kraken	Kraken Tournament Edition 2019 (USB Audio Controller)
 0521	0521	Main	Audio	3	0	-	-	-	-	sound	Kraken Kitty Edition
 0526	0526	Main	Audio	3	0	-	-	-	-	sound	Kraken X USB
 0527	0527	Main	Audio	3	0	-	-	-	-	kraken	Kraken Ultimate
@@ -376,9 +378,9 @@
 0555	0555	Main	Audio	3	0	-	-	-	-	sound	BlackShark V2 Pro
 0558	0548	BLE	Speaker	-	0	-	-	-	-	-	Leviathan V2 Pro
 0559	054A	BLE	Speaker	-	0	-	-	-	-	-	Leviathan V2 X
-055A	055A	Main	Speaker	0	0	E1F00	-	-	1F	-	Nommo V2 Pro
+055A	055A	Main	Speaker	0	0	E1F00	-	-	-	-	Nommo V2 Pro
 055B	055A	BLE	Speaker	-	0	-	-	-	-	-	Nommo V2 Pro
-055C	055C	Main	Speaker	0	0	E1F00	-	-	1F	-	Nommo V2
+055C	055C	Main	Speaker	0	0	E1F00	-	-	-	-	Nommo V2
 055D	055C	BLE	Speaker	-	0	-	-	-	-	-	Nommo V2
 055E	055E	Main	Speaker	0	0	-	-	-	-	auto-sleep	Nommo V2 X
 0560	0560	Main	Audio	3	0	-	-	-	-	kraken	Kraken Kitty V2

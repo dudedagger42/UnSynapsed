@@ -1,6 +1,9 @@
+//! Device-wide low battery thresholds and sleep timers.
 //! Synapse profile timeouts are minutes unless the product uses the short
 //! discrete timer. The 07:03 hardware payload is always a big-endian second count.
-use super::PRODUCTS;
+use super::{Control, Link, PRODUCTS, Value};
+use crate::model::{BASE, MOUSE};
+use anyhow::{Context, Result, ensure};
 
 /// Discharge compensation for a replaceable AA cell. The displayed
 /// order is different from the firmware's curve indices.
@@ -109,6 +112,100 @@ pub fn sleep_seconds(pid: u16, n: u16) -> Option<u16> {
     valid_timeout(pid, seconds).then_some(seconds)
 }
 
+/// GET and SET addresses for the device-wide critical battery level.
+/// The direct USB addresses come from razermouse_driver.c. On a paired
+/// master, Synapse's rzDevice25DualLinkMouse sends 07:81 and 07:01 to
+/// the mouse endpoint. The high bits are reserved for other endpoints.
+/// See apps.razer.com/synapse/products/{id}/mw/ for the mouse modules
+/// 165/6120.58eea6c3e5ce30de94a2.js, 170/7846.831f7c185fc80f7085af.js,
+/// 175/6259.186f1added26d01c782a.js, 204/7846.1f9981f0f85929024d1b.js
+/// and 214/763.9b8932186d89b6a981bb.js.
+pub(super) fn threshold_transactions(link: &Link, tx: u8) -> Result<(u8, u8)> {
+    if let Some((receiver, _)) = link.io.paired_receiver() {
+        ensure!(
+            crate::pairing::supports(receiver, link.pid)
+                && PRODUCTS
+                    .get(&link.pid)
+                    .is_some_and(|p| p.controls.contains(&Control::Threshold(tx)))
+                && (tx == MOUSE
+                    || tx == BASE && matches!(link.pid, 0xa6 | 0xab | 0xb0 | 0xcd | 0xd7)),
+            "Use the original receiver or cable for the battery threshold"
+        );
+        return Ok((MOUSE, MOUSE));
+    }
+    // Naga V2 HyperSpeed reads on 1F and writes on FF.
+    Ok((tx, if link.pid == 0xb4 { BASE } else { tx }))
+}
+
+const RATE_WARNING: &str = "Low Power Mode requires a polling rate of 1,000 Hz or less.";
+const RATE_UNKNOWN: &str =
+    "Live polling rate unavailable. Wake the mouse and refresh before changing Low Power Mode.";
+
+// The 5–100% mouse editor (e.g. 170/ui/static/js/main.6bc1822b.js)
+// checks the current connection's polling rate. Determine whether the link
+// can exceed 1 kHz independently of whether its polling GET succeeded.
+pub fn threshold_polling<'a>(
+    pid: u16,
+    receiver: Option<(u16, bool)>,
+    mut readings: impl Iterator<Item = (Control, &'a Value)>,
+) -> Result<Option<Control>, &'static str> {
+    let fast = match receiver {
+        Some((rx, shared)) => {
+            super::polling::limit(pid, Some(rx), shared) > 1000
+                && super::polling::paired_mouse(pid, rx, shared, None).is_some()
+        }
+        None => PRODUCTS.get(&pid).is_some_and(|p| {
+            p.controls
+                .iter()
+                .any(|c| matches!(c, Control::FastPolling { max, .. } if *max > 1000))
+        }),
+    };
+    if !fast || threshold_grid(pid) != Some((5, 100, 5)) {
+        return Ok(None);
+    }
+    // Both 00:85 and live 00:C0 can establish this. Neither a stored
+    // 00:C0 slot nor a fallback 00:8E profile GET establishes a live rate.
+    match readings.find(|(c, _)| {
+        matches!(c, Control::Polling(_) | Control::FastPolling { .. })
+            && c.profile_polling_slot().is_none()
+    }) {
+        Some((control, Value::Polling(1..=1000))) => Ok(Some(control)),
+        Some((_, Value::Polling(1001..))) => Err(RATE_WARNING),
+        _ => Err(RATE_UNKNOWN),
+    }
+}
+
+pub(super) fn check_threshold_rate(link: &mut Link, readings: &[(Control, Value)]) -> Result<()> {
+    // A keyboard may have left the dock since the initial inventory. The
+    // threshold GET rechecks the radio before we rely on its shared cap.
+    if link.io.paired_receiver() == Some((crate::model::DOCK, true))
+        && let Some((c, old)) = readings
+            .iter()
+            .find(|(c, _)| matches!(c, Control::Threshold(_)))
+    {
+        ensure!(
+            c.read(link)? == *old,
+            "Device setting changed. Read controls again"
+        );
+    }
+    if let Some(control) = threshold_polling(
+        link.pid,
+        link.io.paired_receiver(),
+        readings.iter().map(|(c, v)| (*c, v)),
+    )
+    .map_err(anyhow::Error::msg)?
+    {
+        ensure!(
+            matches!(
+                control.read(link).context(RATE_UNKNOWN)?,
+                Value::Polling(1..=1000)
+            ),
+            RATE_WARNING
+        );
+    }
+    Ok(())
+}
+
 /// Get the profile's percentage grid. A range in the settings registry does
 /// not itself enable hardware access. Devices with no documented grid retain
 /// the original limited raw-byte control.
@@ -176,7 +273,302 @@ pub fn saved_threshold(pid: u16, raw: u8) -> Option<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::catalog::Control;
+    use crate::catalog::{Change, Session, polling};
+    use crate::link::Transport;
+    use crate::pairing::{HYPERPOLLING, RECEIVERS, supports};
+    use std::{cell::RefCell, rc::Rc};
+
+    #[derive(Default)]
+    struct Mouse {
+        receiver: Option<u16>,
+        shared: bool,
+        unshare_on_read: bool,
+        raw: u8,
+        polling: u8,
+        ignore: bool,
+        lose_ack: bool,
+        last: Vec<u8>,
+        packets: Rc<RefCell<Vec<[u8; 3]>>>,
+    }
+    impl Mouse {
+        fn link(self, pid: u16) -> Link {
+            Link {
+                pid,
+                io: Box::new(self),
+            }
+        }
+    }
+    impl Transport for Mouse {
+        fn paired_receiver(&self) -> Option<(u16, bool)> {
+            self.receiver.map(|pid| (pid, self.shared))
+        }
+        fn send(&mut self, b: &[u8; 90]) -> Result<()> {
+            self.last = b.to_vec();
+            match (b[1], b[5], b[6], b[7]) {
+                (MOUSE, 1, 5, 0x84) => self.last[8] = 1,
+                (MOUSE, 1, 0, 0x85) => self.last[8] = self.polling,
+                (MOUSE, 1 | 2, 0, 0xc0) if b[8] == 0 => {
+                    self.last[5] = 2;
+                    self.last[9] = self.polling;
+                }
+                (tx, 1, 7, op @ (0x81 | 1)) => {
+                    self.packets.borrow_mut().push([tx, op, b[8]]);
+                    if op == 0x81 {
+                        if self.unshare_on_read {
+                            self.shared = false;
+                        }
+                        self.last[8] = self.raw;
+                    } else if !self.ignore {
+                        self.raw = b[8];
+                    }
+                }
+                _ => panic!("Unexpected command {:?}", &b[..12]),
+            }
+            Ok(())
+        }
+        fn recv(&mut self) -> Result<[u8; 90]> {
+            let mut b: [u8; 90] = self.last.as_slice().try_into()?;
+            ensure!(!self.lose_ack || b[7] != 1, "Missing acknowledgement");
+            b[0] = 2;
+            b[88] = b[2..88].iter().fold(0, |a, v| a ^ v);
+            Ok(b)
+        }
+    }
+
+    #[test]
+    fn threshold_always_verifies_the_byte_and_never_retries_the_write() {
+        for (pid, get, set) in [
+            (0xaa, BASE, BASE),
+            (0xab, BASE, BASE),
+            (0xb4, MOUSE, BASE),
+            (0xb00b, MOUSE, MOUSE),
+            (0x75, 0, 0),
+        ] {
+            for (ignore, lose_ack) in [(false, true), (true, true), (true, false)] {
+                // A stale 14 and the requested 13 both display 5%.
+                let raw = if ignore && lose_ack { 14 } else { 77 };
+                let mouse = Mouse {
+                    raw,
+                    ignore,
+                    lose_ack,
+                    ..Default::default()
+                };
+                let packets = mouse.packets.clone();
+                let c = Control::Threshold(get);
+                assert!(PRODUCTS[&pid].controls.contains(&c));
+                let result = c.change(
+                    &mut mouse.link(pid),
+                    Value::Threshold(raw),
+                    Value::Threshold(13),
+                );
+                assert_eq!(result.is_ok(), !ignore, "{pid:04X} {result:?}");
+                assert_eq!(
+                    *packets.borrow(),
+                    [[get, 0x81, 0], [set, 1, 13], [get, 0x81, 0]]
+                );
+            }
+        }
+        for (actual, target) in [(0, 13), (64, 13), (77, 12), (77, 14)] {
+            let mouse = Mouse {
+                raw: actual,
+                ..Default::default()
+            };
+            let packets = mouse.packets.clone();
+            assert!(
+                Control::Threshold(BASE)
+                    .change(
+                        &mut mouse.link(0xaa),
+                        Value::Threshold(77),
+                        Value::Threshold(target)
+                    )
+                    .is_err()
+            );
+            assert_eq!(*packets.borrow(), [[BASE, 0x81, 0]]);
+        }
+    }
+
+    #[test]
+    fn threshold_on_paired_mice_uses_only_the_verified_mouse_address() {
+        for pid in [0xa6, 0xab, 0xb0, 0xcd, 0xd7, 0xb00b, 0x9c, 0x25c] {
+            let tx = if pid == 0xb00b { MOUSE } else { BASE };
+            let c = Control::Threshold(tx);
+            assert!(PRODUCTS[&pid].controls.contains(&c));
+            for &(receiver, _) in RECEIVERS {
+                let mouse = Mouse {
+                    raw: 77,
+                    receiver: Some(receiver),
+                    ..Default::default()
+                };
+                let packets = mouse.packets.clone();
+                let result = c.change(
+                    &mut mouse.link(pid),
+                    Value::Threshold(77),
+                    Value::Threshold(13),
+                );
+                if supports(receiver, pid) && !matches!(pid, 0x9c | 0x25c) {
+                    result.unwrap();
+                    assert_eq!(
+                        *packets.borrow(),
+                        [[MOUSE, 0x81, 0], [MOUSE, 1, 13], [MOUSE, 0x81, 0]]
+                    );
+                } else {
+                    assert!(result.is_err() && packets.borrow().is_empty());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn threshold_is_a_device_setting_even_when_the_profile_has_an_onboard_slot() {
+        let key = "Low battery threshold";
+        let settings = std::collections::BTreeMap::from([(key.to_owned(), Value::Threshold(13))]);
+        for pid in [0xaa, 0xab] {
+            let mouse = Mouse::default();
+            let packets = mouse.packets.clone();
+            let plan = crate::catalog::onboard_settings::review(&mut mouse.link(pid), 2, &settings)
+                .unwrap();
+            assert_eq!(plan.len(), 0);
+            assert_eq!(plan.skipped, [key]);
+            assert!(packets.borrow().is_empty());
+        }
+    }
+
+    #[test]
+    fn threshold_rechecks_the_live_rate_and_allows_a_return_to_1000_hz() {
+        use polling::Query::{Profile, ShortLive, Standard};
+        let pid = 0xab;
+        let c = Control::Threshold(BASE);
+        let change = Change {
+            pid,
+            control: c,
+            previous: Value::Threshold(77),
+            next: Value::Threshold(13),
+        };
+        let polling = |query| Control::FastPolling {
+            tx: MOUSE,
+            max: 8000,
+            store_tx: Some(MOUSE),
+            query,
+        };
+        let stored = Profile {
+            slot: 1,
+            receiver: Some((HYPERPOLLING, false)),
+        };
+        for (query, before, code, warning) in [
+            (None, 0, 8, Some(RATE_UNKNOWN)),
+            (Some(stored), 1000, 8, Some(RATE_UNKNOWN)),
+            (Some(stored), 4000, 0, Some(RATE_UNKNOWN)),
+            (Some(Standard), 1000, 0, Some(RATE_UNKNOWN)),
+            (Some(Standard), 2000, 4, Some(RATE_WARNING)),
+            (Some(Standard), 1000, 4, Some(RATE_WARNING)),
+            (Some(Standard), 1000, 8, None),
+            (Some(ShortLive), 1000, 2, Some(RATE_WARNING)),
+            (Some(ShortLive), 1000, 8, None),
+            (Some(ShortLive), 500, 16, None),
+        ] {
+            let mouse = Mouse {
+                receiver: Some(HYPERPOLLING),
+                raw: 77,
+                polling: code,
+                ..Default::default()
+            };
+            let packets = mouse.packets.clone();
+            let mut readings = vec![(c, change.previous)];
+            if let Some(query) = query {
+                readings.push((polling(query), Value::Polling(before)));
+            }
+            let mut session = Session(Some((mouse.link(pid), readings)), None, Some(1));
+            let result = session.apply(change);
+            if let Some(message) = warning {
+                assert_eq!(result.unwrap_err().to_string(), message);
+                assert!(packets.borrow().is_empty());
+            } else {
+                result.unwrap();
+                assert_eq!(packets.borrow()[1], [MOUSE, 1, 13]);
+            }
+        }
+    }
+
+    #[test]
+    fn a_confirmed_standard_live_polling_reply_is_rechecked_too() {
+        let pid = 0xa6;
+        let rate = Control::Polling(MOUSE);
+        assert!(PRODUCTS[&pid].controls.contains(&rate));
+        let change = Change {
+            pid,
+            control: Control::Threshold(BASE),
+            previous: Value::Threshold(77),
+            next: Value::Threshold(13),
+        };
+        for code in [0, 1] {
+            let mouse = Mouse {
+                receiver: Some(HYPERPOLLING),
+                raw: 77,
+                polling: code,
+                ..Default::default()
+            };
+            let packets = mouse.packets.clone();
+            let readings = vec![
+                (change.control, change.previous),
+                (rate, Value::Polling(1000)),
+            ];
+            let mut session = Session(Some((mouse.link(pid), readings)), None, None);
+            let result = session.apply(change);
+            if code == 0 {
+                assert_eq!(result.unwrap_err().to_string(), RATE_UNKNOWN);
+                assert!(packets.borrow().is_empty());
+            } else {
+                result.unwrap();
+                assert_eq!(packets.borrow()[1], [MOUSE, 1, 13]);
+            }
+        }
+    }
+
+    #[test]
+    fn a_missing_rate_blocks_only_connections_capable_of_high_speed() {
+        use crate::model::DOCK;
+        for (pid, receiver, shared, unshare_on_read, blocked) in [
+            (0xaa, None, false, false, false),
+            (0xab, None, false, false, false),
+            (0xab, Some(DOCK), true, false, false),
+            (0xab, Some(DOCK), true, true, true),
+            (0xab, Some(DOCK), false, false, true),
+            (0xc1, Some(0xcf), false, false, false),
+            (0xc1, None, false, false, true),
+            (0xc3, None, false, false, true),
+        ] {
+            let c = *PRODUCTS[&pid]
+                .controls
+                .iter()
+                .find(|c| matches!(c, Control::Threshold(_)))
+                .unwrap();
+            let change = Change {
+                pid,
+                control: c,
+                previous: Value::Threshold(77),
+                next: Value::Threshold(13),
+            };
+            let mouse = Mouse {
+                receiver,
+                shared,
+                unshare_on_read,
+                raw: 77,
+                ..Default::default()
+            };
+            let packets = mouse.packets.clone();
+            let mut link = mouse.link(pid);
+            let slot = crate::catalog::onboard::baseline(&mut link).unwrap();
+            let mut session = Session(Some((link, vec![(c, change.previous)])), None, slot);
+            let result = session.apply(change);
+            if blocked {
+                assert_eq!(result.unwrap_err().to_string(), RATE_UNKNOWN);
+            } else {
+                result.unwrap();
+            }
+            let sets = packets.borrow().iter().filter(|p| p[1] == 1).count();
+            assert_eq!(sets, usize::from(!blocked), "{pid:04X} via {receiver:?}");
+        }
+    }
 
     #[test]
     fn all_registered_threshold_grids_round_trip() {

@@ -16,6 +16,7 @@ use zbus::{
 };
 
 const SERVICE: &str = "org.freedesktop.portal.Desktop";
+const DBUS: &str = "org.freedesktop.DBus";
 pub const NOTICE: &str = "On Wayland, approve the suggested profile, lighting or macro shortcuts. Only macros need keyboard and pointer control. Playback follows focus, even if you switch windows.";
 pub const PENDING: &str = "Waiting for Wayland shortcut approval.";
 pub const REQUIREMENTS: &str = "Wayland supports profile, lighting and brightness shortcuts. Macros require an unmodified function key.";
@@ -56,8 +57,7 @@ impl Kind {
 type Routes = BTreeMap<Chord, Kind>;
 
 pub fn session() -> bool {
-    std::env::var_os("WAYLAND_DISPLAY").is_some()
-        || std::env::var("XDG_SESSION_TYPE").is_ok_and(|s| s.eq_ignore_ascii_case("wayland"))
+    crate::foreground::LINUX_SESSION.wayland
 }
 
 #[cfg(test)]
@@ -202,6 +202,27 @@ mod tests {
         assert!(registry.portal(lighting).is_none());
         state.closed.store(true, Ordering::SeqCst);
         assert!(!registry.approved(profile, Kind::Profile));
+    }
+
+    #[test]
+    fn portal_grants_do_not_survive_an_exit_or_restart() -> Result<()> {
+        let changed = |sender: &str, name: &str, old: &str, new: &str| {
+            Message::signal("/org/freedesktop/DBus", DBUS, "NameOwnerChanged")?
+                .sender(sender)?
+                .build(&(name, old, new))
+        };
+        let owner = ":1.2";
+        for (sender, name, old, new, lost) in [
+            (DBUS, SERVICE, "", owner, false),
+            (DBUS, SERVICE, ":1.1", owner, false),
+            (DBUS, SERVICE, owner, "", true),
+            (DBUS, SERVICE, owner, ":1.3", true),
+            (DBUS, "org.example.Other", owner, "", false),
+            (":1.9", SERVICE, owner, "", false),
+        ] {
+            assert_eq!(owner_lost(&changed(sender, name, old, new)?, owner)?, lost);
+        }
+        Ok(())
     }
 
     #[test]
@@ -430,9 +451,19 @@ impl Review {
     }
 }
 
+fn owner_lost(msg: &Message, owner: &str) -> Result<bool> {
+    if msg.header().sender().is_none_or(|s| s.as_str() != DBUS) {
+        return Ok(false);
+    }
+    let body = msg.body();
+    let (name, old, new): (&str, &str, &str) = body.deserialize()?;
+    Ok(name == SERVICE && old == owner && new != owner)
+}
+
 struct Portal {
     bus: Connection,
     owner: String,
+    owners: MessageStream,
     stream: MessageStream,
     review: Option<Review>,
 }
@@ -443,10 +474,26 @@ impl Portal {
                 .is_ok_and(|s| s.starts_with("unix:") && !s.contains(';')),
             "A local session bus is required."
         );
-        let bus = zbus::connection::Builder::session()?
-            .method_timeout(Duration::from_secs(3))
-            .build()
-            .await?;
+        // Playback can still be releasing keys after the listener stops. Keep
+        // the connection's I/O on the same runtime as blocking Access calls.
+        let bus = tokio::task::spawn_blocking(|| {
+            zbus::blocking::connection::Builder::session()?
+                .method_timeout(Duration::from_secs(3))
+                .build()
+        })
+        .await??
+        .into_inner();
+        // A restarted portal can disappear without closing either session.
+        // Subscribe before activation so an early owner change cannot be lost.
+        let changes = MatchRule::builder()
+            .msg_type(Type::Signal)
+            .sender(DBUS)?
+            .interface(DBUS)?
+            .path("/org/freedesktop/DBus")?
+            .member("NameOwnerChanged")?
+            .add_arg(SERVICE)?
+            .build();
+        let owners = MessageStream::for_match_rule(changes, &bus, Some(8)).await?;
         let version = bus
             .call_method(
                 Some(SERVICE),
@@ -472,17 +519,25 @@ impl Portal {
         Ok(Self {
             bus,
             owner,
+            owners,
             stream,
             review: None,
         })
     }
     async fn signal(&mut self) -> Result<Message> {
         loop {
-            let msg = self
-                .stream
-                .next()
-                .await
-                .context("Desktop portal disconnected")??;
+            let msg = tokio::select! {
+                biased;
+                event = self.owners.next() => {
+                    let change = event.context("Desktop portal disconnected")??;
+                    if owner_lost(&change, &self.owner)? {
+                        self.review = None;
+                        bail!("The desktop portal exited. Enable the shortcut again to reconnect.");
+                    }
+                    continue;
+                }
+                msg = self.stream.next() => msg.context("Desktop portal disconnected")??,
+            };
             let hdr = msg.header();
             if hdr.sender().is_some_and(|s| s.as_str() == self.owner) {
                 if let Some(review) = &self.review

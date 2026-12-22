@@ -10,6 +10,39 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use std::time::{Duration, Instant};
 
+pub fn selected_dpi(value: Value) -> Option<Value> {
+    match value {
+        Value::Stages { active, count, dpi }
+            if (1..=5).contains(&count) && (1..=count).contains(&active) =>
+        {
+            let [x, y] = dpi[usize::from(active - 1)];
+            Some(Value::Dpi(x, y))
+        }
+        Value::Dpi(..) => Some(value),
+        _ => None,
+    }
+}
+
+/// Manual and foreground selection must agree on both the connection and
+/// the active stage. Never copy a different transport's saved DPI.
+pub fn profile_dpi(set: &crate::product::Profiles, name: &str, pid: u16) -> Option<[u16; 2]> {
+    if let Some((active, rows)) = set
+        .stage_options
+        .get(name)
+        .and_then(|s| s.get(&pid))
+        .and_then(|s| s.local_table(pid))
+    {
+        return rows.get(active).copied();
+    }
+    let settings = set.settings.get(name)?.get(&pid)?;
+    let Value::Dpi(x, y) =
+        selected_dpi(*settings.get("DPI").or_else(|| settings.get("DPI stages"))?)?
+    else {
+        return None;
+    };
+    Some([x, y])
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Action {
     Next,
@@ -203,6 +236,61 @@ impl Sensor {
             bail!("The device did not confirm the live DPI change.");
         }
         Ok(())
+    }
+}
+
+/// A manual local profile changes selector zero only. If an assignment
+/// subsequently fails, undo this change only while we still own the value.
+#[derive(Clone, Copy)]
+pub struct LiveDpi {
+    sensor: Sensor,
+    slot: u8,
+    before: [u16; 2],
+    applied: [u16; 2],
+}
+impl LiveDpi {
+    pub fn apply(link: &mut Link, slot: u8, applied: [u16; 2]) -> Result<Self> {
+        let sensor = Sensor::new(link.pid).context("No live sensitivity control")?;
+        ensure!(
+            sensor.accepts(Action::Clutch(applied)),
+            "Unsupported profile DPI"
+        );
+        let before = sensor.read(link)?;
+        sensor.set(link, slot, before, applied)?;
+        Ok(Self {
+            sensor,
+            slot,
+            before,
+            applied,
+        })
+    }
+    pub fn restore(self, link: &mut Link) -> Result<()> {
+        if self.before != self.applied {
+            self.sensor
+                .set(link, self.slot, self.applied, self.before)?;
+        }
+        Ok(())
+    }
+    /// Preserve the original sensitivity across successive local choices.
+    /// A physical DPI change breaks that chain.
+    pub fn inherit(&mut self, previous: Self) {
+        if self.sensor.pid == previous.sensor.pid
+            && self.slot == previous.slot
+            && self.before == previous.applied
+        {
+            self.before = previous.before;
+        }
+    }
+    pub fn release(self, link: &mut Link) -> Result<Option<Self>> {
+        if self.before == self.applied || self.sensor.read(link)? != self.applied {
+            return Ok(None);
+        }
+        self.restore(link)?;
+        Ok(Some(Self {
+            before: self.applied,
+            applied: self.before,
+            ..self
+        }))
     }
 }
 

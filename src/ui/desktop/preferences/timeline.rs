@@ -470,7 +470,10 @@ impl Editor {
                     .suffix("%")
                     .text("Opacity"),
             );
-            if !matches!(l.kind, Kind::Static | Kind::Battery | Kind::Audio) {
+            if !matches!(
+                l.kind,
+                Kind::Static | Kind::Battery | Kind::Audio | Kind::Reactive
+            ) {
                 ui.checkbox(
                     &mut l.reverse,
                     if l.kind == Kind::Wheel {

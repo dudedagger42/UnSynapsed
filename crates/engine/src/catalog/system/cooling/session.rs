@@ -183,7 +183,7 @@ impl Rule {
         let ids = old.fans.map(|f| f.id);
         ensure!(
             !old.battery
-                && old.adequate
+                && old.adequate()
                 && old.code != 7
                 && ids.contains(&1)
                 && ids.contains(&2)
@@ -208,53 +208,22 @@ impl Rule {
         if desired == old {
             return Ok(());
         }
-        // A failed change must never leave a curve coasting at a stale
-        // speed. Keep an exact record of confirmed intermediate targets.
-        for (idx, fan) in desired.fans.into_iter().enumerate() {
-            if fan.id == 0 || fan.target == old.fans[idx].target {
-                continue;
+        let mut touched = [false; 4];
+        if let Err(e) = apply_fans(&mut self.link, self.power, old, desired, &mut touched) {
+            // A stopped curve cannot safely coast at either temperature's
+            // target. Release the last confirmed and interrupted sample.
+            if let Err(release) = self.release_owned(desired, touched) {
+                bail!("{e:#}. {release:#}");
             }
-            let id = fan.id;
-            let link = &mut self.link;
-            ensure_power(link, self.power, old)?;
-            if needs_mode(link, id, old, desired)? {
-                if let Err(e) = set_mode(link, id, old.code, true) {
-                    restore(link, self.power, old, desired, old.fans[idx])
-                        .context("Check automatic fan control after a rejected mode change")?;
-                    return Err(e);
-                }
-            } else if old.fixed() {
-                ensure!(
-                    read_byte(link, 0x81, id)? == old.fans[idx].target,
-                    "Fan speed changed externally"
-                );
-            }
-            let written = (|| -> Result<()> {
-                ensure_power(link, self.power, old)?;
-                ensure!(limits(link)? == Some(bounds), "The fan range changed");
-                ensure!(
-                    read_mode(link, id)? == (old.code, true),
-                    "Fan mode changed before setting speed"
-                );
-                set_byte(link, 1, id, fan.target)
-            })();
-            if let Err(e) = written {
-                // Another writer's differing target must not be replaced.
-                if read_mode(link, id)? == (old.code, true) {
-                    let now = read_byte(link, 0x81, id)?;
-                    if !old.fixed() || now == fan.target || now == old.fans[idx].target {
-                        set_mode(link, id, old.code, false)?;
-                        self.status.setting.fans[idx].target = 0;
-                    }
-                }
-                return Err(e.context("Check the fan controller"));
-            }
-            self.status.setting.fans[idx] = fan;
+            return Err(e.context("Check the fan controller"));
         }
-        ensure!(self.read()? == desired, "Fan speeds could not be verified");
+        self.status.setting = desired;
         Ok(())
     }
     fn release(&mut self) -> Result<()> {
+        self.release_owned(self.status.setting, [false; 4])
+    }
+    fn release_owned(&mut self, requested: Setting, touched: [bool; 4]) -> Result<()> {
         if !self.monitor {
             return Ok(());
         }
@@ -266,28 +235,31 @@ impl Rule {
             read_ids(l)? == prior.fans.map(|x| x.id),
             "The fan list changed. Check cooling manually."
         );
-        let mut failed = vec![];
-        for fan in prior
-            .fans
-            .into_iter()
-            .filter(|v| v.id != 0 && v.target != 0)
-        {
-            let release = (|| -> Result<()> {
-                if read_mode(l, fan.id)? == (prior.code, true)
-                    && read_byte(l, 0x81, fan.id)? == fan.target
-                {
-                    let code = match (self.power)() {
-                        Ok(b) if b != prior.battery => definition_for_power(l.pid, b)?,
-                        _ => prior.code,
-                    };
-                    set_mode(l, fan.id, code, false)?;
-                }
-                Ok(())
-            })();
-            if release.is_err() {
-                failed.push(fan_name(fan.id));
+        let failed = return_auto(l, requested, |l, i, fan| {
+            let previous = prior.fans[i].target;
+            if previous == 0 && !touched[i] {
+                return Ok(None);
             }
-        }
+            let mut state = read_mode(l, fan.id)?;
+            if previous == 0 && state == (prior.code, false) {
+                settle(200);
+                state = read_mode(l, fan.id)?;
+            }
+            if state != (prior.code, true) {
+                return Ok(None);
+            }
+            if previous != 0 {
+                let current = read_byte(l, 0x81, fan.id)?;
+                if current != previous && !(touched[i] && current == fan.target) {
+                    return Ok(None);
+                }
+            }
+            let code = match (self.power)() {
+                Ok(b) if b != prior.battery => definition_for_power(l.pid, b)?,
+                _ => prior.code,
+            };
+            Ok(Some(code))
+        });
         ensure!(
             failed.is_empty(),
             "Check fan control immediately. Auto could not be confirmed for {}",

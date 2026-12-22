@@ -88,6 +88,18 @@ impl Stops {
     }
 
     pub(super) fn show(&mut self, ui: &mut Ui, l: &mut Layer, position: u32) {
+        if l.kind == Kind::Reactive {
+            ui.add_enabled_ui(!l.motion.random_color, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Color");
+                    let mut color = l.gradient(0);
+                    if ui.color_edit_button_srgb(&mut color).changed() {
+                        l.stops = BTreeMap::from([(0, color), (1000, color)]);
+                    }
+                });
+            });
+            return;
+        }
         if l.kind == Kind::Battery || l.kind.has_gradient() && !l.motion.palette {
             return;
         }

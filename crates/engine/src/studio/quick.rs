@@ -2,7 +2,7 @@
 //! temporary effect from verified output geometry. A controller streams
 //! all rows in one frame so mixing presets must preserve every active row.
 use super::*;
-use crate::catalog::{hanbo, presets, strips};
+use crate::catalog::{hanbo, presets, speakers::v2, strips};
 use crate::product::Preference;
 use anyhow::{Context, bail};
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -14,7 +14,7 @@ pub struct Live {
 pub struct Area(pub [u8; 4]);
 pub const SIZE_KEYS: [&str; 4] = ["Left", "Top", "Right", "Bottom"];
 pub fn handles(pid: u16) -> bool {
-    strips::spec(pid).is_some() || pid == hanbo::PID
+    strips::spec(pid).is_some() || pid == hanbo::PID || v2::lighting(pid)
 }
 impl Area {
     pub fn rect(self, width: u32, height: u32) -> Result<[u32; 4]> {
@@ -164,7 +164,7 @@ pub fn make<'a>(
     map: Option<&layout::Layout>,
     get: impl Fn(&str) -> Option<&'a Preference>,
 ) -> Result<Program> {
-    ensure!(handles(pid), "Choose a controller or cooler.");
+    ensure!(handles(pid), "Choose a compatible lighting device.");
     let linked =
         get(&presets::port_key(None, presets::LINK_PORTS)) != Some(&Preference::Toggle(false));
     let output = Output::Product(pid);
@@ -196,7 +196,7 @@ pub fn make<'a>(
     }
     ensure!(
         !timeline.layers.is_empty(),
-        "Connect an addressable strip or fan."
+        "Choose a connected lighting zone."
     );
     timeline.validate()?;
     Ok(Program::Layers(timeline))

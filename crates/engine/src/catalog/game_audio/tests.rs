@@ -1,6 +1,24 @@
 use super::*;
 
 #[test]
+fn linked_speaker_eq_never_rewrites_the_saved_curve() {
+    use crate::catalog::speakers::v2;
+    for pid in [v2::PRO, v2::V2, v2::X] {
+        let p = &PRODUCTS[&pid];
+        assert!(p.controls.contains(&Control::PlaybackEq));
+        assert!(!Output.native(p));
+        let choices = Output.choices(p);
+        assert!(choices.iter().any(|m| matches!(m, Mode::Preset(_))));
+        for choice in choices {
+            let mut profile = Profiles::default();
+            profile.set(Output, Some(choice));
+            assert!(profile.valid(p.model));
+            assert!(commands(&Rules::from([(p.model, profile)]), &[pid]).is_empty());
+        }
+    }
+}
+
+#[test]
 fn every_game_card_has_real_presets_and_validates_its_saved_choices() {
     let mut n = [0usize; 2];
     let mut direct = 0;

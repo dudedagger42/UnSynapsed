@@ -14,16 +14,22 @@ pub(super) struct State {
     /// Reply status for frame rows and for the report that shows them.
     pub(super) row_status: u8,
     pub(super) commit_status: u8,
+    /// Reply status for the extended report that selects an effect.
+    pub(super) mode_status: u8,
+    /// Reads (command, zone) that this device does not support.
+    pub(super) unsupported: Vec<(u8, u8)>,
+    pub(super) asked: Vec<(u8, u8)>,
     pub(super) writes: Vec<[u8; 90]>,
 }
 pub(super) struct Device(pub(super) Rc<RefCell<State>>, pub(super) [u8; 90]);
 impl Transport for Device {
     fn send(&mut self, b: &[u8; 90]) -> Result<()> {
         self.1 = *b;
+        let mut s = self.0.borrow_mut();
         if b[7] >= 0x80 {
+            s.asked.push((b[6], b[7]));
             return Ok(());
         }
-        let mut s = self.0.borrow_mut();
         s.writes.push(*b);
         match (b[6], b[7]) {
             (15, 2) if b[8..11] == [0, 0, 8] => {
@@ -47,6 +53,18 @@ impl Transport for Device {
         let s = self.0.borrow();
         let mut status = 2;
         let reply = match (b[6], b[7]) {
+            (15, 0x81) if s.unsupported.contains(&(0x81, b[8])) => {
+                status = 5;
+                vec![]
+            }
+            (15, op @ (0x82 | 0x84)) if s.unsupported.contains(&(op, b[9])) => {
+                status = 5;
+                vec![]
+            }
+            (15, 2) => {
+                status = s.mode_status;
+                b[8..8 + b[5] as usize].to_vec()
+            }
             (5, 0x84) => vec![1],
             (0, 0x84) => vec![0, 0],
             (0, 0x86) => vec![1, 0, 0],
@@ -82,6 +100,9 @@ pub(super) fn device(regions: &[u8]) -> Rc<RefCell<State>> {
         levels: regions.chunks_exact(5).map(|r| (r[0], 200)).collect(),
         row_status: 2,
         commit_status: 2,
+        mode_status: 2,
+        unsupported: vec![],
+        asked: vec![],
         writes: vec![],
     }))
 }
@@ -195,12 +216,12 @@ fn an_unchanged_picture_sends_nothing() -> Result<()> {
 }
 
 #[test]
-fn a_refused_row_stops_and_a_missing_reply_does_not() -> Result<()> {
+fn a_failed_first_row_stops_and_a_missing_reply_is_unconfirmed() -> Result<()> {
     for (status, works) in [
         (0, true),
         (1, true),
         (2, true),
-        (4, true),
+        (4, false),
         (3, false),
         (5, false),
     ] {
@@ -209,6 +230,8 @@ fn a_refused_row_stops_and_a_missing_reply_does_not() -> Result<()> {
         let mut p = player(0x0226, &state, program(Kind::Wave, [0; 3]))?;
         let result = p.frame();
         assert_eq!(result.is_ok(), works, "status {status}");
+        let unconfirmed = p.stream.as_ref().unwrap().unconfirmed();
+        assert_eq!(unconfirmed, works && status != 2, "status {status}");
         let s = state.borrow();
         let rows = s.writes.iter().filter(|b| b[7] == 3).count();
         // Never sent twice, and nothing follows a refusal.
@@ -259,7 +282,12 @@ fn the_blade_16_keyboard_streams_whole_board_frames() -> Result<()> {
     p.frame()?;
     assert_eq!(state.borrow().writes.len(), frame);
     // Our own scene needs no second consent and still reads as ours.
-    let own = Panel::capture_playing(&mut link(0x029f, &state), &Default::default(), Some(&p))?.0;
+    let own = Panel::capture_playing(
+        &mut link(0x029f, &state),
+        &Default::default(),
+        Some(&p.zones),
+    )?
+    .0;
     assert_eq!(own.takeover(), None);
     p.restore()?;
     let s = state.borrow();
@@ -267,6 +295,307 @@ fn the_blade_16_keyboard_streams_whole_board_frames() -> Result<()> {
     assert!(s.writes[frame..].iter().all(|b| b[6] == 15));
     assert_eq!(s.levels[&5], 200);
     assert_eq!(s.live[&4], [0, 4, 1, 0, 0, 1, 9, 8, 7]);
+    Ok(())
+}
+
+fn paint(color: u32) -> crate::chroma::Paint {
+    crate::chroma::fixture(
+        crate::chroma::Kind::Keyboard,
+        serde_json::json!({"effect":"CHROMA_STATIC","param":{"color":color}}),
+    )
+}
+/// The colors of every whole-keyboard frame, checked byte for byte.
+fn blade_frames(state: &Rc<RefCell<State>>) -> Vec<[u8; 3]> {
+    let s = state.borrow();
+    assert!(!s.writes.iter().any(|b| b[6..8] == [15, 2] && b[9] != 4));
+    let rows: Vec<_> = s.writes.iter().filter(|b| b[6] == 3).collect();
+    rows.chunks(7)
+        .map(|frame| {
+            let color: [u8; 3] = frame[0][12..15].try_into().unwrap();
+            for (row, b) in frame[..6].iter().enumerate() {
+                let mut args = vec![0xff, row as u8, 0, 15];
+                args.extend(color.repeat(16));
+                assert_eq!(**b, report([0x1f, 52, 3, 11], &args));
+            }
+            assert_eq!(*frame[6], report([0x1f, 2, 3, 10], &[5, 0]));
+            color
+        })
+        .collect()
+}
+
+#[test]
+fn a_game_waits_for_a_scene_on_the_blade_and_then_sends_frames() -> Result<()> {
+    let state = device(&BLADE);
+    let routes = radio::Routes::new();
+    let mut l = link(0x029f, &state);
+    let panel = Panel::capture(&mut l, &routes)?.0;
+    let (preset, group) = game::initial(0x029f);
+    let refused = Player::prepare(l, &routes, &panel, &group, preset, None);
+    let error = refused.err().unwrap().to_string();
+    assert!(error.contains("cannot report its color"), "{error}");
+    assert!(error.contains("Play a Gamer Room scene"), "{error}");
+    assert!(state.borrow().writes.is_empty());
+
+    let mut p = player(0x029f, &state, program(Kind::Static, [0, 255, 0]))?;
+    p.frame()?;
+    let level = state.borrow().levels[&5];
+    let mut bank = Bank::default();
+    bank.0.insert(Output::Product(0x029f), p);
+    bank.game(0x029f, &paint(0x0000ff), true, &routes)?;
+    bank.tick()?;
+    bank.tick()?;
+    // The same color is not sent again before the regular refresh.
+    assert_eq!(blade_frames(&state), [[0, 255, 0], [255, 0, 0]]);
+    bank.game(0x029f, &paint(0xff0000), false, &routes)?;
+    bank.tick()?;
+    assert_eq!(bank.probe(0x029f, &routes)?.takeover(), None);
+    bank.end_games(&Default::default())?;
+    // The scene returns, and the game never changed the brightness.
+    assert_eq!(
+        blade_frames(&state),
+        [[0, 255, 0], [255, 0, 0], [0, 0, 255], [0, 255, 0]]
+    );
+    assert_eq!(state.borrow().levels[&5], level);
+    Ok(())
+}
+
+#[test]
+fn a_still_blade_color_uses_the_confirmed_pace() -> Result<()> {
+    let state = device(&BLADE);
+    let mut p = player(0x029f, &state, program(Kind::Static, [0, 0, 255]))?;
+    let start = Instant::now();
+    p.frame()?;
+    // Seven reports with 15 ms each. A moving color needs far less.
+    assert!(start.elapsed() >= Duration::from_millis(105));
+    assert!(p.keyboard.retry.shown);
+    Ok(())
+}
+
+#[test]
+fn a_passing_refusal_skips_a_frame_and_repeated_ones_stop() -> Result<()> {
+    for (pid, regions) in [
+        (0x00ab, &BASILISK[..]),
+        (0x0226, &HUNTSMAN),
+        (0x029f, &BLADE),
+    ] {
+        for commit in [false, true] {
+            let state = device(regions);
+            let refuse = |status| {
+                let mut s = state.borrow_mut();
+                if commit && pid == 0x029f {
+                    s.commit_status = status;
+                } else if commit {
+                    s.mode_status = status;
+                } else {
+                    s.row_status = status;
+                }
+            };
+            let mut p = player(pid, &state, program(Kind::Wave, [0; 3]))?;
+            p.frame()?;
+            // A full check resends everything, so every frame has a report.
+            let mut next = || {
+                p.verified = Instant::now() - Duration::from_secs(2);
+                p.frame()
+            };
+            for _ in 0..2 {
+                refuse(3);
+                for _ in 1..FAILURES {
+                    next()?;
+                }
+                refuse(2);
+                next()?;
+            }
+            refuse(3);
+            for _ in 1..FAILURES {
+                next()?;
+            }
+            let error = format!("{:#}", next().unwrap_err());
+            assert!(error.contains("frames in a row"), "{error}");
+            assert!(error.contains("status 3"), "{error}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn another_effect_is_noticed_before_custom_mode_is_selected_again() -> Result<()> {
+    let state = device(&HUNTSMAN);
+    let mut p = player(0x0226, &state, program(Kind::Wave, [0; 3]))?;
+    p.frame()?;
+    let foreign = vec![0, 5, 3, 0, 0, 0];
+    state.borrow_mut().live.insert(5, foreign.clone());
+    std::thread::sleep(Duration::from_millis(30));
+    let error = p.frame().unwrap_err().to_string();
+    assert!(error.contains("changed in another controller"), "{error}");
+    assert_eq!(state.borrow().live[&5], foreign);
+    assert_eq!(state.borrow().writes.last().unwrap()[7], 3);
+    Ok(())
+}
+
+#[test]
+fn the_blade_keyboard_plays_without_its_logo_or_effect_list() -> Result<()> {
+    for unsupported in [
+        vec![(0x81, 4)],
+        vec![(0x82, 4)],
+        vec![(0x84, 4)],
+        vec![(0x81, 5), (0x82, 5)],
+        vec![(0x81, 4), (0x81, 5), (0x82, 4), (0x82, 5)],
+    ] {
+        let state = device(&BLADE);
+        let logo = !unsupported.iter().any(|r| r.1 == 4);
+        state.borrow_mut().unsupported = unsupported;
+        let mut p = player(0x029f, &state, program(Kind::Static, [0, 0, 255]))?;
+        assert_eq!(p.zones.contains_key(&4), logo);
+        p.frame()?;
+        assert_eq!(blade_frames(&state), [[0, 0, 255]]);
+        p.restore()?;
+    }
+    // Without a readable keyboard brightness nothing is sent.
+    let state = device(&BLADE);
+    state.borrow_mut().unsupported = vec![(0x84, 5)];
+    assert!(player(0x029f, &state, program(Kind::Static, [0, 0, 255])).is_err());
+    // Other models still need every zone.
+    let state = device(&BASILISK);
+    state.borrow_mut().unsupported = vec![(0x81, 4)];
+    assert!(player(0x00ab, &state, program(Kind::Static, [0, 0, 255])).is_err());
+    assert!(state.borrow().writes.is_empty());
+    Ok(())
+}
+
+#[test]
+fn the_diagnostic_never_asks_a_fixed_layout_for_its_edition() {
+    for (pid, regions, asks) in [
+        (0x00ab, &BASILISK[..], false),
+        // These two have several maps, so Studio asks as well.
+        (0x029f, &BLADE, true),
+        (0x0226, &HUNTSMAN, true),
+    ] {
+        let state = device(regions);
+        let mut l = link(pid, &state);
+        l.io = Box::new(crate::link::ReadOnly(l.io));
+        let text = check::steps(&mut l);
+        assert_eq!(state.borrow().asked.contains(&(0, 0x86)), asks, "{pid:04X}");
+        assert_eq!(text.contains("fixed layout 0"), !asks, "{text}");
+        assert!(state.borrow().writes.is_empty());
+    }
+}
+
+#[test]
+fn a_reply_to_another_row_or_with_a_wrong_length_confirms_nothing() -> Result<()> {
+    use crate::link::Pace;
+    struct Echo(fn(&mut [u8; 90]), [u8; 90]);
+    impl Transport for Echo {
+        fn send(&mut self, b: &[u8; 90]) -> Result<()> {
+            self.1 = *b;
+            Ok(())
+        }
+        fn recv(&mut self) -> Result<[u8; 90]> {
+            let mut b = self.1;
+            b[0] = 2;
+            (self.0)(&mut b);
+            b[88] = b[2..88].iter().fold(0, |x, y| x ^ y);
+            ensure!(b[5] != 99, "Unplugged");
+            Ok(b)
+        }
+    }
+    let send = |edit| {
+        let mut l = Link {
+            pid: 0x0226,
+            io: Box::new(Echo(edit, [0; 90])),
+        };
+        let extended = l.lighting_row(0x1f, 3, &[1, 2, 3]);
+        let mut args = vec![0xff, 3, 0, 15];
+        args.extend([9; 48]);
+        let standard = l.lighting_report(0x1f, 3, 11, 52, &args, Pace::Row);
+        [extended, standard]
+    };
+    for (edit, expected) in [
+        ((|_| {}) as fn(&mut [u8; 90]), Delivery::Confirmed),
+        (|b| b[5] = 0, Delivery::Confirmed),
+        (|b| b[5] = 60, Delivery::Unconfirmed),
+        (|b| b[9..11].fill(2), Delivery::Unconfirmed),
+    ] {
+        for result in send(edit) {
+            assert_eq!(result?, expected);
+        }
+    }
+    for edit in [(|b| b[5] = 99) as fn(&mut [u8; 90]), |b| b[0] = 4] {
+        for result in send(edit) {
+            assert!(result.unwrap_err().is::<Undelivered>());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn an_unread_row_never_waits_for_a_reply() -> Result<()> {
+    struct Mute(Rc<RefCell<Vec<[u8; 90]>>>);
+    impl Transport for Mute {
+        fn send(&mut self, b: &[u8; 90]) -> Result<()> {
+            self.0.borrow_mut().push(*b);
+            Ok(())
+        }
+        fn recv(&mut self) -> Result<[u8; 90]> {
+            panic!("Nommo speakers and displays are paced without replies")
+        }
+    }
+    let sent = Rc::new(RefCell::new(vec![]));
+    let mut l = Link {
+        pid: 0x0517,
+        io: Box::new(Mute(sent.clone())),
+    };
+    l.unread_row(0x1f, 0, &[1, 2, 3], Duration::ZERO)?;
+    let expected = report([0x1f, 8, 15, 3], &[0, 0, 0, 0, 0, 1, 2, 3]);
+    assert_eq!(*sent.borrow(), [expected]);
+    Ok(())
+}
+
+#[test]
+fn an_unexpected_effect_reply_is_quoted() -> Result<()> {
+    let state = device(&HUNTSMAN);
+    let mut p = player(0x0226, &state, program(Kind::Wave, [0; 3]))?;
+    p.frame()?;
+    // Custom mode with a trailing color count is not a known reply.
+    state
+        .borrow_mut()
+        .live
+        .insert(5, vec![0, 5, 8, 0, 0, 1, 7, 7, 7]);
+    p.verified = Instant::now() - Duration::from_secs(2);
+    let error = format!("{:#}", p.frame().unwrap_err());
+    assert!(error.contains("Zone 5 changed"), "{error}");
+    assert!(error.contains("00 05 08 00 00 01 07 07 07"), "{error}");
+    Ok(())
+}
+
+#[test]
+fn the_basilisk_v3_pro_wheel_comes_before_its_logo() {
+    let first = |model| {
+        let map = crate::studio::layout::find(model, 0).unwrap();
+        let led = |region| map.cells.iter().find(|c| c.region == region).unwrap().leds[0];
+        [led(1), led(4)]
+    };
+    // OpenRGB and uncoil list the wheel first on this mouse only.
+    assert_eq!(first(0x00aa), [0, 1]);
+    assert_eq!(first(0x00cc), [1, 0]);
+}
+
+#[test]
+fn the_blade_keyboard_never_plays_built_in_reactive() -> Result<()> {
+    let state = device(&BLADE);
+    let mut panel = Panel::capture(&mut link(0x029f, &state), &Default::default())?.0;
+    let mut layer = Layer::new(Kind::Reactive, 4000);
+    layer.mask = [5].into();
+    let reactive = Program::Layers(Timeline {
+        layers: vec![layer],
+        ..Default::default()
+    });
+    for zone in panel.zones.values_mut() {
+        zone.mask |= 1 << 5;
+    }
+    assert!(!panel.supports(&reactive));
+    // The same request works on a keyboard that shows its effects.
+    panel.pid = 0x0295;
+    assert!(panel.supports(&reactive));
     Ok(())
 }
 
@@ -324,7 +653,7 @@ fn one_device_that_cannot_start_does_not_stop_the_others() -> Result<()> {
     let failed = bank.start_with(&group, &routes, open(0x00ab))?;
     assert_eq!(failed.keys().copied().collect::<Vec<_>>(), outputs[..2]);
     assert_eq!(failed[&outputs[0]], "Device is asleep");
-    assert!(failed[&outputs[1]].contains("refused lighting"));
+    assert!(failed[&outputs[1]].contains("refused it (status 3)"));
     assert_eq!(bank.tokens().collect::<Vec<_>>(), [(outputs[2], 9)]);
     let text = describe(&failed);
     assert_eq!(text.lines().count(), 2, "{text}");
@@ -340,8 +669,13 @@ fn one_device_that_cannot_start_does_not_stop_the_others() -> Result<()> {
     group.replacing.clear();
     assert!(bank.start_with(&group, &routes, open(0))?.is_empty());
     devices[&0x0226].borrow_mut().row_status = 3;
-    std::thread::sleep(Duration::from_millis(30));
-    let error = bank.tick().unwrap_err().to_string();
+    let error = (0..FAILURES)
+        .find_map(|_| {
+            std::thread::sleep(Duration::from_millis(30));
+            bank.tick().err()
+        })
+        .expect("Repeated refusals must stop the keyboard")
+        .to_string();
     assert!(error.contains(PRODUCTS[&0x0226].name), "{error}");
     assert_eq!(bank.tokens().count(), 2);
     Ok(())

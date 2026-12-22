@@ -355,7 +355,12 @@ impl Routing {
         let (change, index) = self.route(key, down)?;
         if let Some(i) = index
             && !self.playback.as_mut().is_some_and(|p| p.send(i, down))
+            && down
         {
+            // A worker can exit between focus checks. Pass a declined
+            // press and its repeats and release through as a single unit.
+            // A previously consumed press still owns its matching release.
+            self.held.insert(key, None);
             return Some(Change::Pass);
         }
         Some(change)
@@ -471,6 +476,20 @@ mod tests {
         assert!(!keyboard.conflicts_with(109));
         assert!(keyboard.with_mouse(mouse).is_err());
         Ok(())
+    }
+    #[test]
+    fn losing_playback_keeps_each_original_press_repeat_and_release_together() {
+        let mut routing = Routing::default();
+        routing.outputs.insert(4, [Some(Output::Program(0)), None]);
+        for edge in [true, true, true, false] {
+            assert_eq!(routing.change(4, edge), Some(Change::Pass));
+        }
+        assert!(routing.held.is_empty());
+        // The action accepted the press, then the worker exited.
+        assert_eq!(routing.route(4, true), Some((Change::Consume, Some(0))));
+        assert_eq!(routing.change(4, true), Some(Change::Consume));
+        assert_eq!(routing.change(4, false), Some(Change::Consume));
+        assert!(routing.held.is_empty());
     }
     #[test]
     fn a_key_releases_its_original_destination_after_layer_changes() {
@@ -630,15 +649,14 @@ mod tests {
         assert_eq!(both.live_buttons, mouse.live_buttons);
         Ok(())
     }
-    #[test]
-    fn focus_grants_one_button_and_dpi_lease_until_release() -> Result<()> {
+    fn simulated_link(path: &str) -> Result<Session> {
         let mut config = numbered_plate(33)?;
         config.live_dpi = Some((0xa7, [1600; 2]));
-        let mut s = Session {
+        Ok(Session {
             pid: 0xa7,
             game: "Game".into(),
             profile: "Playing".into(),
-            path: std::env::temp_dir().join("example"),
+            path: std::env::temp_dir().join(path),
             config,
             stream: None,
             typing: false,
@@ -647,7 +665,71 @@ mod tests {
             legacy: None,
             dpi_lease: None,
             button_lease: None,
-        };
+        })
+    }
+    #[test]
+    fn alt_tab_releases_old_leases_before_switching_and_idle_never_rearms() -> Result<()> {
+        let mut links = [simulated_link("a/game")?, simulated_link("b/game")?];
+        let paths = links.each_ref().map(|s| s.path.clone());
+        let unrelated = std::env::temp_dir().join("other/game");
+        for (from, window) in [(0, 0x134), (1, (41u64 << 32) | 0x53)] {
+            // Simulate an X11 window ID and an AX process/window pair.
+            // The full path disambiguates two identical executable names.
+            let selected = Some(paths[from].as_path());
+            assert_eq!(Session::select_link(&mut links, selected), Some(from));
+            links[from].active = Some((
+                Target {
+                    app: "game".into(),
+                    window,
+                },
+                None,
+            ));
+            let (_, buttons) = links[from].local_buttons().unwrap().focus.unwrap();
+            let crate::catalog::sensitivity::Trigger::Focus(_, dpi) =
+                links[from].local_sensitivity(None).unwrap().trigger
+            else {
+                panic!()
+            };
+            for _ in 0..3 {
+                assert_eq!(Session::select_link(&mut links, selected), Some(from));
+                assert!(buttons.upgrade().is_some() && dpi.upgrade().is_some());
+                assert!(links[from].local_buttons().is_none());
+                assert!(links[from].local_sensitivity(None).is_none());
+            }
+            // Even a waiting status must not suppress cleanup.
+            links[from].typing = from == 1;
+            let next = 1 - from;
+            assert_eq!(
+                Session::select_link(&mut links, Some(&paths[next])),
+                Some(next)
+            );
+            assert!(links.iter().all(|s| s.active.is_none()));
+            assert!(buttons.upgrade().is_none() && dpi.upgrade().is_none());
+        }
+        // An unlinked application or an unavailable foreground identity
+        // (e.g. a Wayland portal) must never renew the previous lease.
+        for path in [Some(unrelated.as_path()), None] {
+            links[0].active = Some((
+                Target {
+                    app: "game".into(),
+                    window: 9,
+                },
+                None,
+            ));
+            let (_, previous) = links[0].local_buttons().unwrap().focus.unwrap();
+            for _ in 0..3 {
+                assert_eq!(Session::select_link(&mut links, path), None);
+                assert!(previous.upgrade().is_none());
+                assert!(links.iter_mut().all(|s| !s.active()
+                    && s.local_buttons().is_none()
+                    && s.local_sensitivity(None).is_none()));
+            }
+        }
+        Ok(())
+    }
+    #[test]
+    fn focus_grants_one_button_and_dpi_lease_until_release() -> Result<()> {
+        let mut s = simulated_link("example")?;
         let target = Target {
             app: "example".into(),
             window: 10,

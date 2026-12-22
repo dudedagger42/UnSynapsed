@@ -16,6 +16,15 @@ pub struct State {
 }
 
 #[cfg(windows)]
+pub fn virtual_key(usage: u8) -> Option<u32> {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{MAPVK_VSC_TO_VK_EX, MapVirtualKeyW};
+    let scan = keycodes::code(usage)?;
+    // SAFETY: translate a hardware scan code to a key ID, never to text.
+    let vk = unsafe { MapVirtualKeyW(scan.into(), MAPVK_VSC_TO_VK_EX) };
+    (vk != 0).then_some(vk)
+}
+
+#[cfg(windows)]
 pub fn read(keys: &[u8], pointer: bool) -> Result<State> {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
     ensure!(
@@ -27,13 +36,8 @@ pub fn read(keys: &[u8], pointer: bool) -> Result<State> {
     let down = |vk: u32| unsafe { GetAsyncKeyState(vk as i32) < 0 };
     let mut state = State::default();
     for (i, &usage) in keys.iter().enumerate() {
-        let scan = keycodes::code(usage).context("Unsupported game control")?;
-        // SAFETY: this operation converts a hardware scan code, not text.
-        let vk = unsafe { MapVirtualKeyW(scan.into(), MAPVK_VSC_TO_VK_EX) };
-        ensure!(
-            vk != 0,
-            "This game control is unavailable on this keyboard."
-        );
+        let vk =
+            virtual_key(usage).context("This game control is unavailable on this keyboard.")?;
         if down(vk) {
             state.keys |= 1 << i;
         }

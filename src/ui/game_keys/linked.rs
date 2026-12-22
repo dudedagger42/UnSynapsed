@@ -163,34 +163,14 @@ impl App {
         Some(route.id)
     }
     pub(in crate::ui) fn linked_dpi(&self, key: &LocalKeys) -> Option<(u16, [u16; 2])> {
-        use crate::catalog::{
-            Value,
-            sensitivity::{Action, Sensor},
-        };
+        use crate::catalog::sensitivity::{Action, Sensor, profile_dpi};
         let (pid, pair) = if key.model == WIRED {
             let profile = self.dedicated_profile(key)?;
             (self.pid, *profile.stages.get(profile.active)?)
         } else {
             let pid = self.hardware.profile_connection(key.model)?;
             let set = self.library.products.get(&key.model)?;
-            let table = set
-                .stage_options
-                .get(&key.profile)
-                .and_then(|s| s.get(&pid))
-                .and_then(|s| s.local_table(pid));
-            let pair = if let Some((active, rows)) = table {
-                *rows.get(active)?
-            } else {
-                let settings = set.settings.get(&key.profile)?.get(&pid)?;
-                let Value::Dpi(x, y) = super::super::hardware::selected_dpi(
-                    *settings.get("DPI").or_else(|| settings.get("DPI stages"))?,
-                )?
-                else {
-                    return None;
-                };
-                [x, y]
-            };
-            (pid, pair)
+            (pid, profile_dpi(set, &key.profile, pid)?)
         };
         let sensor = Sensor::new(pid)?;
         (sensor.model == key.model && sensor.accepts(Action::Clutch(pair))).then_some((pid, pair))
@@ -428,18 +408,7 @@ impl App {
             self.restore_focused_link();
         }
         let mut sessions = std::mem::take(&mut self.game_keys.linked);
-        let active = self.games.focus.as_deref().and_then(|p| {
-            sessions
-                .iter()
-                .position(|s| crate::programs::same_path(p, &s.path))
-        });
-        // Release the old mapping before installing the next one, even when
-        // tabbing backwards through the list of enabled applications.
-        for (i, s) in sessions.iter_mut().enumerate() {
-            if active != Some(i) && s.active() {
-                s.release_focus();
-            }
-        }
+        let active = Session::select_link(&mut sessions, self.games.focus.as_deref());
         for (i, mut s) in sessions.into_iter().enumerate() {
             let focused = active == Some(i);
             if !enabled || !self.armed_key_link(&s, focused) {

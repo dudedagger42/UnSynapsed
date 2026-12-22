@@ -16,7 +16,7 @@ pub(super) fn compare(
     base: u16,
     update: impl Fn(Progress) -> Result<bool>,
 ) -> Result<()> {
-    if std::env::var_os("WAYLAND_DISPLAY").is_none()
+    if !crate::foreground::LINUX_SESSION.wayland
         && let Ok(session) = x11::Session::open(pid)
     {
         return session.run(base, update);

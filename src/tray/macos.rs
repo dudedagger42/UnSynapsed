@@ -121,7 +121,7 @@ impl Platform {
         };
         let menu = NSMenu::new(self.mtm);
         add(&menu, "Show Window", Action::Show, false);
-        for group in items.chunk_by(|a, b| a.pid == b.pid) {
+        for group in items.chunk_by(Item::same_device) {
             let submenu = NSMenu::new(self.mtm);
             for item in group {
                 add(

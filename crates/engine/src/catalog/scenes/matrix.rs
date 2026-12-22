@@ -2,7 +2,7 @@
 //! effect on a saved profile. It requires the live all-regions selector,
 //! ownership of every region, and a validated device-specific layout.
 use super::*;
-use crate::link::Pace;
+use crate::link::{Delivery, Pace, Undelivered};
 use crate::studio::{
     Timeline,
     layout::{self, Cell, Layout},
@@ -126,8 +126,28 @@ pub(super) struct Stream {
     ports: Option<(strips::Ports, port::OutputPort)>,
     id: u8,
     ids: Vec<u8>,
+    pub(super) reactive: Option<reactive::Input>,
     last: Vec<u8>,
     refresh: Option<Instant>,
+    retry: Retry,
+    turn: usize,
+}
+/// Models that get custom mode (8) again after every changed frame, because
+/// they may keep the previous picture until then. Their replies are read too.
+/// Every other model keeps its rows unread and its mode untouched.
+fn again(pid: u16) -> Option<(u8, u8)> {
+    match pid {
+        // The report confirmed on a real Basilisk V3 Pro, through its receiver.
+        0x00ab => Some((0x1f, 12)),
+        // Experimental. A working app sends this to the Huntsman Elite, but
+        // nobody has confirmed its frames by eye.
+        0x0226 => Some((0xff, 12)),
+        // Experimental. A BlackWidow V4 TKL showed no effects without it.
+        // These repeat the report that starts its stream, wired or wireless.
+        0x02d7 => Some((0x1f, 6)),
+        0x02d5 => Some((0x9f, 6)),
+        _ => None,
+    }
 }
 pub(super) struct Levels {
     pub(super) override_level: Option<u8>,
@@ -149,9 +169,17 @@ impl Stream {
         let Program::Layers(t) = program else {
             return Ok(None);
         };
-        let Some(id) = panel.stream_layout(t) else {
+        let Some(id) = panel.stream_layout(t)? else {
             return Ok(None);
         };
+        let mut stream = Self::open(panel, id)?;
+        if t.reactive() {
+            stream.reactive = Some(reactive::Input::open(panel, t, &stream.layout)?);
+        }
+        Ok(Some(stream))
+    }
+
+    pub(super) fn open(panel: &Panel, id: u8) -> Result<Self> {
         let model = PRODUCTS[&panel.pid].model;
         let layout = match panel.port_map() {
             Some(layout) => std::sync::Arc::new(layout),
@@ -172,20 +200,38 @@ impl Stream {
         } else {
             None
         };
-        Ok(Some(Self {
+        Ok(Self {
             ports,
+            reactive: None,
             layout,
             tx,
             id,
             ids: panel.zones.keys().copied().collect(),
             last: Vec::new(),
             refresh: None,
-        }))
+            retry: Retry::default(),
+            turn: 0,
+        })
     }
-    pub(super) fn render(&self, t: &Timeline, ms: u32, peak: f32) -> Result<Vec<u8>> {
+    pub(super) fn render(&mut self, t: &Timeline, ms: u32, peak: f32) -> Result<Vec<u8>> {
+        if let Some(input) = &mut self.reactive {
+            input.sample()?;
+        }
+        self.image(|_, cell| {
+            let press = self
+                .reactive
+                .as_ref()
+                .and_then(|input| input.press(cell.key));
+            t.pixel_with_press(ms, zone(cell, &self.ids), &self.layout, cell, peak, press)
+        })
+    }
+    pub(super) fn game_image(&self, frame: &crate::chroma::Frame) -> Result<Vec<u8>> {
+        self.image(|i, cell| Ok(frame.cell(&self.layout, cell, i)))
+    }
+    fn image(&self, mut sample: impl FnMut(usize, &Cell) -> Result<[u8; 3]>) -> Result<Vec<u8>> {
         let mut image = vec![0; self.layout.rows as usize * self.layout.cols as usize * 3];
-        for cell in &self.layout.cells {
-            let c = t.pixel(ms, zone(cell, &self.ids), &self.layout, cell, peak)?;
+        for (i, cell) in self.layout.cells.iter().enumerate() {
+            let c = sample(i, cell)?;
             let stride = if self.ports.is_some() { 128 } else { 32 };
             for &address in &cell.leds {
                 let at = ((address / stride) as usize * self.layout.cols as usize
@@ -212,13 +258,17 @@ impl Stream {
         let ack = l.request(self.tx, 15, 2, 6, &[0, 0, 8, 0, 0, 0]);
         let mut all = true;
         for z in zones.values_mut() {
-            if z.region.read(l).is_ok_and(|actual| {
-                actual
-                    == Frame {
-                        color: CUSTOM,
-                        ..z.last
-                    }
-            }) {
+            // Another app's mode 8 reads the same before and after. Only the
+            // reply to our own request shows that it was taken over.
+            if (!z.foreign || ack.is_ok())
+                && z.region.read(l).is_ok_and(|actual| {
+                    actual
+                        == Frame {
+                            color: CUSTOM,
+                            ..z.last
+                        }
+                })
+            {
                 z.last.color = CUSTOM;
                 z.foreign = false;
             } else {
@@ -226,24 +276,32 @@ impl Stream {
             }
         }
         if !all {
-            ack?;
+            ack.context("Could not take over the lighting")?;
             bail!("This device did not confirm Studio mode on every zone.");
         }
         Ok(())
     }
-    /// Show the rows that were just sent. Some firmware keeps the previous
-    /// picture until custom mode (8) is selected again. The Basilisk V3 Pro
-    /// receiver uses the exact report confirmed on a real mouse. The Huntsman
-    /// Elite uses the report of a working app, not yet confirmed by eye with
-    /// frames. Other models repeat the report that started their stream.
-    fn commit(&self, l: &mut Link) -> Result<()> {
-        let (tx, len) = match l.pid {
-            0x0226 => (0xff, 12),
-            0x00ab => (0x1f, 12),
-            _ => (self.tx, 6),
-        };
-        l.lighting_report(tx, 15, 2, len, &[0, 0, 8], Pace::Commit)
-            .context("Lighting frame was not shown")?;
+    pub(super) fn unconfirmed(&self) -> bool {
+        self.retry.unconfirmed
+    }
+    /// Check one zone before custom mode is selected again, or it would
+    /// replace an effect that someone else chose since the last full check.
+    fn still_ours(&mut self, l: &mut Link, zones: &BTreeMap<u8, Zone>) -> Result<()> {
+        self.turn = self.turn.wrapping_add(1);
+        let zone = zones
+            .values()
+            .nth(self.turn % zones.len().max(1))
+            .context("No lighting zones")?;
+        let color = zone.region.color().read_at(l, 0).map_err(|e| {
+            let reason = format!("Could not check zone {}: {e:#}", zone.region.id);
+            anyhow::Error::from(Undelivered(reason))
+        })?;
+        ensure!(
+            color == CUSTOM,
+            "Zone {} changed in another controller. It now shows {}",
+            zone.region.id,
+            color.display()
+        );
         Ok(())
     }
     pub(super) fn update(
@@ -252,7 +310,7 @@ impl Stream {
         key: &Profile,
         zones: &mut BTreeMap<u8, Zone>,
         image: Vec<u8>,
-        level: Levels,
+        level: Option<Levels>,
         full: bool,
     ) -> Result<()> {
         let refresh = full
@@ -274,7 +332,10 @@ impl Stream {
         }
         self.activate(l, key, zones)?;
         for z in zones.values_mut() {
-            let level = level.for_port(z.saved.level)?;
+            let level = match &level {
+                Some(level) => level.for_port(z.saved.level)?,
+                None => z.last.level,
+            };
             if refresh || z.last.level != level {
                 z.put(
                     l,
@@ -294,9 +355,30 @@ impl Stream {
             }
             return Ok(());
         }
+        let sent = self.send(l, key, zones, &image, refresh);
+        if !self.retry.accept(sent)? {
+            // Some rows may be missing, so nothing on the device is known.
+            self.last.clear();
+            return Ok(());
+        }
+        self.last = image;
+        if refresh {
+            self.refresh = Some(Instant::now())
+        }
+        Ok(())
+    }
+    fn send(
+        &mut self,
+        l: &mut Link,
+        key: &Profile,
+        zones: &BTreeMap<u8, Zone>,
+        image: &[u8],
+        refresh: bool,
+    ) -> Result<Delivery> {
         let stride = self.layout.cols as usize * 3;
         let mut guard = Instant::now();
-        let mut changed = false;
+        let again = again(l.pid);
+        let mut sent = None;
         for (i, row) in image.chunks_exact(stride).enumerate() {
             if !refresh && self.last.get(i * stride..(i + 1) * stride) == Some(row) {
                 continue;
@@ -305,17 +387,25 @@ impl Stream {
                 key.check(l, false)?;
                 guard = Instant::now();
             }
-            l.lighting_row(self.tx, i as u8, row)?;
-            changed = true;
+            let delivery = if again.is_some() {
+                l.lighting_row(self.tx, i as u8, row)?
+            } else {
+                l.unread_row(self.tx, i as u8, row, Duration::from_millis(1))?;
+                Delivery::Confirmed
+            };
+            sent = sent.max(Some(delivery));
         }
-        if changed {
-            self.commit(l)?;
+        if let (Some((tx, len)), Some(rows)) = (again, sent) {
+            self.still_ours(l, zones)?;
+            let shown = l
+                .lighting_report(tx, 15, 2, len, &[0, 0, 8], Pace::Commit)
+                .context("Lighting frame was not shown")?;
+            sent = Some(rows.max(shown));
         }
-        self.last = image;
-        if refresh {
-            self.refresh = Some(Instant::now())
-        }
-        Ok(())
+        Ok(sent.unwrap_or(match self.retry.unconfirmed {
+            true => Delivery::Unconfirmed,
+            false => Delivery::Confirmed,
+        }))
     }
 }
 
@@ -330,6 +420,7 @@ mod tests {
     #[derive(Default)]
     struct State {
         mismatch: bool,
+        custom_only: bool,
         partial: bool,
         external: bool,
         second: bool,
@@ -360,7 +451,7 @@ mod tests {
                         s.effects.insert(10, vec![0, 10, 8, 0, 0, 0]);
                     }
                 }
-                (2, [0, id, 1, ..]) => {
+                (2, [0, id, 1 | 3, ..]) => {
                     s.effects.insert(*id, value.into());
                 }
                 (4, [0, id, n]) => {
@@ -383,6 +474,7 @@ mod tests {
                     }
                     v
                 }
+                (15, 0x81) if s.custom_only => vec![b[8], 3, 8],
                 (15, 0x81) => vec![b[8], 0, 1, 3, 8],
                 (15, 0x82) if s.external => vec![0, z, 3, 0, 0, 0],
                 (15, 0x82) => s
@@ -401,17 +493,17 @@ mod tests {
             Ok(b)
         }
     }
-    fn start(state: &Rc<RefCell<State>>) -> Result<Player> {
-        play(state, false)
-    }
-    fn play(state: &Rc<RefCell<State>>, takeover: bool) -> Result<Player> {
-        let mut l = Link {
+    fn simulated_link(state: &Rc<RefCell<State>>) -> Link {
+        Link {
             pid: 0xc04,
             io: Box::new(Simulator {
                 request: [0; 90],
                 state: state.clone(),
             }),
-        };
+        }
+    }
+    fn start(state: &Rc<RefCell<State>>) -> Result<Player> {
+        let mut l = simulated_link(state);
         let routes = radio::Routes::new();
         let panel = Panel::capture(&mut l, &routes)?.0;
         let mut over = Layer::new(Kind::Static, 4000);
@@ -438,9 +530,18 @@ mod tests {
             panels: Default::default(),
             start: Instant::now(),
             replacing: Default::default(),
-            takeover,
+            takeover: false,
         };
         Player::prepare(l, &routes, &panel, &group, program, None)
+    }
+    #[test]
+    fn only_four_connections_select_custom_mode_again() {
+        let found: Vec<_> = PRODUCTS
+            .keys()
+            .copied()
+            .filter(|&pid| again(pid).is_some())
+            .collect();
+        assert_eq!(found, [0x00ab, 0x0226, 0x02d5, 0x02d7]);
     }
     #[test]
     fn independent_effects_keep_all_original_levels_including_off() -> Result<()> {
@@ -461,14 +562,155 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn chroma_can_use_verified_stream_without_static_support_and_leaves_off_devices_alone()
+    -> Result<()> {
+        for level in [0, 131] {
+            let state = Rc::new(RefCell::new(State {
+                custom_only: true,
+                levels: [(5, level)].into(),
+                effects: [(5, vec![0, 5, 3, 0, 0, 0])].into(),
+                ..Default::default()
+            }));
+            let mut link = simulated_link(&state);
+            let routes = radio::Routes::new();
+            let panel = Panel::capture(&mut link, &routes)?.0;
+            let (program, group) = super::super::game::initial(link.pid);
+            assert!(!panel.supports(&program));
+            let mut player = Player::prepare(link, &routes, &panel, &group, program, None)?;
+            let paint = crate::chroma::fixture(
+                crate::chroma::Kind::Mousepad,
+                serde_json::json!({"effect":"CHROMA_STATIC","param":{"color":0x123456}}),
+            );
+            let attached = player.attach_game(&panel, &paint);
+            if level == 0 {
+                assert!(attached.is_err() && state.borrow().writes.is_empty());
+            } else {
+                attached?;
+                player.frame()?;
+                assert_eq!(state.borrow().effects[&5][2], 8);
+                player.restore()?;
+                assert_eq!(state.borrow().effects[&5][2], 3);
+                assert_eq!(state.borrow().levels[&5], level);
+            }
+        }
+        Ok(())
+    }
+    #[test]
+    fn chroma_studio_probe_checks_the_live_game_without_writes() -> Result<()> {
+        let state = Rc::new(RefCell::new(State::default()));
+        let routes = radio::Routes::new();
+        let mut link = simulated_link(&state);
+        let pid = link.pid;
+        let panel = Panel::capture(&mut link, &routes)?.0;
+        let (program, group) = super::super::game::initial(pid);
+        let mut player = Player::prepare(link, &routes, &panel, &group, program, None)?;
+        let paint = crate::chroma::fixture(
+            crate::chroma::Kind::Mousepad,
+            serde_json::json!({"effect":"CHROMA_STATIC","param":{"color":1234}}),
+        );
+        player.attach_game(&panel, &paint)?;
+        player.frame()?;
+        assert_eq!(state.borrow().effects[&5][2], 8);
+        let writes = state.borrow().writes.len();
+        // Without an owner it is foreign, and a second game cannot take it.
+        let unowned = Panel::capture(&mut player.link, &routes)?.0;
+        assert_eq!(unowned.takeover(), Some(Takeover::KeepsLast));
+        let (program, group) = super::super::game::initial(pid);
+        let second = Player::prepare(
+            simulated_link(&state),
+            &routes,
+            &unowned,
+            &group,
+            program,
+            None,
+        );
+        assert!(
+            second
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("another app's lighting")
+        );
+        let mut bank = Bank::default();
+        bank.0.insert(Output::Product(pid), player);
+        assert_eq!(bank.probe(pid, &routes)?, panel);
+        assert!(bank.probe(pid, &[(pid, 0xf1)].into()).is_err());
+        state.borrow_mut().levels.insert(5, 120);
+        assert!(bank.probe(pid, &routes).is_err());
+        state.borrow_mut().levels.remove(&5);
+        state.borrow_mut().external = true;
+        assert!(bank.probe(pid, &routes).is_err());
+        assert_eq!(state.borrow().writes.len(), writes);
+        assert!(bank.tokens().next().is_none());
+        state.borrow_mut().external = false;
+        bank.end_games(&Default::default())?;
+        assert_eq!(state.borrow().effects[&5], [0, 5, 1, 0, 0, 1, 255, 0, 0]);
+        Ok(())
+    }
+    #[test]
+    fn chroma_frame_failure_releases_the_game_without_overwriting_a_foreign_effect() -> Result<()> {
+        let state = Rc::new(RefCell::new(State::default()));
+        let mut player = start(&state)?;
+        let pid = player.link.pid;
+        let out = Output::Product(pid);
+        player.frame()?;
+        let mut bank = Bank::default();
+        bank.0.insert(out, player);
+        let paint = crate::chroma::fixture(
+            crate::chroma::Kind::Mousepad,
+            serde_json::json!({"effect":"CHROMA_STATIC","param":{"color":1234}}),
+        );
+        bank.game(pid, &paint, true, &radio::Routes::new())?;
+        bank.tick()?;
+        assert_eq!(bank.game_owner(out), Some(paint.owner));
+        let writes = state.borrow().writes.len();
+        state.borrow_mut().external = true;
+        bank.0.get_mut(&out).unwrap().verified = Instant::now() - Duration::from_secs(2);
+        assert!(bank.tick().is_err());
+        assert!(bank.game_owner(out).is_none());
+        assert_eq!(state.borrow().writes.len(), writes);
+        Ok(())
+    }
+    #[test]
+    fn game_pauses_studio_preserves_raw_brightness_and_resumes_without_input_sampling() -> Result<()>
+    {
+        let state = Rc::new(RefCell::new(State::default()));
+        let mut p = start(&state)?;
+        p.frame()?;
+        let original = state.borrow().writes.last().unwrap().clone();
+        let level = state.borrow().levels.clone();
+        let output = Output::Product(p.link.pid);
+        let mut bank = Bank::default();
+        bank.0.insert(output, p);
+        let paint = crate::chroma::fixture(
+            crate::chroma::Kind::Mousepad,
+            serde_json::json!({"effect":"CHROMA_STATIC","param":{"color":0x123456}}),
+        );
+        bank.game(0xc04, &paint, true, &radio::Routes::new())?;
+        assert!(bank.sample_keys().is_none());
+        bank.tick()?;
+        assert_eq!(bank.tokens().collect::<Vec<_>>(), vec![(output, 1)]);
+        assert_eq!(state.borrow().levels, level);
+        let frame = state.borrow().writes.last().unwrap().clone();
+        assert!(frame[7..].chunks_exact(3).all(|p| p == [0x56, 0x34, 0x12]));
+        let writes = state.borrow().writes.len();
+        bank.tick()?;
+        assert_eq!(state.borrow().writes.len(), writes);
+        bank.end_games(&Default::default())?;
+        assert_eq!(state.borrow().writes.last(), Some(&original));
+        assert_eq!(state.borrow().levels, level);
+        bank.stop(None, None, None)?;
+        assert_eq!(state.borrow().levels[&5], 131);
+        assert_eq!(state.borrow().effects[&5], [0, 5, 1, 0, 0, 1, 255, 0, 0]);
+        Ok(())
+    }
+    #[test]
     fn custom_frame_routes_pixels_and_restores_color_and_raw_brightness() -> Result<()> {
         let state = Rc::new(RefCell::new(State::default()));
         let mut player = start(&state)?;
         player.frame()?;
         let sent = state.borrow().writes.len();
-        // Custom mode, brightness, the row, then custom mode again to show it.
-        assert_eq!(sent, 4);
-        assert_eq!(state.borrow().writes[3], state.borrow().writes[0]);
+        assert_eq!(sent, 3);
         let frame = state.borrow().writes[2].clone();
         let address = layout::find(0xc04, 0)
             .unwrap()

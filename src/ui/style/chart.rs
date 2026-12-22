@@ -8,7 +8,10 @@ pub(in crate::ui) fn frequency_chart(ui: &mut Ui, bands: &[(&str, i32, i32)], ga
     let width = chart.width() / bands.len() as f32;
     let max = bands
         .iter()
-        .map(|field| field.2.max(-field.1))
+        // Old profiles can have a wider range than a newly verified
+        // hardware limit. Keep their dots in view without editing them.
+        .zip(gains.iter())
+        .map(|(field, value)| field.2.max(-field.1).max(value.saturating_abs()))
         .max()
         .unwrap_or(1) as f32;
     for i in 0..=6 {
@@ -42,7 +45,11 @@ pub(in crate::ui) fn frequency_chart(ui: &mut Ui, bands: &[(&str, i32, i32)], ga
             ui.input(|input| {
                 let delta = i32::from(input.key_pressed(Key::ArrowUp))
                     - i32::from(input.key_pressed(Key::ArrowDown));
-                (gains[i] + delta).clamp(f.1, f.2)
+                if delta == 0 {
+                    gains[i]
+                } else {
+                    (gains[i] + delta).clamp(f.1, f.2)
+                }
             })
         } else {
             gains[i]

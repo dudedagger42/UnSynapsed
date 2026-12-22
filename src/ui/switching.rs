@@ -3,9 +3,11 @@
 use super::*;
 use crate::{
     catalog::{PRODUCTS, Product, onboard},
-    worker::profiles::{Active, Switch, Switched},
+    worker::profiles::{Active, Local, Switch, Switched},
 };
 use std::collections::VecDeque;
+
+mod menu;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Origin {
@@ -32,13 +34,22 @@ pub(super) struct State {
     scene: Option<(Selection, std::time::Instant)>,
     pub(super) observed: std::collections::BTreeMap<u16, u8>,
     pub(super) identities: std::collections::BTreeMap<u16, Slot>,
-    last_menu: Option<std::time::Instant>,
+    // Live selections belong to the current connection, never to a future
+    // launch or a newly connected unit with the same model number.
+    pub(super) local: std::collections::BTreeMap<u16, String>,
+    pub(super) dock_write: Option<Box<Profile>>,
+    pub(super) tray_request: Option<crate::worker::RequestId>,
+    pub(super) last_menu: Option<std::time::Instant>,
 }
 
 impl State {
     pub(super) fn observe(&mut self, pid: u16, id: u8, key: Option<Slot>) -> bool {
+        let known = self.observed.contains_key(&pid);
         let changed =
             self.observed.insert(pid, id) != Some(id) || self.identities.get(&pid) != key.as_ref();
+        if known && changed {
+            self.local.remove(&pid);
+        }
         if let Some(key) = key.filter(|k| k.id == id) {
             self.identities.insert(pid, key);
         } else {
@@ -47,6 +58,7 @@ impl State {
         changed
     }
     pub(super) fn disconnect(&mut self, pid: u16) {
+        self.local.remove(&pid);
         self.observed.remove(&pid);
         self.identities.remove(&pid);
         self.queue.retain(|item| item.pid != pid);
@@ -211,24 +223,130 @@ impl App {
             self.request_switch(p);
         }
     }
+    pub(super) fn live_mouse(&self) -> bool {
+        self.online
+            && !self.preview_mouse
+            && !self.following_slot
+            && self
+                .switching
+                .local
+                .get(&WIRED)
+                .is_some_and(|n| n == &self.p.name)
+    }
+    fn local_mouse_request(&self, name: &str) -> anyhow::Result<Local> {
+        let Some(from) = self.current_mouse_slot() else {
+            anyhow::bail!("Refresh the mouse to identify the active profile.");
+        };
+        Local::prepare(self.pid, from, &self.library, name)
+    }
+    pub(super) fn current_activation(&self, ticket: &Local) -> bool {
+        self.local_mouse_request(&ticket.profile.name).as_ref().ok() == Some(ticket)
+    }
+    pub(super) fn activate_mouse(&mut self, name: &str) {
+        if !self.save_profile_edits() {
+            return;
+        }
+        match self.local_mouse_request(name) {
+            Ok(request) => {
+                self.games.manual(WIRED);
+                self.switching.queue.retain(|s| s.model != WIRED);
+                self.send(Job::Activate(Box::new(request), false));
+            }
+            Err(e) => self.info(format!("{e:#}")),
+        }
+    }
+    pub(super) fn activated_mouse(
+        &mut self,
+        ticket: Local,
+        snapshot: Snapshot,
+        keys: crate::worker::KeyRead,
+    ) {
+        if !self.online
+            || self.pid != ticket.pid
+            || self.current_mouse_slot().as_ref() != Some(&ticket.from)
+        {
+            self.info("Mouse connection changed during activation. Refresh the mouse.");
+            return;
+        }
+        let name = ticket.profile.name.clone();
+        let current = self.current_activation(&ticket);
+        self.refresh_settings(snapshot, keys);
+        if !current {
+            self.info("The mouse received an earlier version of this profile. Select the updated profile again.");
+            return;
+        }
+        let mut next = self.library.clone();
+        next.selected.insert(Target::Mouse, name.clone());
+        if next != self.library && !self.update_library(next) {
+            return;
+        }
+        self.following_slot = false;
+        self.preview_mouse = false;
+        self.set_editor(ticket.profile);
+        self.desk.scanned = !self.snap.bindings.is_empty();
+        self.switching.local.insert(WIRED, name.clone());
+        self.msg = format!("{name} · Live buttons and DPI active. Onboard profiles unchanged.");
+    }
+    pub(super) fn manual_plan(
+        &self,
+        p: &Product,
+        name: &str,
+    ) -> anyhow::Result<Option<crate::catalog::buttons::live::Plan>> {
+        let Some(set) = self.library.products.get(&p.model) else {
+            return Ok(None);
+        };
+        let mut plan = crate::catalog::buttons::live::Plan::manual(
+            p,
+            set,
+            name,
+            self.hardware.plates.get(&p.pid).copied(),
+            self.active_catalog_slot(p.pid),
+            &self.library.macros,
+            self.switching.local.contains_key(&p.pid),
+        )?;
+        if let Some(plan) = &mut plan {
+            plan.expected_key = self
+                .switching
+                .identities
+                .get(&p.pid)
+                .filter(|s| s.id > 1)
+                .cloned();
+        }
+        Ok(plan)
+    }
+    fn local_controls(&self, p: &Product) -> bool {
+        crate::catalog::buttons::live::Plan::available(p)
+            || (!self.hardware.radios.contains_key(&p.pid)
+                && self
+                    .local_approvals()
+                    .get(&p.pid)
+                    .is_some_and(|a| !a.paused && !a.empty())
+                && onboard::local::supported(p.pid))
+    }
+    pub(super) fn current_plan(&self, plan: &crate::catalog::buttons::live::Plan) -> bool {
+        self.hardware.connected.contains(&plan.pid)
+            && plan
+                .selection()
+                .and_then(|name| {
+                    self.manual_plan(PRODUCTS.get(&plan.pid)?, name)
+                        .ok()
+                        .flatten()
+                })
+                .as_ref()
+                == Some(plan)
+    }
     pub(super) fn select_catalog_profile(&mut self, p: &Product, name: &str) {
         if let Some(choice) = self.catalog_selection(p, name) {
             self.request_switch(choice);
             return;
         }
-        if self.hardware.connected.contains(&p.pid)
-            && let Some(profiles) = self.library.products.get(&p.model)
-        {
-            use crate::catalog::buttons::live::{Plan, Request};
-            match Plan::manual(
-                p,
-                profiles,
-                name,
-                self.hardware.plates.get(&p.pid).copied(),
-                self.active_catalog_slot(p.pid),
-            ) {
+        if self.hardware.connected.contains(&p.pid) {
+            use crate::catalog::buttons::live::Request;
+            match self.manual_plan(p, name) {
                 Ok(Some(plan)) => {
-                    self.confirmation = Some(Job::LiveButtons(Request { plan, focus: None }));
+                    self.games.manual(p.model);
+                    self.switching.queue.retain(|s| s.model != p.model);
+                    self.send(Job::LiveButtons(Request { plan, focus: None }));
                     return;
                 }
                 Err(e) => {
@@ -245,29 +363,62 @@ impl App {
             self.product.invalidate_live();
         }
         if let Some(name) = plan.selection() {
-            self.load_catalog_editor(&PRODUCTS[&plan.pid], name, false);
-            self.msg = format!(
-                "{name} · {} live side button assignments verified",
-                plan.len()
-            );
+            let p = &PRODUCTS[&plan.pid];
+            if !self.current_plan(&plan) {
+                self.switching.local.remove(&plan.pid);
+                self.info(
+                    "The device or profile changed during activation. Refresh and try again.",
+                );
+                return;
+            }
+            if !self.load_catalog_editor(p, name, false) {
+                return;
+            }
+            self.msg = match (plan.len(), plan.dpi) {
+                (0, None) => format!("{name} · Previous live settings released"),
+                (0, Some(_)) => format!("{name} · Live DPI verified"),
+                (n, dpi) => format!(
+                    "{name} · {n} live button assignments{} verified",
+                    if dpi.is_some() { " and DPI" } else { "" }
+                ),
+            };
+            self.hardware.message.clone_from(&self.msg);
+            if self.hardware.selected == Some(plan.pid) {
+                self.hardware.queue_read(plan.pid);
+            }
         }
     }
     pub(super) fn preview_catalog_profile(&mut self, p: &Product, name: &str) {
         self.load_catalog_editor(p, name, true);
     }
-    fn load_catalog_editor(&mut self, p: &Product, name: &str, edit_locally: bool) {
+    fn load_catalog_editor(&mut self, p: &Product, name: &str, edit_locally: bool) -> bool {
         let mut next = self.library.clone();
         let profiles = next.products.entry(p.model).or_default();
         if !profiles.entries.contains_key(name) {
-            return;
+            return false;
         }
         profiles.selected = name.into();
-        if next == self.library || self.update_library(next) {
-            self.stop_playback(p.pid);
+        if next != self.library && !self.update_library(next) {
+            return false;
+        }
+        if !self.stop_playback(p.pid) {
+            return false;
+        }
+        if !edit_locally && self.hardware.connected.contains(&p.pid) && self.local_controls(p) {
+            self.switching.local.insert(p.pid, name.into());
+            self.playback_errors.remove(&p.pid);
+            self.games.manual(p.model);
+            self.switching.queue.retain(|s| s.model != p.model);
+        } else if !edit_locally {
+            self.switching.local.remove(&p.pid);
+            self.msg = format!("{name} · Loaded in the editor");
+        }
+        if self.product.opened(p.pid) {
             self.product.preview = true;
             self.product.edit_locally = edit_locally;
             self.product.selected_catalog_profile();
         }
+        true
     }
     pub(super) fn follow_mouse_rules(&mut self) {
         self.games.manual(WIRED);
@@ -477,6 +628,7 @@ impl App {
                 self.slot_changed(*snap);
             }
             Active::Catalog(inv) => {
+                self.switching.local.remove(&s.pid);
                 if let Some(set) = next.products.get_mut(&s.model)
                     && set.onboard.get(&s.slot.id) == Some(&s.name)
                     && set.entries.contains_key(&s.name)
@@ -517,92 +669,35 @@ impl App {
     }
 }
 
-impl App {
-    pub(super) fn tray_choices(&mut self) {
-        use crate::tray::Item;
-        let Some(tray) = &self.tray else { return };
-        if let Some(choice) = tray.take_item() {
-            if let Some(key) = choice.key {
-                if let Some(selection) = self.stored_choices().into_iter().find(|s| {
-                    (s.pid == choice.pid
-                        || (s.model == WIRED && matches!(choice.pid, WIRED | DONGLE)))
-                        && s.slot == key
-                        && s.name == choice.title
-                }) {
-                    self.request_switch(selection);
-                } else {
-                    self.msg = "Tray selection expired. Reopen the menu.".into();
-                }
-            } else if choice.pid == WIRED || choice.pid == DONGLE {
-                self.go(Screen::Customize);
-            } else if choice.pid == DOCK {
-                self.go(Screen::Pairing);
-            } else if self.hardware.connected.contains(&choice.pid) {
-                self.open_product(choice.pid);
-            }
-        }
-        if self
-            .switching
-            .last_menu
-            .is_some_and(|t| t.elapsed() < Duration::from_millis(500))
-        {
-            return;
-        }
-        self.switching.last_menu = Some(std::time::Instant::now());
-        let mut items = vec![];
-        let choices = self.stored_choices();
-        for pid in self.hardware.connected_models() {
-            let Some(p) = PRODUCTS.get(&pid) else {
-                continue;
-            };
-            let mouse = matches!(pid, WIRED | DONGLE) && self.online;
-            let charge = if mouse {
-                self.snap.battery.map(|n| (n, self.snap.charging))
-            } else {
-                self.hardware.catalog_charge(pid)
-            };
-            let mut device = p.name.to_string();
-            if let Some((level, charging)) = charge {
-                device.push_str(&format!(
-                    " · {level}%{}",
-                    if charging { " · Charging" } else { "" }
-                ));
-            }
-            let connection = if mouse { self.pid } else { pid };
-            let active = if mouse {
-                Some(self.snap.slot)
-            } else {
-                self.linked_catalog_slot(pid)
-            };
-            items.push(Item {
-                pid,
-                device: device.clone(),
-                title: "Open device".into(),
-                checked: false,
-                key: None,
-            });
-            for s in choices
-                .iter()
-                .filter(|s| s.pid == connection && (s.model == WIRED) == mouse)
-            {
-                items.push(Item {
-                    pid,
-                    device: device.clone(),
-                    title: s.name.clone(),
-                    key: Some(s.slot.clone()),
-                    checked: active == Some(s.slot.id),
-                });
-            }
-        }
-        if let Some(t) = &self.tray {
-            t.set_items(items);
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_live_local_profile_survives_reopening_the_card_until_a_physical_switch() {
+        let mut app = App::workspace(&Context::default());
+        let p = &PRODUCTS[&0x8f];
+        app.hardware.connected.push(p.pid);
+        app.open_product(p.pid);
+        let set = app.library.products.entry(p.model).or_default();
+        let name = set.selected.clone();
+        set.entries.insert("Stored".into(), Default::default());
+        set.onboard.insert(1, "Stored".into());
+        let first = Slot::named(1, "Default");
+        app.switching.observe(p.pid, 1, Some(first.clone()));
+        assert!(app.load_catalog_editor(p, &name, false));
+        app.product.preview = false;
+        app.catalog_slot(p.pid, 1, Some(first));
+        assert!(app.live_catalog_profile(p.pid));
+        assert!(!app.catalog_inactive(p.pid, false));
+        assert!(
+            app.catalog_preview(p.pid),
+            "Persistent edits still need the linked slot"
+        );
+        app.preview_catalog_profile(p, &name);
+        assert!(!app.live_catalog_profile(p.pid));
+        app.catalog_slot(p.pid, 2, Some(Slot::named(2, "Another")));
+        assert!(!app.switching.local.contains_key(&p.pid));
+    }
     fn pick(id: u8) -> Selection {
         let name = format!("Game {id}");
         Selection {

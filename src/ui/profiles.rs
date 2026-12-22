@@ -104,6 +104,7 @@ impl App {
     }
 
     pub(super) fn slot_changed(&mut self, mut snapshot: Snapshot) {
+        self.switching.local.remove(&WIRED);
         self.pin_mouse_draft();
         let changed = snapshot.slot != self.snap.slot;
         self.clear_onboard();
@@ -398,13 +399,13 @@ impl App {
             self.msg = match target {
                 Target::V2 => return,
                 Target::Dock => {
-                    "Loaded in editor. Use … → Apply full profile to write all dock lighting."
+                    "Loaded in editor. Use … → Write dock lighting to update the dock."
                 }
                 Target::Mouse if self.mouse_preview() => {
-                    "Preview · Edits stay on this computer. Select a stored profile to activate it."
+                    "Preview · Edits stay on this computer. Select the profile in the device menu to activate it."
                 }
                 Target::Mouse => {
-                    "Loaded in editor. Use … → Apply full profile to write all settings."
+                    "Loaded in editor. Use … → Write all settings to review the full write."
                 }
             }
             .into();
@@ -426,13 +427,13 @@ impl App {
         ComboBox::from_id_salt(("profiles", target as u8))
             .width(230.)
             .truncate()
-            .selected_text(
-                if target == Target::Mouse && self.online && self.mouse_preview() {
-                    format!("{selected} · Preview")
-                } else {
-                    selected.to_owned()
-                },
-            )
+            .selected_text(if target == Target::Mouse && self.live_mouse() {
+                format!("{selected} · Local")
+            } else if target == Target::Mouse && self.online && self.mouse_preview() {
+                format!("{selected} · Preview")
+            } else {
+                selected.to_owned()
+            })
             .show_ui(&mut sub, |ui| {
                 ui.set_min_width(218.);
                 if ui
@@ -465,11 +466,22 @@ impl App {
                         .flatten();
                     let text = match id {
                         Some(slot)
-                            if self.online && slot == self.snap.slot && self.stored_active() =>
+                            if self.online
+                                && !self.switching.local.contains_key(&WIRED)
+                                && slot == self.snap.slot
+                                && self.stored_active() =>
                         {
                             format!("{}   • Active", p.name)
                         }
                         Some(slot) => format!("{}   · Slot {slot}", p.name),
+                        None if self.switching.local.get(&if target == Target::Dock {
+                            DOCK
+                        } else {
+                            WIRED
+                        }) == Some(&p.name) =>
+                        {
+                            format!("{}   • Active", p.name)
+                        }
                         None => p.name.clone(),
                     };
                     if ui.selectable_label(selected == p.name, text).clicked() {
@@ -535,8 +547,63 @@ impl App {
                 .any(|s| s == &self.library.profiles[i].name)
         {
             self.choose_mouse(i);
+        } else if !preview
+            && target == Target::Mouse
+            && self.online
+            && let Some(i) = choice
+        {
+            if self.pending.is_some() || self.writes.in_progress() || self.confirmation.is_some() {
+                self.info(
+                    "Wait for the current device change to finish before selecting a profile.",
+                );
+                return;
+            }
+            self.activate_mouse(&self.library.profiles[i].name.clone());
+        } else if target == Target::Dock
+            && let Some(index) = choice
+            && !preview
+            && self.complete(Section::Lights)
+            && route(self.pid).paired().is_some()
+            && !self.hardware.lighting_disabled
+            && !self.library.profiles[index].lights.is_empty()
+        {
+            // Defer replacing the editor and local selection until the dock
+            // confirms the write. Cancel must leave the previous profile intact.
+            if self.save_profile_edits() {
+                self.confirmation = Some(Job::Apply(
+                    Section::Lights,
+                    Box::new(self.library.profiles[index].clone()),
+                    vec![],
+                ));
+            }
         } else {
             self.load_local_profile(target, choice, preview);
+        }
+    }
+
+    pub(super) fn dock_activated(&mut self, profile: Profile) {
+        self.switching.local.remove(&DOCK);
+        if !self.online
+            || route(self.pid).paired().is_none()
+            || !self.library.profiles.contains(&profile)
+            || !profile.lights.iter().all(|(id, l)| {
+                self.snap
+                    .profile
+                    .lights
+                    .get(id)
+                    .is_some_and(|actual| l.matches_device(actual))
+            })
+        {
+            self.info(
+                "Dock lighting changed during selection. Refresh the dock before continuing.",
+            );
+            return;
+        }
+        let mut next = self.library.clone();
+        next.selected.insert(Target::Dock, profile.name.clone());
+        if next == self.library || self.update_library(next) {
+            self.switching.local.insert(DOCK, profile.name.clone());
+            self.set_editor(profile);
         }
     }
     fn import_profiles(&mut self) {
@@ -919,8 +986,9 @@ impl App {
                         self.save_profile_for(target, Some(name));
                     }
                     if target == Target::Mouse
+                        && !self.mouse_preview()
                         && self.needs_apply(Section::All)
-                        && primary(ui, "Apply full profile", self.complete(Section::All))
+                        && primary(ui, "Write all settings…", self.complete(Section::All))
                     {
                         self.apply(Section::All);
                     }

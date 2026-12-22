@@ -1,10 +1,10 @@
 //! `--check-lighting`: walk the same reads as Studio and name the step that
 //! blocks it. Every request passes a transport that refuses writes.
 use super::*;
-use crate::{link::ReadOnly, studio::layout};
+use crate::{catalog::dynamic_lighting::Owner, link::ReadOnly, studio::layout};
 use std::fmt::Write;
 
-fn hex(data: &[u8]) -> String {
+pub(super) fn hex(data: &[u8]) -> String {
     data.iter()
         .map(|b| format!("{b:02X}"))
         .collect::<Vec<_>>()
@@ -60,26 +60,26 @@ pub(super) fn steps(l: &mut Link) -> String {
         let _ = writeln!(out, "{name:<12}{text}");
     };
     let failed = |e: anyhow::Error| format!("FAILED · {e:#}");
-    let windows = match crate::catalog::dynamic_lighting::status(l) {
+    let blocked = match crate::catalog::dynamic_lighting::status(l) {
         None => {
-            line("Owner", "not reported by this model".into());
-            false
+            line("Owner", "not asked: no Windows lighting here".into());
+            None
         }
-        Some(Ok(app)) => {
+        Some(Ok(owner)) => {
             line(
                 "Owner",
-                if app {
+                if owner == Owner::App {
                     "apps (0F:90 = 1)"
                 } else {
                     "Windows Dynamic Lighting (0F:90 = 0)"
                 }
                 .into(),
             );
-            !app
+            owner.blocked()
         }
         Some(Err(e)) => {
             line("Owner", failed(e));
-            false
+            Owner::Unknown.blocked()
         }
     };
     if let Some(spec) = onboard::spec(l.pid).filter(|s| s.slots > 1) {
@@ -93,10 +93,10 @@ pub(super) fn steps(l: &mut Link) -> String {
             line(
                 "Profile",
                 match &key.0 {
-                    Some((slot, driver)) => format!(
+                    Some((slot, mode)) => format!(
                         "slot {} · {} mode",
                         slot.id,
-                        if *driver { "driver" } else { "normal" }
+                        if mode.driver() { "driver" } else { "normal" }
                     ),
                     None => "one profile, not checked".into(),
                 },
@@ -178,7 +178,9 @@ pub(super) fn steps(l: &mut Link) -> String {
         line("Layout", "no light map for this model".into());
     } else {
         line("Known maps", variants.join(", "));
-        if let Some(tx) = zones.values().next().map(|z| z.tx) {
+        if layout::find(model, 0).is_some() {
+            line("Edition", "fixed layout 0".into());
+        } else if let Some(tx) = zones.values().next().map(|z| z.tx) {
             let raw = l
                 .request(tx, 0, 0x86, 3, &[])
                 .map_or_else(&failed, |b| hex(&b));
@@ -191,9 +193,8 @@ pub(super) fn steps(l: &mut Link) -> String {
     let verdict = match Panel::capture(l, &Default::default()) {
         Err(e) => format!("Studio is unavailable: {e:#}"),
         Ok((panel, ..)) => {
-            let mut text = if windows {
-                "Studio is blocked: Windows Dynamic Lighting owns this device. Switch it to UnSynapsed in Settings → UnSynapsed → Device lighting."
-                    .to_owned()
+            let mut text = if let Some(why) = blocked {
+                format!("Studio is blocked: {why}")
             } else if let Some(t) = panel.takeover() {
                 format!(
                     "Studio is ready after you confirm the takeover. {}",
@@ -203,7 +204,12 @@ pub(super) fn steps(l: &mut Link) -> String {
                 "Studio is ready.".into()
             };
             match (panel.lighting_map(), panel.frames_blocked()) {
-                (Some((_, true)), _) => text.push_str(" Individual lights are available."),
+                (Some((_, true)), _) => {
+                    text.push_str(" Individual lights are available.");
+                    if panel.experimental() {
+                        text.push_str(" They are experimental on this model.");
+                    }
+                }
                 (_, Some(why)) => {
                     let _ = write!(text, " Only whole zones are available: {why}.");
                 }

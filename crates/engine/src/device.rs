@@ -1,6 +1,8 @@
 mod flash;
 pub use flash::DeleteTicket;
 mod lights;
+mod local;
+pub use local::LocalState;
 mod onboard;
 mod onboard_keys;
 pub mod onboard_meta;
@@ -202,13 +204,6 @@ type KeyChange = (u16, [u8; 7], [u8; 7]);
 // A single assignment is a three-byte address and seven-byte action.
 // Only the separate button inventory command uses the full 80-byte payload.
 const ASSIGNMENT_SIZE: u8 = 10;
-
-// As in Binding::from_report, the length byte can differ between a GET
-// and a SET for the same action. Preserve the original bytes for rollback.
-fn key_action(mut report: [u8; 7]) -> [u8; 7] {
-    report[1] = 0;
-    report
-}
 
 pub enum MacroResolution {
     Ready,
@@ -713,6 +708,7 @@ impl Link {
         let plan = self.key_plan(slot, p, false)?;
         self.commit_keys(check, slot, plan)
     }
+
     fn commit_keys(
         &mut self,
         check: &ApplyCheck,

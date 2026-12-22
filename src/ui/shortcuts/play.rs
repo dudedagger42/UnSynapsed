@@ -99,12 +99,7 @@ impl App {
             next,
             &wake(ctx),
         ) {
-            Ok(session) => {
-                self.shortcuts
-                    .sequences
-                    .insert(r.key, (r.revision, session.next_command()));
-                self.shortcuts.playing = Some(session);
-            }
+            Ok(session) => self.shortcuts.playing = Some(session),
             Err(e) => {
                 self.shortcuts.cancel_playback();
                 self.info(e.to_string());
@@ -168,8 +163,17 @@ impl App {
                 ctx.request_repaint_after(Duration::from_millis(100));
             }
             Ok(playback::Progress::Done) => {
+                // Starting a worker doesn't mean it delivered the step. An
+                // interruption must leave the sequence on the unfinished part.
+                if s.combined.is_none()
+                    && let Some(key) = s.trigger
+                {
+                    self.shortcuts
+                        .sequences
+                        .insert(key, (s.revision, s.next_command()));
+                }
                 if !self.shortcuts.queue.0.is_empty() {
-                    let links = links.to_vec();
+                    let links = self.global_links().to_vec();
                     if let Some(r) = self.shortcuts.queue.pop(Instant::now(), &links) {
                         self.start_item(ctx, r, Some(&s.target));
                     }

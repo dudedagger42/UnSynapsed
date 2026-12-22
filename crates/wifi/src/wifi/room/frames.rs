@@ -14,6 +14,7 @@ pub fn compatible(t: &Timeline) -> bool {
                 && l.mask.is_empty()
                 && l.pixels.is_none()
                 && l.kind != crate::studio::Kind::Battery
+                && l.kind != crate::studio::Kind::Reactive
                 && (l.kind != crate::studio::Kind::Audio || crate::meter::AVAILABLE))
     }) && t.layers.iter().any(|l| l.enabled())
         && t.validate().is_ok()

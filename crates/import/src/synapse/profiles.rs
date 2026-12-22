@@ -20,6 +20,51 @@ mod welcome;
 use actions::{assignment, resolve_macro};
 pub use welcome::welcome;
 
+/// Keep only the stores that the initial import actually read. Changing a
+/// decision must never pick up a later database edit or a new device profile.
+#[derive(Default)]
+pub struct Snapshot {
+    stores: BTreeMap<String, Store>,
+}
+
+struct Store {
+    rows: Result<Vec<Value>, String>,
+    warnings: Vec<String>,
+}
+
+impl Snapshot {
+    pub fn preview(
+        &mut self,
+        dir: Option<&Path>,
+        lib: &Library,
+        product: Option<u16>,
+        profiles: bool,
+        macros: bool,
+        choices: &reuse::Choices,
+    ) -> Result<(Library, String)> {
+        let read = |name: &str, notes: &mut Vec<String>| {
+            let store = self.stores.entry(name.into()).or_insert_with(|| {
+                let mut warnings = vec![];
+                let rows = dir
+                    .context("Store was not in the original preview")
+                    .and_then(|path| store::read_store(path, name, &mut warnings))
+                    .map_err(|e| format!("{e:#}"));
+                Store { rows, warnings }
+            });
+            notes.extend(store.warnings.iter().cloned());
+            store.rows.clone().map_err(anyhow::Error::msg)
+        };
+        if let Some(pid) = product {
+            let p = crate::catalog::PRODUCTS
+                .get(&pid)
+                .context("Unknown device")?;
+            selected_buttons(p, lib, choices, read)
+        } else {
+            welcome::stage_selected(lib, profiles, macros, choices, read)
+        }
+    }
+}
+
 pub fn import(dir: &Path, lib: &Library) -> Result<(Library, String)> {
     // Settings, CLI and setup use the same device discovery and GUID cache.
     // Here only macros referenced by imported profiles should be included.
@@ -35,9 +80,20 @@ pub fn can_import(p: &Product) -> bool {
 /// Import assignments and recognized settings into the local library. Transport
 /// aliases share the primary PID, even when their HID capabilities differ.
 pub fn import_buttons(dir: &Path, p: &Product, lib: &Library) -> Result<(Library, String)> {
+    selected_buttons(p, lib, &Default::default(), |key, notes| {
+        store::read_store(dir, key, notes)
+    })
+}
+
+fn selected_buttons(
+    p: &Product,
+    lib: &Library,
+    choices: &reuse::Choices,
+    mut read: impl FnMut(&str, &mut Vec<String>) -> Result<Vec<Value>>,
+) -> Result<(Library, String)> {
     ensure!(can_import(p), "No supported profile fields for this device");
     let mut warnings = Vec::new();
-    let docs = store::read_store(dir, "nodes", &mut warnings)?;
+    let docs = read("nodes", &mut warnings)?;
     let target = format!("/devices/{}/profiles/", p.model);
     let needs_macros = docs.iter().any(|doc| {
         doc["path"]
@@ -48,12 +104,12 @@ pub fn import_buttons(dir: &Path, p: &Product, lib: &Library) -> Result<(Library
                 .is_some_and(|s| s.contains("macroGroup"))
     });
     let macros = if needs_macros {
-        store::read_store(dir, "macros", &mut warnings)?
+        read("macros", &mut warnings)?
     } else {
         vec![]
     };
-    stage_buttons(p, lib, &docs, &macros, warnings, |notes| {
-        store::read_store(dir, "editorProfiles", notes)
+    stage_buttons(p, lib, &docs, &macros, warnings, choices, |notes| {
+        read("editorProfiles", notes)
     })
 }
 
@@ -130,8 +186,17 @@ fn input_for<'a>(p: &'a Product, row: &Value, panel: Option<&str>) -> Option<(us
             None
         }
     });
+    // The mouse middleware drops "Repeat" from the physical tilt switch
+    // in some profiles. It still matters on the output (single vs turbo).
+    let alias = match (p.family, id) {
+        ("Mouse", "ScrollLeft") => Some("RepeatScrollLeft"),
+        ("Mouse", "ScrollRight") => Some("RepeatScrollRight"),
+        ("Mouse", "RepeatScrollLeft") => Some("ScrollLeft"),
+        ("Mouse", "RepeatScrollRight") => Some("ScrollRight"),
+        _ => None,
+    };
     let mut candidates = buttons.iter().filter(|b| {
-        b.input == id
+        (b.input == id || Some(b.input.as_str()) == alias)
             && panel.is_none_or(|panel| {
                 b.view.starts_with("Side view ")
                     && panel
@@ -151,6 +216,7 @@ fn input_for<'a>(p: &'a Product, row: &Value, panel: Option<&str>) -> Option<(us
 // One staged library and one GUID cache per import, even across models.
 struct Batch {
     out: Library,
+    session: reuse::Session,
     names: BTreeMap<String, String>,
     accepted: usize,
     added: usize,
@@ -194,9 +260,10 @@ impl Batch {
         }
     }
 
-    fn new(lib: &Library) -> Self {
+    fn new(lib: &Library, choices: &reuse::Choices) -> Self {
         Self {
             out: lib.clone(),
+            session: reuse::Session::new(choices, lib.macros.len()),
             names: BTreeMap::new(),
             accepted: 0,
             added: 0,
@@ -224,7 +291,15 @@ fn convert_buttons(
     docs: &[Value],
     macros: &[Value],
 ) -> Result<(Library, String)> {
-    stage_buttons(p, lib, docs, macros, Vec::new(), |_| Ok(Vec::new()))
+    stage_buttons(
+        p,
+        lib,
+        docs,
+        macros,
+        Vec::new(),
+        &Default::default(),
+        |_| Ok(Vec::new()),
+    )
 }
 
 fn stage_buttons(
@@ -233,9 +308,10 @@ fn stage_buttons(
     docs: &[Value],
     macros: &[Value],
     warnings: Vec<String>,
+    choices: &reuse::Choices,
     folders: impl FnOnce(&mut Vec<String>) -> Result<Vec<Value>>,
 ) -> Result<(Library, String)> {
-    let mut batch = Batch::new(lib);
+    let mut batch = Batch::new(lib, choices);
     batch.warnings = warnings;
     let CatalogSummary {
         found,
@@ -246,6 +322,7 @@ fn stage_buttons(
         preferences_added,
         omitted,
     } = merge_buttons(p, docs, macros, &mut batch)?;
+    batch.session.verify()?;
     ensure!(
         found > 0,
         "No readable Razer profiles for {}. {}",
@@ -462,7 +539,13 @@ fn merge_catalog(
                     && (layer != 0 || !strokes.0.contains_key(key))
                     && let Some(action_row) = action_row
                     && !layers[layer].contains_key(key)
-                    && let Ok(action) = assignment(action_row, macros, &mut batch.names, out)
+                    && let Ok(action) = assignment(
+                        action_row,
+                        macros,
+                        &mut batch.names,
+                        out,
+                        &mut batch.session,
+                    )
                     && crate::product::defaults::allows_extra(p, key, layer == 1, &action.binding)
                 {
                     layers[layer].insert(key.into(), action);
@@ -566,6 +649,7 @@ fn merge_target(
         // Reject a bad profile as a unit. Never overwrite an unresolved
         // macro key with a default digit, or leave orphan macros behind.
         let old_count = out.macros.len();
+        let checkpoint = batch.session.checkpoint();
         let mut resolved = BTreeMap::new();
         let mut notes = Vec::new();
         let parsed = (|| -> Result<Profile> {
@@ -573,7 +657,7 @@ fn merge_target(
             for value in p.macro_names.values_mut() {
                 *value = match batch.names.get(value) {
                     Some(name) => name.clone(),
-                    None => resolve_macro(value, macros, &mut resolved, out)?,
+                    None => resolve_macro(value, macros, &mut resolved, out, &mut batch.session)?,
                 };
             }
             for row in record.data["mappings"]
@@ -605,7 +689,12 @@ fn merge_target(
         let mut p = match parsed {
             Ok(p) => p,
             Err(e) => {
-                out.macros.truncate(old_count);
+                // Resolution imports delay modes immediately, including for
+                // nested calls. A later accepted profile can reuse these names.
+                for m in out.macros.drain(old_count..) {
+                    out.folders.delay_modes.remove(&m.name);
+                }
+                batch.session.rollback(checkpoint);
                 warnings.push(format!("Skipped {} · {e:#}", record.data["name"]));
                 continue;
             }
@@ -951,6 +1040,76 @@ mod tests {
     }
 
     #[test]
+    fn tilt_switch_aliases_are_scoped_to_editable_mouse_inputs() {
+        let mut checked = 0;
+        for p in crate::catalog::PRODUCTS.values() {
+            for b in &p.layout().buttons {
+                let id = b.input.trim_start_matches("Repeat");
+                if !matches!(id, "ScrollLeft" | "ScrollRight") {
+                    continue;
+                }
+                for shift in [false, true] {
+                    let row = json!({"inputID":format!("Repeat{id}"),"isHyperShift":shift});
+                    if p.family != "Mouse" {
+                        if b.input == id {
+                            assert_eq!(input_for(p, &row, None), None);
+                        }
+                        continue;
+                    }
+                    let plain = json!({"inputID":id,"isHyperShift":shift});
+                    let expected = b
+                        .layer_editable(p, shift)
+                        .then_some((shift as usize, b.id.as_str()));
+                    assert_eq!(input_for(p, &row, None), expected, "{:04X}", p.pid);
+                    assert_eq!(input_for(p, &plain, None), expected, "{:04X}", p.pid);
+                    assert!(input_for(p, &plain, Some("12ButtonSide")).is_none());
+                    checked += 1;
+                }
+            }
+        }
+        assert!(checked > 0);
+    }
+
+    #[test]
+    fn horizontal_scroll_import_preserves_direction_and_repeat() -> Result<()> {
+        let mut data = example();
+        data["sidePanelMappings"] = json!({});
+        data["mappings"] = json!([
+            {"inputID":"ScrollLeft","outputType":"mouseGroup","mouseGroup":{"mouseAssignment":"ScrollLeft"}},
+            {"inputID":"RepeatScrollRight","outputType":"mouseGroup","mouseGroup":{"mouseAssignment":"ScrollRight"}},
+            {"inputID":"ScrollLeft","isHyperShift":true,"outputType":"mouseGroup","mouseGroup":{"mouseAssignment":"RepeatScrollRight"}},
+            {"inputID":"ScrollButton","outputType":"mouseGroup","mouseGroup":{"mouseAssignment":"RepeatScrollLeft"}}
+        ]);
+        let docs = [
+            json!({"path":"/account/devices/143/profiles/","common":{"itemsMap":{"id":true}}}),
+            doc("/account/devices/143/profiles/id", data.clone()),
+        ];
+        let p = &crate::catalog::PRODUCTS[&0x8f];
+        let (library, _) = convert_buttons(p, &Library::default(), &docs, &[])?;
+        let layers = &library.products[&p.model].entries["First"];
+        let dedicated = parse(&data, Target::Mouse)?;
+        for (layer, switch, expected) in [
+            (0, 52, [1, 1, 104, 0, 0, 0, 0]),
+            (0, 53, [1, 1, 105, 0, 0, 0, 0]),
+            (1, 52, [14, 3, 105, 0, 142, 0, 0]),
+            (0, 3, [14, 3, 104, 0, 142, 0, 0]),
+        ] {
+            let b = p
+                .layout()
+                .buttons
+                .iter()
+                .find(|b| crate::catalog::buttons::physical(p, &b.input, &b.view) == Some(switch))
+                .unwrap();
+            assert_eq!(layers[layer][&b.id].binding.encode()?, expected);
+            assert_eq!(
+                dedicated.maps[&(u16::from(switch) + 256 * layer as u16)].encode()?,
+                expected
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn flat_and_grouped_pad_assignments_survive_both_importers() -> Result<()> {
         let mut data = example();
         data["mappings"] = json!([
@@ -1020,6 +1179,16 @@ mod tests {
             vec![Down(4), Up(4), Wheel(true), Delay(20)]
         );
         assert_eq!(lib.macros[0].name, "Jump");
+        let mut alias = lib.clone();
+        alias.macros[0].name = "Saved".into();
+        alias.profiles.clear();
+        let choices = reuse::Choices([("Jump".into(), "Saved".into())].into());
+        let mut package = load(&doc)?;
+        package.options.legacy = true;
+        let (reused, _) = package.merge_selected(&alias, model, &choices)?;
+        assert_eq!(reused.macros, alias.macros);
+        assert_eq!(reused.profiles[0].macro_names[&65], "Saved");
+        assert_eq!(package.merge_selected(&reused, model, &choices)?.0, reused);
         lib.profiles[0].has_tracking = true;
         lib.profiles[0].tracking.lift = 100;
         lib.profiles[0].tracking_standard = Some(100);
@@ -1323,6 +1492,55 @@ mod tests {
         assert!(load("Phased").is_err());
         Ok(())
     }
+    #[test]
+    fn rejected_dedicated_profile_rolls_back_nested_modes_before_names_are_reused() -> Result<()> {
+        use crate::bindings::{Sequence, Step};
+        let mut before = Library::default();
+        before.merge_one(Sequence {
+            name: "Child".into(),
+            steps: vec![Step::Delay(25)],
+        });
+        before.folders.set_delay_mode("Child", 2);
+        let mut bad = example();
+        bad["sidePanelMappings"]["12ButtonSide"][0]["macroGroup"]["macroPlaybackOption"] =
+            json!("Phased");
+        let mut good = example();
+        good["guid"] = json!("second");
+        good["name"] = json!("Second");
+        good["sidePanelMappings"]["12ButtonSide"][0]["macroGroup"]["guid"] = json!("valid");
+        let records = [bad, good].map(|data| records::Record {
+            data,
+            active: false,
+        });
+        let macros = [
+            json!({"name":"Shared","guid":"g","delaySetting":3,"appEngine":{"events":[
+                {"type":"macro","flag":0,"guid":"nested"}
+            ]}}),
+            json!({"name":"Child","guid":"nested","delaySetting":1,"appEngine":{"events":[{"type":"delay","ms":12}]}}),
+            json!({"name":"Shared","guid":"valid","delaySetting":2,"appEngine":{"events":[{"type":"delay","ms":8}]}}),
+        ];
+        let mut batch = Batch::new(&before, &Default::default());
+        assert_eq!(
+            merge_target(WIRED, Target::Mouse, &records, &macros, &mut batch),
+            1
+        );
+        assert!(
+            batch
+                .warnings
+                .iter()
+                .any(|w| w.contains("different playback type"))
+        );
+        let out = batch.out;
+        assert_eq!(out.profiles.len(), 1);
+        assert_eq!(out.profiles[0].macro_names[&65], "Shared");
+        assert_eq!(out.macros.len(), 2);
+        assert_eq!(out.macros[1].steps, [Step::Delay(8)]);
+        assert_eq!(out.folders.delay_mode("Child"), 2);
+        assert_eq!(out.folders.delay_mode("Child (2)"), 0);
+        assert_eq!(out.folders.delay_mode("Shared"), 2);
+        out.folders.validate(&out.macros)
+    }
+
     #[test]
     fn phased_profile_follows_nested_references_in_the_correct_section() -> Result<()> {
         use crate::bindings::{MacroPart, Step};

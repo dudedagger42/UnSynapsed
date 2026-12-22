@@ -24,6 +24,10 @@ pub fn snapshot_keys(l: &mut Link, slot: u8, warnings: &mut Vec<String>) -> Resu
         if !seen.insert(id) {
             continue;
         }
+        let pair = (p.pid == TRINITY)
+            .then(|| route.layers(l, slot, id))
+            .transpose()
+            .with_context(|| format!("Cannot verify {} in slot {slot}", b.label))?;
         for (layer, entries) in layers.iter_mut().enumerate() {
             let shift = layer == 1;
             if shift
@@ -33,10 +37,15 @@ pub fn snapshot_keys(l: &mut Link, slot: u8, warnings: &mut Vec<String>) -> Resu
             {
                 continue;
             }
-            let mut raw = route
-                .read(l, [slot, id, layer as u8])
-                .with_context(|| format!("Cannot verify {} in slot {slot}", b.label))?
-                .action;
+            let mut raw = match &pair {
+                Some(pair) => pair[layer].action,
+                None => {
+                    route
+                        .read(l, [slot, id, layer as u8])
+                        .with_context(|| format!("Cannot verify {} in slot {slot}", b.label))?
+                        .action
+                }
+            };
             route.media_order(&mut raw);
             let action = Binding::from_report(&raw)
                 .filter(|v| {

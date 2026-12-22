@@ -98,6 +98,41 @@ fn select_toggle_paint_undo_and_bucket_follow_rendered_keys() {
     assert_eq!(selected(&e), [26, 4, 22, 7]);
 }
 #[test]
+fn reactive_can_be_added_previewed_and_edited_without_opening_the_keyboard() {
+    let ctx = Context::default();
+    let mut e = keyboard();
+    let m = Modifiers::NONE;
+    run(&ctx, &mut e, vec![], m);
+    let frame = run(&ctx, &mut e, vec![], m);
+    click(&ctx, &mut e, label(&frame, "Reactive"), m);
+    assert_eq!(e.draft.layers[e.selected].kind, Kind::Reactive);
+    let frame = run(&ctx, &mut e, vec![], m);
+    let w = label(&frame, "W");
+    let before = e.draft.clone();
+    run(&ctx, &mut e, vec![Event::PointerMoved(w)], m);
+    let (target, cell, _, _) = e.canvas.pulse.unwrap();
+    assert_eq!(target, Output::Product(619));
+    assert!(
+        layout::find(619, 1)
+            .unwrap()
+            .visible()
+            .any(|c| c.id == cell && c.key == Some(26))
+    );
+    assert_eq!(e.draft, before);
+    click(&ctx, &mut e, w, m);
+    assert_eq!(selected(&e), [26]);
+    let frame = run(&ctx, &mut e, vec![], m);
+    click(&ctx, &mut e, label(&frame, "Fast"), m);
+    assert_eq!(e.draft.layers[e.selected].motion.period, Some(500));
+    let frame = run(&ctx, &mut e, vec![], m);
+    click(&ctx, &mut e, label(&frame, "All"), m);
+    assert!(e.draft.layers[e.selected].pixels.is_none());
+    let frame = run(&ctx, &mut e, vec![], m);
+    click(&ctx, &mut e, label(&frame, "Random color"), m);
+    assert!(e.draft.layers[e.selected].motion.random_color);
+    e.draft.validate().unwrap();
+}
+#[test]
 fn invalid_maps_and_visual_ids_do_not_reach_hardware() {
     let mut d = keyboard().draft;
     let l = &mut d.layers[0];

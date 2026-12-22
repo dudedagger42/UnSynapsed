@@ -1,7 +1,6 @@
 //! USB feature reports. All transfers for a session run on one worker thread.
 pub mod commands;
 use crate::model::*;
-#[cfg(not(target_os = "macos"))]
 use anyhow::Context;
 use anyhow::{Result, bail, ensure};
 use std::{thread, time::Duration};
@@ -97,6 +96,10 @@ pub use crate::mac::open_interface;
 fn crc(b: &[u8; 90]) -> u8 {
     b[2..88].iter().fold(0, |v, x| v ^ x)
 }
+pub fn valid_checksum(b: &[u8; 90]) -> bool {
+    // Some dock firmware leaves old bytes after the declared payload.
+    b[5] <= 80 && (b[88] == crc(b) || b[88] == b[2..8 + b[5] as usize].iter().fold(0, |a, v| a ^ v))
+}
 fn packet(tx: u8, class: u8, op: u8, len: u8, args: &[u8]) -> Result<[u8; 90]> {
     ensure!(
         len <= 80 && args.len() <= len as usize,
@@ -129,6 +132,23 @@ impl Pace {
         }
     }
 }
+/// What is known about a lighting report that did not fail.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Delivery {
+    /// The device acknowledged it. Nobody can read back what it shows.
+    Confirmed,
+    /// Sent, but without a matching reply. Some firmware never answers.
+    Unconfirmed,
+}
+/// A lighting report that did not reach the device or was refused.
+#[derive(Debug)]
+pub struct Undelivered(pub String);
+impl std::fmt::Display for Undelivered {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for Undelivered {}
 pub struct Link {
     pub pid: u16,
     pub io: Box<dyn Transport>,
@@ -167,8 +187,8 @@ impl Link {
     }
 
     /// Send one volatile lighting report and look for its reply. Never send
-    /// it again. A refusal is an error. A missing or unrelated reply is
-    /// `false`, because some firmware shows frames without answering.
+    /// it again. A refusal, a timeout and a transport error are
+    /// [`Undelivered`]. Only a missing or unrelated reply is unconfirmed.
     pub fn lighting_report(
         &mut self,
         tx: u8,
@@ -177,32 +197,47 @@ impl Link {
         len: u8,
         args: &[u8],
         pace: Pace,
-    ) -> Result<bool> {
+    ) -> Result<Delivery> {
         let cmd = packet(tx, class, op, len, args)?;
-        self.io.send(&cmd)?;
+        let failed = |reason: String| {
+            anyhow::Error::from(Undelivered(format!(
+                "{reason} · lighting {class:02X}/{op:02X}"
+            )))
+        };
+        self.io
+            .send(&cmd)
+            .map_err(|e| failed(format!("Could not send: {e:#}")))?;
+        // Rows echo their number. A different one answers an older row.
+        let row = match (class, op) {
+            (3, 11) => Some(1),
+            (15, 3) => Some(2),
+            _ => None,
+        };
         for wait in pace.waits() {
             thread::sleep(Duration::from_millis(wait));
-            let Ok(b) = self.io.recv() else {
-                return Ok(false);
-            };
-            // The standard matrix echoes its row. Ignore an older one.
+            let b = self
+                .io
+                .recv()
+                .map_err(|e| failed(format!("Could not read the reply: {e:#}")))?;
             let ours = b[1] == tx
+                && b[2..5] == [0; 3]
+                && b[5] <= len
                 && b[6..8] == cmd[6..8]
-                && !((class, op) == (3, 11) && b[5] == cmd[5] && b[9] != cmd[9]);
-            if ours && b[2..5] == [0; 3] && b[88] == crc(&b) {
+                && b[88] == crc(&b)
+                && row.is_none_or(|i| usize::from(b[5]) <= i || b[8 + i] == cmd[8 + i]);
+            if ours {
                 match b[0] {
                     0 | 1 => {}
-                    2 => return Ok(true),
-                    // A receiver that could not reach the device in time.
-                    4 => return Ok(false),
-                    s => bail!("The device refused lighting {class:02X}/{op:02X} (status {s})"),
+                    2 => return Ok(Delivery::Confirmed),
+                    4 => return Err(failed("The device did not answer its receiver".into())),
+                    s => return Err(failed(format!("The device refused it (status {s})"))),
                 }
             }
             if pace == Pace::Row && !(ours && b[0] == 1) {
                 break;
             }
         }
-        Ok(false)
+        Ok(Delivery::Unconfirmed)
     }
     /// One complete RGB row, volatile profile and all regions only.
     fn row(row: u8, rgb: &[u8]) -> Result<Vec<u8>> {
@@ -214,23 +249,26 @@ impl Link {
         data.extend_from_slice(rgb);
         Ok(data)
     }
-    /// A row of an animated frame. A refused row stops the effect.
-    pub fn lighting_row(&mut self, tx: u8, row: u8, rgb: &[u8]) -> Result<()> {
+    /// A row whose reply nobody reads, at the pace this display needs.
+    pub fn unread_row(&mut self, tx: u8, row: u8, rgb: &[u8], pause: Duration) -> Result<()> {
+        let data = Self::row(row, rgb)?;
+        self.io.send(&packet(tx, 15, 3, data.len() as u8, &data)?)?;
+        thread::sleep(pause);
+        Ok(())
+    }
+    /// A row of an animated frame. The caller decides what a failure means.
+    pub fn lighting_row(&mut self, tx: u8, row: u8, rgb: &[u8]) -> Result<Delivery> {
         let data = Self::row(row, rgb)?;
         self.lighting_report(tx, 15, 3, data.len() as u8, &data, Pace::Row)
-            .map_err(|e| e.context(format!("Lighting row {}", row + 1)))?;
-        Ok(())
+            .with_context(|| format!("Lighting row {}", row + 1))
     }
     /// Each 16-LED display row spans two adjacent 8-pixel scanlines.
     /// Activate the custom effect only after all four transfers succeed.
     pub fn emote_pixels(&mut self, pixels: &crate::catalog::emote::Picture) -> Result<()> {
         ensure!(self.pid == crate::catalog::emote::PID, "Unexpected display");
         for (row, pair) in pixels.chunks_exact(2).enumerate() {
-            let data = Self::row(row as u8, pair.as_flattened().as_flattened())?;
-            // This display is paced without reading replies.
-            self.io
-                .send(&packet(0x3f, 15, 3, data.len() as u8, &data)?)?;
-            thread::sleep(Duration::from_millis(5));
+            let rgb = pair.as_flattened().as_flattened();
+            self.unread_row(0x3f, row as u8, rgb, Duration::from_millis(5))?;
         }
         self.io.send(&packet(0x3f, 0x0f, 2, 12, &[0, 0, 8])?)?;
         thread::sleep(Duration::from_millis(5));
@@ -283,7 +321,9 @@ impl Link {
                     50
                 } else if dock_write {
                     25
-                } else if assignment {
+                } else if assignment || (self.pid, class, op) == (0x0067, 2, 0x8c) {
+                    // The wired Trinity middleware waits 5 ms before reading
+                    // and between polls, including consecutive layer GETs.
                     5
                 } else if class == 6 && op < 128 {
                     35
@@ -296,9 +336,7 @@ impl Link {
                 if b[1] != tx || b[6..8] != cmd[6..8] || b[5] > 80 {
                     continue;
                 }
-                // Some dock firmware leaves old bytes after the declared payload.
-                if b[88] != crc(&b) && b[88] != b[2..8 + b[5] as usize].iter().fold(0, |a, v| a ^ v)
-                {
+                if !valid_checksum(&b) {
                     if empty.as_ref() == Some(&b) {
                         empty_reads += 1;
                         if empty_reads == 3 {
@@ -489,6 +527,32 @@ pub fn connected() -> Result<Vec<u16>> {
     pids.dedup();
     Ok(pids)
 }
+/// Only for unclassified products and ambiguous receiver IDs. Descriptors
+/// can help identify a device but cannot select a child or grant a route.
+pub fn needs_usb_identity(pid: u16) -> bool {
+    crate::catalog::PRODUCTS
+        .get(&pid)
+        .is_some_and(|p| p.family == "Other" || p.variant == "Shared")
+}
+
+/// USB strings are untrusted. Keep ordinary factory product labels and
+/// omit paths, control characters, long numbers and serial-like tokens.
+/// Never read serials or use Bluetooth's user-editable name here.
+pub fn usb_identity(name: Option<&str>, revision: Option<u16>) -> String {
+    let name = name
+        .map(str::trim)
+        .filter(|s| {
+            (7..=80).contains(&s.len())
+                && s.get(..6).is_some_and(|v| v.eq_ignore_ascii_case("Razer "))
+                && s.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || " +-.()%™®".contains(c))
+                && s.bytes().filter(u8::is_ascii_digit).count() <= 5
+        })
+        .unwrap_or("unavailable");
+    let revision = revision.map_or_else(|| "unknown".into(), |v| format!("{v:04X}"));
+    format!(" · USB product {name} · bcdDevice {revision}")
+}
+
 pub fn inventory() -> Result<String> {
     let mut out = String::new();
     for pid in connected()? {
@@ -510,12 +574,16 @@ pub fn inventory() -> Result<String> {
         .filter(|d| d.vendor_id() == 0x1532)
     {
         out.push_str(&format!(
-            "1532:{:04X} interface {} usage {:04X}:{:04X}\n",
+            "1532:{:04X} interface {} usage {:04X}:{:04X}",
             d.product_id(),
             d.interface_number(),
             d.usage_page(),
             d.usage()
         ));
+        if needs_usb_identity(d.product_id()) && matches!(d.bus_type(), hidapi::BusType::Usb) {
+            out.push_str(&usb_identity(d.product_string(), Some(d.release_number())));
+        }
+        out.push('\n');
     }
     #[cfg(target_os = "macos")]
     out.push_str(&crate::mac::inventory()?);
@@ -524,6 +592,37 @@ pub fn inventory() -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn unresolved_usb_descriptors_are_sanitized_and_never_authorize_controls() {
+        let unresolved: Vec<_> = crate::catalog::PRODUCTS
+            .keys()
+            .copied()
+            .filter(|&pid| needs_usb_identity(pid))
+            .collect();
+        assert_eq!(unresolved, [0x02a8, 0x0904, 0x0a21, 0x0a65]);
+        for pid in unresolved {
+            let product = &crate::catalog::PRODUCTS[&pid];
+            assert!(!product.has_hardware());
+        }
+        assert_eq!(
+            usb_identity(Some("Razer Sample Mini 65%"), Some(0x0102)),
+            " · USB product Razer Sample Mini 65% · bcdDevice 0102"
+        );
+        for invalid in [
+            None,
+            Some("Unknown"),
+            Some("Razer Foo\nBar"),
+            Some("Razer A123456BCD"),
+            Some("Razer Mini AB1234-CD5678"),
+            Some("Razer C:\\local"),
+            Some("Razer abc@def.com"),
+        ] {
+            assert_eq!(
+                usb_identity(invalid, None),
+                " · USB product unavailable · bcdDevice unknown"
+            );
+        }
+    }
     #[test]
     fn only_the_repeated_empty_dock_layer_is_accepted_for_non_destructive_reads() {
         struct Reply([u8; 90]);

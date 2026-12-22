@@ -58,8 +58,19 @@ impl App {
     pub(in crate::ui) fn inactive_catalog_edit(&self, job: &Job) -> bool {
         let pid = match job {
             Job::Boss(_) => crate::product::boss::MODEL,
-            Job::Button(target, Some(_)) => target.pid,
+            // Regular button edits use bank zero. Perfect 180 transitions
+            // also touch a stored assignment and need the linked slot.
+            Job::Button(target, Some(edit)) => {
+                if self.live_catalog_profile(target.pid)
+                    && edit.old[0] != 22
+                    && edit.binding.kind != ActionKind::Perfect180
+                {
+                    return false;
+                }
+                target.pid
+            }
             Job::Emote(Some(_)) => crate::catalog::emote::PID,
+            Job::Switchblade(unit, _) => unit.pid,
             Job::Freyja(request) => request.pid,
             Job::Oled(r) if r.edit.is_some() => r.pid,
             Job::Controller(pid, _) => *pid,
@@ -92,6 +103,20 @@ impl App {
         };
         expected.matches(key).then_some(id)
     }
+    pub(in crate::ui) fn live_catalog_profile(&self, pid: u16) -> bool {
+        self.hardware.connected.contains(&pid)
+            && !(self.product.opened(pid) && self.product.preview && self.product.edit_locally)
+            && self.switching.local.get(&pid).is_some_and(|active| {
+                PRODUCTS
+                    .get(&pid)
+                    .and_then(|p| self.library.products.get(&p.model))
+                    .is_some_and(|set| {
+                        set.selected == *active
+                            && set.entries.contains_key(active)
+                            && !set.onboard.values().any(|n| n == active)
+                    })
+            })
+    }
     pub(in crate::ui) fn catalog_preview(&self, pid: u16) -> bool {
         (self.product.edit_locally && self.product.preview && self.product.opened(pid))
             || self.catalog_inactive(pid, true)
@@ -99,6 +124,11 @@ impl App {
     // Background sessions follow the actual slot and its identity even
     // while a different product's editor is open.
     pub(in crate::ui) fn catalog_inactive(&self, pid: u16, editing: bool) -> bool {
+        // Approved local playback follows a deliberate selection even
+        // when a different profile owns the underlying hardware slot.
+        if !editing && self.live_catalog_profile(pid) {
+            return false;
+        }
         let Some(p) = PRODUCTS.get(&pid).filter(|p| {
             storage::spec(p.pid).is_some_and(|s| s.slots > 1) || storage::bluetooth(p.pid)
         }) else {
@@ -141,6 +171,7 @@ impl App {
         }
     }
     pub(in crate::ui) fn catalog_slot(&mut self, pid: u16, slot: u8, key: Option<Slot>) {
+        let was_local = self.live_catalog_profile(pid);
         let changed = self.switching.observe(pid, slot, key);
         let linked = self.linked_catalog_slot(pid) == Some(slot);
         if !self.product.opened(pid) {
@@ -148,7 +179,11 @@ impl App {
         }
         // Reopening the dashboard card ends explicit preview. The slot
         // may have stayed the same while a different draft was selected.
+        if changed && was_local && !self.switching.local.contains_key(&pid) {
+            self.product.preview = false;
+        }
         let follow = linked
+            && !self.live_catalog_profile(pid)
             && !self.product.preview
             && self.product.editing.is_none()
             && !self.product.manage
@@ -274,6 +309,9 @@ impl App {
                 (inv, message)
             }
             Ok(Response::Stored(inv, name, slot, map)) => {
+                if slot == inv.active {
+                    self.switching.local.remove(&pid);
+                }
                 let mut next = self.library.clone();
                 let model = PRODUCTS[&pid].model;
                 let recorded = if let Some(set) = next.products.get_mut(&model)
@@ -304,6 +342,7 @@ impl App {
                 )
             }
             Ok(Response::Switched(inv)) => {
+                self.switching.local.remove(&pid);
                 if visible {
                     self.product.memory.active = None;
                     self.product.preview = false;

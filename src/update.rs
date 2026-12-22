@@ -10,7 +10,7 @@ use std::{io::Read, ops::RangeInclusive, time::Duration};
 use ureq::{Agent, Body, http::Response};
 
 pub const CURRENT: &str = env!("CARGO_PKG_VERSION");
-pub const RELEASES: &str = concat!(env!("CARGO_PKG_REPOSITORY"), "/releases/latest");
+const REPOSITORY: &str = env!("CARGO_PKG_REPOSITORY");
 const LIMIT: u64 = 128 * 1024 * 1024;
 const MANIFEST: &str = "UnSynapsed-release.json";
 const SIGNATURE: &str = "UnSynapsed-release.json.sig";
@@ -30,6 +30,11 @@ fn repository(url: &str) -> Option<&str> {
     (valid(owner) && valid(name)).then_some(slug)
 }
 
+// The project page is useful even on platforms without a release asset.
+pub fn repository_url() -> Option<&'static str> {
+    repository(REPOSITORY).map(|_| REPOSITORY.trim_end_matches('/'))
+}
+
 fn asset_name() -> Option<&'static str> {
     match (std::env::consts::OS, std::env::consts::ARCH) {
         ("windows", "x86_64") => Some("UnSynapsed-Windows-x64.exe"),
@@ -46,7 +51,7 @@ fn asset_name() -> Option<&'static str> {
 // must never be able to replace the trust root.
 fn source() -> Option<(&'static str, [u8; 32])> {
     Some((
-        repository(env!("CARGO_PKG_REPOSITORY"))?,
+        repository(REPOSITORY)?,
         signature::public_key(include_str!("../release/public-key.hex").trim())?,
     ))
 }
@@ -186,7 +191,7 @@ fn request(asset_id: Option<u64>, timeout: u64) -> Result<Response<Body>> {
     match response.status().as_u16() {
         200 => Ok(response),
         403 | 429 => bail!("GitHub refused the request. Try again later."),
-        404 if !download => bail!("No release found. Choose View releases to check GitHub."),
+        404 if !download => bail!("No release found. Choose View repository to check GitHub."),
         404 => bail!("This download is no longer available. Check for updates again."),
         _ => bail!("GitHub could not complete the request. Try again later."),
     }

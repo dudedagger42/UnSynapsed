@@ -95,6 +95,9 @@ impl Filter {
         if self.failed || !self.focused() {
             return Change::Pass;
         }
+        self.handle_focused(event)
+    }
+    fn handle_focused(&mut self, event: &KBDLLHOOKSTRUCT) -> Change {
         let down = event.flags & LLKHF_UP == 0;
         if self.block.stops(
             &mut self.stopped,
@@ -408,6 +411,73 @@ mod tests {
         );
     }
     use super::*;
+    #[test]
+    fn chroma_never_consumes_strategy_game_modifier_clicks() {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+            VK_LCONTROL, VK_LSHIFT, VK_RCONTROL, VK_RSHIFT,
+        };
+        // Run the real foreground decision path, including an unrelated
+        // active A/D rule and all Gaming Mode shortcut blocks. No OS hooks.
+        let mut filter = Filter {
+            target: Target {
+                app: "Strategy".into(),
+                window: 0,
+            },
+            process: 0,
+            codes: vec![(0x1e, 4), (0x20, 7)],
+            keys: State::new(&Config {
+                pairs: vec![[4, 7]],
+                ..Default::default()
+            }),
+            block: Block(u8::MAX),
+            stopped: Held::default(),
+            failed: false,
+        };
+        let modifier = |vk: u16, up: bool| {
+            let (scan, ext) = match vk {
+                VK_LSHIFT => (0x2a, 0),
+                VK_RSHIFT => (0x36, 0),
+                VK_LCONTROL => (0x1d, 0),
+                VK_RCONTROL => (0x1d, LLKHF_EXTENDED),
+                _ => unreachable!(),
+            };
+            KBDLLHOOKSTRUCT {
+                vkCode: u32::from(vk),
+                scanCode: scan,
+                flags: ext | if up { LLKHF_UP } else { 0 },
+                time: 0,
+                dwExtraInfo: 0,
+            }
+        };
+        crate::chroma::testing::exercise_game(|feed, active| {
+            assert_eq!(feed.snapshot().active(), active);
+            for key in [VK_LCONTROL, VK_RCONTROL, VK_LSHIFT, VK_RSHIFT] {
+                assert_eq!(filter.handle_focused(&modifier(key, false)), Change::Pass);
+                for msg in [
+                    WM_LBUTTONDOWN,
+                    WM_MOUSEMOVE,
+                    WM_LBUTTONUP,
+                    WM_RBUTTONDOWN,
+                    WM_RBUTTONUP,
+                ] {
+                    assert_eq!(pointer_action(&mut filter.keys, msg, 0), Change::Pass);
+                }
+                assert_eq!(filter.handle_focused(&modifier(key, true)), Change::Pass);
+            }
+            assert_eq!(filter.stopped, Held::default());
+        });
+        for key in [VK_LSHIFT, VK_RCONTROL] {
+            assert_eq!(filter.handle_focused(&modifier(key, false)), Change::Pass);
+        }
+        crate::chroma::testing::exercise_game(|_, _| {
+            for msg in [WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_LBUTTONUP] {
+                assert_eq!(pointer_action(&mut filter.keys, msg, 0), Change::Pass);
+            }
+        });
+        for key in [VK_RCONTROL, VK_LSHIFT] {
+            assert_eq!(filter.handle_focused(&modifier(key, true)), Change::Pass);
+        }
+    }
     #[test]
     fn blocks_only_requested_combinations_and_their_matching_release() {
         let mut held = Held::default();

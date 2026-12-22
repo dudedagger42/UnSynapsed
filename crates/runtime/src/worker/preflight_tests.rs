@@ -33,6 +33,177 @@ fn recording_session(mut link: Link) -> (Session, Writes) {
 }
 
 #[test]
+fn chroma_ignores_unlit_zones_and_rejected_edits_leave_the_game_running() -> Result<()> {
+    use crate::chroma::{Kind, fixture};
+    let frame = |kind| {
+        fixture(
+            kind,
+            serde_json::json!({"effect":"CHROMA_STATIC","param":{"color":0x123456}}),
+        )
+    };
+    let (mut off, writes) = recording_session(crate::simulation::mock(false));
+    assert!(
+        off.live
+            .game(
+                off.link.as_mut().unwrap(),
+                Target::Mouse,
+                1,
+                &frame(Kind::Mouse),
+                true
+            )
+            .is_err()
+    );
+    assert!(!off.live.animated() && writes.borrow().is_empty());
+
+    let (mut s, writes) = recording_session(crate::live_effects::LiveEffects::lit_mock()?);
+    let zone = route(DOCK).model.zones[0].0;
+    let l = s.link.as_mut().unwrap();
+    for (out, target, kind) in [
+        (Output::Mouse, Target::Mouse, Kind::Mouse),
+        (Output::Dock, Target::Dock, Kind::Link),
+    ] {
+        let paint = frame(kind);
+        s.live
+            .game(l, target, 1, &paint, s.games.begin(out, l.pid, paint.owner))?;
+    }
+    s.live.tick(l, None, &s.lighting)?;
+    writes.borrow_mut().clear();
+    let profile = Profile {
+        target: Target::Dock,
+        lights: [(DOCK_ZONE, Light::for_zone(DOCK_ZONE))].into(),
+        ..Default::default()
+    };
+    let stale = Job::Edit(
+        DOCK,
+        EditTarget::Live(2),
+        Area::Lights,
+        Box::new(profile.clone()),
+        Fields::default(),
+    );
+    s.before_lighting_change(&stale)?;
+    assert!(s.dispatch(stale).is_err());
+    let mut invalid = profile.clone();
+    invalid.lights.get_mut(&DOCK_ZONE).unwrap().level = 101;
+    let invalid = Job::Apply(Area::Lights, Box::new(invalid), vec![]);
+    s.before_lighting_change(&invalid)?;
+    assert!(s.dispatch(invalid).is_err());
+    assert!(writes.borrow().is_empty());
+    let color = [0x56, 0x34, 0x12];
+    for id in [zone, DOCK_ZONE] {
+        assert_eq!(s.link.as_mut().unwrap().read_light_raw(id, 0)?.0.rgb, color);
+    }
+    let accepted = Job::Apply(Area::Lights, Box::new(profile), vec![]);
+    s.before_lighting_change(&accepted)?;
+    s.dispatch(accepted)?;
+    assert!(!writes.borrow().is_empty());
+    assert!(s.live.animated());
+    let l = s.link.as_mut().unwrap();
+    assert_eq!(l.read_light_raw(zone, 0)?.0.rgb, color);
+    assert_ne!(l.read_light_raw(DOCK_ZONE, 0)?.0.rgb, color);
+    Ok(())
+}
+
+#[test]
+fn chroma_never_rounds_a_docks_previous_wave_or_reactive_speed() -> Result<()> {
+    let paint = crate::chroma::fixture(
+        crate::chroma::Kind::Link,
+        serde_json::json!({"effect":"CHROMA_STATIC","param":{"color":0x123456}}),
+    );
+    for raw in [
+        &[0, DOCK_ZONE, 4, 1, 45, 0][..],
+        &[0, DOCK_ZONE, 4, 3, 40, 0],
+        &[0, DOCK_ZONE, 5, 0, 4, 1, 23, 56, 3],
+    ] {
+        let mut l = crate::simulation::mock(false);
+        l.request(BASE, 15, 2, raw.len() as u8, raw)?;
+        let (mut s, writes) = recording_session(l);
+        let l = s.link.as_mut().unwrap();
+        assert!(s.live.game(l, Target::Dock, 1, &paint, true).is_err());
+        assert!(writes.borrow().is_empty());
+    }
+    Ok(())
+}
+
+#[test]
+fn chroma_restores_after_lost_ack_unless_another_controller_took_over() -> Result<()> {
+    struct Loss {
+        inner: Box<dyn Transport>,
+        lose: bool,
+        other: bool,
+    }
+    impl Transport for Loss {
+        fn send(&mut self, d: &[u8; 90]) -> Result<()> {
+            self.inner.send(d)?;
+            if self.lose && d[6..8] == [15, 2] {
+                self.lose = false;
+                if self.other {
+                    let mut takeover = *d;
+                    takeover[14] = 99;
+                    takeover[88] = takeover[2..88].iter().fold(0, |v, x| v ^ x);
+                    self.inner.send(&takeover)?;
+                }
+                anyhow::bail!("lost acknowledgment after write")
+            }
+            Ok(())
+        }
+        fn recv(&mut self) -> Result<[u8; 90]> {
+            self.inner.recv()
+        }
+    }
+    for other in [false, true] {
+        let mut l = crate::live_effects::LiveEffects::lit_mock()?;
+        l.io = Box::new(Loss {
+            inner: l.io,
+            lose: true,
+            other,
+        });
+        let (mut s, writes) = recording_session(l);
+        let l = s.link.as_mut().unwrap();
+        let before = l.read_light_raw(DOCK_ZONE, 0)?;
+        let paint = crate::chroma::fixture(
+            crate::chroma::Kind::Link,
+            serde_json::json!({"effect":"CHROMA_STATIC","param":{"color":0x123456}}),
+        );
+        s.live.game(l, Target::Dock, 1, &paint, true)?;
+        assert!(s.live.tick(l, None, &s.lighting).is_err());
+        assert!(!s.live.animated());
+        let result = l.read_light_raw(DOCK_ZONE, 0)?;
+        if other {
+            assert_eq!(result.0.rgb[0], 99);
+            assert_eq!(writes.borrow().as_slice(), [[15, 2]]);
+        } else {
+            assert_eq!(result, before);
+            assert_eq!(writes.borrow().as_slice(), [[15, 2], [15, 2]]);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn switchblade_rejects_a_replacement_at_the_same_port_before_usb_access() -> Result<()> {
+    use crate::catalog::{
+        switchblade::{Screens, Target},
+        units::Unit,
+    };
+    for pid in [0x0114, 0x0116] {
+        let old = Unit::new(pid, b"port", 1);
+        let new = Unit::new(pid, b"port", 2);
+        let mut session = Session {
+            usb: vec![pid],
+            arrivals: BTreeMap::from([(pid, new)]),
+            ..Default::default()
+        };
+        let reply = session.dispatch(Job::Switchblade(
+            old,
+            Box::new(Screens::blank(Target::PANEL)),
+        ))?;
+        assert!(matches!(reply, Reply::Switchblade(unit, Err(ref msg))
+            if unit == old && msg.contains("connection changed")));
+    }
+    Ok(())
+}
+
+#[test]
 fn automatic_edits_write_only_the_requested_fields() {
     // Deliberately change everything in the draft. A saved profile can differ
     // from the device on every control except the one just touched.
@@ -329,6 +500,186 @@ fn local_assignment(key: u16) -> Box<Assignment> {
         name: Some(seq.name.clone()),
         local: Some(seq),
     })
+}
+
+#[test]
+fn local_activation_uses_live_selectors_without_rewriting_settings_or_a_slot() -> Result<()> {
+    for pid in [WIRED, DONGLE, DOCK] {
+        let mut link = crate::simulation::mock_with_inventory();
+        link.pid = pid;
+        let (mut session, writes) = recording_session(link);
+        let mut p = Profile {
+            sleep: 480,
+            low: 10,
+            mode: 1,
+            ..Default::default()
+        };
+        p.stages[p.active] = [2600, 2650];
+        p.maps
+            .insert(52, Binding::from_report(&[1, 1, 104, 0, 0, 0, 0]).unwrap());
+        let name = p.name.clone();
+        let library = Library {
+            profiles: vec![p],
+            ..Default::default()
+        };
+        let activate = || profiles::Local::prepare(pid, Slot::named(1, "Default"), &library, &name);
+        let stored = session.link.as_mut().unwrap().key(1, 52)?;
+        let Reply::Activated(_, snapshot, _) =
+            session.dispatch(Job::Activate(Box::new(activate()?), false))?
+        else {
+            panic!("Local profile didn't activate");
+        };
+        assert_eq!(snapshot.slot, 1);
+        assert_eq!(snapshot.dpi, [2600, 2650]);
+        assert_eq!(snapshot.bindings[&52], [1, 1, 104, 0, 0, 0, 0]);
+        assert_eq!(session.link.as_mut().unwrap().key(1, 52)?, stored);
+        assert_eq!(*writes.borrow(), [[4, 5], [2, 12]]);
+        writes.borrow_mut().clear();
+        session.dispatch(Job::Activate(Box::new(activate()?), false))?;
+        assert!(
+            writes.borrow().is_empty(),
+            "Re-selecting a matching profile wrote again"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn activation_defers_missing_macros_then_reuses_exact_onboard_events() -> Result<()> {
+    let (mut session, writes) = recording_session(crate::simulation::mock_with_inventory());
+    let assignment = local_assignment(65);
+    let mut p = Profile::default();
+    p.maps.insert(65, assignment.binding);
+    p.macro_names.insert(65, assignment.name.unwrap());
+    let library = Library {
+        profiles: vec![p],
+        macros: vec![assignment.local.unwrap()],
+        ..Default::default()
+    };
+    let request = || {
+        profiles::Local::prepare(
+            DOCK,
+            Slot::named(1, "Default"),
+            &library,
+            &library.profiles[0].name,
+        )
+    };
+    let Reply::ActivationUpload(ticket) =
+        session.dispatch(Job::Activate(Box::new(request()?), false))?
+    else {
+        panic!("Missing macro did not ask for approval");
+    };
+    let mut stale = request()?;
+    stale.from.id = 2;
+    assert!(
+        session
+            .dispatch(Job::Activate(Box::new(stale), true))
+            .is_err()
+    );
+    let mut wrong = request()?;
+    wrong.pid = WIRED;
+    assert!(
+        session
+            .dispatch(Job::Activate(Box::new(wrong), true))
+            .is_err()
+    );
+    assert!(writes.borrow().is_empty());
+    let Reply::Activated(_, s, _) = session.dispatch(Job::Activate(ticket, true))? else {
+        panic!("Approved profile did not activate");
+    };
+    assert_eq!(s.ids, [1]);
+    assert_eq!(s.bindings[&65][0..4], [3, 3, 0, 1]);
+    assert_eq!(library.profiles[0].maps[&65].value, 0);
+    writes.borrow_mut().clear();
+    assert!(matches!(
+        session.dispatch(Job::Activate(Box::new(request()?), false))?,
+        Reply::Activated(..)
+    ));
+    assert!(writes.borrow().is_empty());
+    Ok(())
+}
+
+#[test]
+fn local_profiles_release_omitted_buttons_and_only_the_dpi_they_still_own() -> Result<()> {
+    let (mut session, writes) = recording_session(crate::simulation::mock_with_inventory());
+    let before = session.link.as_mut().unwrap().snapshot(true)?;
+    let from = before.active_key().unwrap();
+    let choose = |keys: &[u16], dpi| {
+        let mut profile = Profile::default();
+        profile.stages[profile.active] = [dpi; 2];
+        for &key in keys {
+            profile
+                .maps
+                .insert(key, Binding::new(ActionKind::DoubleClick));
+        }
+        Job::Activate(
+            Box::new(profiles::Local {
+                pid: DOCK,
+                from: from.clone(),
+                profile,
+                macros: vec![],
+            }),
+            false,
+        )
+    };
+    session.dispatch(choose(&[64, 65], 2600))?;
+    let Reply::Activated(_, second, _) = session.dispatch(choose(&[65], 1600))? else {
+        panic!()
+    };
+    assert_eq!(second.bindings[&64], before.bindings[&64]);
+    assert_ne!(second.bindings[&65], before.bindings[&65]);
+    assert_eq!(second.dpi, [1600; 2]);
+    let link = session.link.as_mut().unwrap();
+    let state = session.local_profile.take().unwrap();
+    state.release(link, &from)?;
+    let after = link.snapshot(true)?;
+    assert_eq!((after.dpi, &after.bindings), (before.dpi, &before.bindings));
+    assert!(
+        writes
+            .borrow()
+            .iter()
+            .all(|w| matches!(w, [4, 5] | [2, 12]))
+    );
+
+    session.dispatch(choose(&[64], 2600))?;
+    let link = session.link.as_mut().unwrap();
+    link.set(2, 12, 10, &[0, 64, 0, 1, 1, 105, 0, 0, 0, 0])?;
+    sensitivity::LiveDpi::apply(link, 1, [2200; 2])?;
+    writes.borrow_mut().clear();
+    session
+        .local_profile
+        .as_ref()
+        .unwrap()
+        .release(link, &from)?;
+    assert!(writes.borrow().is_empty());
+    session.forget_slot();
+    assert!(session.local_profile.is_none());
+    Ok(())
+}
+
+#[test]
+fn failed_local_switch_restores_live_dpi_and_previously_changed_buttons() -> Result<()> {
+    let (mut session, _) = recording_session(crate::simulation::mock(true));
+    let before = session.link.as_mut().unwrap().snapshot(true)?;
+    let mut p = Profile::default();
+    for key in [64, 65] {
+        p.maps.insert(key, Binding::new(ActionKind::DoubleClick));
+    }
+    let ticket = profiles::Local {
+        pid: DOCK,
+        from: before.active_key().unwrap(),
+        profile: p,
+        macros: vec![],
+    };
+    assert!(
+        session
+            .dispatch(Job::Activate(Box::new(ticket), false))
+            .is_err()
+    );
+    let after = session.link.as_mut().unwrap().snapshot(true)?;
+    assert_eq!(after.dpi, before.dpi);
+    assert_eq!(after.bindings, before.bindings);
+    Ok(())
 }
 
 #[test]

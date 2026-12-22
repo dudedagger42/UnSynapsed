@@ -42,14 +42,26 @@ use replacement::{Capture, Selection};
 
 pub fn supported(pid: u16) -> bool {
     inputs::mode_tx(pid).is_some()
+        || crate::catalog::switchblade::supported(pid)
         || keypad::supported(pid)
         || cooling::supported(pid)
         || pid == pod::PID
 }
 
+/// Descriptor and access check only. Do not read or replay any key events.
+pub fn check_switchblade(pid: u16) -> Result<()> {
+    ensure!(
+        crate::catalog::switchblade::supported(pid),
+        "Unsupported Switchblade product"
+    );
+    let key = Trigger::Dynamic(0x50);
+    Listener::open(pid, std::iter::once(key))?.require_vendor(key)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Trigger {
     Special(u8),
+    Dynamic(u8),
     Cooling(cooling::Button),
     Pod(pod::Gesture),
     Keypad(u8),
@@ -122,7 +134,14 @@ fn trigger(
             up: b.input == "ScrollUp",
             increment,
         },
-        Route::Special => Trigger::Special(reports::code(p.model, &b.id).expect("verified code")),
+        Route::Special => {
+            let code = reports::code(p.model, &b.id).expect("verified code");
+            if crate::catalog::switchblade::supported(p.pid) {
+                Trigger::Dynamic(code)
+            } else {
+                Trigger::Special(code)
+            }
+        }
         Route::Stick(mode) if mode == eight => Trigger::Stick(&b.id),
         Route::Keypad(i) => Trigger::Keypad(i),
         Route::Cooling(button) => Trigger::Cooling(button),
@@ -454,6 +473,9 @@ impl Session {
         self.state.verified.load(Ordering::Acquire)
     }
     pub fn needs_mode(&self) -> bool {
+        if crate::catalog::switchblade::supported(self.model) {
+            return false;
+        }
         (self.automatic() && self.wheels() != 0)
             || self.checked & !self.wheels() != 0
             || (cfg!(any(windows, target_os = "macos"))
@@ -582,8 +604,11 @@ fn dispatch<S: player::Sink>(
                 );
                 if !matches!(
                     (rule.trigger, kind, sample),
-                    (Trigger::Special(_), Signal::Special, Sample::Keys(_))
-                        | (Trigger::Cooling(_), Signal::Cooling, Sample::Cooling(_))
+                    (
+                        Trigger::Special(_) | Trigger::Dynamic(_),
+                        Signal::Special,
+                        Sample::Keys(_)
+                    ) | (Trigger::Cooling(_), Signal::Cooling, Sample::Cooling(_))
                         | (Trigger::Pod(_), Signal::Pod, Sample::Pod(_))
                         | (Trigger::Keypad(_), Signal::Keypad, Sample::Button(..))
                         | (Trigger::Stick(_), Signal::Stick, Sample::Dirs(_))

@@ -19,8 +19,11 @@ pub(super) fn supports(pid: u16) -> bool {
 pub(super) fn modern(pid: u16) -> bool {
     supports(pid) && pid != 0x555
 }
-fn has_switch(pid: u16) -> bool {
-    matches!(pid, 0x555 | 0x565 | 0x56e | 0x567 | 0x568)
+// On 0555 the firmware echoes 1E/9E but it does not bypass the audible
+// curve. HyperSpeed does gate the DSP on this bit. Listening tests:
+// https://github.com/openrazer/openrazer/pull/2862#issuecomment-5038360561
+pub fn audible_switch(pid: u16) -> bool {
+    matches!(pid, 0x565 | 0x56e | 0x567 | 0x568)
 }
 fn valid_index(pid: u16, index: u8) -> bool {
     supports(pid)
@@ -33,16 +36,17 @@ fn editable(pid: u16, index: u8) -> bool {
     valid_index(pid, index)
         && match pid {
             0x555 => index >= 250,
-            0x567 | 0x568 => index == CUSTOM,
+            0x565 | 0x56e | 0x567 | 0x568 => index == CUSTOM,
             _ => true,
         }
 }
-fn limits(pid: u16) -> u8 {
-    match pid {
-        0x555 => 5,
-        0x56b | 0x56c | 0x565 | 0x56e => 12,
-        _ => 6,
-    }
+pub fn gain_range(pid: u16) -> Option<std::ops::RangeInclusive<i32>> {
+    supports(pid).then_some(match pid {
+        0x555 => -5..=5,
+        0x565 | 0x56e => -9..=6,
+        0x56b | 0x56c => -12..=12,
+        _ => -6..=6,
+    })
 }
 const PRESETS: [(u8, &str); 9] = [
     (7, "Game"),
@@ -106,15 +110,15 @@ impl Bank {
             return v4::target(pid, name, gains, edited);
         }
         let mut index = PRESETS.iter().find(|(_, s)| *s == name)?.0;
-        if !valid_index(pid, index)
-            || gains
-                .iter()
-                .any(|g| g.unsigned_abs() > u32::from(limits(pid)))
-        {
+        if !valid_index(pid, index) {
             return None;
         }
         if edited && !editable(pid, index) {
             index = CUSTOM;
+        }
+        let range = gain_range(pid)?;
+        if editable(pid, index) && !gains.iter().all(|g| range.contains(g)) {
+            return None;
         }
         Some(Self {
             index,
@@ -129,7 +133,6 @@ pub(super) enum Op {
     SetPreset(u8),
     Bands,
     SetBands([i8; 10]),
-    Group,
     SetGroup(u8),
     Enabled,
     Enable(bool),
@@ -140,10 +143,12 @@ impl Op {
             && match self {
                 Self::Preset | Self::Bands => true,
                 Self::SetPreset(n) => valid_index(pid, n),
-                Self::SetBands(g) => g.iter().all(|n| n.unsigned_abs() <= limits(pid)),
-                Self::Group | Self::SetGroup(1 | 2) => pid == 0x555,
+                Self::SetBands(g) => gain_range(pid)
+                    .is_some_and(|range| g.iter().all(|n| range.contains(&i32::from(*n)))),
+                Self::SetGroup(1 | 2) => pid == 0x555,
                 Self::SetGroup(_) => false,
-                Self::Enabled | Self::Enable(_) => has_switch(pid),
+                Self::Enabled => audible_switch(pid) || pid == 0x555,
+                Self::Enable(_) => audible_switch(pid),
             }
     }
     pub(super) fn command(self, pid: u16) -> Result<(u8, Vec<u8>, usize)> {
@@ -154,7 +159,6 @@ impl Op {
             SetPreset(i) => (147, vec![i], 1),
             Bands => (21, vec![], 10),
             SetBands(g) => (149, g.map(|n| n as u8).to_vec(), 1),
-            Group => (29, vec![], 1),
             SetGroup(n) => (157, vec![n], 1),
             Enabled => (30, vec![], 1),
             Enable(on) => (158, vec![on.into()], 1),
@@ -185,6 +189,10 @@ impl Op {
 pub(super) trait Io {
     fn pid(&self) -> u16;
     fn run(&mut self, op: Op) -> Result<Vec<u8>>;
+    /// Allow a wireless DSP to finish a selection before readback.
+    fn settle(&mut self) -> Result<()> {
+        Ok(())
+    }
 }
 impl Io for Link {
     fn pid(&self) -> u16 {
@@ -218,19 +226,15 @@ fn active(io: &mut impl Io) -> Result<u8> {
         i == 0 || valid_index(io.pid(), i),
         "Unknown equalizer preset {i}"
     );
-    if io.pid() == 0x555 {
-        ensure!(
-            byte(io, Op::Group)? == group(i),
-            "Equalizer group changed. Read again."
-        );
-    }
+    // 0555 can answer 0x1D with a constant 1 even for esports. Its actual
+    // preset (0x13) identifies the family unambiguously.
     Ok(i)
 }
 pub(super) fn read(io: &mut impl Io) -> Result<Bank> {
     let pid = io.pid();
     ensure!(supports(pid), "Unsupported equalizer route");
     let index = active(io)?;
-    let enabled = if has_switch(pid) {
+    let enabled = if audible_switch(pid) {
         Some(match byte(io, Op::Enabled)? {
             0 => false,
             1 => true,
@@ -261,57 +265,133 @@ pub(super) fn read(io: &mut impl Io) -> Result<Bank> {
         enabled,
     })
 }
-fn select(io: &mut impl Io, old: u8, index: u8) -> Result<()> {
-    ensure!(
-        active(io)? == old && valid_index(io.pid(), index),
-        "Equalizer selection changed"
-    );
-    if group(old) != group(index) {
-        io.run(Op::SetGroup(group(index)))?;
-        ensure!(
-            byte(io, Op::Group)? == group(index),
-            "EQ group was not confirmed"
-        );
+// Synapse 1365 / AudioMxicDevice, confirmed against the owner's USB
+// captures and listening tests in https://github.com/openrazer/openrazer/pull/2862.
+// 0x93 selects a preset, 0x9D selects the family. A family transition can
+// recall its last preset. Never send curve data until the actual ID is stable.
+fn select_once(io: &mut impl Io, index: u8) -> Result<()> {
+    let mxic = io.pid() == 0x555;
+    if mxic {
+        ensure!(byte(io, Op::Enabled)? <= 1, "Unexpected EQ status");
     }
     io.run(Op::SetPreset(index))?;
-    ensure!(active(io)? == index, "EQ preset was not confirmed");
+    if mxic {
+        io.run(Op::SetGroup(group(index)))?;
+        io.settle()?;
+    }
     Ok(())
 }
+
+fn select(io: &mut impl Io, old: u8, index: u8) -> Result<()> {
+    let pid = io.pid();
+    ensure!(
+        valid_index(pid, index) && active(io)? == old,
+        "Equalizer selection changed"
+    );
+    let sent = select_once(io, index);
+    let actual = active(io)?;
+    if actual == index && old != index && pid != 0x555 {
+        // A lost ACK on a one-command selector is resolved by readback.
+        return Ok(());
+    }
+    sent?;
+    if pid == 0x555
+        && group(old) != group(index)
+        && actual != index
+        && valid_index(pid, actual)
+        && group(actual) == group(index)
+    {
+        ensure!(active(io)? == actual, "Equalizer selection changed");
+        select_once(io, index)?;
+        ensure!(active(io)? == index, "EQ preset was not confirmed");
+    } else {
+        ensure!(actual == index, "EQ preset was not confirmed");
+    }
+    Ok(())
+}
+
+fn set_switch(io: &mut impl Io, target: Bank) -> Result<()> {
+    let sent = io.run(Op::Enable(target.enabled.context("Expected an EQ switch")?));
+    if read(io)? != target {
+        sent?;
+        bail!("Onboard equalizer switch was not confirmed");
+    }
+    Ok(())
+}
+
+fn curve(io: &mut impl Io, before: Bank, after: Bank) -> Result<()> {
+    let gains = after.gains.context("Missing EQ bands")?;
+    let mxic = io.pid() == 0x555;
+    if mxic {
+        select(io, before.index, before.index)?;
+        ensure!(read(io)? == before, "Equalizer changed before the edit");
+    }
+    let sent = io.run(Op::SetBands(gains));
+    if mxic {
+        io.settle()?;
+    }
+    if read(io)? != after {
+        sent?;
+        bail!("Equalizer curve was not confirmed");
+    }
+    if mxic {
+        // A verified 0x95 only updates storage. Latch those bands into
+        // the audible DSP with a selector alone, never a second upload.
+        select(io, after.index, after.index)?;
+        ensure!(read(io)? == after, "Equalizer changed during activation");
+    }
+    Ok(())
+}
+
 pub(super) fn change(io: &mut impl Io, old: Bank, new: Bank) -> Result<()> {
     let pid = io.pid();
     ensure!(
         old != new && supports(pid) && read(io)? == old,
         "Headset equalizer changed. Read again."
     );
-    if old.enabled != new.enabled {
-        ensure!(
-            has_switch(pid) && old.index == new.index && old.gains == new.gains,
-            "Change the EQ switch separately"
+    let switch = old.enabled != new.enabled;
+    ensure!(
+        audible_switch(pid) == new.enabled.is_some(),
+        "Invalid EQ switch"
+    );
+    if switch && old.index == new.index && (new.gains == old.gains || new.gains.is_none()) {
+        return set_switch(
+            io,
+            Bank {
+                enabled: new.enabled,
+                ..old
+            },
         );
-        io.run(Op::Enable(new.enabled.context("Expected an EQ switch")?))?;
-        ensure!(
-            read(io)? == new,
-            "Onboard equalizer switch was not confirmed"
-        );
-        return Ok(());
     }
-    ensure!(valid_index(pid, new.index), "Invalid equalizer preset");
+    ensure!(
+        valid_index(pid, new.index) && (!switch || new.enabled == Some(true)),
+        "Invalid equalizer preset or switch"
+    );
     if let Some(g) = new.gains {
         ensure!(
             editable(pid, new.index) && Op::SetBands(g).valid(pid),
             "Invalid equalizer gains"
         );
+    } else {
+        ensure!(old.index != new.index, "No EQ preset change");
     }
+
+    // Enable only on a combined edit explicitly requested by the caller.
+    // Profile matching and a linked game's selector preserve the switch.
+    let start = Bank {
+        enabled: new.enabled,
+        ..old
+    };
+    if switch {
+        set_switch(io, start)?;
+    }
+    let mut destination = None;
     let attempt = (|| -> Result<()> {
         if old.index != new.index {
             select(io, old.index, new.index)?;
         }
-        if new.gains.is_none() {
-            ensure!(old.index != new.index, "No EQ preset change");
-            return Ok(());
-        }
         let before = if old.index == new.index {
-            old
+            start
         } else {
             read(io)?
         };
@@ -319,27 +399,40 @@ pub(super) fn change(io: &mut impl Io, old: Bank, new: Bank) -> Result<()> {
             before.index == new.index && before.enabled == new.enabled,
             "Preset changed. Read the headset again."
         );
-        if before == new {
-            return Ok(());
+        destination = Some(before);
+        if new.gains.is_some() && before != new {
+            curve(io, before, new)?;
         }
-        let g = new.gains.unwrap();
-        io.run(Op::SetBands(g))?;
-        ensure!(
-            read(io)? == new,
-            "Equalizer curve was not confirmed. Read the headset again."
-        );
         Ok(())
     })();
     if let Err(e) = attempt {
-        if old.index != new.index
-            && valid_index(pid, old.index)
-            && active(io).ok() == Some(new.index)
-            && select(io, new.index, old.index).is_ok()
-            && read(io).ok() == Some(old)
-        {
-            bail!("{e:#}. Previous preset restored. Check the destination bands before retrying.");
-        }
-        return Err(e.context("Refresh the headset equalizer before retrying"));
+        // Only restore a bank that still matches a verified snapshot.
+        // A change to another preset or curve belongs to someone else.
+        let restore = (|| -> Result<()> {
+            let mut live = read(io)?;
+            if let Some(before) = destination
+                && live == new
+                && live != before
+            {
+                curve(io, live, before)?;
+                live = before;
+            }
+            if destination == Some(live) && live.index != old.index {
+                select(io, live.index, old.index)?;
+                live = read(io)?;
+            }
+            ensure!(live == start, "EQ state changed");
+            if switch {
+                set_switch(io, old)?;
+            }
+            Ok(())
+        })();
+        return Err(match restore {
+            Ok(()) => e.context("Previous headset EQ confirmed"),
+            Err(reason) => e.context(format!(
+                "Could not confirm the original EQ ({reason:#}). Read the headset again"
+            )),
+        });
     }
     Ok(())
 }
@@ -350,8 +443,10 @@ mod tests {
     struct Fake {
         pid: u16,
         index: u8,
-        group: u8,
         gains: [i8; 10],
+        audible: [i8; 10],
+        recalled: Option<u8>,
+        lost_ack: Option<Op>,
         enabled: bool,
         ignore: bool,
         sets: Vec<Op>,
@@ -360,8 +455,10 @@ mod tests {
         Fake {
             pid,
             index: 7,
-            group: 1,
             gains: [0; 10],
+            audible: [0; 10],
+            recalled: None,
+            lost_ack: None,
             enabled: true,
             ignore: false,
             sets: vec![],
@@ -376,11 +473,13 @@ mod tests {
             use Op::*;
             match op {
                 Preset => return Ok(vec![self.index]),
-                Group => return Ok(vec![self.group]),
                 Bands => return Ok(self.gains.map(|n| n as u8).to_vec()),
                 Enabled => return Ok(vec![self.enabled.into()]),
-                SetPreset(i) => self.index = i,
-                SetGroup(i) => self.group = i,
+                SetPreset(i) => {
+                    self.index = self.recalled.take().unwrap_or(i);
+                    self.audible = self.gains;
+                }
+                SetGroup(_) => {}
                 SetBands(g) => {
                     if !self.ignore {
                         self.gains = g
@@ -389,6 +488,10 @@ mod tests {
                 Enable(a) => self.enabled = a,
             }
             self.sets.push(op);
+            if self.lost_ack == Some(op) {
+                self.lost_ack = None;
+                bail!("Lost response");
+            }
             Ok(vec![])
         }
     }
@@ -411,7 +514,11 @@ mod tests {
             let old = read(&mut io).unwrap();
             let named = old.target(pid, "Music", [0; 10], false).unwrap();
             change(&mut io, old, named.selection()).unwrap();
-            assert_eq!(io.sets, [Op::SetPreset(8)]);
+            if pid == 0x555 {
+                assert_eq!(io.sets, [Op::SetPreset(8), Op::SetGroup(1)]);
+            } else {
+                assert_eq!(io.sets, [Op::SetPreset(8)]);
+            }
             let old = read(&mut io).unwrap();
             let mut gains = [0; 10];
             gains[8] = -5;
@@ -453,10 +560,90 @@ mod tests {
         let before = read(&mut io).unwrap();
         let valorant = before.target(io.pid, "Valorant", [0; 10], false).unwrap();
         change(&mut io, before, valorant.selection()).unwrap();
-        assert_eq!(io.sets, [Op::SetGroup(2), Op::SetPreset(252)]);
+        assert_eq!(io.sets, [Op::SetPreset(252), Op::SetGroup(2)]);
         assert_eq!(read(&mut io).unwrap(), valorant);
         assert!(before.target(0x565, "Valorant", [1; 10], false).is_none());
-        io.group = 1;
-        assert!(read(&mut io).is_err());
+        assert_eq!(valorant.enabled, None);
+        assert!(Op::Enable(false).command(io.pid).is_err());
+    }
+
+    #[test]
+    fn blackshark_latches_one_verified_curve_only_after_the_family_change_settles() {
+        use Op::*;
+        let mut io = fake(0x555);
+        io.recalled = Some(250);
+        let before = read(&mut io).unwrap();
+        let bands = [-4, -3, -2, -1, 0, 1, 2, 3, 4, 5];
+        let next = before
+            .target(io.pid, "Valorant", bands.map(i32::from), true)
+            .unwrap();
+        io.lost_ack = Some(SetBands(bands));
+        change(&mut io, before, next).unwrap();
+        assert_eq!(io.audible, bands);
+        assert_eq!(read(&mut io).unwrap(), next);
+        assert_eq!(
+            io.sets,
+            [
+                SetPreset(252),
+                SetGroup(2),
+                SetPreset(252),
+                SetGroup(2),
+                SetPreset(252),
+                SetGroup(2),
+                SetBands(bands),
+                SetPreset(252),
+                SetGroup(2)
+            ]
+        );
+        // An unexpected same-family change cannot authorize a band write.
+        io.recalled = Some(254);
+        io.sets.clear();
+        let target = next.target(io.pid, "CS:GO", [1; 10], true).unwrap();
+        assert!(change(&mut io, next, target).is_err());
+        assert_eq!(io.sets, [SetPreset(251), SetGroup(2)]);
+        assert_eq!(io.gains, bands);
+        assert_eq!(io.index, 254);
+    }
+
+    #[test]
+    fn intentional_eq_edits_can_enable_the_engine_and_restore_on_failure() {
+        use Op::*;
+        for pid in [0x565, 0x56e, 0x567, 0x568] {
+            let mut io = fake(pid);
+            io.enabled = false;
+            let old = read(&mut io).unwrap();
+            assert_eq!(old.gains, None);
+            let mut target = old.target(pid, "Game", [-4; 10], true).unwrap();
+            target.enabled = Some(true);
+            assert_eq!(target.index, CUSTOM);
+            let invalid = Bank {
+                gains: Some([100; 10]),
+                ..target
+            };
+            assert!(change(&mut io, old, invalid).is_err());
+            assert!(io.sets.is_empty());
+            io.ignore = true;
+            assert!(change(&mut io, old, target).is_err());
+            assert_eq!(read(&mut io).unwrap(), old);
+            assert_eq!(
+                io.sets,
+                [
+                    Enable(true),
+                    SetPreset(CUSTOM),
+                    SetBands([-4; 10]),
+                    SetPreset(7),
+                    Enable(false)
+                ]
+            );
+            io.ignore = false;
+            io.sets.clear();
+            io.lost_ack = Some(Enable(true));
+            change(&mut io, old, target).unwrap();
+            assert_eq!(read(&mut io).unwrap(), target);
+            assert_eq!(
+                io.sets,
+                [Enable(true), SetPreset(CUSTOM), SetBands([-4; 10])]
+            );
+        }
     }
 }

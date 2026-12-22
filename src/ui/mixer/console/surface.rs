@@ -191,7 +191,7 @@ impl State {
             let bleep = surface.receive(&app.library)?;
             if waiting && surface.previous.is_some() {
                 ensure!(
-                    app.surround.is_none() && self.session.is_none(),
+                    !app.routing_audio() && self.session.is_none(),
                     "Another audio session is running."
                 );
                 self.session = Some(Session::start_console(&surface.live)?);

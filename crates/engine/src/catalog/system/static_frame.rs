@@ -1,7 +1,7 @@
 //! Some Blade 16 keyboards accept a normal Static preset without showing the
 //! selected color. Use their volatile 6×16 standard matrix for this action.
 use super::{Control, Link, Value};
-use crate::link::Pace;
+use crate::link::{Delivery, Pace};
 use anyhow::{Context, Result, ensure};
 
 /// How one model takes the standard matrix. The bytes differ by model and
@@ -48,6 +48,29 @@ pub fn supported(pid: u16) -> bool {
 pub(in crate::catalog) fn live(pid: u16, zone: Control) -> bool {
     zone == BACKLIGHT && format(pid).is_some_and(|f| f.live)
 }
+/// Studio plays on this keyboard with frames of one color.
+pub(in crate::catalog) fn playable(pid: u16) -> bool {
+    live(pid, BACKLIGHT)
+}
+/// The question before a Static color becomes a frame. Every way to send one
+/// asks it, because the current picture cannot be read or restored.
+pub fn confirmation(pid: u16, control: Control, next: Value) -> Option<String> {
+    let (Control::Effect { tx, zone, .. }, Value::Effect(1, color)) = (control, next) else {
+        return None;
+    };
+    live(pid, Control::Zone { tx, zone }).then(|| {
+        format!(
+            "Apply lighting to {} (1532:{pid:04X})?\n{}",
+            super::super::PRODUCTS[&pid].name,
+            question(color)
+        )
+    })
+}
+fn question([r, g, b]: [u8; 3]) -> String {
+    format!(
+        "\nSend #{r:02X}{g:02X}{b:02X} to the entire keyboard? This replaces the current live effect. The color cannot be read back or restored automatically and may reset on sleep or reconnect. Brightness and onboard profiles stay unchanged."
+    )
+}
 /// What can honestly be said after this keyboard accepted an effect.
 pub fn outcome(pid: u16, control: Control, next: Value) -> Option<&'static str> {
     let Control::Effect { tx, zone, .. } = control else {
@@ -70,7 +93,11 @@ pub(in crate::catalog) fn sent(pid: u16) -> &'static str {
 }
 
 /// One color for the whole keyboard, then a single activation.
-pub(in crate::catalog) fn send(link: &mut Link, color: [u8; 3], animated: bool) -> Result<()> {
+pub(in crate::catalog) fn send(
+    link: &mut Link,
+    color: [u8; 3],
+    animated: bool,
+) -> Result<Delivery> {
     let f = format(link.pid).context("This keyboard has no known frame format")?;
     let mut data = [0u8; 4 + 16 * 3];
     data[0] = 0xff;
@@ -83,28 +110,30 @@ pub(in crate::catalog) fn send(link: &mut Link, color: [u8; 3], animated: bool) 
     } else {
         (Pace::Still, Pace::Still)
     };
+    let mut delivery = Delivery::Confirmed;
     for row in 0..6 {
         data[1] = row;
         let sent = if f.strict {
             // The firmware requires a 70-byte report payload, padded after column 15.
             link.request(f.tx, 3, 11, f.len, &data)
                 .with_context(|| format!("Keyboard row {} was not acknowledged", row + 1))
-                .map(|_| ())
+                .map(|_| Delivery::Confirmed)
         } else {
             link.lighting_report(f.tx, 3, 11, f.len, &data, row_pace)
                 .with_context(|| format!("Keyboard row {}", row + 1))
-                .map(|_| ())
         };
-        sent?;
+        delivery = delivery.max(sent?);
     }
     if f.strict {
         link.request(f.tx, 3, 10, 2, &[5, 0])
             .context("Keyboard did not confirm frame activation")?;
     } else {
-        link.lighting_report(f.tx, 3, 10, 2, &[5, 0], commit_pace)
+        let shown = link
+            .lighting_report(f.tx, 3, 10, 2, &[5, 0], commit_pace)
             .context("Keyboard frame was not shown")?;
+        delivery = delivery.max(shown);
     }
-    Ok(())
+    Ok(delivery)
 }
 
 pub(in crate::catalog) struct Frame {
@@ -140,10 +169,7 @@ impl Frame {
     }
 
     pub(in crate::catalog) fn confirmation(&self) -> String {
-        let [r, g, b] = self.color;
-        format!(
-            "\nSend #{r:02X}{g:02X}{b:02X} to the entire keyboard? This replaces the current live effect. The color cannot be read back or restored automatically and may reset on sleep or reconnect. Brightness and onboard profiles stay unchanged."
-        )
+        question(self.color)
     }
 
     pub(in crate::catalog) fn apply(
@@ -156,7 +182,8 @@ impl Frame {
             supported(link.pid) && allowed.contains(&self.guard) && control.read(link)? == before,
             "Keyboard lighting changed. Read controls again."
         );
-        send(link, self.color, false)
+        // The result text already says that the color is not confirmed.
+        send(link, self.color, false).map(|_| ())
     }
 }
 
@@ -352,6 +379,28 @@ mod tests {
             assert!(result.is_err());
             assert_eq!(writes.len(), 1);
         }
+    }
+
+    #[test]
+    fn every_static_edit_of_the_keyboard_asks_the_same_question() {
+        let effect = |zone| Control::Effect {
+            tx: 31,
+            zone,
+            mask: 0x10f,
+        };
+        let color = Value::Effect(1, COLOR);
+        let rows = [(BACKLIGHT, Value::Brightness(120)), (effect(5), color)];
+        let quick = Plan::build(0x029f, &rows, None, Some(color)).unwrap();
+        assert_eq!(
+            confirmation(0x029f, effect(5), color),
+            Some(quick.confirmation())
+        );
+        assert_eq!(confirmation(0x029f, effect(4), color), None);
+        assert_eq!(
+            confirmation(0x029f, effect(5), Value::Effect(3, [0; 3])),
+            None
+        );
+        assert_eq!(confirmation(0x0226, effect(5), color), None);
     }
 
     #[test]

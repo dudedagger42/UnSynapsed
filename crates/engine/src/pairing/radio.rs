@@ -73,6 +73,41 @@ pub fn dedicated(pid: u16, routes: &Routes) -> Result<Link> {
     }
 }
 
+/// Keep the firmware check, paired slot list and child GETs on the
+/// receiver selected by --via. Do not include names or USB paths.
+pub fn diagnostic(pid: u16, receiver: u16) -> Result<(Link, String)> {
+    diagnostic_on(pid, open_receiver(receiver)?)
+}
+
+fn diagnostic_on(pid: u16, mut receiver: Link) -> Result<(Link, String)> {
+    receiver.io = Box::new(crate::link::ReadOnly(receiver.io));
+    let slots = Inventory::read(&mut receiver)?;
+    ensure!(
+        slots.status(pid) == Status::Awake,
+        "Wake the paired device and refresh."
+    );
+    let firmware = crate::catalog::firmware::diagnostic_versions(&mut receiver)
+        .device
+        .map_or_else(|| "unavailable".into(), |v| v.to_string());
+    let devices = slots
+        .devices()
+        .map(|d| {
+            let status = if d.awake { "awake" } else { "asleep" };
+            format!("{:04X} {status}", d.pid)
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    ensure!(
+        slots == Inventory::read(&mut receiver)?,
+        "Receiver pairing changed during read."
+    );
+    let link = Radio::from_inventory(receiver, pid, slots)?;
+    Ok((
+        link,
+        format!("Receiver firmware  {firmware}\nPaired devices  {devices}"),
+    ))
+}
+
 struct Radio {
     receiver: Link,
     pid: u16,
@@ -82,8 +117,11 @@ struct Radio {
 impl Radio {
     fn attach(mut receiver: Link, pid: u16) -> Result<Link> {
         let slots = Inventory::read(&mut receiver)?;
+        Self::from_inventory(receiver, pid, slots)
+    }
+    fn from_inventory(receiver: Link, pid: u16, slots: Inventory) -> Result<Link> {
         ensure!(
-            slots.status(pid) == Status::Awake,
+            receiver.pid == slots.receiver && slots.status(pid) == Status::Awake,
             "Wake the paired device and refresh."
         );
         Ok(Link {
@@ -112,8 +150,19 @@ impl Radio {
     fn check_polling(&mut self, report: &[u8; 90]) -> Result<()> {
         use crate::catalog::{Control, polling};
         let read = report[7] == 0xc0;
+        // The HyperPolling dongle also accepts a one-byte live GET. It
+        // must never authorize a short SET, a slot read or another bank.
+        let short_live = read
+            && report[5] == 1
+            && report[8] == 0
+            && self.receiver.pid == HYPERPOLLING
+            && !self.shared
+            && self.pid != DONGLE
+            && !keyboard(self.pid);
         ensure!(
-            report[5] == 2 && report[8] <= 5 && report[10..88].iter().all(|b| *b == 0),
+            (report[5] == 2 || short_live)
+                && report[8] <= 5
+                && report[10..88].iter().all(|b| *b == 0),
             "Invalid device polling request"
         );
         let hz = if read {
@@ -143,6 +192,10 @@ impl Radio {
             control.rates_for(self.pid)
         } else {
             ensure!(report[1] == MOUSE, "Invalid mouse polling address");
+            ensure!(
+                crate::catalog::onboard::spec(self.pid).is_some_and(|s| report[8] <= s.slots),
+                "Invalid mouse polling selector"
+            );
             let mut control = polling::paired_mouse(self.pid, rx, self.shared, None)
                 .context("No high-speed polling command for this mouse and receiver")?;
             if !self.shared
@@ -182,7 +235,13 @@ impl Transport for Radio {
             !(report[6] == 0 && matches!(report[7] & 127, 0x3f | 0x41 | 0x42 | 0x46)),
             "Use the receiver page for this operation."
         );
-        if report[7] < 128 || self.checked.elapsed() >= Duration::from_millis(250) {
+        // Threshold and polling reads can resolve a lost acknowledgement.
+        // Recheck the child even immediately after a write.
+        if report[7] < 128
+            || report[6..8] == [7, 0x81]
+            || report[6..8] == [0, 0xc0] && self.pid != DONGLE && !keyboard(self.pid)
+            || self.checked.elapsed() >= Duration::from_millis(250)
+        {
             self.verify()?;
         }
         if report[6] == 0 && report[7] & 0x7f == 0x40 {
@@ -236,8 +295,14 @@ mod tests {
     struct Device {
         slots: [u8; 7],
         forwarded: Vec<(u8, u8, u8)>,
+        threshold: u8,
         polling_code: u8,
+        polling_requests: Vec<(u8, u8)>,
+        live_len: Option<u8>,
+        saved_code: Option<u8>,
+        active: Option<u8>,
         firmware: [u8; 4],
+        dock_firmware: [u8; 4],
         keyboard_mode: u8,
     }
     struct Fake(Rc<RefCell<Device>>, [u8; 90]);
@@ -253,8 +318,23 @@ mod tests {
                 let command = (d[1], d[6], d[7]);
                 dev.forwarded.push(command);
                 match command {
+                    (MOUSE, 5, 0x84) => self.1[8] = dev.active.unwrap_or(1),
+                    (MOUSE, 7, 0x81) => self.1[8] = dev.threshold,
+                    (MOUSE, 7, 1) => dev.threshold = d[8],
                     (MOUSE, 0, 0x87) => self.1[8..12].copy_from_slice(&dev.firmware),
-                    (MOUSE, 0, 0xc0) => self.1[9] = dev.polling_code,
+                    (BASE, 0, 0x87) | (MOUSE, 0, 0x93) => {
+                        self.1[8..12].copy_from_slice(&dev.dock_firmware)
+                    }
+                    (MOUSE, 0, 0xc0) => {
+                        dev.polling_requests.push((d[5], d[8]));
+                        if d[8] == 0 {
+                            self.1[5] = dev.live_len.unwrap_or(2);
+                            self.1[9] = dev.polling_code;
+                        } else {
+                            self.1[5] = 2;
+                            self.1[9] = dev.saved_code.unwrap_or(dev.polling_code);
+                        }
+                    }
                     (MOUSE, 0, 0x40) => dev.polling_code = d[9],
                     (MOUSE, 4, 0x85) => self.1[9..13].copy_from_slice(&[10, 40, 10, 40]),
                     (0x80, 0, 0x84) => self.1[8] = dev.keyboard_mode,
@@ -271,6 +351,229 @@ mod tests {
         fn recv(&mut self) -> Result<[u8; 90]> {
             Ok(self.1)
         }
+    }
+
+    #[test]
+    fn basilisk_v4_pro_dock_polling_uses_the_two_byte_live_query() -> Result<()> {
+        // https://github.com/infinityInfinite/secbird/issues/72 reports
+        // 00F1 interface 3, transaction 1F, these BF/87/84 values, no
+        // 00:85, and 00 08 for 00:C0. Its logger displays the requested
+        // bytes. Simulate a declared length of two here and one below.
+        let device = Rc::new(RefCell::new(Device {
+            slots: [2, 1, 0, 0xe3, 0, 255, 255],
+            active: Some(1),
+            firmware: [1, 2, 0, 0],
+            polling_code: 8,
+            ..Default::default()
+        }));
+        let (link, _) = diagnostic_on(
+            0xe3,
+            Link {
+                pid: DOCK,
+                io: Box::new(Fake(device.clone(), [0; 90])),
+            },
+        )?;
+        let (rows, trace) = crate::catalog::paired_readings(&PRODUCTS[&0xe3], DOCK, link)?;
+        let (c, value) = rows
+            .into_iter()
+            .find(|(c, _)| c.label() == "Polling")
+            .unwrap();
+        assert_eq!(value, Ok(crate::catalog::Value::Polling(1000)));
+        assert_eq!(c.profile_polling_slot(), None);
+        assert!(trace.contains("len=2 selector=0  status=02 len=2 data=[00, 08] checksum=ok"));
+        let d = device.borrow();
+        assert_eq!(d.polling_requests, [(2, 0), (2, 0), (2, 1)]);
+        assert!(!d.forwarded.contains(&(MOUSE, 0, 0x85)));
+        assert!(d.forwarded.iter().all(|c| c.2 >= 128));
+        Ok(())
+    }
+
+    #[test]
+    fn basilisk_v4_pro_dock_polling_reports_short_live_and_checks_profile_separately() -> Result<()>
+    {
+        use crate::catalog::{Value, paired_readings};
+        let pid = 0xe3;
+        assert_eq!(DOCK, 0xf1);
+        for shared in [false, true] {
+            for saved_code in [4, 3] {
+                let device = Rc::new(RefCell::new(Device {
+                    slots: if shared {
+                        [2, 1, 0, 0xe3, 0, 2, 0x5c]
+                    } else {
+                        [2, 1, 0, 0xe3, 0, 255, 255]
+                    },
+                    active: Some(3),
+                    firmware: [1, 2, 3, 4],
+                    dock_firmware: [5, 6, 7, 8],
+                    live_len: Some(1),
+                    polling_code: 0xc7, // Padding after a one-byte reply must never be logged or used.
+                    saved_code: Some(saved_code),
+                    ..Default::default()
+                }));
+                let (link, info) = diagnostic_on(
+                    pid,
+                    Link {
+                        pid: DOCK,
+                        io: Box::new(Fake(device.clone(), [0; 90])),
+                    },
+                )?;
+                assert!(info.contains("Receiver firmware  5.6.7.8"));
+                assert!(info.contains("00E3 awake"));
+                assert_eq!(info.contains("025C asleep"), shared);
+                let (rows, trace) = paired_readings(&PRODUCTS[&pid], DOCK, link)?;
+                assert!(trace.contains("Mouse firmware  1.2.3.4"));
+                assert!(!trace.contains("C7"));
+                assert!(trace.contains("len=2 selector=0  status=02 len=1 data=[00] checksum=ok"));
+                assert!(trace.contains("len=2 selector=3  status=02 len=2 data=[03"));
+                let (c, value) = rows
+                    .into_iter()
+                    .find(|(c, _)| c.label() == "Polling")
+                    .unwrap();
+                if saved_code == 4 {
+                    assert_eq!(value, Ok(Value::Polling(2000)));
+                    assert_eq!(c.profile_polling_slot(), Some(3));
+                    assert_eq!(
+                        c.rates_for(pid).last(),
+                        Some(if shared { &1000 } else { &8000 })
+                    );
+                } else {
+                    assert!(value.is_err());
+                }
+                let d = device.borrow();
+                assert!(d.forwarded.iter().all(|c| c.2 >= 128));
+                assert!(!d.forwarded.contains(&(MOUSE, 0, 0x93)));
+                assert!(d.polling_requests.iter().all(|r| matches!(r, (2, 0 | 3))));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn basilisk_direct_polling_diagnostic_observes_live_and_saved_without_writes() -> Result<()> {
+        use crate::catalog::polling::diagnostic;
+        for pid in [0xe2, 0xe3] {
+            let device = Rc::new(RefCell::new(Device {
+                active: Some(4),
+                firmware: [1, 2, 3, 4],
+                dock_firmware: [5, 6, 7, 8],
+                polling_code: 1,
+                saved_code: Some(8),
+                ..Default::default()
+            }));
+            let p = diagnostic::direct(pid).unwrap();
+            let (rows, trace) = diagnostic::read(
+                p,
+                Link {
+                    pid,
+                    io: Box::new(Fake(device.clone(), [0; 90])),
+                },
+            )?;
+            assert!(trace.contains("Mouse firmware  1.2.3.4"));
+            assert_eq!(trace.contains("Receiver firmware  5.6.7.8"), pid == 0xe3);
+            assert!(trace.contains("Stored polling profile 4  1000 Hz"));
+            assert!(rows.iter().any(|(c, value)| c.label() == "Polling"
+                && *value == Ok(crate::catalog::Value::Polling(8000))));
+            let d = device.borrow();
+            assert_eq!(d.polling_requests, [(2, 0), (2, 4)]);
+            assert!(d.forwarded.iter().all(|c| c.2 >= 128));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn paired_polling_diagnostic_checks_the_selected_receiver_and_only_sends_gets() -> Result<()> {
+        let device = Rc::new(RefCell::new(Device {
+            slots: [1, 1, 0, 0xb7, 0, 0, 0],
+            firmware: [2, 0, 2, 0],
+            polling_code: 8,
+            ..Default::default()
+        }));
+        let mouse = || {
+            Radio::attach(
+                Link {
+                    pid: HYPERPOLLING,
+                    io: Box::new(Fake(device.clone(), [0; 90])),
+                },
+                0xb7,
+            )
+        };
+        let p = &PRODUCTS[&0xb7];
+        assert!(crate::catalog::paired_readings(p, DOCK, mouse()?).is_err());
+        assert!(device.borrow().forwarded.is_empty());
+        let (rows, trace) = crate::catalog::paired_readings(p, HYPERPOLLING, mouse()?)?;
+        assert!(trace.contains("Mouse firmware  2.0.2.0"));
+        let (control, value) = rows
+            .into_iter()
+            .find(|(c, _)| c.label() == "Polling")
+            .unwrap();
+        assert_eq!(value, Ok(crate::catalog::Value::Polling(1000)));
+        let line = crate::catalog::polling::paired_diagnostic(p.pid, control).unwrap();
+        assert!(line.contains("high-speed live"));
+        assert!(line.contains("125, 500, 1000, 2000, 4000, 8000 Hz"));
+        assert!(device.borrow().forwarded.iter().all(|c| c.2 >= 128));
+        device.borrow_mut().slots[1] = 0;
+        assert!(mouse().is_err());
+        Ok(())
+    }
+    #[test]
+    fn polling_read_is_discarded_if_the_dock_becomes_shared() -> Result<()> {
+        let device = Rc::new(RefCell::new(Device {
+            slots: [2, 1, 0, 0xb7, 0, 255, 255],
+            firmware: [2, 0, 2, 0],
+            polling_code: 8,
+            ..Default::default()
+        }));
+        let mouse = Radio::attach(
+            Link {
+                pid: DOCK,
+                io: Box::new(Fake(device.clone(), [0; 90])),
+            },
+            0xb7,
+        )?;
+        device.borrow_mut().slots[4..].copy_from_slice(&[1, 2, 0x5c]);
+        let err = crate::catalog::paired_readings(&PRODUCTS[&0xb7], DOCK, mouse).unwrap_err();
+        assert!(err.to_string().contains("pairing changed"));
+        assert!(device.borrow().forwarded.iter().all(|c| c.2 >= 128));
+        Ok(())
+    }
+    #[test]
+    fn hyperpolling_deathadder_limits_short_reads_and_rechecks_each_write() -> Result<()> {
+        let device = Rc::new(RefCell::new(Device {
+            slots: [1, 1, 0, 0xb7, 0, 0, 0],
+            firmware: [2, 0, 2, 0],
+            polling_code: 8,
+            ..Default::default()
+        }));
+        let mut mouse = Radio::attach(
+            Link {
+                pid: HYPERPOLLING,
+                io: Box::new(Fake(device.clone(), [0; 90])),
+            },
+            0xb7,
+        )?;
+        assert_eq!(mouse.request(MOUSE, 0, 0xc0, 1, &[0])?, [0, 8]);
+        assert_eq!(mouse.request(MOUSE, 0, 0xc0, 2, &[1])?, [1, 8]);
+        assert!(mouse.request(MOUSE, 0, 0xc0, 1, &[1]).is_err());
+        assert!(mouse.request(MOUSE, 0, 0x40, 1, &[0]).is_err());
+        assert!(mouse.request(MOUSE, 0, 0x40, 2, &[2, 1]).is_err());
+        assert!(mouse.request(BASE, 0, 0x40, 2, &[1, 1]).is_err());
+        assert!(mouse.request(MOUSE, 0, 0x40, 2, &[0, 32]).is_err());
+        mouse.request(MOUSE, 0, 0x40, 2, &[1, 1])?;
+        device.borrow_mut().firmware = [2, 0, 1, 0];
+        assert!(mouse.request(MOUSE, 0, 0x40, 2, &[1, 1]).is_err());
+        device.borrow_mut().slots[3] = 0xa6;
+        assert!(mouse.request(MOUSE, 0, 0x40, 2, &[0, 4]).is_err());
+        assert_eq!(
+            device
+                .borrow()
+                .forwarded
+                .iter()
+                .copied()
+                .filter(|c| c.2 < 128)
+                .collect::<Vec<_>>(),
+            [(MOUSE, 0, 0x40)]
+        );
+        Ok(())
     }
     #[test]
     fn paired_mouse_cannot_reuse_a_faster_receivers_capabilities() -> Result<()> {
@@ -420,6 +723,41 @@ mod tests {
         device.borrow_mut().slots[6] = 0x71;
         assert!(keys.request(0x80, 5, 4, 1, &[1]).is_err());
         assert_eq!(device.borrow().forwarded, [(MOUSE, 4, 0x85), (0x80, 5, 4)]);
+        Ok(())
+    }
+    #[test]
+    fn threshold_readback_requires_the_same_awake_mouse_even_immediately_after_set() -> Result<()> {
+        use crate::catalog::{Control, Value, paired_readings};
+
+        let device = Rc::new(RefCell::new(Device {
+            slots: [2, 1, 0, 0xab, 1, 2, 0x5c],
+            threshold: 77,
+            polling_code: 8,
+            ..Default::default()
+        }));
+        let attach = || {
+            Radio::attach(
+                Link {
+                    pid: DOCK,
+                    io: Box::new(Fake(device.clone(), [0; 90])),
+                },
+                0xab,
+            )
+        };
+        let (rows, _) = paired_readings(&PRODUCTS[&0xab], DOCK, attach()?)?;
+        assert!(rows.contains(&(Control::Threshold(BASE), Ok(Value::Threshold(77)))));
+        assert!(device.borrow().forwarded.iter().all(|c| c.2 >= 128));
+        device.borrow_mut().forwarded.clear();
+
+        let mut mouse = attach()?;
+        assert!(mouse.request(BASE, 7, 1, 1, &[13]).is_err());
+        assert_eq!(mouse.request(MOUSE, 7, 0x81, 1, &[])?, [77]);
+        mouse.request(MOUSE, 7, 1, 1, &[13])?;
+        assert_eq!(device.borrow().threshold, 13);
+        device.borrow_mut().slots[3] = 0xcd;
+        assert!(mouse.request(MOUSE, 7, 0x81, 1, &[]).is_err());
+        assert!(mouse.request(MOUSE, 7, 1, 1, &[77]).is_err());
+        assert_eq!(device.borrow().forwarded, [(MOUSE, 7, 0x81), (MOUSE, 7, 1)]);
         Ok(())
     }
     #[test]

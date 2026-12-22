@@ -78,6 +78,10 @@ impl App {
     }
 
     fn end_capture(&mut self) {
+        #[cfg(target_os = "linux")]
+        if let Some(s) = self.app_audio.get(&crate::catalog::levels::Flow::Capture) {
+            s.stop();
+        }
         self.freyja.stop();
         self.mixer.close_desk();
         if let Some(s) = &self.mixer.session {
@@ -155,7 +159,6 @@ impl App {
     }
 
     pub(super) fn poll_tray(&mut self, ctx: &Context) {
-        self.tray_choices();
         if self.tray.as_ref().is_some_and(crate::tray::Tray::take_exit) {
             self.exit_after_io = true;
         }

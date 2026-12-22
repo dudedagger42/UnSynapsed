@@ -926,7 +926,8 @@ fn signed_bands_reject_a_wrong_receiver_or_corrupt_header() {
         }
         let mut set = packet([10, 24, 21, 251, 0, 0]);
         let out = m.eq_frame(&set, 1).unwrap();
-        assert_eq!(out[10..14], [149, 0, 10, 251]);
+        let expected = if matches!(id, 0x565 | 0x56e) { 0 } else { 251 };
+        assert_eq!(out[10..14], [149, 0, 10, expected]);
         set[17] = 13;
         assert!(m.eq_frame(&set, 1).is_err());
         assert!(m.eq_frame(&packet([1, 24, 19, 250, 0, 0]), 1).is_err());
@@ -937,6 +938,24 @@ fn signed_bands_reject_a_wrong_receiver_or_corrupt_header() {
             .eq_frame(&packet([1, 24, 0x93, 0, 0, 0]), 1)
             .is_err()
     );
+}
+
+#[test]
+fn hyperspeed_eq_calibrates_only_speaker_writes_and_rejects_saturation() {
+    for id in [0x565, 0x56e] {
+        let m = model(id).unwrap();
+        let mut set = packet([10, 24, 21, 0, 0, 0]);
+        set[8..18].copy_from_slice(&[-9i8, -8, -7, -6, -5, 0, 1, 2, 5, 6].map(|x| x as u8));
+        let out = m.eq_frame(&set, 3).unwrap();
+        assert_eq!(out[13..23], [252, 253, 254, 255, 0, 5, 6, 7, 10, 11]);
+        assert_eq!(out[62], xor(&out[..62]));
+        for gain in [-10i8, 7] {
+            set[8] = gain as u8;
+            assert!(m.eq_frame(&set, 1).is_err());
+        }
+        let preset = packet([1, 24, 19, 255, 0, 0]);
+        assert_eq!(m.eq_frame(&preset, 1).unwrap()[13], 255);
+    }
 }
 
 #[test]

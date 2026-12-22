@@ -156,7 +156,9 @@ fn fixed(pid: u16) -> impl Iterator<Item = Control> {
         })
 }
 pub fn candidate(pid: u16) -> bool {
-    super::candidate(pid) || fixed(pid).next().is_some()
+    // The Nommo has stored brightness only. Never change it for an
+    // idle/display rule that requires the live selector.
+    !super::nommo::supported(pid) && (super::candidate(pid) || fixed(pid).next().is_some())
 }
 fn open_levels(pid: u16, routes: &radio::Routes) -> Result<Link> {
     ensure!(candidate(pid), "No live brightness route");
@@ -489,10 +491,11 @@ impl Rules {
                 (s.token == token && target.is_none_or(|a| a == *t)).then_some(s.link.pid)
             })
             .collect();
+        let mut result = Ok(());
         for pid in ids {
-            self.release(pid, scenes)?;
+            result = result.and(self.release(pid, scenes));
         }
-        Ok(())
+        result
     }
     pub fn change(&mut self, r: Request, scenes: &mut Bank, routes: &radio::Routes) -> Result<()> {
         if r.pid == hanbo::PID {

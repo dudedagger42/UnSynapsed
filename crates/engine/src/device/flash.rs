@@ -113,6 +113,21 @@ impl Link {
         Self::name_from_header(&self.macro_header(id)?)
     }
 
+    // A live button can temporarily hide a reference to an onboard macro.
+    // Its number may be reused before we restore the original binding.
+    pub fn macro_stamp(&mut self, id: u16) -> Result<[u8; 32]> {
+        use ring::digest::{Context, SHA256};
+        let header = self.macro_header(id)?;
+        let mut stamp = Context::new(&SHA256);
+        stamp.update(&header);
+        stamp.update(&self.macro_data(id)?);
+        ensure!(
+            self.macro_header(id)? == header,
+            "Macro changed while reading"
+        );
+        Ok(stamp.finish().as_ref().try_into()?)
+    }
+
     fn name_from_header(head: &[u8]) -> Result<String> {
         let text = head[20..head.len().min(120)]
             .split(|x| *x == 0)

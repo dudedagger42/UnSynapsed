@@ -795,6 +795,7 @@ impl App {
                     }
                     if !self.hardware.lighting_disabled
                         && self.page == Screen::Lighting
+                        && !self.mouse_preview()
                         && self.needs_apply(Section::Lights)
                         && command(ui, "Replace mouse lighting…").clicked()
                     {
@@ -810,7 +811,7 @@ impl App {
                     } else if matches!(self.page, Screen::DockLighting | Screen::Pairing) {
                         if primary(
                             ui,
-                            "Apply full profile",
+                            "Write dock lighting…",
                             self.complete(Section::Lights)
                                 && route(self.pid).paired().is_some()
                                 && !self.desk.dock.lights.is_empty(),
@@ -822,8 +823,8 @@ impl App {
                                 vec![],
                             ));
                         }
-                    } else if self.needs_apply(Section::All)
-                        && primary(ui, "Apply full profile", self.complete(Section::All))
+                    } else if !self.mouse_preview() && self.needs_apply(Section::All)
+                        && primary(ui, "Write all settings…", self.complete(Section::All))
                     {
                         self.desk.more = false;
                         self.apply(Section::All);

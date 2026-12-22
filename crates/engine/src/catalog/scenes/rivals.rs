@@ -1,5 +1,8 @@
 //! Razer services keep writing colors after Synapse closes. Look for them by
 //! process name and tell the user. Never stop, change or open a process.
+//! UnSynapsed hosts its own Chroma REST service for games on port 54235. An
+//! open port or a REST answer therefore says nothing about Razer's software,
+//! so neither is used here.
 use std::{
     collections::BTreeSet,
     sync::Mutex,
@@ -28,11 +31,15 @@ fn matches(name: &str) -> Option<&'static str> {
 }
 fn describe(found: &Found) -> Option<String> {
     (!found.is_empty()).then(|| {
-        format!(
+        let mut text = format!(
             "{} {} running and can replace these colors. Close Razer software if effects do not stay.",
             found.iter().copied().collect::<Vec<_>>().join(" and "),
             if found.len() == 1 { "is" } else { "are" }
-        )
+        );
+        if found.contains(CHROMA) {
+            text.push_str(" Razer Chroma can also occupy port 54235, which UnSynapsed needs for game lighting.");
+        }
+        text
     })
 }
 fn scan() -> Found {
@@ -81,12 +88,18 @@ mod tests {
     fn only_known_lighting_software_is_named() {
         assert_eq!(matches("rzsdkserver.EXE"), Some(CHROMA));
         assert_eq!(matches("RazerAppEngine.exe"), Some(SYNAPSE));
-        for other in ["GameManagerService3.exe", "UnSynapsed.exe", "RzSDK.exe", ""] {
+        for other in ["GameManagerService3.exe", "RzSDK.exe", ""] {
             assert_eq!(matches(other), None);
+        }
+        // Our own Chroma service runs inside this program.
+        for own in ["UnSynapsed.exe", "unsynapsed.exe", "UnSynapsed"] {
+            assert_eq!(matches(own), None);
         }
         assert_eq!(describe(&Found::new()), None);
         let text = describe(&[SYNAPSE, CHROMA].into()).unwrap();
         assert!(text.starts_with("Razer Chroma and Razer Synapse are running"));
+        assert!(text.contains("54235"));
+        assert!(!describe(&[SYNAPSE].into()).unwrap().contains("54235"));
         // Tests never look at the processes of this computer.
         assert_eq!(check(), None);
         assert_eq!(warning(), None);

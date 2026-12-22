@@ -8,6 +8,7 @@ use crate::{
 use anyhow::{Context, Result, bail, ensure};
 use std::collections::{BTreeMap, BTreeSet};
 
+mod diagnostic;
 pub(super) mod keyboard;
 mod snapshot;
 pub use snapshot::snapshot_keys;
@@ -17,6 +18,7 @@ mod tests;
 const MOUSE: u8 = 0x0c;
 const KEY: u8 = 0x0d;
 const ANALOG: u8 = 0x12;
+const TRINITY: u16 = 0x0067;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Route {
@@ -83,31 +85,99 @@ impl Route {
     }
 
     fn read(self, link: &mut Link, address: [u8; 3]) -> Result<Record> {
-        let once = |link: &mut Link| -> Result<Record> {
-            let reply = link.request(self.tx, 2, self.op | 0x80, 10, &address)?;
-            ensure!(
-                reply.starts_with(&address),
-                "Incorrect profile, input or layer echo"
-            );
-            let body = reply.get(3..10).context("Short assignment reply")?;
-            let mut thresholds = [0; 2];
-            let data = if self.op == ANALOG {
-                thresholds.copy_from_slice(&body[..2]);
-                &body[2..]
-            } else {
-                body
-            };
-            ensure!(
-                data[1] as usize <= data.len() - 2,
-                "Invalid assignment length"
-            );
-            let mut action = [0; 7];
-            action[..data.len()].copy_from_slice(data);
-            Ok(Record { thresholds, action })
+        self.repeated(address, false, &mut |address| {
+            self.sample(link, address).map(|(_, v)| v)
+        })
+    }
+
+    fn sample(self, link: &mut Link, address: [u8; 3]) -> Result<(u8, Record)> {
+        // Trinity's rzDevice25._getTransactionId cycles through 0..30.
+        // Give each GET a fresh ID, leaving the write address unchanged.
+        let tx = if self.pid == TRINITY {
+            use std::sync::atomic::{AtomicU8, Ordering};
+            static NEXT: AtomicU8 = AtomicU8::new(0);
+            NEXT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| Some((v + 1) % 31))
+                .unwrap()
+        } else {
+            self.tx
         };
-        let first = once(link)?;
-        ensure!(once(link)? == first, "Inconsistent assignment reads");
-        Ok(first)
+        let reply = link.request(tx, 2, self.op | 0x80, 10, &address)?;
+        let echo = &reply[..reply.len().min(3)];
+        ensure!(
+            reply.starts_with(&address[..2]) && matches!(reply.get(2), Some(0 | 1)),
+            "Incorrect profile, input or layer echo. Expected {address:?}, got {echo:?} ({} bytes)",
+            reply.len()
+        );
+        if self.pid == TRINITY || reply[2] != address[2] {
+            ensure!(reply.len() == 10, "Invalid assignment size");
+        }
+        let body = reply.get(3..10).context("Short assignment reply")?;
+        let mut thresholds = [0; 2];
+        let data = if self.op == ANALOG {
+            thresholds.copy_from_slice(&body[..2]);
+            &body[2..]
+        } else {
+            body
+        };
+        ensure!(
+            data[1] as usize <= data.len() - 2,
+            "Invalid assignment length"
+        );
+        let mut action = [0; 7];
+        action[..data.len()].copy_from_slice(data);
+        Ok((
+            tx,
+            Record {
+                reported: reply[2],
+                thresholds,
+                action,
+            },
+        ))
+    }
+
+    fn repeated(
+        self,
+        address: [u8; 3],
+        paired: bool,
+        sample: &mut impl FnMut([u8; 3]) -> Result<Record>,
+    ) -> Result<Record> {
+        let mut first = None;
+        let mut consecutive = 0;
+        let mut siblings = 0;
+        let mut fixed = None;
+        loop {
+            let record = sample(address)?;
+            if record.reported != address[2] {
+                // A late reply must not count towards either matching read.
+                // Three identical wrong echoes can only be evaluated as part
+                // of a stored pair, never as a verified standalone address.
+                if self.op == MOUSE && !self.controller && siblings < 2 {
+                    fixed = if siblings == 0 {
+                        Some(record)
+                    } else {
+                        fixed.filter(|r| *r == record)
+                    };
+                    siblings += 1;
+                    consecutive = 0;
+                    continue;
+                }
+                ensure!(
+                    paired && first.is_none() && fixed == Some(record),
+                    "Incorrect layer echo for {address:?}. Got layer {}",
+                    record.reported
+                );
+                return Ok(record);
+            }
+            ensure!(
+                first.is_none_or(|previous| record == previous),
+                "Inconsistent assignment reads"
+            );
+            consecutive += 1;
+            if consecutive == 2 {
+                return Ok(record);
+            }
+            first = Some(record);
+        }
     }
 
     fn has_shift(self, id: u8) -> bool {
@@ -120,19 +190,61 @@ impl Route {
     }
 
     fn layers(self, link: &mut Link, slot: u8, id: u8) -> Result<Vec<Record>> {
-        (0..=u8::from(self.has_shift(id)))
-            .map(|layer| self.read(link, [slot, id, layer]))
-            .collect()
+        self.observe_layers(link, slot, id, |_, _, _| Ok(()))
+    }
+
+    fn observe_layers(
+        self,
+        link: &mut Link,
+        slot: u8,
+        id: u8,
+        mut observe: impl FnMut(u8, u8, Record) -> Result<()>,
+    ) -> Result<Vec<Record>> {
+        let mut sample = |address: [u8; 3]| {
+            let (tx, value) = self.sample(link, address)?;
+            observe(tx, address[2], value)?;
+            Ok(value)
+        };
+        // Product 103's storage engine indexes the action by the requested
+        // layer. Trinity 1.2.0.0 can report a single mode for both requests
+        // (issue #17). Only its stored GETs have the observed behavior and
+        // fresh transaction IDs. Never generalize this to a live assignment.
+        let paired = self.pid == TRINITY && slot != 0;
+        let records = (0..=u8::from(self.has_shift(id)))
+            .map(|layer| self.repeated([slot, id, layer], paired, &mut sample))
+            .collect::<Result<Vec<_>>>()?;
+        if let [normal, shifted] = records.as_slice()
+            && (normal.reported != 0 || shifted.reported != 1)
+        {
+            ensure!(
+                paired && normal.reported == shifted.reported,
+                "Inverted layer replies for input {id} in slot {slot}"
+            );
+            // Each action and the common mode must survive a reverse pass.
+            // No SET, mode change or slot activation is needed to check it.
+            for layer in [1, 0] {
+                ensure!(
+                    sample([slot, id, layer])? == records[layer as usize],
+                    "Unstable layer replies for input {id} in slot {slot}"
+                );
+            }
+        }
+        Ok(records)
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Record {
+    // Part of the before-write comparison, never the SET destination.
+    reported: u8,
     thresholds: [u8; 2],
     action: [u8; 7],
 }
 
 impl Record {
+    fn same_payload(self, other: Self) -> bool {
+        self.thresholds == other.thresholds && self.action == other.action
+    }
     // Firmware can echo a different length for the same function and data.
     fn matches(self, other: Self) -> bool {
         self.thresholds == other.thresholds
@@ -426,8 +538,12 @@ impl StoredKeys {
                 link.confirm(
                     |l| {
                         observed = route.layers(l, self.slot, id)?;
+                        // A SET can change the mode byte on both replies.
+                        // Every byte of the sibling action must stay intact.
                         Ok(next.matches(observed[layer])
-                            && observed.get(1 - layer) == expected.get(1 - layer))
+                            && observed
+                                .get(1 - layer)
+                                .is_none_or(|other| other.same_payload(expected[1 - layer])))
                     },
                     &format!("Input {id} in slot {}", self.slot),
                 )?;
@@ -451,7 +567,10 @@ pub fn reserved(link: &mut Link, tx: u8, slots: &[u8]) -> Result<BTreeSet<u16>> 
     for slot in std::iter::once(0).chain(slots.iter().copied().filter(|&slot| slot != 0)) {
         ensure!(slot <= s.slots, "Invalid profile number");
         for &id in &ids {
-            for Record { action, .. } in route.layers(link, slot, id)? {
+            // Include references from transient samples too. A free ID in
+            // the directory might still have been used by a button. This
+            // scan authorizes allocation only, never deletion.
+            route.observe_layers(link, slot, id, |_, _, Record { action, .. }| {
                 match action[0] {
                     // Macro IV is a sequence. It still stores its ID in
                     // the same first two bytes as the three editable modes.
@@ -470,7 +589,8 @@ pub fn reserved(link: &mut Link, tx: u8, slots: &[u8]) -> Result<BTreeSet<u16>> 
                         "Cannot rule out a macro reference for function {other} on input {id} in slot {slot}"
                     ),
                 }
-            }
+                Ok(())
+            })?;
         }
     }
     ensure!(

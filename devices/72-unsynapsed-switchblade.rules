@@ -1,0 +1,8 @@
+# Optional. Switchblade keys and screens only. Omit the USB rule below for keys alone.
+ACTION!="add|change", GOTO="unsynapsed_switchblade_end"
+# The display uses bulk transfers on interface 03. usbfs permissions cover the whole device.
+SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="1532", ATTR{idProduct}=="0114|0116", TAG+="uaccess"
+SUBSYSTEM!="hidraw", GOTO="unsynapsed_switchblade_end"
+SUBSYSTEMS=="usb", ATTRS{bInterfaceNumber}=="01", ENV{.UNSYNAPSED_SWITCHBLADE_KEYS}="1"
+ATTRS{idVendor}=="1532", ATTRS{idProduct}=="0114|0116", ENV{.UNSYNAPSED_SWITCHBLADE_KEYS}=="1", TAG+="uaccess"
+LABEL="unsynapsed_switchblade_end"

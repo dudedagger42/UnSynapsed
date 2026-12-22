@@ -8,8 +8,7 @@ use x11rb::{
 mod mutter;
 mod profiles;
 fn wayland() -> bool {
-    std::env::var_os("WAYLAND_DISPLAY").is_some()
-        || std::env::var("XDG_SESSION_TYPE").is_ok_and(|s| s.eq_ignore_ascii_case("wayland"))
+    crate::foreground::LINUX_SESSION.wayland
 }
 
 fn built_in(name: &str) -> bool {
@@ -55,11 +54,7 @@ fn screen(pid: u16) -> Result<Display> {
     let external = external(pid)?;
     let display = std::env::var("DISPLAY").unwrap_or_default();
     ensure!(
-        crate::foreground::x11::local_display(
-            &display,
-            std::env::var("XDG_SESSION_TYPE").ok().as_deref(),
-            std::env::var_os("WAYLAND_DISPLAY").is_some()
-        ),
+        crate::foreground::x11::local_display(&display),
         "Display control needs a local X11 session"
     );
     let (conn, which) = x11rb::connect(Some(&format!("unix/{display}")))?;

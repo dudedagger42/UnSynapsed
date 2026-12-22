@@ -13,8 +13,8 @@ use unsynapsed_base::{
 #[cfg(target_os = "macos")]
 use unsynapsed_engine::mac;
 use unsynapsed_engine::{
-    bindings, brightness, catalog, device, equalizer, game_keys, games, hotkeys, link, matching,
-    model, pairing, panels, product, routes, studio, wheel,
+    bindings, brightness, catalog, chroma, device, equalizer, game_keys, games, hotkeys, link,
+    matching, model, pairing, panels, product, routes, studio, wheel,
 };
 use unsynapsed_import::{profile_file, synapse};
 use unsynapsed_runtime::{game_input, worker};
@@ -30,6 +30,9 @@ fn app_name_matches_the_executable() {
 const _: () = assert!(!unsynapsed_engine::TEST_SUPPORT);
 
 fn main() -> eframe::Result {
+    // wayland-client removes WAYLAND_SOCKET when the event loop connects.
+    #[cfg(target_os = "linux")]
+    std::sync::LazyLock::force(&foreground::LINUX_SESSION);
     let args: Vec<_> = std::env::args().skip(1).collect();
     #[cfg(windows)]
     if let [flag, pid] = args.as_slice()
@@ -144,27 +147,50 @@ fn main() -> eframe::Result {
         }
         if args[0] == "--read-controls" {
             let result = (|| -> anyhow::Result<()> {
-                anyhow::ensure!(args.len() == 2, "Provide one hexadecimal product ID");
-                let pid = u16::from_str_radix(args[1].trim_start_matches("0x"), 16)?;
-                if catalog::PRODUCTS
-                    .get(&pid)
-                    .is_some_and(|p| p.bluetooth && !p.controls.is_empty())
-                {
-                    catalog::ble::scan_for(Some(pid))?;
+                let (pid, receiver) = control_target(&args[1..])?;
+                if receiver.is_none() && catalog::switchblade::supported(pid) {
+                    return catalog::switchblade::check(pid);
                 }
+                let mut session = catalog::Session::default();
+                let direct = catalog::polling::diagnostic::direct(pid);
+                let rows = if let Some(rx) = receiver {
+                    let (rows, info) = catalog::read_paired_mouse(pid, rx)?;
+                    println!("Paired mouse {pid:04X} via receiver {rx:04X}\n{info}");
+                    rows
+                } else if let Some(p) = direct {
+                    let (rows, info) = catalog::polling::diagnostic::read(p, p.open_controls()?)?;
+                    println!("Direct mouse connection {pid:04X}\n{info}");
+                    rows
+                } else {
+                    if catalog::PRODUCTS
+                        .get(&pid)
+                        .is_some_and(|p| p.bluetooth && !p.controls.is_empty())
+                    {
+                        catalog::ble::scan_for(Some(pid))?;
+                    }
+                    session.read(pid)?
+                };
                 let mut read = 0;
-                for (ctrl, v) in catalog::Session::default().read(pid)? {
+                for (ctrl, v) in rows {
                     if matches!(ctrl, catalog::Control::StreamBrightness) {
                         continue;
                     }
                     if v.is_ok() {
-                        read += 1
+                        read += 1;
+                        if (receiver.is_some() || direct.is_some())
+                            && let Some(info) = catalog::polling::paired_diagnostic(pid, ctrl)
+                        {
+                            println!("{info}");
+                        }
                     }
                     println!(
                         "{}  {}",
                         ctrl.label(),
                         v.map(|n| n.display()).unwrap_or_else(|e| e)
                     );
+                }
+                if let Some(summary) = session.button_layer_diagnostic() {
+                    println!("{summary}");
                 }
                 anyhow::ensure!(read > 0, "No controls returned valid values");
                 Ok(())
@@ -284,7 +310,7 @@ fn main() -> eframe::Result {
             return Ok(());
         }
         eprintln!(
-            "{APP_NAME} [--inventory | --status | --probe | --check-device PID | --check-lighting PID | --catalog [FILTER] | --check-catalog [FILE] | --audit-catalog | --read-controls PID | --check-buttons PID [DB] | --import-buttons PID [DB] | --check-profiles [DB] | --import-profiles [DB] | --check-drafts FILE | --check-macros [PATH...] | --import-macros [PATH...]]"
+            "{APP_NAME} [--inventory | --status | --probe | --check-device PID | --check-lighting PID | --catalog [FILTER] | --check-catalog [FILE] | --audit-catalog | --read-controls PID [--via RECEIVER] | --check-buttons PID [DB] | --import-buttons PID [DB] | --check-profiles [DB] | --import-profiles [DB] | --check-drafts FILE | --check-macros [PATH...] | --import-macros [PATH...]]"
         );
         return Ok(());
     }
@@ -313,6 +339,29 @@ fn main() -> eframe::Result {
         update.restart().map_err(app_error)?;
     }
     Ok(())
+}
+
+fn control_target(args: &[String]) -> anyhow::Result<(u16, Option<u16>)> {
+    let parse = |id: &str| u16::from_str_radix(id.strip_prefix("0x").unwrap_or(id), 16);
+    match args {
+        [pid] => Ok((parse(pid)?, None)),
+        [pid, flag, receiver] if flag == "--via" => Ok((parse(pid)?, Some(parse(receiver)?))),
+        _ => anyhow::bail!("Use --read-controls PID [--via RECEIVER] with hexadecimal IDs"),
+    }
+}
+
+#[test]
+fn polling_diagnostic_requires_an_explicit_receiver() {
+    let target =
+        |parts: &[&str]| control_target(&parts.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+    assert_eq!(target(&["00B7"]).unwrap(), (0xb7, None));
+    assert_eq!(
+        target(&["00B7", "--via", "0xb3"]).unwrap(),
+        (0xb7, Some(0xb3))
+    );
+    assert!(target(&["00B7", "00B3"]).is_err());
+    assert!(target(&["00B7", "--via"]).is_err());
+    assert!(target(&["00B7", "--via", "unknown"]).is_err());
 }
 
 fn import_macros(args: &[String]) -> anyhow::Result<()> {

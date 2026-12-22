@@ -95,6 +95,13 @@ def route(c, model, notes):
         names.append("Restore headset settings on reconnect")
         if c.get("headset_presence"):
             names.append("Restore on wireless wake")
+    if c.get("chroma_game_candidate"):
+        names.append("Chroma game lighting (requires live zones)")
+    audio = c.get("pipewire_app_audio", [])
+    if "playback" in audio:
+        names.append("Playback effects for apps (PipeWire)")
+    if "microphone" in audio:
+        names.append("Mic effects for apps (PipeWire)")
     if c["keymap_selection"]:
         names.append("Keymap selection")
     if onboard and ob["slots"]:

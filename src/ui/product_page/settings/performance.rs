@@ -404,30 +404,14 @@ impl App {
                 _ => (),
             }
         }
-        if !full {
-            if controller.is_some() {
+        if let Some(s) = &controller {
+            if !full {
                 caption(
                     ui,
                     "Stop following power changes before applying new fan settings.",
                 );
-            } else if let Some(v) = live {
-                caption(ui, format!("On device  ·  {}", v.display()));
-                if v.battery != battery {
-                    caption(ui, "Edits are saved for the selected power source.");
-                } else if plan
-                    .bank(battery)
-                    .definition(pid, battery)
-                    .is_ok_and(|m| m.code(battery) != v.code)
-                {
-                    caption(
-                        ui,
-                        "Review the mode in Performance Modes before applying a speed.",
-                    );
-                }
+                return;
             }
-            return;
-        }
-        if let Some(s) = &controller {
             ui.separator();
             ui.label(format!("Following power changes  ·  {}", s.profile));
             caption(ui, s.setting.display());
@@ -453,18 +437,29 @@ impl App {
             }
         } else if let Some(v) = live {
             caption(ui, format!("On device  ·  {}", v.display()));
-            if !v.adequate {
+            if !v.adequate() {
                 caption(
                     ui,
-                    "Check the adapter. Only Balanced with automatic fans is available on low power.",
+                    "Only Balanced with automatic fans is available. Connect the recommended adapter and refresh fan settings.",
                 );
             }
             if v.battery != battery {
                 caption(ui, "Edits are saved for the selected power source.");
+            } else if !full
+                && plan
+                    .bank(battery)
+                    .definition(pid, battery)
+                    .is_ok_and(|m| m.code(battery) != v.code)
+            {
+                caption(
+                    ui,
+                    "Review the mode in Performance Modes before applying a speed.",
+                );
             }
             if let Some(reason) = v.fan_warning() {
                 caption(ui, reason);
-                if !battery
+                if full
+                    && !battery
                     && let Some(next) = v.stop_max_fan()
                     && self.pending.is_none()
                     && !self.hardware.pending_read(pid)
@@ -473,7 +468,10 @@ impl App {
                 {
                     self.confirmation = Some(Job::Change(change(pid, v, next)));
                 }
-            } else if command(ui, "Follow power changes").clicked() && self.pending.is_none() {
+            } else if full
+                && command(ui, "Follow power changes").clicked()
+                && self.pending.is_none()
+            {
                 self.confirmation = Some(Job::Cooling(Box::new(Request {
                     pid,
                     profile: profile_name,
@@ -493,15 +491,22 @@ impl App {
             })
         {
             caption(ui, format!("USB {pid:04X} · {err}"));
+            caption(
+                ui,
+                "Edits stay in this profile until you refresh and confirm a change.",
+            );
         } else {
             caption(
                 ui,
-                "Read this system to use the saved presets or follow power changes.",
+                if connected {
+                    "Refresh fan settings to check this system before applying a saved change."
+                } else {
+                    "Editing this profile only. Open the connected system to apply changes."
+                },
             );
         }
         if connected
             && controller.is_none()
-            && !self.hardware.readings.is_empty()
             && ui
                 .add_enabled_ui(
                     self.pending.is_none() && !self.hardware.pending_read(pid),
@@ -512,7 +517,8 @@ impl App {
         {
             self.hardware.queue_read(pid);
         }
-        if screens::laptop_rate(pid) == Some(screens::DISPLAY)
+        if full
+            && screens::laptop_rate(pid) == Some(screens::DISPLAY)
             && let Some(idx) = p.tabs().iter().position(|name| *name == "Display")
             && ui.link("Screen refresh rate · Display").clicked()
         {
@@ -528,5 +534,91 @@ fn performance_reading_expires_only_after_a_known_power_transition() {
         assert!(!source_changed(battery, Some(Source::Shared)));
         assert_eq!(source_changed(battery, Some(Source::Plugged)), battery);
         assert_eq!(source_changed(battery, Some(Source::Battery)), !battery);
+    }
+}
+
+#[test]
+fn blade_cooling_cards_explain_blocked_edits_and_review_each_live_change() {
+    use crate::catalog::system::banks::Supply;
+    use std::time::Instant;
+    const PID: u16 = 0x02e0;
+    let ctx = Context::default();
+    let mut app = App::workspace(&ctx);
+    let p = &PRODUCTS[&PID];
+    app.hardware.selected = Some(PID);
+    app.hardware.connected = vec![PID];
+    let cards = groups(&app, p, "Performance");
+    let reading = |rating| -> Setting {
+        serde_json::from_value(serde_json::json!({
+            "pid": PID, "battery": false, "adapter": [rating, 17], "code": 0,
+            "fans": [{"id":1,"target":0},{"id":2,"target":0},{"id":0,"target":0},{"id":0,"target":0}],
+            "limits": {"min":33,"default":43,"max":54}, "levels": null
+        })).unwrap()
+    };
+    let low = reading(7);
+    let ac = reading(17);
+    for (card, review) in [
+        ("Performance Modes", "Review performance mode"),
+        ("Fan Control", "Review fan speed"),
+    ] {
+        let group = cards.iter().find(|g| g.name == card).unwrap();
+        let before = Plan::new(PID, Some(ac));
+        let mut plan = before.clone();
+        if card == "Performance Modes" {
+            plan.plugged.mode = 2;
+        } else {
+            let tune = plan.plugged.settings.entry(0).or_default();
+            tune.control = Fan::Fixed;
+            tune.fixed = Some(4200);
+        }
+        assert!(one(PID, low, false, &before, &plan).is_none());
+        assert!(one(PID, ac, true, &before, &plan).is_none());
+        let expected = plan.next_change(ac).unwrap().unwrap();
+        let edit = one(PID, ac, false, &before, &plan).unwrap();
+        assert_eq!(edit.next, Value::PerformanceMode(expected));
+        let mut form = Form::default();
+        form.saved
+            .insert(profile::key(), Preference::Cooling(Box::new(plan)));
+        for (snapshot, message) in [
+            (None, "Refresh fan settings"),
+            (Some(Err("No reply".into())), "USB 02E0 · No reply"),
+            (
+                Some(Ok(Value::PerformanceMode(low))),
+                "100 W, 280 W recommended",
+            ),
+            (Some(Ok(Value::PerformanceMode(ac))), review),
+        ] {
+            app.hardware.readings = snapshot
+                .into_iter()
+                .map(|v| (Control::PerformanceMode, v, None))
+                .collect();
+            let frame = crate::ui::offscreen_frame(&ctx, RawInput::default(), |ui| {
+                ui.data_mut(|d| {
+                    d.insert_temp(
+                        Id::new("current system supply"),
+                        (
+                            Instant::now(),
+                            Supply {
+                                source: Some(Source::Plugged),
+                                percent: None,
+                            },
+                        ),
+                    )
+                });
+                ui.set_width(360.);
+                ui.push_id(card, |ui| app.cooling_card(ui, p, group, &mut form));
+            });
+            let has = |text: &str| {
+                frame
+                    .shapes
+                    .iter()
+                    .any(|s| matches!(&s.shape, Shape::Text(t) if t.galley.text().contains(text)))
+            };
+            assert!(has(message), "{card} missing {message}");
+            assert!(has("Refresh fan settings"));
+            assert_eq!(has(review), message == review);
+            assert!(app.pending.is_none() && app.confirmation.is_none());
+            assert!(!app.hardware.pending_read(PID));
+        }
     }
 }

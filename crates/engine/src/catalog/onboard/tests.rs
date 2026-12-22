@@ -20,6 +20,38 @@ fn table_matches_the_complete_model_catalog() {
     }
 }
 use crate::bindings::SLOTS;
+
+#[test]
+fn reclusa_x_mini_keeps_fixed_controls_without_exposing_profile_storage() {
+    let pid = 0x2e3;
+    let limits = MODELS[&pid];
+    assert_eq!((limits.protocol, limits.slots), ("none", 0));
+    assert!(!limits.allows_macro_bindings());
+    assert!(spec(pid).is_none());
+    assert!(actuation::priority_on_customize(pid));
+    assert!(actuation::gaming::custom(pid));
+    assert!(actuation::behavior::interrupts(pid));
+    assert!(super::super::polling::profile_keyboard(pid));
+    assert!(crate::game_keys::assignments::board(&PRODUCTS[&pid]));
+
+    struct NoReports;
+    impl Transport for NoReports {
+        fn send(&mut self, _: &[u8; 90]) -> Result<()> {
+            panic!("No profile reports on a fixed switch table")
+        }
+        fn recv(&mut self) -> Result<[u8; 90]> {
+            panic!("No profile reads on a fixed switch table")
+        }
+    }
+    let mut link = Link {
+        pid,
+        io: Box::new(NoReports),
+    };
+    assert!(inspect(&mut link).is_err());
+    assert!(active(&mut link).is_err());
+    assert_eq!(baseline(&mut link).unwrap(), None);
+}
+
 #[test]
 fn id_lists_require_consistent_unique_occupied_slots() {
     for limit in [4, 5, 6] {
@@ -60,6 +92,7 @@ struct State {
     writes: Vec<(u8, u8)>,
 }
 struct Device {
+    pid: u16,
     inner: Rc<RefCell<State>>,
     reply: [u8; 90],
     flash: Link,
@@ -74,7 +107,11 @@ impl Transport for Device {
         } else {
             self.spec.tx
         };
-        assert_eq!(req[1], expected);
+        if self.pid == 0x0067 && (class, op) == (2, 0x8c) {
+            assert!(req[1] < 31);
+        } else {
+            assert_eq!(req[1], expected);
+        }
         let a = &req[8..8 + req[5] as usize];
         if op < 128 {
             s.writes.push((class, op));
@@ -134,6 +171,7 @@ impl Transport for Device {
                 dpi.clone()
             }
             (2, 0xa8) => vec![u8::from(s.function_row.unwrap().1)],
+            (2, 0x84) if self.pid == 0x0067 => vec![4, 11, 52, 53, 64],
             (2, 0x84) => vec![2, 64, 65],
             (2, 0x8c | 12 | 0x8d | 13) => {
                 let key: [u8; 3] = a[..3].try_into()?;
@@ -141,7 +179,11 @@ impl Transport for Device {
                 if matches!(op, 12 | 13) {
                     action.copy_from_slice(&a[3..10]);
                 }
-                [key.to_vec(), action.clone()].concat()
+                let mut result = [key.to_vec(), action.clone()].concat();
+                if self.pid == 0x0067 && op == 0x8c && key[0] != 0 {
+                    result[2] = u8::from(key[0] == 1);
+                }
+                result
             }
             (6, _) => {
                 assert_ne!(op, 3);
@@ -189,6 +231,7 @@ fn device(pid: u16) -> (Link, Rc<RefCell<State>>) {
         writes: vec![],
     }));
     let io = Box::new(Device {
+        pid,
         inner: inner.clone(),
         reply: [0; 90],
         flash: crate::simulation::mock(false),
@@ -237,6 +280,46 @@ fn assert_portable(set: &crate::product::Profiles, model: u16) {
             assert!(crate::catalog::saved::accepts(pid, key, value), "{key}");
         }
     }
+}
+
+#[test]
+fn trinity_reviews_both_slots_then_saves_only_the_confirmed_assignments() -> Result<()> {
+    let (mut link, state) = device(0x0067);
+    let mut source = sample(link.pid);
+    source.settings.clear();
+    {
+        let mut s = state.borrow_mut();
+        s.driver = false;
+        s.active = 2;
+        s.slots
+            .insert(2, onboard_meta::new_header("Second")?.to_vec());
+        s.keys.insert([2, 11, 1], vec![1, 1, 105, 0, 0, 0, 0]);
+    }
+    let mut binding = Binding::new(ActionKind::Mouse);
+    binding.value = 104;
+    for key in ["DKM_M_01", "RepeatScrollLeft", "RepeatScrollRight"] {
+        source.layers[0].insert(
+            key.into(),
+            Assignment {
+                binding: binding.clone(),
+                name: None,
+            },
+        );
+    }
+    let first = Review::read(&mut link, source.clone(), 1)?;
+    let second = Review::read(&mut link, source, 2)?;
+    assert_eq!((first.key_count(), second.key_count()), (3, 3));
+    assert!(state.borrow().writes.is_empty());
+    let inventory = second.store(&mut link)?;
+    assert_eq!(inventory.active, 2);
+    let s = state.borrow();
+    assert_eq!(s.writes, [(2, 12); 3]);
+    assert_eq!(s.keys[&[2, 11, 1]][2], 105);
+    for id in [11, 52, 53] {
+        assert_eq!(s.keys[&[2, id, 0]][2], 104);
+        assert_eq!(s.keys[&[1, id, 0]], vec![0; 7]);
+    }
+    Ok(())
 }
 
 #[test]

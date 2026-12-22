@@ -155,12 +155,7 @@ impl App {
             let output = Output::Product(PRODUCTS[&pid].model);
             let accessory = self.page == Screen::Product
                 && self.product.opened(pid)
-                && matches!(
-                    pid,
-                    crate::catalog::hanbo::PID
-                        | crate::catalog::strips::USB
-                        | crate::catalog::strips::WIRELESS
-                );
+                && crate::studio::quick::handles(pid);
             if !editing
                 && !accessory
                 && !self
@@ -375,6 +370,10 @@ impl App {
         match self.studio.panels.get(&pid) {
             None => Some("Checking lighting…".into()),
             Some(Err(reason)) => Some(reason.clone()),
+            Some(Ok(panel)) if panel.experimental() => Some(
+                "Individual lights are experimental on this model. Check the device for the result."
+                    .into(),
+            ),
             Some(Ok(panel)) => panel
                 .frames_blocked()
                 .map(|why| format!("Only whole zones are available: {why}.")),
@@ -458,13 +457,16 @@ impl App {
             self.studio.pending = Some(Pending::Stop(id, only));
         }
     }
-    pub(super) fn scene_result(&mut self, result: Result<scenes::Failures, String>) {
+    pub(super) fn scene_result(&mut self, result: Result<scenes::Started, String>) {
         let Some(op) = self.studio.pending.take() else {
             return;
         };
         match op {
             Pending::Start(token, mut run) if result.is_ok() => {
-                let mut failed = result.clone().unwrap_or_default();
+                let scenes::Started {
+                    mut failed,
+                    unconfirmed,
+                } = result.clone().unwrap_or_default();
                 run.targets.retain(|t, _| !failed.contains_key(t));
                 self.inspect_again(failed.keys().copied());
                 failed.append(&mut run.skipped);
@@ -480,6 +482,13 @@ impl App {
                             run.title
                         ));
                     }
+                }
+                if !unconfirmed.is_empty() {
+                    let names: Vec<_> = unconfirmed.iter().map(|t| t.name()).collect();
+                    self.msg.push_str(&format!(
+                        ". Not confirmed by {}. Check its lights",
+                        names.join(", ")
+                    ));
                 }
                 self.studio.started(token, run);
             }

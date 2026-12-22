@@ -14,6 +14,7 @@ mod pod;
 mod special;
 mod strokes;
 mod surfaces;
+mod switchblade;
 mod turn;
 use crate::catalog::onboard::{inputs, knob};
 pub(crate) mod settings;
@@ -32,6 +33,7 @@ use crate::{
 // together so the ordinary card renderer is never used as an empty fallback.
 enum DevicePanel {
     Emote,
+    Switchblade,
     Hue,
     Dock,
     Room { layout: bool },
@@ -50,6 +52,7 @@ impl DevicePanel {
         };
         Some(match section {
             "Lighting" if p.pid == crate::catalog::emote::PID => Self::Emote,
+            "Display" if crate::catalog::switchblade::supported(p.pid) => Self::Switchblade,
             "Home" if p.pid == 0x301 => Self::Hue,
             "Customize" if p.pid == crate::pairing::DOCK_PRO => Self::Dock,
             "Lighting" if crate::catalog::room_lights::supported(p.pid) => {
@@ -72,6 +75,7 @@ impl DevicePanel {
     fn render(self, app: &mut App, ui: &mut Ui, p: &Product) {
         match self {
             Self::Emote => app.display_emote(ui, p),
+            Self::Switchblade => app.switchblade_display(ui, p),
             Self::Hue => app.hue_page(ui),
             Self::Dock => app.dock_pairing_page(ui, p),
             Self::Room { layout } => app.wifi_page(ui, p.pid, layout),
@@ -128,6 +132,7 @@ pub(super) struct Page {
     pod_confirm: Option<crate::catalog::ble::pod::Destination>,
     magnetic: magnetic::Editor,
     emote: emote::Editor,
+    switchblade: switchblade::Editor,
     pub(super) oled: oled::Editor,
     // A live read may seed a blank assignment exactly once. Late replies may
     // never replace a selected profile, Key Binds request or in-progress edit.
@@ -344,6 +349,7 @@ impl Page {
         self.report = None;
         self.magnetic = Default::default();
         self.emote = Default::default();
+        self.switchblade = Default::default();
         self.oled = Default::default();
         self.invalidate_live();
         self.memory = Default::default();
@@ -369,6 +375,7 @@ impl Page {
     }
     fn profile_selected(&mut self) {
         self.emote = Default::default();
+        self.switchblade = Default::default();
         self.oled = Default::default();
         self.surfaces = Default::default();
         self.calibration = Default::default();
@@ -662,7 +669,9 @@ impl App {
             ComboBox::from_id_salt(("profile", p.model))
                 .width(229.)
                 .truncate()
-                .selected_text(if self.catalog_preview(p.pid) {
+                .selected_text(if self.live_catalog_profile(p.pid) {
+                    format!("{} · Local", profiles.selected)
+                } else if self.catalog_preview(p.pid) {
                     format!("{} · Preview", profiles.selected)
                 } else if let Some(id) = active
                     && profiles.onboard.get(&id) == Some(&profiles.selected)
@@ -675,8 +684,16 @@ impl App {
                 .show_ui(&mut menu, |ui| {
                     for name in profiles.entries.keys() {
                         let label = match self.catalog_profile_slot(p, name) {
-                            Some(id) if Some(id) == active => format!("{name}   • Active"),
+                            Some(id)
+                                if Some(id) == active
+                                    && !self.switching.local.contains_key(&p.pid) =>
+                            {
+                                format!("{name}   • Active")
+                            }
                             Some(id) => format!("{name}   · Slot {id}"),
+                            None if self.switching.local.get(&p.pid) == Some(name) => {
+                                format!("{name}   • Active")
+                            }
                             None => name.clone(),
                         };
                         if ui
@@ -752,6 +769,11 @@ impl App {
         );
         let tip = if self.product.section == overview && overview != 0 {
             "Back to device controls".to_string()
+        } else if crate::catalog::switchblade::supported(p.pid) {
+            format!(
+                "Device information · {}\nKeys use local playback. Send images from Display.",
+                p.connection_id()
+            )
         } else {
             format!(
                 "Device information · {}\nRefresh checks live settings. A click or slider release updates the active device.",
@@ -951,6 +973,11 @@ impl App {
             if ui.link(action).clicked() {
                 self.open_catalog_memory(p);
             }
+        } else if crate::catalog::switchblade::supported(p.pid) {
+            caption(
+                ui,
+                "Use Customize to assign the ten dynamic keys. Display sends key icons and trackpad images over USB. Pictures are saved in your local profile and the display has no read-back.",
+            );
         } else if tabs.len() == 1 {
             caption(ui, "This connection supports identification only.");
         } else {
@@ -1746,7 +1773,11 @@ impl App {
     }
     fn input_layout(&mut self, ui: &mut Ui, p: &Product) {
         let width = ui.available_width();
-        self.product_map(ui, p, None);
+        if crate::catalog::switchblade::supported(p.pid) {
+            self.dynamic_keys(ui, p);
+        } else {
+            self.product_map(ui, p, None);
+        }
         let (s, _) = ui.allocate_exact_size(vec2(width, 46.), Sense::hover());
         let layers = function_row::supported(p.model)
             || p.layout().buttons.iter().any(|b| b.layer_editable(p, true));
@@ -2325,7 +2356,8 @@ impl App {
             .filter(|(t, _)| inspected && connected && Some(*t) == target);
         let mut save = None;
         let mut write = None;
-        let preview = self.catalog_preview(p.pid);
+        let local_profile = self.live_catalog_profile(p.pid);
+        let preview = self.catalog_preview(p.pid) && !local_profile;
         if current || preview || target.is_none() {
             self.product.initial_read = false;
         }
@@ -2471,7 +2503,8 @@ impl App {
                 action.encode().is_ok() && defaults::allows_extra(p, &input.id, layer == 1, action)
             };
             let playback = sequence.map(|s| s.playable(&app.library.macros)).transpose();
-            let live = baseline.filter(|_| !preview && playback.is_ok());
+            let live = baseline.filter(|(_, old)| !preview && playback.is_ok()
+                && (!local_profile || old[0] != 22 && action.kind != ActionKind::Perfect180));
             let busy = connected && target.is_some() && (app.pending.is_some() || read.is_some());
             footer.horizontal(|ui| {
                 let label = if live.is_some() { "SAVE" } else { "SAVE LOCALLY" };
@@ -2849,7 +2882,7 @@ mod tests {
     }
 
     #[test]
-    fn choosing_a_local_side_plate_reviews_changes_and_rejects_a_late_plate_swap() {
+    fn local_profile_activation_rejects_a_late_plate_swap() {
         let mut app = App::workspace(&Context::default());
         let p = &PRODUCTS[&0xa7];
         app.hardware.connected.push(p.pid);
@@ -2866,19 +2899,44 @@ mod tests {
             },
         );
         profiles.entries.insert("Game".into(), keys);
-        app.select_catalog_profile(p, "Game");
-        let Some(Job::LiveButtons(request)) = app.confirmation.take() else {
-            panic!("The mouse needs a live mapping review")
+        let request = crate::catalog::buttons::live::Request {
+            plan: crate::catalog::buttons::live::Plan::manual(
+                p,
+                profiles,
+                "Game",
+                Some(6),
+                None,
+                &[],
+                false,
+            )
+            .unwrap()
+            .unwrap(),
+            focus: None,
         };
         assert!(request.focus.is_none());
         assert_eq!(request.plan.selection(), Some("Game"));
         assert_eq!(request.plan.len(), 1);
         assert_eq!(app.library.products[&p.model].selected, previous);
+        let pending = request.plan.clone();
         app.hardware.plates.insert(p.pid, 12);
         app.send(Job::LiveButtons(request));
         assert!(app.pending.is_none());
         assert!(app.desk.message.is_some());
         assert_eq!(app.library.products[&p.model].selected, previous);
+        app.hardware.plates.insert(p.pid, 6);
+        app.library
+            .products
+            .get_mut(&p.model)
+            .unwrap()
+            .entries
+            .get_mut("Game")
+            .unwrap()[0]
+            .clear();
+        app.desk.message = None;
+        app.live_buttons_applied(pending);
+        assert!(app.desk.message.is_some());
+        assert_eq!(app.library.products[&p.model].selected, previous);
+        assert!(!app.live_catalog_profile(p.pid));
     }
     #[test]
     fn explicit_local_editing_does_not_require_saving_any_slots() {

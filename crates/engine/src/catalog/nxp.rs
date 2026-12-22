@@ -9,7 +9,9 @@ use super::{
 };
 use anyhow::{Context, Result, bail, ensure};
 use std::io::{Read, Write};
+mod game;
 mod protocol;
+pub use game::GameLights;
 use protocol::{Board, Query};
 
 pub fn known(pid: u16) -> bool {

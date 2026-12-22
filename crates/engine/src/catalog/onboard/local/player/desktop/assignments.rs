@@ -46,7 +46,12 @@ impl OutputBank {
                 let output = desktop_output(first)?;
                 #[cfg(target_os = "linux")]
                 let output = output.game(target.window, &muted)?;
-                let mut player = Player::new(output, table.0.len());
+                let active = || {
+                    !stop.load(Ordering::Acquire)
+                        && target.focused()
+                        && !stop.load(Ordering::Acquire)
+                };
+                let mut player = Player::new(guard::output(output, active), table.0.len());
                 if ready.send(()).is_err() {
                     return Ok(());
                 }
@@ -58,7 +63,7 @@ impl OutputBank {
                             20
                         };
                     let recv = input.recv_timeout(Duration::from_millis(delay));
-                    if stop.load(Ordering::Acquire) || !target.focused() {
+                    if !active() {
                         return Ok(());
                     }
                     match recv {
@@ -72,7 +77,7 @@ impl OutputBank {
                     let now = Instant::now();
                     for (i, program) in table.0.iter().enumerate() {
                         if player.voices[i].running || player.queue.front() == Some(&i) {
-                            if stop.load(Ordering::Acquire) || !target.focused() {
+                            if !active() {
                                 return Ok(());
                             }
                             player.tick(i, program, now)?;
@@ -95,21 +100,28 @@ impl OutputBank {
         })
     }
     pub fn send(&mut self, index: usize, down: bool) -> bool {
-        if self.stalled || self.channel.try_send((index, down)).is_err() {
-            self.stalled = true;
+        if self.done.load(Ordering::Acquire) {
+            return false;
+        }
+        if let Err(error) = self.channel.try_send((index, down)) {
+            // Losing focus can close the worker before the input callback
+            // detaches. Only a full channel means playback fell behind.
+            self.stalled = matches!(error, mpsc::TrySendError::Full(_));
             self.done.store(true, Ordering::Release);
             return false;
         }
         true
     }
     pub fn healthy(&self) -> bool {
-        !self.stalled && self.worker.as_ref().is_some_and(|w| !w.is_finished())
+        !self.done.load(Ordering::Acquire) && self.worker.as_ref().is_some_and(|w| !w.is_finished())
     }
     pub fn finish(&mut self) -> Result<()> {
         self.done.store(true, Ordering::Release);
         if let Some(t) = self.worker.take() {
-            t.join()
-                .map_err(|_| anyhow::anyhow!("Assignment playback stopped"))??;
+            guard::finish(
+                t.join()
+                    .map_err(|_| anyhow::anyhow!("Assignment playback stopped"))?,
+            )?;
         }
         ensure!(!self.stalled, "Key output fell behind. Playback stopped.");
         Ok(())
@@ -118,5 +130,28 @@ impl OutputBank {
 impl Drop for OutputBank {
     fn drop(&mut self) {
         let _ = self.finish();
+    }
+}
+
+#[test]
+fn focus_disconnect_is_quiet_but_a_full_output_queue_is_reported() {
+    for disconnect in [true, false] {
+        let (channel, input) = mpsc::sync_channel(1);
+        let mut bank = OutputBank {
+            worker: None,
+            done: Arc::new(AtomicBool::new(false)),
+            channel,
+            stalled: false,
+        };
+        assert!(bank.send(0, true));
+        if disconnect {
+            drop(input);
+        }
+        assert!(!bank.send(0, false));
+        assert!(!bank.send(1, true));
+        assert!(bank.done.load(Ordering::Acquire));
+        for _ in 0..2 {
+            assert_eq!(bank.finish().is_ok(), disconnect);
+        }
     }
 }

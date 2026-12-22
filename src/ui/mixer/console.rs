@@ -91,7 +91,7 @@ impl App {
         let connected = self.hardware.connected.contains(&PID);
         let active = state.session.is_some() || state.desk.waiting();
         let same = state.session.as_ref().is_none_or(|s| s.pid == PID);
-        let ready = connected && !active && self.surround.is_none() && state.scan.is_none();
+        let ready = connected && !active && !self.routing_audio() && state.scan.is_none();
 
         ui.add_space(14.);
         card(ui, |ui| {
@@ -136,7 +136,7 @@ impl App {
                 caption(ui, "Another device has an active mixer.");
             } else if !connected {
                 caption(ui, "Connect the Audio Mixer to start mixing.");
-            } else if self.surround.is_some() {
+            } else if self.routing_audio() {
                 caption(ui, "Stop the other audio session first.");
             } else {
                 caption(

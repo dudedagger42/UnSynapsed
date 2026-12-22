@@ -70,7 +70,9 @@ impl Target {
                     anyhow::bail!("Unexpected headset equalizer");
                 };
                 let mut bank = preset.unwrap_or(live);
-                bank.enabled = enabled.or(live.enabled);
+                // Older 0555 profiles may contain the receiver's status bit.
+                // A route with no audible switch must never write that bit.
+                bank.enabled = live.enabled.map(|state| enabled.unwrap_or(state));
                 Ok(Value::BandEq(bank))
             }
         }
@@ -152,16 +154,15 @@ impl Edit {
                     Some(Target::Equalizer { enabled, preset }) => (*enabled, *preset),
                     _ => (None, None),
                 };
-                if old.enabled != bank.enabled {
-                    Target::Equalizer {
-                        enabled: bank.enabled,
-                        preset,
-                    }
-                } else {
-                    Target::Equalizer {
-                        enabled,
-                        preset: Some(bank),
-                    }
+                let switched = old.enabled != bank.enabled;
+                let edited = old.index != bank.index || old.gains != bank.gains;
+                Target::Equalizer {
+                    enabled: if switched { bank.enabled } else { enabled },
+                    preset: if edited || !switched {
+                        Some(bank)
+                    } else {
+                        preset
+                    },
                 }
             } else {
                 Target::Setting(target)
@@ -307,12 +308,16 @@ fn difference(pid: u16, control: Control, live: Value, target: Value) -> Result<
             return Ok((id != bank.active).then_some(target));
         }
         (Control::PlaybackEq, Value::BandEq(mut a), Value::BandEq(b)) => {
-            // The hardware requires separate EQ switch and band commands.
             if a.enabled != b.enabled {
                 ensure!(
                     a.enabled.is_some() && b.enabled.is_some(),
                     "Unexpected EQ switch"
                 );
+                // Let bands::change validate the entire target before enabling
+                // the DSP and restore the switch if the curve cannot be applied.
+                if bands::audible_switch(pid) && b.enabled == Some(true) {
+                    return Ok(Some(target));
+                }
                 a.enabled = b.enabled;
                 return Ok(Some(Value::BandEq(a)));
             }
@@ -486,6 +491,33 @@ mod tests {
         assert_eq!(resolve(&book, bank(9, 3, false))?, bank(8, 2, false));
         confirm(&mut book, bank(9, 3, true), bank(9, 3, false));
         assert_eq!(resolve(&book, bank(7, 1, true))?, bank(8, 2, false));
+        confirm(&mut book, bank(9, 3, false), bank(255, 5, true));
+        assert_eq!(resolve(&book, bank(7, 1, false))?, bank(255, 5, true));
+        let saved = &book[&unit.folder()].profiles["Gaming"];
+        let request = Request::new(unit, saved, None).unwrap();
+        let writes = request.run(
+            |_| false,
+            |change| {
+                let value = if let Some(c) = change {
+                    assert_eq!(c.next, bank(255, 5, true));
+                    c.next
+                } else {
+                    bank(255, 1, false)
+                };
+                Ok(vec![(control, Ok(value))])
+            },
+        )?;
+        assert_eq!(writes, 1);
+        let current = Value::BandEq(bands::Bank {
+            enabled: None,
+            index: 7,
+            gains: None,
+        });
+        let obsolete = Target::Equalizer {
+            enabled: Some(false),
+            preset: None,
+        };
+        assert_eq!(obsolete.resolve(control, current)?, current);
         Ok(())
     }
     #[test]

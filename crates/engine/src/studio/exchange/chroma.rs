@@ -42,6 +42,7 @@ fn effect(name: &str) -> Result<Kind> {
         "starlight" => Kind::Starlight,
         "breathing" => Kind::Breathing,
         "tidal" => Kind::Tidal,
+        "reactive" => Kind::Reactive,
         "ripple" => Kind::Ripple,
         _ => bail!(
             "Unsupported Studio effect “{}”.",
@@ -50,6 +51,26 @@ fn effect(name: &str) -> Result<Kind> {
     })
 }
 fn params(l: &mut Layer, p: &Value, notes: &mut BTreeSet<String>) -> Result<()> {
+    if l.kind == Kind::Reactive {
+        // Synapse Studio 4 (main.0b34ec4f.js, module 6257) triggers a
+        // single fade per press. Its duration is independent of the clip.
+        l.motion.period = Some(
+            number(&p["duration"])
+                .filter(|n| super::super::REACTIVE_DURATIONS.contains(n))
+                .unwrap_or(1500),
+        );
+        l.motion.random_color = p["randomColor"] == true;
+        if !p["color"].is_null() {
+            let color = rgb(&p["color"])?;
+            l.stops = BTreeMap::from([(0, color), (1000, color)]);
+        }
+        if p["playbackEnd"] == "toggle"
+            || p["playbackStart"].as_str().is_some_and(|s| s != "onPress")
+        {
+            notes.insert("Reactive fades once per press.".into());
+        }
+        return l.motion.validate(l.kind);
+    }
     if p["randomColor"] == true {
         notes.insert("Random colors use the stored colors.".into());
     }
@@ -187,7 +208,10 @@ fn map_to_layer(
     cells.retain(|id| all.contains(id));
     ensure!(!cells.is_empty(), "No visible LEDs in the region.");
     l.target = Some(target);
-    if map.frames && matches!(target, Output::Product(_)) {
+    if map.frames
+        && matches!(target, Output::Product(_))
+        && !(l.kind == Kind::Reactive && cells == all)
+    {
         l.pixels = Some(layout::Selection { layout: id, cells });
     } else if cells != all {
         let ids = map
@@ -418,6 +442,32 @@ mod tests {
         assert_eq!(l.gradient(0), [0, 255, 0]);
         assert_eq!(l.folder.as_ref().unwrap().name, "Keys");
         assert_eq!(l.pixels.as_ref().unwrap().cells, BTreeSet::from([ix]));
+    }
+    #[test]
+    fn reactive_import_preserves_the_trigger_color_duration_and_selected_key() {
+        let mut file = fixture();
+        let key = layout::find(619, 1)
+            .unwrap()
+            .visible()
+            .find(|c| c.key.is_some())
+            .unwrap()
+            .id;
+        let layer = &mut file["profiles"][0]["layers"][0]["layers"][0];
+        layer["name"] = json!("reactive");
+        layer["regions"][0]["params"] = json!({
+            "color": 0x123456, "duration": 500, "playbackStart": "onPress",
+            "playbackEnd":"after", "cycles":1, "randomColor":true,
+        });
+        layer["regions"][0]["devices"][0]["leds"][0] = json!({"row":key / 256, "col":key % 256});
+        let entries = parse(file.to_string().as_bytes()).unwrap();
+        let e = &entries[0];
+        assert!(e.selected && e.notes.is_empty(), "{:?}", e.notes);
+        let l = &e.data.as_ref().unwrap().layers[0];
+        assert_eq!(l.kind, Kind::Reactive);
+        assert!(l.motion.random_color);
+        assert_eq!(l.motion.period, Some(500));
+        assert_eq!(l.gradient(0), [0x12, 0x34, 0x56]);
+        assert_eq!(l.pixels.as_ref().unwrap().cells, BTreeSet::from([key]));
     }
     #[test]
     fn wrong_layout_and_unknown_effect_do_not_silently_expand_to_every_light() {

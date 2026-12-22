@@ -2,17 +2,17 @@ use super::*;
 use std::collections::VecDeque;
 
 #[derive(Default)]
-struct Script {
+pub(super) struct Script {
     inputs: VecDeque<Vec<u8>>,
     writes: VecDeque<Vec<u8>>,
 }
 impl Script {
-    fn expect(&mut self, frame: &[u8], len: usize) {
+    pub(super) fn expect(&mut self, frame: &[u8], len: usize) {
         let mut data = frame.to_vec();
         data.resize(len, 0);
         self.writes.push_back(data)
     }
-    fn respond(&mut self, frame: &[u8], len: usize) {
+    pub(super) fn respond(&mut self, frame: &[u8], len: usize) {
         let mut data = frame.to_vec();
         data.resize(len, 0);
         self.inputs.push_back(data)
@@ -307,14 +307,19 @@ fn cancellation_is_a_single_strict_byte_on_mxic() -> Result<()> {
 fn blackshark_eq_checks_the_legacy_delivery_and_interrupt_report() {
     use bands::Io;
     let mut io = Script::default();
+    io.expect(&[2, 128, 7, 0, 0, 80, 65, 14, 0, 2, 225, 1], 64);
+    io.respond(&[2, b'O'], 64);
     io.expect(&[2, 128, 8, 0, 0, 80, 65, 8, 0, 3, 21, 0, 0], 64);
     io.respond(&[2, b'O'], 64);
+    io.respond(&[2, 14, 80, 73, 8, 0, 0, 0, 0, 0, 4, 0, 33, 2, 1, 78], 64);
     io.respond(
         &[2, 23, 80, 73, 8, 0, 0, 0, 0, 0, 13, 0, 21, 1, 10, 255],
         64,
     );
     let gains = Eq(&mut io).run(bands::Op::Bands).unwrap();
     assert_eq!(gains[0] as i8, -1);
+    io.expect(&[2, 128, 7, 0, 0, 80, 65, 14, 0, 2, 225, 1], 64);
+    io.respond(&[2, b'O'], 64);
     io.expect(&[2, 128, 18, 0, 0, 80, 65, 8, 0, 13, 149, 0, 10, 255], 64);
     io.respond(&[2, b'O'], 64);
     io.respond(&[2, 14, 80, 73, 8, 0, 0, 0, 0, 0, 4, 0, 147, 1, 1], 64);
@@ -322,6 +327,32 @@ fn blackshark_eq_checks_the_legacy_delivery_and_interrupt_report() {
         Eq(&mut io)
             .run(bands::Op::SetBands([-1, 0, 0, 0, 0, 0, 0, 0, 0, 0]))
             .is_err()
+    );
+}
+
+#[test]
+fn blackshark_selector_needs_a_real_ack_even_next_to_its_own_notification() {
+    use bands::Io;
+    let mut io = Script::default();
+    io.expect(&[2, 128, 6, 0, 0, 80, 65, 14, 0, 1, 224], 64);
+    io.respond(&[2, b'O'], 64);
+    io.respond(&[2, 12, 80, 73, 14, 0, 0, 0, 0, 0, 2, 0, 224, 1], 64);
+    for _ in 0..2 {
+        io.expect(&[2, 128, 7, 0, 0, 80, 65, 14, 0, 2, 225, 1], 64);
+        io.respond(&[2, b'O'], 64);
+    }
+    io.expect(&[2, 128, 8, 0, 0, 80, 65, 8, 0, 3, 19, 0, 0], 64);
+    io.respond(&[2, b'O'], 64);
+    io.respond(
+        &[
+            2, 28, 80, 73, 8, 0, 0, 0, 0, 0, 4, 0, 19, 2, 1, 7, 80, 73, 8, 0, 0, 0, 0, 0, 4, 0, 19,
+            1, 1, 255,
+        ],
+        64,
+    );
+    assert_eq!(
+        with_eq(&mut io, |eq| eq.run(bands::Op::Preset)).unwrap(),
+        [255]
     );
 }
 

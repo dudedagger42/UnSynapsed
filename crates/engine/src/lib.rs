@@ -12,6 +12,7 @@ pub const TEST_SUPPORT: bool = cfg!(any(test, feature = "test-support"));
 pub mod bindings;
 pub mod brightness;
 pub mod catalog;
+pub mod chroma;
 pub mod device;
 pub mod equalizer;
 pub mod game_keys;

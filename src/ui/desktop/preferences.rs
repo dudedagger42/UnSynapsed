@@ -82,6 +82,7 @@ struct Preferences {
     extensions: BTreeMap<String, serde_json::Value>,
     welcome_complete: bool,
     manage_lighting: bool,
+    game_lighting: bool,
     #[serde(skip_serializing_if = "std::collections::BTreeSet::is_empty")]
     closed_tabs: std::collections::BTreeSet<String>,
     #[serde(skip_serializing_if = "macros::RecordSettings::is_default")]
@@ -128,6 +129,7 @@ impl Default for Preferences {
             extensions: Default::default(),
             welcome_complete: false,
             manage_lighting: true,
+            game_lighting: false,
             closed_tabs: Default::default(),
             record: Default::default(),
             tutorials: Vec::new(),
@@ -506,6 +508,19 @@ impl App {
     pub(in crate::ui) fn save_lighting_management(&mut self, enabled: bool) -> bool {
         let mut next = self.desk.prefs.data.clone();
         next.manage_lighting = enabled;
+        if !enabled {
+            next.game_lighting = false;
+        }
+        self.store_preferences(next)
+    }
+
+    pub(in crate::ui) fn game_lighting_enabled(&self) -> bool {
+        !self.hardware.lighting_disabled && self.desk.prefs.data.game_lighting
+    }
+
+    pub(in crate::ui) fn save_game_lighting(&mut self, enabled: bool) -> bool {
+        let mut next = self.desk.prefs.data.clone();
+        next.game_lighting = enabled && next.manage_lighting;
         self.store_preferences(next)
     }
 
@@ -929,6 +944,29 @@ impl App {
                 ui,
                 "Turn this off to use another RGB app. UnSynapsed stops sending effects without changing the current colors. Switching onboard profiles can still recall saved lighting.",
             );
+            ui.add_space(12.);
+            let mut games = self.devices.game_lighting;
+            if ui
+                .add_enabled(
+                    ready && enabled,
+                    Checkbox::new(&mut games, "Allow Chroma game lighting"),
+                )
+                .changed()
+            {
+                self.devices.game_request = Some(games);
+            }
+            caption(
+                ui,
+                "Let local games and apps using the Chroma REST API temporarily control supported lights. Keep UnSynapsed running, even in the tray.",
+            );
+            if games
+                && enabled
+                && let Some(feed) = self.worker.chroma.get()
+            {
+                caption(ui, feed.status());
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_secs(1));
+            }
             #[cfg(windows)]
             if crate::catalog::dynamic_lighting::supported() {
                 ui.add_space(12.);
@@ -957,7 +995,9 @@ impl App {
                 "Progress indicators and hardware confirmations always appear.",
             );
         });
-        self.update_card(left);
+        if let Some(url) = self.updates.card(left) {
+            self.open_website(url.into());
+        }
         self.firmware_card(left);
         card(left, |ui| {
             heading(ui, "Device controls");
@@ -1383,6 +1423,10 @@ impl App {
             ui.push_id(pid, |ui| {
                 ui.add_space(9.);
                 ui.label(product.name);
+                if mode == Owner::Unknown {
+                    caption(ui, Owner::Unknown.blocked().unwrap_or_default());
+                    return;
+                }
                 let selected = usize::from(mode == Owner::Windows);
                 let mut next = selected;
                 let (rect, _) = ui
@@ -1677,6 +1721,7 @@ mod tests {
         let old = Preferences::read(&file).unwrap();
         let mut next = old.clone();
         assert!(old.manage_lighting);
+        assert!(!old.game_lighting);
         assert!(Preferences::decode(Some(b"{}")).unwrap().manage_lighting);
         next.manage_lighting = false;
         next.hide_notices = true;

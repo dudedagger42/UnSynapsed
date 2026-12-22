@@ -9,6 +9,7 @@ mod x11;
 
 pub mod assignments;
 pub mod controls;
+mod guard;
 
 #[cfg(target_os = "linux")]
 fn desktop_output(program: &Program) -> Result<x11::Desktop> {
@@ -107,7 +108,7 @@ fn reviewed(
     Ok(p)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
 fn wayland_steps(steps: &[Step]) -> Result<()> {
     ensure!(
         !steps.iter().any(|s| matches!(
@@ -255,19 +256,34 @@ pub struct Writer {
     clipboard: std::sync::Arc<std::sync::Mutex<Option<arboard::Clipboard>>>,
 }
 impl Writer {
-    fn enter(&self, value: &str, target: &foreground::Target) -> Result<()> {
+    fn enter(
+        &self,
+        value: &str,
+        target: &foreground::Target,
+        active: &dyn Fn() -> bool,
+    ) -> Result<()> {
         #[cfg(target_os = "linux")]
         {
             let mut owner = self
                 .clipboard
                 .lock()
                 .map_err(|_| anyhow::anyhow!("Clipboard unavailable"))?;
-            paste_into(value, &mut owner, target)
+            paste_into(value, &mut owner, target, active)
         }
         #[cfg(not(target_os = "linux"))]
         {
             allow_text(target)?;
-            output::Output::unicode(value)
+            #[cfg(windows)]
+            {
+                // SendInput submits all UTF-16 pairs in one batch.
+                guard::check(active)?;
+                output::Output::unicode(value)
+            }
+            #[cfg(target_os = "macos")]
+            {
+                // Quartz posts one independent down/up pair per scalar.
+                guard::text(value, active, output::Output::unicode)
+            }
         }
     }
 }
@@ -275,11 +291,7 @@ impl Session {
     pub fn supports_button6() -> bool {
         #[cfg(target_os = "linux")]
         {
-            foreground::x11::local_display(
-                &std::env::var("DISPLAY").unwrap_or_default(),
-                std::env::var("XDG_SESSION_TYPE").ok().as_deref(),
-                std::env::var_os("WAYLAND_DISPLAY").is_some(),
-            )
+            foreground::x11::local_display(&std::env::var("DISPLAY").unwrap_or_default())
         }
         #[cfg(not(target_os = "linux"))]
         {
@@ -408,7 +420,7 @@ impl Session {
         let join = std::thread::Builder::new()
             .name("shortcut playback".into())
             .spawn(crate::catalog::units::scoped(move || {
-                let result = play(
+                let result = guard::finish(play(
                     program,
                     running_target,
                     trigger,
@@ -416,7 +428,7 @@ impl Session {
                     cancel,
                     writer,
                     device,
-                );
+                ));
                 wake.now();
                 result
             }))?;
@@ -490,10 +502,8 @@ fn play(
         }
         out
     });
-    if matches!(program, Program::Direct(_)) && (cancel.try_recv().is_ok() || !target.active()) {
-        return Ok(false);
-    }
-    let mut player = Player::new(output, 1);
+    let active = || guard::active(&cancel, || target.active());
+    let mut player = Player::new(guard::output(output, active), 1);
     player.voices[0].next_command = next;
     player.event(0, &program, true)?;
     let since = Instant::now();
@@ -505,7 +515,7 @@ fn play(
             since.elapsed() < Duration::from_secs(120),
             "Local shortcut stopped after two minutes."
         );
-        if cancel.try_recv().is_ok() || !target.active() {
+        if !active() {
             return Ok(false);
         }
         if down
@@ -517,24 +527,29 @@ fn play(
             player.event(0, &program, false)?;
             down = false;
         }
-        player.tick_with(0, &program, Instant::now(), |s| match s {
-            Step::Text(v) => match &target {
-                Target::Window(t) => writer.enter(v, t),
-                #[cfg(target_os = "macos")]
-                Target::MouseApp(_) => bail!("Text actions need a focused window."),
-                #[cfg(target_os = "linux")]
-                Target::Portal(_) => bail!("Text actions need a window-aware desktop."),
-            },
-            Step::Audio(a) => a.run().map(drop),
-            Step::Switch(action) => device.switch(action, &cancel, || target.active()),
-            _ => bail!("Unsupported desktop action"),
+        player.tick_with(0, &program, Instant::now(), |s| {
+            guard::check(active)?;
+            match s {
+                Step::Text(v) => match &target {
+                    Target::Window(t) => writer.enter(v, t, &active),
+                    #[cfg(target_os = "macos")]
+                    Target::MouseApp(_) => bail!("Text actions need a focused window."),
+                    #[cfg(target_os = "linux")]
+                    Target::Portal(_) => bail!("Text actions need a window-aware desktop."),
+                },
+                Step::Audio(a) => a.run().map(drop),
+                Step::Switch(action) => device.switch(action, &cancel, || target.active()),
+                _ => bail!("Unsupported desktop action"),
+            }
         })?;
         let v = &player.voices[0];
         if !v.running
             && (!down
                 || (v.phase != Some(MacroPart::Hold) && !matches!(program, Program::Direct(_))))
         {
-            return Ok(true);
+            // A final action can itself change focus. Never advance a queue
+            // after an interruption that arrived during the last dispatch.
+            return Ok(active());
         }
         let idle = if matches!(program, Program::Direct(_)) {
             4
@@ -564,7 +579,7 @@ pub fn paste(text: &str, owner: &mut Option<arboard::Clipboard>) -> Result<()> {
     #[cfg(windows)]
     super::super::replacement::check_desktop()?;
     let target = foreground::target().context("Focus the target application first.")?;
-    paste_into(text, owner, &target)
+    paste_into(text, owner, &target, &|| target.focused())
 }
 fn allow_text(target: &foreground::Target) -> Result<()> {
     let modifiers = crate::controls::read(&[224, 225, 226, 227, 228, 229, 230, 231], false)?;
@@ -579,20 +594,22 @@ fn paste_into(
     text: &str,
     owner: &mut Option<arboard::Clipboard>,
     target: &foreground::Target,
+    active: &dyn Fn() -> bool,
 ) -> Result<()> {
     let program = Program::Chord(vec![if PASTE.mods == 8 { 227 } else { 224 }, PASTE.usage]);
-    let mut player = Player::new(desktop_output(&program)?, 1);
+    let mut player = Player::new(guard::output(desktop_output(&program)?, active), 1);
     if owner.is_none() {
         *owner = Some(arboard::Clipboard::new().context("Clipboard unavailable")?);
     }
     allow_text(target)?;
+    guard::check(active)?;
     owner
         .as_mut()
         .context("Clipboard unavailable")?
         .set_text(text.to_owned())
         .context("Could not set the clipboard")?;
     ensure!(
-        target.focused(),
+        active(),
         "Focus changed before pasting. The text is on the clipboard."
     );
     player.event(0, &program, true)?;
@@ -602,7 +619,6 @@ fn paste_into(
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(target_os = "linux")]
     #[test]
     fn portal_checks_window_dependent_rows_before_playing_any_keys() {
         assert!(
@@ -618,7 +634,17 @@ mod tests {
             ])
             .is_ok()
         );
-        for step in [Step::Text("abc".into()), Step::Cursor(1, 2)] {
+        for step in [
+            Step::Text("abc".into()),
+            Step::Cursor(1, 2),
+            Step::Foreground(1, 2),
+            Step::Offset(1, 2),
+            Step::Switch(Box::new(crate::bindings::switch::Action::Navigate {
+                model: 44,
+                backward: false,
+                wrap: true,
+            })),
+        ] {
             assert!(wayland_steps(&[Step::Down(4), Step::Up(4), step]).is_err());
         }
     }

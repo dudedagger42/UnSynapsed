@@ -114,6 +114,7 @@ impl Selection {
         );
         let wheels = selected & wheel_mask(rules);
         let mut special = false;
+        let mut dynamic = false;
         let mut stick = false;
         let mut keypad_buttons = 0;
         let mut pod = false;
@@ -122,6 +123,9 @@ impl Selection {
             if selected & (1 << i) != 0 {
                 match rule.trigger {
                     Trigger::Special(_) => special = true,
+                    // Private HID snapshots already contain key presses and
+                    // releases. Never change the keyboard's device mode.
+                    Trigger::Dynamic(_) => dynamic = true,
                     Trigger::Cooling(button) => cooling.add(button),
                     Trigger::Pod(_) => pod = true,
                     Trigger::Stick(_) => stick = true,
@@ -133,6 +137,13 @@ impl Selection {
                 }
             }
         }
+        ensure!(
+            !dynamic
+                || rules
+                    .iter()
+                    .all(|r| matches!(r.trigger, Trigger::Dynamic(0x50..=0x59))),
+            "Cannot mix Switchblade keys with other inputs"
+        );
         ensure!(
             (!stick && keypad_buttons == 0) || (!special && wheels == 0),
             "Cannot mix keyboard and thumbstick inputs"

@@ -1,6 +1,6 @@
 //! Route one synchronized play or stop across dedicated and discovered zones.
 use super::*;
-use crate::catalog::{Control, onboard::Request as Memory, scenes::Failures};
+use crate::catalog::{Control, onboard::Request as Memory, scenes::Failures, scenes::Started};
 impl Job {
     pub fn writes_lighting(&self) -> bool {
         match self {
@@ -9,6 +9,7 @@ impl Job {
             | Self::Scene(_)
             | Self::QuickLighting(_)
             | Self::Emote(Some(_))
+            | Self::Switchblade(..)
             | Self::ReviewOnboard(_)
             | Self::StoreOnboard(_)
             | Self::Edit(_, _, Area::Lights | Area::All, ..)
@@ -30,6 +31,8 @@ impl Session {
             self.lighting = Default::default();
             self.live = Default::default();
             self.panels.relinquish();
+            self.games = Default::default();
+            self.headset_lights.relinquish();
             self.adaptive = Default::default();
             self.global = Default::default();
             self.backlight = Default::default();
@@ -57,7 +60,7 @@ impl Session {
     }
     /// Play on every device that can start and name the others. It is an
     /// error only when nothing plays.
-    pub(super) fn play_group(&mut self, mut group: Group) -> Result<Failures> {
+    pub(super) fn play_group(&mut self, mut group: Group) -> Result<Started> {
         group.route()?;
         let mut failed = Failures::new();
         let dedicated: Vec<_> = group
@@ -94,7 +97,10 @@ impl Session {
             }
         }
         anyhow::ensure!(failed.len() < count, "{}", scenes::describe(&failed));
-        Ok(failed)
+        Ok(Started {
+            failed,
+            unconfirmed: self.panels.unconfirmed(group.token),
+        })
     }
     fn check_dedicated(&self, r: &crate::studio::Request) -> Result<()> {
         anyhow::ensure!(
@@ -115,16 +121,20 @@ impl Session {
         self.adaptive.release(pid, &mut self.panels)
     }
     pub(super) fn stop_group(&mut self, token: u64, only: Option<Output>) -> Result<()> {
-        self.adaptive
-            .before_scene_stop(&mut self.panels, token, only)?;
+        // One failure must not leave the other lights of this scene playing.
+        let dimmed = self
+            .adaptive
+            .before_scene_stop(&mut self.panels, token, only);
         let extra = self.panels.stop(Some(token), only, None);
+        let mut own = Ok(());
         if !matches!(only, Some(Output::Product(_)))
             && let Some(l) = self.link.as_mut()
         {
-            self.live
-                .stop_targets(l, Some(token), only.and_then(Output::dedicated))?;
+            own = self
+                .live
+                .stop_targets(l, Some(token), only.and_then(Output::dedicated));
         }
-        extra
+        own.and(extra).and(dimmed)
     }
     pub(super) fn before_lighting_change(&mut self, job: &Job) -> Result<()> {
         anyhow::ensure!(
@@ -136,6 +146,7 @@ impl Session {
             Job::Backlight(r) => self.require_app_lighting(r.pid)?,
             Job::LightingRule(r) if r.target.is_some() => self.require_app_lighting(r.pid)?,
             Job::Emote(Some(_)) => self.require_app_lighting(crate::catalog::emote::PID)?,
+            Job::Switchblade(unit, _) => self.require_app_lighting(unit.pid)?,
             Job::QuickLighting(plan) => self.require_app_lighting(plan.pid)?,
             Job::Change(c) if c.control == Control::CoolingLights => {
                 self.require_app_lighting(c.pid)?
@@ -156,6 +167,7 @@ impl Session {
             }
             _ => {}
         }
+        self.yield_game_lights(job)?;
         let pid = match job {
             Job::PowerLight(r) if r.action != crate::catalog::system::follow::Action::Stop => {
                 self.adaptive.stop(Some(r.pid), &mut self.panels)?;
@@ -200,6 +212,7 @@ impl Session {
         let mut rows = editor.read_via(pid, &self.radios)?;
         self.adaptive.overlay(pid, editor, &mut rows);
         self.panels.overlay(pid, editor, &mut rows);
+        self.headset_lights.overlay(pid, editor, &mut rows);
         self.extra.overlay_audio(pid, &mut rows);
         Ok(rows)
     }
@@ -214,19 +227,27 @@ impl Session {
         // it confirms a change of ownership or disconnects.
         self.owners
             .retain(|pid, o| *o == Owner::Windows && usb.contains(pid));
-        self.owners.extend(dynamic_lighting::scan(usb));
+        dynamic_lighting::remember(&mut self.owners, dynamic_lighting::scan(usb));
         retained
             .iter()
             .copied()
             .filter(|pid| self.owners.get(pid) != Some(&Owner::Windows))
             .collect()
     }
-    fn require_app_lighting(&self, pid: u16) -> Result<()> {
-        anyhow::ensure!(
-            self.owners.get(&pid) != Some(&Owner::Windows),
-            "Windows Dynamic Lighting is selected. Switch to UnSynapsed in Settings → UnSynapsed → Device lighting."
-        );
-        Ok(())
+    /// Decide from the last answer. A game asks this for every frame.
+    pub(super) fn app_lighting(&self, pid: u16) -> Result<()> {
+        match self.owners.get(&pid).and_then(|o| o.blocked()) {
+            Some(why) => anyhow::bail!(why),
+            None => Ok(()),
+        }
+    }
+    /// Ask a device again that did not answer before, then decide.
+    pub(super) fn require_app_lighting(&mut self, pid: u16) -> Result<()> {
+        if self.owners.get(&pid) == Some(&Owner::Unknown) {
+            self.owners.remove(&pid);
+            self.owners.extend(dynamic_lighting::scan(&[pid]));
+        }
+        self.app_lighting(pid)
     }
     pub(super) fn switch_lighting_owner(&mut self, pid: u16, expected: Owner) -> Result<Owner> {
         anyhow::ensure!(
@@ -234,6 +255,7 @@ impl Session {
             "Refresh the device before switching lighting control."
         );
         let owner = dynamic_lighting::switch(pid, expected, || {
+            self.yield_game_pid(pid)?;
             self.extra.stop_power(pid)?;
             self.adaptive.stop(Some(pid), &mut self.panels)?;
             self.panels.stop(None, None, Some(pid))
@@ -270,6 +292,8 @@ impl Session {
                     l.verify()?;
                     let slot = l.slot()?;
                     ensure!(slot == expected, "Active mouse profile changed");
+                    self.games.stop_target(target);
+                    self.live.stop_game(l, target)?;
                     let scope = Scope {
                         pid: connection.pid,
                         slot: Some(slot),
@@ -307,6 +331,7 @@ impl Session {
                 );
                 #[cfg(windows)]
                 self.require_app_lighting(pid)?;
+                self.yield_game_pid(pid)?;
                 self.adaptive.brightness(
                     &mut self.panels,
                     &self.radios,

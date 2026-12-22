@@ -100,28 +100,56 @@ fn sleep_keys(ui: &mut Ui, art: &mut photos::Photos, k: u16) {
 }
 
 impl App {
-    pub(super) fn device_instructions(&mut self, ui: &mut Ui, model: u16, name: &str) {
-        let art = &mut self.illustrations;
+    pub(super) fn device_instructions(&mut self, ui: &mut Ui, p: &Product, name: &str) {
+        let model = p.model;
         ui.add_space(8.);
         match name {
             "Volume Level" => {
-                ui.label("Use the controls on the USB audio controller to adjust the volume and game/chat balance.");
+                use crate::catalog::levels::{Flow, binding};
+                if self.hardware.selected == Some(p.pid)
+                    && self.hardware.connected.contains(&p.pid)
+                    && !self.catalog_preview(p.pid)
+                    && let Some(b) = binding(p, Flow::Playback).filter(|b| b.group == name)
+                {
+                    let ready =
+                        self.confirmation.is_none() && self.pending.is_none() && ui.is_enabled();
+                    let shown = self
+                        .hardware
+                        .mixer
+                        .show(ui, p.pid, b, ready, (None, None), false);
+                    if ready && let Some(request) = shown.request {
+                        self.send(Job::SystemAudio(request));
+                    }
+                    ui.separator();
+                }
+                ui.label("Use the USB Audio Controller’s buttons for volume and its wheels for bass and Game/Chat balance.");
+                caption(
+                    ui,
+                    "Connect through the USB Audio Controller to adjust sidetone on the Mic tab. A 3.5 mm connection alone has no USB controls.",
+                );
                 ui.add_space(12.);
+                let width = ui.available_width();
+                let gap = ui.spacing().item_spacing.x;
+                let image = (width - 2. * (gap + 72.)).min(174.);
+                if image < 76. {
+                    ui.vertical_centered(|ui| {
+                        figure(ui, &mut self.illustrations, model, 174., 270.);
+                    });
+                    return;
+                }
+                let height = image * 270. / 174.;
                 ui.allocate_ui_with_layout(
-                    vec2(ui.available_width(), 270.),
+                    vec2(width, height),
                     Layout::left_to_right(Align::Center),
                     |ui| {
-                        let side =
-                            ((ui.available_width() - 174. - ui.spacing().item_spacing.x * 2.) / 2.)
-                                .max(58.);
-                        let span = vec2(side, 270.);
+                        let span = vec2((width - image) / 2. - gap, height);
                         ui.add_sized(span, Label::new("Volume").wrap());
-                        figure(ui, art, 1312, 174., 270.);
+                        figure(ui, &mut self.illustrations, model, image, height);
                         ui.add_sized(span, Label::new("Game/Chat Balance").wrap());
                     },
                 );
             }
-            "Activate Power Saving Mode" => sleep_keys(ui, art, model),
+            "Activate Power Saving Mode" => sleep_keys(ui, &mut self.illustrations, model),
             "Power Source" => {
                 let watts = if model == 3942 { 45 } else { 27 };
                 ui.label(format!("Use a USB-C power bank or adapter with Power Delivery 2.0 or later and at least {watts} W output."));

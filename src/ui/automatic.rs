@@ -148,7 +148,7 @@ impl Edit {
                     }
                 }
                 if fields.dpi {
-                    let mismatch = "The saved DPI stages differ from the mouse. Edit On mouse or confirm Apply full profile to replace the whole table.";
+                    let mismatch = "The saved DPI stages differ from the mouse. Edit On mouse or choose Write all settings to replace the whole table.";
                     if a.stages.len() != b.stages.len()
                         || (live.is_none() && p.stages.len() != b.stages.len())
                     {
@@ -412,7 +412,7 @@ impl App {
 
     pub(super) fn current_assignment(&self, request: &Assignment) -> bool {
         self.online
-            && !self.mouse_preview()
+            && (!self.mouse_preview() || self.live_mouse())
             && self.edit_target(Target::Mouse).as_ref() == Some(&request.target)
             && request.pid == self.pid
             && request.target.slot() != 0
@@ -481,7 +481,7 @@ impl App {
     }
 
     pub(super) fn queue_button(&mut self, key: u16) -> anyhow::Result<()> {
-        if self.mouse_preview() {
+        if self.mouse_preview() && !self.live_mouse() {
             self.msg = "Saved locally. Use Onboard profiles to update the stored copy.".into();
             return Ok(());
         }

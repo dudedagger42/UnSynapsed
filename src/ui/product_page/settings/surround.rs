@@ -141,6 +141,19 @@ fn route_options(ui: &mut Ui, list: &List, r: &mut Route) {
     }
 }
 impl App {
+    pub(in crate::ui) fn processing_apps(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            !self.app_audio.is_empty()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
+        }
+    }
+    pub(in crate::ui) fn routing_audio(&self) -> bool {
+        self.surround.is_some() || self.processing_apps()
+    }
     pub(in crate::ui) fn poll_surround(&mut self, ctx: &egui::Context) {
         let Some(s) = &mut self.surround else { return };
         let owner = crate::catalog::PRODUCTS
@@ -261,6 +274,10 @@ impl App {
                     );
                 }
             }
+        }
+        if self.processing_apps() {
+            caption(ui, "Stop app audio before starting speaker playback.");
+            return;
         }
         if self.mixer.session.is_some() {
             caption(ui, "Stop Stream Mixer before starting playback.");

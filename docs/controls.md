@@ -12,6 +12,8 @@ Use [Devices & Modules](guide.md#device-support) to choose a specific connection
 
 ## Lighting and displays
 
+For RGB effects sent directly by compatible games, enable [game lighting](guide.md#game-lighting). To design your own scene, use the timeline.
+
 1. Open **Gamer Room**. Use **Design offline** to search for a device layout, or select a connected device.
 2. Choose **New timeline** and **Add Effect**. Select the zones on the canvas. Drag the playhead to adjust timing and add colors. Reorder layers to change which effects appear on top.
 3. Use **Play preview** to check the result. **Save** keeps the timeline locally. **Save as copy** preserves the original.
@@ -23,10 +25,26 @@ Use **Import** to review a supported `.ChromaEffects` file or a local `.unsynaps
 
 ## Headsets and speakers
 
+- **BlackShark V2 Pro (2023).** Connect the USB receiver (`1532:0555`) and wake the headset. Use **Custom** for a ten-band playback curve. The app recalls the edited preset and checks the saved bands. Mic EQ and software enhancements need a processed audio route to reach other apps.
+- **Nommo V2 Pro, V2 and V2 X.** Connect by USB to edit the ten-band EQ. The graph for a named preset is an approximation. On the Pro you can recall **Custom** without resending the bands. On the V2 X, selecting a built-in preset clears the hardware custom bands. Save your curve locally first. Linked Games uses the local audio monitor for EQ and leaves saved speaker settings alone.
+- **Nommo V2 Pro and V2 lighting.** Keep UnSynapsed running for live effects on the left and right speakers. Stop playback to return to the built-in animation. The speakers cannot report the colors you see. Close other RGB apps first, and reconnect USB if a color stays fixed.
 - **Mic Preview** routes a connected microphone to your chosen headphones for up to a minute. Choose **Start mic preview** and speak. Select **Stop mic preview** or leave the Mic page to finish. Local preview effects apply to what you hear in this session.
 - **Sound, EQ and Enhancement** depend on the device. An input source chooses what to listen to. An output selector routes sound to speakers or a headset. Changing a system default affects other apps and requires separate approval.
 - **Surround** can use a second playback endpoint. Choose the front output, check channel assignment with **Test speakers** and **Test alignment**, then start playback. Stop the mixer before testing other audio routes.
 - **Demo** lets you hear a local spatial mix with an individual speaker or the full layout. Open **Calibration** to reposition a supported speaker. This local renderer uses [MIT KEMAR measurements](https://sound.media.mit.edu/resources/KEMAR.html) by Bill Gardner and Keith Martin. It does not install THX or a virtual audio driver.
+
+### Linux audio for other apps
+
+On supported headsets, you can send playback or microphone audio through UnSynapsed without changing your system defaults. Use PipeWire with `pipewire-pulse` and `pw-cat`. Stop any preview or mixer first.
+
+| What you want | In UnSynapsed | In your game or voice app |
+| --- | --- | --- |
+| Playback effects | Choose the headset output under **Sound** or **Enhancement** and click **Start app audio** | Select **UnSynapsed Audio** as the output |
+| Mic EQ and effects | Choose the USB microphone under **Mic** and click **Start app mic** | Select **UnSynapsed Mic** as the input |
+
+You can run both at once. For stereo playback on headsets with spatial processing, turn off **Spatial Audio** under **Demo**. Apps using the physical headset directly hear only its hardware settings.
+
+The temporary routes stop when you stop processing, change the device profile, disconnect the device or quit UnSynapsed. Closing the window to the tray also stops the microphone. Loading a profile never starts recording.
 
 ## Mixers
 
@@ -47,6 +65,8 @@ Use **Stop mixer** before changing endpoints. If a route is rejected, check for 
 
 ## Cooling, cameras and monitors
 
+- **Laptop Cooling Pad.** A target change confirms the speed the pad was asked to use. The pad does not report measured fan speed. Check for a real change in airflow.
+- **Blade laptops.** Connect the recommended adapter. In Performance mode, compare the target and allowed range with the measured RPM. The app can cancel a change if the power source changes or the adapter supplies too little power.
 - **Fans.** Read the controller. Select the port and check its reported speed. Choose a mode and, for a custom curve, a supported temperature source. Review each port using **Review fan settings** or use **Review connected fans** for a group. For a temporary program, use **Stop fan session** and check that the previous settings return. Confirm restoration before relying on automatic control.
 - **Cameras.** Read available settings before choosing a preset. If a manual control is disabled, check the corresponding automatic mode and the camera’s reported range. Framing and HDR choices vary by connection.
 - **Displays.** Choose the intended panel, resolution and refresh rate. Check the new mode before selecting **Keep**. Choose **Revert** or allow the confirmation to expire if the mode is unusable. Check color profiles separately.

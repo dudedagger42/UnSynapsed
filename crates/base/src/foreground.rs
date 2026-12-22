@@ -72,6 +72,67 @@ pub fn interactive() -> bool {
 #[cfg(target_os = "linux")]
 pub use x11::active;
 
+// Snapshot the session before winit consumes WAYLAND_SOCKET. Keep only
+// its presence, never the descriptor or a second connection to it.
+#[cfg(target_os = "linux")]
+pub static LINUX_SESSION: std::sync::LazyLock<LinuxSession> = std::sync::LazyLock::new(|| {
+    LinuxSession::detect(
+        std::env::var("XDG_SESSION_TYPE").ok().as_deref(),
+        std::env::var_os("WAYLAND_DISPLAY").is_some(),
+        std::env::var_os("WAYLAND_SOCKET").is_some(),
+    )
+});
+
+#[cfg(any(target_os = "linux", test))]
+pub struct LinuxSession {
+    pub wayland: bool,
+    pub inherited_socket: bool,
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl LinuxSession {
+    fn detect(session: Option<&str>, display: bool, inherited_socket: bool) -> Self {
+        Self {
+            wayland: display
+                || inherited_socket
+                || session.is_some_and(|s| s.eq_ignore_ascii_case("wayland")),
+            inherited_socket,
+        }
+    }
+
+    fn local_x11(&self, name: &str) -> bool {
+        let Some(tail) = name.strip_prefix(':') else {
+            return false;
+        };
+        let (display, screen) = tail.split_once('.').unwrap_or((tail, "0"));
+        !self.wayland
+            && [display, screen]
+                .iter()
+                .all(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+    }
+}
+
+#[test]
+fn only_native_local_x11_exposes_foreground_identity() {
+    let native = LinuxSession::detect(None, false, false);
+    assert!(native.local_x11(":0"));
+    assert!(LinuxSession::detect(Some("x11"), false, false).local_x11(":101.2"));
+    for (session, display, socket) in [
+        (Some("wayland"), false, false),
+        (Some("Wayland"), false, false),
+        (Some("x11"), true, false),
+        (None, false, true),
+    ] {
+        let desktop = LinuxSession::detect(session, display, socket);
+        assert_eq!(desktop.inherited_socket, socket);
+        assert!(desktop.wayland);
+        assert!(!desktop.local_x11(":0"));
+    }
+    for invalid in ["", ":", "localhost:0", "::0", "tcp/:0", ":1.", ":1.2.3"] {
+        assert!(!native.local_x11(invalid));
+    }
+}
+
 #[cfg(target_os = "linux")]
 pub mod x11 {
     use std::cell::{Cell, RefCell};
@@ -101,25 +162,13 @@ pub mod x11 {
         static DESKTOP: RefCell<Option<Desktop>> = const { RefCell::new(None) };
     }
 
-    pub fn local_display(name: &str, session: Option<&str>, wayland: bool) -> bool {
-        let Some(tail) = name.strip_prefix(':') else {
-            return false;
-        };
-        let (display, screen) = tail.split_once('.').unwrap_or((tail, "0"));
-        !wayland
-            && session != Some("wayland")
-            && [display, screen]
-                .iter()
-                .all(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+    pub fn local_display(name: &str) -> bool {
+        super::LINUX_SESSION.local_x11(name)
     }
 
     pub fn query<T>(read: impl FnOnce(&Desktop) -> Result<Option<T>, ReplyError>) -> Option<T> {
         let display = std::env::var("DISPLAY").ok()?;
-        if !local_display(
-            &display,
-            std::env::var("XDG_SESSION_TYPE").ok().as_deref(),
-            std::env::var_os("WAYLAND_DISPLAY").is_some(),
-        ) {
+        if !local_display(&display) {
             return None;
         }
         DESKTOP.with_borrow_mut(|slot| {
@@ -223,17 +272,6 @@ pub mod x11 {
                 .filter(|id| *id != 0 && *id != std::process::id()))
         })?;
         crate::programs::process_path(pid)
-    }
-
-    #[test]
-    fn only_local_x11_display_syntax_is_accepted() {
-        assert!(local_display(":0", None, false));
-        assert!(local_display(":101.2", Some("x11"), false));
-        assert!(!local_display(":0", Some("wayland"), false));
-        assert!(!local_display(":0", Some("x11"), true));
-        for invalid in ["", ":", "localhost:0", "::0", "tcp/:0", ":1.", ":1.2.3"] {
-            assert!(!local_display(invalid, None, false));
-        }
     }
 }
 

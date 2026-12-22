@@ -112,7 +112,6 @@ fn profile_mix(p: &Product, form: &Form, game: Option<&AudioProfile>) -> Mix {
         normalize: strength(form, p, "Sound Normalization"),
         ..Plan::default()
     };
-    // Hardware EQ runs downstream and must never be applied twice.
     if !spatial::supported(p.pid) {
         plan.enabled = false;
     }
@@ -120,7 +119,10 @@ fn profile_mix(p: &Product, form: &Form, game: Option<&AudioProfile>) -> Mix {
         plan.enabled = spatial::supported(p.pid);
         plan.competitive = game == Some(&AudioProfile::Competitive);
     }
-    if !p.controls.contains(&Control::PlaybackEq)
+    // Do not duplicate the device EQ. Only layer a separately selected
+    // local game preset when hardware recall would change saved settings.
+    if (!p.controls.contains(&Control::PlaybackEq)
+        || (matches!(game, Some(AudioProfile::Preset(_))) && !game_audio::Output.native(p)))
         && let Some((section, panel)) = game_audio::equalizer(p.model)
         && let Some(mut eq) = crate::equalizer::Editor::open(section, panel, |k| form.get(k))
     {
@@ -200,7 +202,11 @@ fn enhance(ui: &mut Ui, g: &Group, form: &mut Form, section: &str) {
     if section == ENHANCE {
         caption(
             ui,
-            "Use Demo to listen with these settings or start local playback.",
+            if cfg!(target_os = "linux") {
+                "Use UnSynapsed Audio in your app or listen in Demo."
+            } else {
+                "Use Demo to listen with these settings or start local playback."
+            },
         );
     }
 }
@@ -453,11 +459,16 @@ fn devices(ui: &mut Ui, list: &List, r: &mut Route) {
 }
 impl App {
     pub(in crate::ui) fn follow_game_monitor(&self) {
-        let Some(session) = self
+        let session = self
             .surround
             .as_ref()
-            .filter(|s| s.mode == Mode::Live && s.route.front.is_none())
-        else {
+            .filter(|s| s.mode == Mode::Live && s.route.front.is_none());
+        #[cfg(target_os = "linux")]
+        let session = self
+            .app_audio
+            .get(&crate::catalog::levels::Flow::Playback)
+            .or(session);
+        let Some(session) = session else {
             return;
         };
         let Some(p) = crate::catalog::PRODUCTS.get(&session.route.pid) else {
@@ -472,14 +483,21 @@ impl App {
             .unwrap_or_default();
         self.headphone_adjustments(p, &saved);
     }
-    fn tuned(&self, p: &Product, form: &Form, mode: Mode) -> Mix {
+    pub(super) fn tuned(&self, p: &Product, form: &Form, mode: Mode) -> Mix {
         let active = (mode == Mode::Live)
             .then(|| self.game_tone(p.model))
             .flatten();
         profile_mix(p, form, active)
     }
     pub(super) fn game_audio_controls(&mut self, ui: &mut Ui, p: &Product, form: &Form) {
-        let software = !p.controls.contains(&Control::PlaybackEq);
+        if self.processing_apps() {
+            caption(
+                ui,
+                "Stop app processing before starting a separate monitor.",
+            );
+            return;
+        }
+        let software = !game_audio::Output.native(p);
         let rendered = self.game_tone(p.model).is_some_and(|p| match p {
             AudioProfile::Current => false,
             AudioProfile::Preset(_) => software,
@@ -558,6 +576,14 @@ impl App {
         });
     }
     pub(super) fn headphone_adjustments(&self, p: &Product, preferences: &Preferences) {
+        #[cfg(target_os = "linux")]
+        for s in self.app_audio.values().filter(|s| s.route.pid == p.pid) {
+            let form = Form {
+                saved: preferences.clone(),
+                ..Default::default()
+            };
+            s.update(self.app_mix(p, &form, s.mode));
+        }
         if let Some(session) = &self.surround
             && session.route.pid == p.pid
             && session.route.front.is_none()
@@ -617,6 +643,13 @@ impl App {
             panel(ui, g, f, height, &mut focus, playing)
         });
         ui.data_mut(|d| d.insert_temp(id, focus));
+        if self.processing_apps() {
+            caption(
+                ui,
+                "Stop app processing before playing a demo or starting a separate monitor.",
+            );
+            return;
+        }
         if self.mixer.session.is_some() {
             caption(ui, "Stop Stream Mixer before starting playback.");
             return;

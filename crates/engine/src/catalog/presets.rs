@@ -232,7 +232,24 @@ pub fn decode(bytes: &[u8], mask: u16, slot: u8, zone: u8) -> Result<Value> {
         }),
         (9, _) => Value::Preset(Preset::Fire),
         (12, _) => Value::Preset(Preset::Wheel { reverse: flag == 2 }),
-        _ => bail!("Unsupported lighting effect"),
+        _ => {
+            // rzDevice25's 0F/82 header identifies the effect separately from
+            // its palette. Report only that header, never RGB or frame data.
+            // A recognized ID alone cannot supply a restorable previous value.
+            let name = match id {
+                0 => "Off",
+                1 => "Static",
+                3 => "Spectrum",
+                5 => "Reactive",
+                6 => "Ripple",
+                8 => "Custom frame",
+                _ => "Unknown effect",
+            };
+            bail!(
+                "{name} reported with an unsupported palette (0F/82 slot {slot}, zone {zone}, ID {id}, flags {flag:02X}, rate {rate}, colors {n}, {} bytes)",
+                bytes.len()
+            )
+        }
     };
     ensure!(
         bytes.starts_with(&data(slot, zone, effect)?),
@@ -415,6 +432,30 @@ pub fn show_effect(value: Value, mut set: impl FnMut(&'static str, crate::produc
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn palette_diagnostics_name_only_a_matching_advertised_effect() {
+        for (id, name) in [
+            (0, "Off"),
+            (1, "Static"),
+            (3, "Spectrum"),
+            (5, "Reactive"),
+            (6, "Ripple"),
+            (8, "Custom frame"),
+        ] {
+            let report = [2, 17, id, 0xab, 42, 2, 201, 202, 203, 204, 205, 206];
+            let mask = 1 << id;
+            let message = decode(&report, mask, 2, 17).unwrap_err().to_string();
+            assert!(message.starts_with(name));
+            assert!(message.contains("flags AB, rate 42, colors 2, 12 bytes"));
+            for (mask, slot, zone) in [(0, 2, 17), (mask, 1, 17), (mask, 2, 4)] {
+                let error = decode(&report, mask, slot, zone).unwrap_err();
+                assert!(!error.to_string().contains(name));
+            }
+            assert!(decode(&report[..11], mask, 2, 17).is_err());
+        }
+    }
+
     #[test]
     fn known_live_and_stored_effects_round_trip_only_with_an_advertised_id() -> Result<()> {
         use Palette::*;

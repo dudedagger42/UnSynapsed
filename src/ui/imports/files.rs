@@ -197,14 +197,9 @@ impl Picker {
                 } else {
                     let before = lib.clone();
                     start(Phase::Reading, move || {
-                        let (after, report) = file.merge(&before, model)?;
-                        Ok(Transfer::Checked(Box::new(Change {
-                            model,
-                            before,
-                            after,
-                            report,
-                            macros_only: false,
-                        })))
+                        Change::read(before, model, Data::Profiles(Box::new(file)), None)
+                            .map(Box::new)
+                            .map(Transfer::Checked)
                     })
                 }
             }

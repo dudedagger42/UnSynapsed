@@ -14,7 +14,7 @@ pub(super) struct Keymap(BTreeMap<u8, String>);
 impl Keymap {
     pub fn current() -> Self {
         let mut map = Self::default();
-        if std::env::var_os("WAYLAND_SOCKET").is_none()
+        if !crate::foreground::LINUX_SESSION.inherited_socket
             && let Ok(bus) = Connection::connect_to_env()
         {
             let mut queue = bus.new_event_queue();

@@ -59,7 +59,9 @@ impl State {
         self.watches
             .retain(|pid, w| devices.get(pid) == Some(&w.unit));
         for (&pid, &u) in devices {
-            self.watches.entry(pid).or_insert_with(|| Watch::new(u));
+            if crate::catalog::audio_restore::supported(pid) {
+                self.watches.entry(pid).or_insert_with(|| Watch::new(u));
+            }
         }
     }
     fn get(&mut self, unit: Unit) -> Option<&mut Watch> {

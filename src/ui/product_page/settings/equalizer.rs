@@ -1,6 +1,9 @@
 mod stored;
 use super::*;
-use crate::catalog::{Change, Control, Value, speakers::Curve};
+use crate::catalog::{
+    Change, Control, Value, bands,
+    speakers::{Curve, presets::Bank},
+};
 use crate::equalizer::Editor;
 
 fn load_curve(eq: &mut Editor<'_>, live: Curve) -> bool {
@@ -42,6 +45,23 @@ fn target(eq: &Editor<'_>, live: Curve) -> Option<Curve> {
 }
 fn use_device(eq: &mut Editor<'_>, live: Value) -> bool {
     match live {
+        Value::NommoEq(v) => {
+            // The ten readable registers always describe Custom. Keep
+            // them available when moving from a built-in bank to Custom
+            // without overwriting a local curve that was already edited.
+            if v.preset != Bank::Custom && eq.select("Standard", "Custom") && !eq.changed() {
+                eq.set_curve(v.bands.map(i32::from).to_vec());
+            }
+            if !eq.select("Standard", v.preset.label()) {
+                return false;
+            }
+            if v.preset == Bank::Custom {
+                eq.set_curve(v.bands.map(i32::from).to_vec())
+            } else {
+                eq.reset();
+                true
+            }
+        }
         Value::SpeakerEq(v) => load_curve(eq, v),
         Value::MicEq(b) if eq.select("", b.name()) => {
             if let Some(g) = b.gains {
@@ -72,6 +92,9 @@ fn use_device(eq: &mut Editor<'_>, live: Value) -> bool {
 }
 fn device_target(eq: &Editor<'_>, pid: u16, old: Value) -> Option<Value> {
     match old {
+        Value::NommoEq(v) if eq.group().name == "Standard" => v
+            .target(pid, eq.title(), eq.changed(), eq.gains())
+            .map(Value::NommoEq),
         Value::SpeakerEq(v) => target(eq, v).map(Value::SpeakerEq),
         Value::MicEq(_) => {
             crate::catalog::bands::mic::Bank::target(pid, eq.title(), eq.gains().try_into().ok()?)
@@ -91,6 +114,18 @@ fn device_target(eq: &Editor<'_>, pid: u16, old: Value) -> Option<Value> {
         _ => None,
     }
 }
+// Apply only to explicit writes. Reopening a profile, computing a diff or
+// selecting the Off switch must not turn a muted hardware EQ back on.
+fn activate_eq(pid: u16, mut value: Value) -> Value {
+    if let Value::BandEq(b) = &mut value
+        && bands::audible_switch(pid)
+        && b.enabled == Some(false)
+    {
+        b.enabled = Some(true);
+    }
+    value
+}
+
 impl App {
     pub(super) fn equalizer_card(
         &mut self,
@@ -132,6 +167,7 @@ impl App {
         let live = row.and_then(|(_, res, _)| match res {
             Ok(
                 v @ (Value::SpeakerEq(_)
+                | Value::NommoEq(_)
                 | Value::HeadphoneEq(_)
                 | Value::BandEq(_)
                 | Value::MicEq(_)),
@@ -148,6 +184,7 @@ impl App {
         if let Some(live) = live {
             if !eq.preferences().keys().any(|k| form.get(k).is_some())
                 || matches!(live,Value::SpeakerEq(Curve::Custom(_)) if eq.title()=="Custom" && !eq.changed())
+                || matches!(live,Value::NommoEq(v) if v.preset == Bank::Custom && eq.title()=="Custom" && !eq.changed())
                 || matches!(live,Value::HeadphoneEq(b) if b.name()==eq.title() && b.gains.is_some() && !eq.changed())
                 || matches!(live,Value::MicEq(b) if b.name()==eq.title() && b.gains.is_some() && !eq.changed())
                 || matches!(live,Value::BandEq(b) if b.name()==eq.title() && b.gains.is_some() && !eq.changed())
@@ -170,15 +207,38 @@ impl App {
                     }));
                     return;
                 }
+                if !on {
+                    caption(ui, "Selecting a preset or changing a band will turn EQ on.");
+                }
             }
             caption(ui, format!("On device · {}", live.display()));
-            if matches!(live, Value::BandEq(_) | Value::MicEq(_))
+            if let Value::NommoEq(v) = live {
+                if p.pid == crate::catalog::speakers::v2::X {
+                    caption(
+                        ui,
+                        "Selecting a built-in preset resets the speaker’s custom bands to flat.",
+                    );
+                }
+                if v.preset != Bank::Custom {
+                    caption(
+                        ui,
+                        "The speaker reports the preset name. The graph shows the local curve. Editing a band replaces Custom.",
+                    );
+                }
+                if v.preset != Bank::Custom && eq.title() == "Custom" && v.recall(p.pid).is_none() {
+                    caption(ui, "Write the preview or edit a band to activate Custom.");
+                }
+            }
+            if matches!(live, Value::BandEq(_) | Value::MicEq(_) | Value::NommoEq(_))
                 && device_target(&eq, p.pid, live).is_none()
             {
                 caption(
                     ui,
                     "This preset is local. Select a device preset to change the onboard EQ.",
                 );
+                if matches!(live, Value::NommoEq(_)) {
+                    from_device = command(ui, "Use device preset").clicked();
+                }
             }
             if let Some(value) = device_target(&eq, p.pid, live)
                 && value != live
@@ -197,7 +257,14 @@ impl App {
                 "Editing the local equalizer. Read the device to change its sound.",
             );
         } else if section == "Mic" && super::voice::has_preview(p) {
-            caption(ui, "Listen to this equalizer in Mic Preview.");
+            caption(
+                ui,
+                if cfg!(target_os = "linux") {
+                    "Listen in Mic Preview or use UnSynapsed Mic for calls."
+                } else {
+                    "Listen to this equalizer in Mic Preview."
+                },
+            );
         } else if section == "Sound" && crate::catalog::levels::surround::spatial::supported(p.pid)
         {
             caption(
@@ -211,6 +278,26 @@ impl App {
             );
         }
         let before = form.draft.clone();
+        let range = (control == Control::PlaybackEq)
+            .then(|| bands::gain_range(p.pid))
+            .flatten();
+        if let Some(range) = &range
+            && eq
+                .bands
+                .iter()
+                .any(|b| b.min < *range.start() || b.max > *range.end())
+        {
+            caption(
+                ui,
+                format!("Headset range is {} to +{} dB.", range.start(), range.end()),
+            );
+            if !eq.gains().iter().all(|g| range.contains(g)) {
+                caption(
+                    ui,
+                    "Bring each band into range to apply this curve. The original is still saved locally.",
+                );
+            }
+        }
         if from_device
             && let Some(live) = live
             && use_device(&mut eq, live)
@@ -224,7 +311,7 @@ impl App {
                 if live.is_some() && !ready && !self.catalog_preview(p.pid) {
                     ui.disable();
                 }
-                form.equalizer(ui, &mut eq)
+                form.equalizer(ui, &mut eq, range)
             })
             .inner;
         let profile = self.library.products.get(&p.model).map(|s| &s.selected);
@@ -251,7 +338,8 @@ impl App {
         if ready
             && send
             && let Some(old) = live
-            && let Some(value) = device_target(&eq, p.pid, old)
+            && let Some(value) =
+                device_target(&eq, p.pid, old).map(|value| activate_eq(p.pid, value))
             && old != value
         {
             let value = match (old, value) {
@@ -264,6 +352,17 @@ impl App {
                     if chose_bank && !matches!(a, Curve::Custom(_)) =>
                 {
                     Value::SpeakerEq(Curve::RecallCustom)
+                }
+                (Value::NommoEq(a), Value::NommoEq(b))
+                    if chose_bank && b.preset == Bank::Custom =>
+                {
+                    if a.preset == Bank::Custom {
+                        return;
+                    }
+                    let Some(recall) = a.recall(p.pid) else {
+                        return;
+                    };
+                    Value::NommoEq(recall)
                 }
                 (Value::BandEq(a), Value::BandEq(b)) if chose_bank && a.index != b.index => {
                     Value::BandEq(b.selection())
@@ -285,7 +384,12 @@ impl App {
     }
 }
 impl Form {
-    fn equalizer(&mut self, ui: &mut Ui, eq: &mut Editor<'_>) -> bool {
+    fn equalizer(
+        &mut self,
+        ui: &mut Ui,
+        eq: &mut Editor<'_>,
+        range: Option<std::ops::RangeInclusive<i32>>,
+    ) -> bool {
         let mut chose_bank = false;
         let start = (eq.mode, eq.index(), eq.gains().to_vec());
         if eq.spec.modes.len() > 1 {
@@ -321,7 +425,7 @@ impl Form {
                     }
                 });
         }
-        chart(ui, eq);
+        chart(ui, eq, range);
         ui.horizontal_wrapped(|ui| {
             caption(ui, "Gain (dB)");
             if eq.changed() && command(ui, "Restore preset").clicked() {
@@ -339,11 +443,16 @@ impl Form {
         chose_bank
     }
 }
-fn chart(ui: &mut Ui, eq: &mut Editor<'_>) {
+fn chart(ui: &mut Ui, eq: &mut Editor<'_>, range: Option<std::ops::RangeInclusive<i32>>) {
     let bands: Vec<_> = eq
         .bands
         .iter()
-        .map(|f| (f.label.as_str(), f.min, f.max))
+        .map(|f| {
+            let (low, high) = range.as_ref().map_or((f.min, f.max), |r| {
+                (f.min.max(*r.start()), f.max.min(*r.end()))
+            });
+            (f.label.as_str(), low, high)
+        })
         .collect();
     let mut gains = eq.gains().to_vec();
     frequency_chart(ui, &bands, &mut gains);
@@ -353,6 +462,126 @@ fn chart(ui: &mut Ui, eq: &mut Editor<'_>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_explicit_edits_activate_an_audible_eq_switch() {
+        for pid in [0x555, 0x565, 0x56e, 0x567, 0x568] {
+            let original = bands::Bank {
+                index: 7,
+                gains: None,
+                enabled: bands::audible_switch(pid).then_some(false),
+            };
+            let p = &PRODUCTS[&pid];
+            let panel = panels::for_tab(p.model, "Sound")
+                .iter()
+                .find(|group| group.title == "Audio Equalizer")
+                .unwrap();
+            let mut eq = Editor::open("Sound", panel, |_| None).unwrap();
+            assert!(eq.select("Standard", "Custom"));
+            eq.edit(vec![2; 10]);
+            let preview = device_target(&eq, pid, Value::BandEq(original)).unwrap();
+            let Value::BandEq(plan) = preview else {
+                panic!()
+            };
+            assert_eq!(plan.enabled, original.enabled);
+            let Value::BandEq(write) = activate_eq(pid, preview) else {
+                panic!()
+            };
+            assert_eq!(write.enabled, original.enabled.map(|_| true));
+            assert_eq!(write.gains, Some([2; 10]));
+        }
+    }
+
+    #[test]
+    fn nommo_offscreen_cards_do_not_write_on_open() {
+        use crate::catalog::speakers::v2::{Equalizer, PRO, V2, X};
+        for pid in [PRO, V2, X] {
+            let cx = Context::default();
+            let mut app = App::workspace(&cx);
+            let p = &PRODUCTS[&pid];
+            let mut form = Form::default();
+            app.hardware.selected = Some(pid);
+            app.hardware.connected = vec![pid];
+            let state = Value::NommoEq(Equalizer {
+                preset: Bank::Custom,
+                bands: [-12, -8, 1, 0, 0, 2, -3, 4, 9, 12],
+            });
+            app.hardware.readings = vec![(Control::PlaybackEq, Ok(state), None)];
+            if pid != X {
+                app.hardware.readings.push((
+                    Control::Brightness {
+                        tx: 31,
+                        extended: true,
+                        zone: 0,
+                    },
+                    Ok(Value::Brightness(177)),
+                    None,
+                ));
+            }
+            for (section, name) in [
+                ("EQ", "Audio Equalizer"),
+                ("Lighting", "Effects"),
+                ("Lighting", "Brightness"),
+            ] {
+                let cards = groups(&app, p, section);
+                let cards: Vec<_> = cards.iter().filter(|g| g.name == name).collect();
+                if pid == X && section == "Lighting" {
+                    assert!(cards.is_empty());
+                    continue;
+                }
+                assert_eq!(cards.len(), 1);
+                assert_eq!(cards[0].hardware.is_some(), name != "Effects");
+                crate::ui::offscreen_frame(&cx, RawInput::default(), |ui| {
+                    ui.set_width(520.);
+                    app.render_group(ui, p, section, cards[0], &mut form, true);
+                });
+                assert!(app.pending.is_none());
+                assert!(form.draft.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn nommo_uses_the_ten_band_editor_and_distinguishes_local_presets() {
+        use crate::catalog::speakers::v2::{Equalizer, PRO, V2};
+        for pid in [PRO, V2, 0x55e] {
+            let tab = Control::PlaybackEq.tab_for(pid);
+            let panel = panels::for_tab(pid, tab)
+                .iter()
+                .find(|p| p.title == Control::PlaybackEq.label())
+                .unwrap();
+            let mut eq = Editor::open(tab, panel, |_| None).unwrap();
+            assert_eq!(eq.bands.len(), 10);
+            assert!(eq.bands.iter().all(|f| (f.min, f.max) == (-12, 12)));
+            let bands = [-12, 12, 0, 1, -2, 8, -7, 5, -3, 2];
+            for preset in [Bank::Game, Bank::Music, Bank::Movie, Bank::Custom] {
+                let old = Value::NommoEq(Equalizer { preset, bands });
+                assert!(use_device(&mut eq, old));
+                assert_eq!(device_target(&eq, pid, old), Some(old));
+                assert!(eq.select("Standard", "Custom"));
+                assert_eq!(eq.gains(), bands.map(i32::from));
+            }
+            let old = Value::NommoEq(Equalizer {
+                preset: Bank::Game,
+                bands,
+            });
+            assert!(eq.select("Standard", "Default"));
+            assert_eq!(device_target(&eq, pid, old).is_some(), pid == 0x55e);
+            assert!(eq.select("Standard", "Movie"));
+            eq.edit(vec![-12; 10]);
+            assert_eq!(
+                device_target(&eq, pid, old),
+                Some(Value::NommoEq(Equalizer {
+                    preset: Bank::Custom,
+                    bands: [-12; 10],
+                }))
+            );
+            if eq.spec.modes.len() > 1 {
+                eq.mode = 1;
+                assert!(device_target(&eq, pid, old).is_none());
+            }
+        }
+    }
     #[test]
     fn room_presets_use_codes_and_an_edit_preserves_other_signed_tenths() {
         for pid in [0x570, 0x5a2, 0xf66] {

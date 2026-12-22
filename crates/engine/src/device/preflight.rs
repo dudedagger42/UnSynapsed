@@ -88,7 +88,8 @@ pub struct ApplyCheck {
     pub fields: Fields,
     route: u16,
     pub slot: Option<u8>,
-    stored: Option<Slot>,
+    identity: Option<Slot>,
+    destination: u8,
     pub polling: Option<Polling>,
     pub(super) tracking: Option<Tracking>,
 }
@@ -103,18 +104,29 @@ impl ApplyCheck {
                 l.onboard_ids()?.contains(&key.id),
                 "Onboard profile no longer present. Refresh the mouse"
             );
-            self.stored = Some(key.clone());
+            self.destination = key.id;
+            self.identity = Some(key.clone());
             self.verify_profile(l)?;
         }
         Ok(())
     }
 
     pub(super) fn destination(&self) -> u8 {
-        self.stored.as_ref().map_or(0, |s| s.id)
+        self.destination
+    }
+
+    /// Pin the identity under the live overlay without selecting its stored bank.
+    pub fn pin_live(&mut self, l: &mut Link, key: &Slot) -> Result<()> {
+        ensure!(
+            self.destination == 0 && self.slot == Some(key.id),
+            "Active profile changed"
+        );
+        self.identity = Some(key.clone());
+        self.verify_profile(l)
     }
 
     pub(super) fn verify_profile(&self, l: &mut Link) -> Result<()> {
-        if let Some(key) = &self.stored {
+        if let Some(key) = &self.identity {
             ensure!(
                 l.mouse_key(key.id)? == *key,
                 "Onboard profile was replaced. Refresh the mouse"
@@ -207,7 +219,8 @@ impl Link {
             fields,
             route: self.pid,
             slot: expected_slot,
-            stored: None,
+            identity: None,
+            destination: 0,
             polling: None,
             tracking: None,
         };

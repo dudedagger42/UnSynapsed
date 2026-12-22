@@ -3,7 +3,7 @@
 //! readable, reversible Force Chroma Control command.
 use super::{Control, Link, PRODUCTS};
 use anyhow::{Context, Result, ensure};
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 use std::collections::BTreeMap;
 
 // isWDLSupported in the lighting manifests, keyed by base model, not PID.
@@ -20,6 +20,22 @@ const MODELS: &[u16] = &[
 pub enum Owner {
     App,
     Windows,
+    /// The device has Windows lighting, but its answer could not be read.
+    Unknown,
+}
+impl Owner {
+    /// Why lighting must not start. Inspecting and playing use this answer.
+    pub fn blocked(self) -> Option<&'static str> {
+        match self {
+            Self::App => None,
+            Self::Windows => Some(
+                "Windows Dynamic Lighting is selected. Switch to UnSynapsed in Settings → UnSynapsed → Device lighting.",
+            ),
+            Self::Unknown => Some(
+                "Could not read whether Windows controls this lighting. Wake the device, then try again.",
+            ),
+        }
+    }
 }
 
 fn address(pid: u16) -> Option<u8> {
@@ -48,11 +64,18 @@ fn read(l: &mut Link, tx: u8) -> Result<Owner> {
     }
 }
 
-/// `Some(true)` when apps control the lighting, `Some(false)` for Windows.
-/// `None` on connections without the readable command.
-pub(crate) fn status(l: &mut Link) -> Option<Result<bool>> {
+/// Who controls the lighting. `None` when the app would not ask this device.
+pub(crate) fn status(l: &mut Link) -> Option<Result<Owner>> {
     let tx = address(l.pid)?;
-    Some(read(l, tx).map(|owner| owner == Owner::App))
+    #[cfg(windows)]
+    if !crate::TEST_SUPPORT {
+        return match lamps() {
+            _ if !supported() => None,
+            Ok(lamps) => settle(arrays(&lamps, l.pid), || read(l, tx)),
+            Err(e) => Some(Err(e)),
+        };
+    }
+    crate::TEST_SUPPORT.then(|| read(l, tx))
 }
 
 fn change(l: &mut Link, expected: Owner, mut stop: impl FnMut() -> Result<()>) -> Result<Owner> {
@@ -137,30 +160,63 @@ pub fn supported() -> bool {
     *SUPPORTED
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 pub type Owners = BTreeMap<u16, Owner>;
 
-/// How many LampArray collections one physical device has. The Basilisk V3
-/// Pro receiver has two. Anything else is ambiguous.
+/// The LampArray collections of one product.
 #[cfg(any(windows, test))]
-fn arrays(lamps: &[(u16, Option<[u8; 16]>)], pid: u16) -> Option<usize> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Arrays {
+    None,
+    One,
+    /// One device with two collections, like the Basilisk V3 Pro receiver.
+    Pair,
+    /// More than one device, or no way to tell.
+    Unclear,
+}
+#[cfg(any(windows, test))]
+fn arrays(lamps: &[(u16, Option<[u8; 16]>)], pid: u16) -> Arrays {
     let mut own = lamps.iter().filter(|(id, _)| *id == pid).map(|(_, c)| c);
     match (own.next(), own.next(), own.next()) {
-        (Some(_), None, _) => Some(1),
-        (Some(Some(a)), Some(Some(b)), None) if a == b => Some(2),
-        _ => None,
+        (None, ..) => Arrays::None,
+        (Some(_), None, _) => Arrays::One,
+        (Some(Some(a)), Some(Some(b)), None) if a == b => Arrays::Pair,
+        _ => Arrays::Unclear,
     }
 }
-/// Ask once per collection. Unless every answer is the app, Windows owns it.
+/// Every collection of a device is behind one control interface, so there is
+/// one answer to read. It speaks for the device, not for one collection.
 #[cfg(any(windows, test))]
-fn settle(l: &mut Link, tx: u8, arrays: usize) -> Result<Owner> {
-    let mut owner = Owner::App;
-    for _ in 0..arrays {
-        if read(l, tx)? == Owner::Windows {
-            owner = Owner::Windows;
+fn settle(arrays: Arrays, read: impl FnOnce() -> Result<Owner>) -> Option<Result<Owner>> {
+    match arrays {
+        Arrays::None => None,
+        Arrays::One | Arrays::Pair => Some(read()),
+        Arrays::Unclear => Some(Err(anyhow::anyhow!(
+            "Connect only one device of this model"
+        ))),
+    }
+}
+/// Nothing shows that one write hands over two collections.
+#[cfg(any(windows, test))]
+fn switchable(arrays: Arrays) -> Result<()> {
+    ensure!(
+        arrays != Arrays::Pair,
+        "This receiver has two lighting collections, and switching both is not confirmed. Choose who controls it in Windows Settings → Personalization → Dynamic Lighting."
+    );
+    ensure!(
+        arrays == Arrays::One,
+        "Reconnect one compatible USB device, then refresh."
+    );
+    Ok(())
+}
+/// Add new answers. One that could not be read never clears a known handoff.
+#[cfg(any(windows, test))]
+pub fn remember(owners: &mut Owners, found: Owners) {
+    for (pid, owner) in found {
+        if owner != Owner::Unknown || owners.get(&pid) != Some(&Owner::Windows) {
+            owners.insert(pid, owner);
         }
     }
-    Ok(owner)
 }
 
 /// The product and physical device of every LampArray collection.
@@ -189,14 +245,17 @@ pub fn scan(usb: &[u16]) -> Owners {
     if !supported() || !usb.iter().any(|&pid| address(pid).is_some()) {
         return out;
     }
-    let Ok(devices) = lamps() else { return out };
+    let devices = lamps();
     for &pid in usb {
         let Some(tx) = address(pid) else { continue };
-        if let Some(count) = arrays(&devices, pid)
-            && let Ok(mut link) = PRODUCTS[&pid].open_controls()
-            && let Ok(owner) = settle(&mut link, tx, count)
-        {
-            out.insert(pid, owner);
+        let owner = match &devices {
+            Ok(devices) => settle(arrays(devices, pid), || {
+                read(&mut PRODUCTS[&pid].open_controls()?, tx)
+            }),
+            Err(_) => Some(Ok(Owner::Unknown)),
+        };
+        if let Some(owner) = owner {
+            out.insert(pid, owner.unwrap_or(Owner::Unknown));
         }
     }
     out
@@ -205,9 +264,10 @@ pub fn scan(usb: &[u16]) -> Owners {
 #[cfg(windows)]
 pub fn switch(pid: u16, expected: Owner, stop: impl FnMut() -> Result<()>) -> Result<Owner> {
     ensure!(
-        supported() && address(pid).is_some() && arrays(&lamps()?, pid).is_some(),
+        supported() && address(pid).is_some(),
         "Reconnect one compatible USB device, then refresh."
     );
+    switchable(arrays(&lamps()?, pid))?;
     change(&mut PRODUCTS[&pid].open_controls()?, expected, stop)
 }
 
@@ -256,38 +316,41 @@ mod tests {
         }
     }
     #[test]
-    fn two_arrays_of_one_device_count_and_any_windows_answer_wins() {
+    fn two_arrays_of_one_device_can_be_read_but_not_switched() {
         let (a, b) = (Some([1; 16]), Some([2; 16]));
         for (list, expected) in [
-            (vec![(0xab, a)], Some(1)),
-            (vec![(0xab, None)], Some(1)),
-            (vec![(0xab, a), (0x75, b), (0xab, a)], Some(2)),
-            (vec![(0xab, a), (0xab, b)], None),
-            (vec![(0xab, None), (0xab, None)], None),
-            (vec![(0xab, a), (0xab, a), (0xab, a)], None),
-            (vec![(0x75, a)], None),
+            (vec![(0xab, a)], Arrays::One),
+            (vec![(0xab, None)], Arrays::One),
+            (vec![(0xab, a), (0x75, b), (0xab, a)], Arrays::Pair),
+            (vec![(0xab, a), (0xab, b)], Arrays::Unclear),
+            (vec![(0xab, None), (0xab, None)], Arrays::Unclear),
+            (vec![(0xab, a), (0xab, a), (0xab, a)], Arrays::Unclear),
+            (vec![(0x75, a)], Arrays::None),
         ] {
             assert_eq!(arrays(&list, 0xab), expected);
         }
         assert_eq!(address(0xab), Some(0x1f));
-        for (replies, expected) in [
-            (vec![1, 1], Owner::App),
-            (vec![1, 0], Owner::Windows),
-            (vec![0, 1], Owner::Windows),
-            (vec![0, 0], Owner::Windows),
-        ] {
-            let writes = Rc::new(RefCell::new(vec![]));
-            let mut link = Link {
-                pid: 0xab,
-                io: Box::new(Mock {
-                    replies: replies.into(),
-                    writes: writes.clone(),
-                    header: [0; 90],
-                }),
-            };
-            assert_eq!(settle(&mut link, 0x1f, 2).unwrap(), expected);
-            assert!(writes.borrow().is_empty());
+        assert!(switchable(Arrays::One).is_ok());
+        let error = |n| switchable(n).unwrap_err().to_string();
+        assert!(error(Arrays::Pair).contains("two lighting collections"));
+        assert!(error(Arrays::Unclear).contains("Reconnect"));
+        assert!(error(Arrays::None).contains("Reconnect"));
+    }
+    #[test]
+    fn an_owner_that_cannot_be_read_is_not_free() {
+        use Owner::*;
+        for kind in [Arrays::One, Arrays::Pair] {
+            assert_eq!(settle(kind, || Ok(Windows)).unwrap().unwrap(), Windows);
+            assert!(settle(kind, || anyhow::bail!("Asleep")).unwrap().is_err());
         }
+        let never = || panic!("There is no single device to ask");
+        assert!(settle(Arrays::None, never).is_none());
+        assert!(settle(Arrays::Unclear, never).unwrap().is_err());
+        assert!(App.blocked().is_none());
+        assert!(Windows.blocked().is_some() && Unknown.blocked().is_some());
+        let mut owners = Owners::from([(1, Windows), (2, App), (3, Windows)]);
+        remember(&mut owners, [(1, Unknown), (2, Unknown), (3, App)].into());
+        assert_eq!(owners, [(1, Windows), (2, Unknown), (3, App)].into());
     }
     fn run(expected: Owner, replies: &[u8], stop: bool) -> (Result<Owner>, Vec<u8>) {
         let writes = Rc::new(RefCell::new(vec![]));

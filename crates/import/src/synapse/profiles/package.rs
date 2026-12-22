@@ -58,6 +58,7 @@ impl Envelope {
     }
 }
 
+#[derive(Clone)]
 pub struct Package {
     profiles: Vec<Value>,
     macros: Vec<Value>,
@@ -198,7 +199,12 @@ impl Package {
         options.timing = true;
         Ok(Self { profiles, macros })
     }
-    pub fn merge(mut self, options: &Options, lib: &Library) -> Result<(Library, String)> {
+    pub fn merge(
+        mut self,
+        options: &Options,
+        lib: &Library,
+        choices: &reuse::Choices,
+    ) -> Result<(Library, String)> {
         let mut records = Vec::new();
         for (mut data, choice) in self.profiles.into_iter().zip(&options.rows) {
             if !choice.enabled {
@@ -227,7 +233,7 @@ impl Package {
             m["legacyWheel"] = Value::Bool(options.legacy);
             m["playbackTiming"] = Value::Bool(options.timing);
         }
-        let mut batch = Batch::new(lib);
+        let mut batch = Batch::new(lib, choices);
         let pid = options.model;
         if matches!(pid, WIRED | DOCK) {
             let target = if pid == WIRED {
@@ -240,6 +246,7 @@ impl Package {
             let p = PRODUCTS.get(&pid).context("Unknown product")?;
             merge_catalog(p, &records, &self.macros, &mut batch)?;
         }
+        batch.session.verify()?;
         ensure!(
             batch.accepted > 0,
             "No supported profiles. {}",

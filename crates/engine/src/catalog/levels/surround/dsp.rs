@@ -1,6 +1,7 @@
 //! Shared stereo routing and speaker alignment. The audio callbacks only
 //! transfer bounded blocks. No files, endpoint queries or UI locks here.
 use super::*;
+use crossbeam_queue::ArrayQueue;
 use std::{
     collections::VecDeque,
     f32::consts::{FRAC_1_SQRT_2, TAU},
@@ -56,46 +57,49 @@ impl Frame {
 }
 #[derive(Clone)]
 pub(super) struct Tap {
-    data: Arc<Mutex<VecDeque<Frame>>>,
+    // One callback produces samples while another consumes them. Sharing
+    // a try_lock here used to drop whole audio blocks when the callbacks
+    // overlapped, even with plenty of samples already queued.
+    data: Arc<ArrayQueue<Frame>>,
     rate: u32,
 }
 impl Tap {
     pub fn new(rate: u32) -> Self {
         Self {
             rate,
-            data: Arc::new(Mutex::new(VecDeque::with_capacity(rate as usize / 4))),
+            data: Arc::new(ArrayQueue::new((rate as usize / 4).max(2))),
         }
     }
     pub(super) fn latest(&self, buffer: &mut [Pair]) -> bool {
-        let Ok(mut queue) = self.data.lock() else {
-            return false;
-        };
-        let count = buffer.len().min(queue.len());
-        for (out, sample) in buffer.iter_mut().rev().zip(queue.iter().rev()) {
+        // Read at most one snapshot, even if more samples keep arriving.
+        let available = self.data.len();
+        let count = buffer.len().min(available);
+        for _ in count..available {
+            self.data.pop();
+        }
+        let start = buffer.len() - count;
+        for out in &mut buffer[start..] {
+            let Some(sample) = self.data.pop() else {
+                return false;
+            };
             *out = sample.front;
         }
-        queue.clear();
         count > 0
     }
     pub fn feed(&self, n: usize, channels: usize, read: impl Fn(usize) -> f32) {
-        let Ok(mut queue) = self.data.try_lock() else {
-            return;
-        };
         if channels == 0 {
             return;
         }
         for offset in (0..n / channels).map(|j| j * channels) {
-            if queue.len() == queue.capacity() {
-                queue.pop_front();
-            }
-            queue.push_back(Frame::from(channels, |c| read(offset + c)));
+            self.data
+                .force_push(Frame::from(channels, |c| read(offset + c)));
         }
     }
 }
 pub(super) struct Input {
     tap: Tap,
     pos: f64,
-    primed: bool,
+    window: Option<(Frame, Frame)>,
     clock: f64,
 }
 impl Input {
@@ -103,38 +107,48 @@ impl Input {
         Self {
             tap,
             pos: 0.,
-            primed: false,
+            window: None,
             clock: 1.,
         }
     }
     pub(super) fn read(&mut self, out: &mut [Frame], rate: u32) {
         out.fill(Frame::default());
-        let Ok(mut queue) = self.tap.data.try_lock() else {
-            return;
-        };
+        let queue = &self.tap.data;
         let source = self.tap.rate;
         let target = f64::from(source) * 0.04;
-        if queue.len() > source as usize / 6 {
-            let drop = queue.len().saturating_sub(target as usize);
-            queue.drain(..drop);
+        let mut queued = queue.len();
+        if queued > source as usize / 6 {
+            for _ in target as usize..queued {
+                queue.pop();
+            }
+            self.window = None;
+            queued = queue.len();
             self.pos = 0.;
         }
-        if !self.primed && (queue.len() as f64) < target {
+        if rate == 0 || source == 0 || (self.window.is_none() && (queued as f64) < target) {
             return;
         }
-        self.primed = true;
+        let (mut a, mut b) = match self.window.take() {
+            Some(pair) => pair,
+            None => match (queue.pop(), queue.pop()) {
+                (Some(a), Some(b)) => (a, b),
+                _ => return,
+            },
+        };
         // Two USB endpoints have independent clocks. Correct steady drift
         // gently and restart with silence on a real underrun.
-        let drift = (queue.len() as f64 - target) / target;
+        let drift = (queued as f64 - target) / target;
         self.clock += 0.012 * ((1. + drift * 0.008).clamp(0.995, 1.005) - self.clock);
         let inc = f64::from(source) / f64::from(rate) * self.clock;
         for stereo in out {
-            if queue.len() < 2 {
-                self.primed = false;
-                self.pos = 0.;
-                break;
+            while self.pos >= 1. {
+                let Some(next) = queue.pop() else {
+                    self.pos = 0.;
+                    return;
+                };
+                self.pos -= 1.;
+                (a, b) = (b, next);
             }
-            let [a, b] = [queue[0], queue[1]];
             let lerp = |x: f32, y: f32| x + (y - x) * self.pos as f32;
             *stereo = Frame {
                 front: std::array::from_fn(|i| lerp(a.front[i], b.front[i])),
@@ -142,11 +156,8 @@ impl Input {
                 surround: std::array::from_fn(|i| lerp(a.surround[i], b.surround[i])),
             };
             self.pos += inc;
-            while self.pos >= 1. {
-                self.pos -= 1.;
-                queue.pop_front();
-            }
         }
+        self.window = Some((a, b));
     }
 }
 
@@ -394,6 +405,61 @@ impl Render for Sink {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn overlap_does_not_silence_buffered_audio() {
+        let tap = Tap::new(48_000);
+        tap.feed(3_000, 1, |_| 0.25);
+        // Simulate a render callback interrupting capture in the middle of
+        // feeding a block. No sleeps or assumptions about thread scheduling.
+        tap.feed(256, 1, |i| {
+            if i == 128 {
+                let mut read = Input::new(tap.clone());
+                let mut buffer = [Frame::default(); 256];
+                read.read(&mut buffer, 48_000);
+                assert!(buffer.iter().all(|f| f.front == [0.25; 2]));
+            }
+            0.125
+        });
+    }
+
+    #[test]
+    fn audio_windows_handle_drift_overflow_and_restart_after_an_underrun() {
+        for rate in [44_100, 48_000, 96_000] {
+            let tap = Tap::new(48_000);
+            let mut read = Input::new(tap.clone());
+            let mut buffer = [Frame::default(); 256];
+            tap.feed(2_000, 1, |_| 0.25);
+            for i in 0..120 {
+                let n = (i + 1) * 256 * 48_000 / rate - i * 256 * 48_000 / rate;
+                tap.feed(n, 1, |_| 0.25);
+                read.read(&mut buffer, rate as u32);
+                assert!(buffer.iter().all(|x| x.front == [0.25; 2]));
+            }
+            tap.feed(24_000, 1, |_| 0.375);
+            assert_eq!(tap.data.len(), 12_000);
+            read.read(&mut buffer, rate as u32);
+            assert!(buffer.iter().all(|x| x.front == [0.375; 2]));
+            for _ in 0..24 {
+                read.read(&mut buffer, rate as u32);
+            }
+            assert!(buffer.iter().all(|x| x.front == [0.; 2]));
+            tap.feed(2_000, 1, |_| -0.5);
+            read.read(&mut buffer, rate as u32);
+            assert!(buffer.iter().all(|x| x.front == [-0.5; 2]));
+        }
+    }
+
+    #[test]
+    fn spectrum_reads_a_bounded_snapshot_of_the_most_recent_frames() {
+        let tap = Tap::new(48_000);
+        let mut buffer = [[0.; 2]; 3];
+        tap.feed(10, 1, |i| i as f32 / 16.);
+        assert!(tap.latest(&mut buffer));
+        assert_eq!(buffer, [[7. / 16.; 2], [0.5; 2], [9. / 16.; 2]]);
+        assert!(!tap.latest(&mut buffer));
+    }
+
     #[test]
     fn capture_layout_clamps_and_keeps_back_channels_separate() {
         let values = [1., -1., 0.3, f32::NAN, 0.2, 0.4, 0.6, 0.8];

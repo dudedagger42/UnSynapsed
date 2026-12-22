@@ -102,6 +102,18 @@ pub fn binding(p: &Product, flow: Flow) -> Option<Binding> {
             enable_key: Some(toggle),
         });
     }
+    // The TE has two USB render endpoints. Its Volume Level card describes
+    // the hardware wheels and has no stored fader. Offer the system channels
+    // separately so a Game edit cannot be recalled on Chat (or vice versa).
+    if p.pid == super::kraken::INLINE && flow == Flow::Playback {
+        return Some(Binding {
+            flow,
+            tab: "Sound",
+            group: "Volume Level",
+            level: "Volume",
+            enable_key: Some("Enabled"),
+        });
+    }
     let (tab, group, level) = match flow {
         Flow::Playback if p.model == 0xf1b => ("Sound", "Playback Volume", "Playback Volume"),
         Flow::Playback => ("Sound", "Volume", "Volume"),
@@ -365,6 +377,12 @@ mod tests {
     }
     #[test]
     fn selected_channel_checked_before_and_after_only_explicit_changes() {
+        for pid in [0x057c, super::super::kraken::INLINE] {
+            assert!(binding(&PRODUCTS[&pid], Flow::Playback).is_some());
+            selected_channel(pid);
+        }
+    }
+    fn selected_channel(pid: u16) {
         let mut game = Channel {
             id: "dev-game".into(),
             label: "Game".into(),
@@ -378,7 +396,7 @@ mod tests {
             muted: Some(false),
         };
         let mut request = Request {
-            pid: 0x057c,
+            pid,
             flow: Flow::Playback,
             edit: None,
         };
@@ -485,6 +503,7 @@ mod tests {
         let bindings =
             |pid| [Flow::Capture, Flow::Playback].map(|f| binding(&PRODUCTS[&pid], f).is_some());
         assert_eq!(bindings(0x57c), [true, true]);
+        assert_eq!(bindings(0x520), [true, true]);
         assert_eq!(bindings(0x548), [false, true]);
         assert_eq!(bindings(0xa7), [false, false]);
     }

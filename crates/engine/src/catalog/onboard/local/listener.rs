@@ -13,7 +13,15 @@ const POD: u16 = 1 << 1;
 const MEDIA: u16 = 1 << 2;
 const SPECIAL: u16 = 1 << 4;
 const COOLING: u16 = 1 << 5;
+pub(super) const DYNAMIC: u16 = 1 << 6;
 const AXES: u16 = 1 << 11;
+
+// IOHID filters by report ID. Switchblade has a separate decoder to avoid
+// media-key collisions, but it uses the same physical report 4 as SPECIAL.
+#[cfg(any(target_os = "macos", test))]
+fn report_ids(bits: u16) -> u16 {
+    if bits == DYNAMIC { SPECIAL } else { bits }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Signal {
@@ -32,6 +40,7 @@ impl Trigger {
         match self {
             Self::Special(code) if reports::media(code).is_some() => SPECIAL | MEDIA,
             Self::Special(_) => SPECIAL,
+            Self::Dynamic(_) => DYNAMIC,
             Self::Cooling(_) => COOLING,
             Self::Pod(_) => POD | MEDIA,
             Self::Volume { .. } => MEDIA | RELATIVE,
@@ -40,6 +49,21 @@ impl Trigger {
         }
     }
 }
+// Published Switchblade samples have eight bytes including the report ID.
+// The full 16-byte interrupt report has the same one-code format.
+fn dynamic_payload(bytes: u32) -> bool {
+    matches!(bytes, 7 | 15)
+}
+
+pub(super) fn key_report(bits: u16, data: &[u8]) -> Option<&[u8]> {
+    if bits & DYNAMIC != 0 {
+        let (&id, keys) = data.split_first()?;
+        (id == 4 && dynamic_payload(keys.len().try_into().ok()?)).then_some(keys)
+    } else {
+        reports::decode(data)
+    }
+}
+
 fn mask(wanted: u16, desc: &[u8]) -> u16 {
     let mut mask = 0;
     if wanted & POD != 0 && pod::accepts_descriptor(desc) {
@@ -47,6 +71,9 @@ fn mask(wanted: u16, desc: &[u8]) -> u16 {
     }
     if wanted & SPECIAL != 0 && reports::accepts_descriptor(desc) {
         mask |= SPECIAL;
+    }
+    if wanted & DYNAMIC != 0 && reports::private_report(desc, 4, dynamic_payload, true) {
+        mask |= DYNAMIC;
     }
     if wanted & COOLING != 0 && cooling::accepts_descriptor(desc) {
         mask |= COOLING;
@@ -157,6 +184,10 @@ impl Listener {
     pub(super) fn require_vendor(&self, trigger: Trigger) -> Result<()> {
         let available = self.sources.iter().fold(0, |mask, s| mask | s.mask);
         match trigger {
+            Trigger::Dynamic(_) => ensure!(
+                available & DYNAMIC != 0,
+                "Could not read Switchblade keys on USB interface 1. Close other Switchblade applications and check access."
+            ),
             Trigger::Special(code) => {
                 ensure!(
                     available & SPECIAL != 0,
@@ -219,6 +250,11 @@ impl Listener {
 
     pub(super) fn open(pid: u16, triggers: impl Iterator<Item = Trigger>) -> Result<Self> {
         let wanted = triggers.fold(0, |m, t| m | t.wanted());
+        ensure!(
+            (wanted & DYNAMIC == 0 && !crate::catalog::switchblade::supported(pid))
+                || (wanted == DYNAMIC && crate::catalog::switchblade::supported(pid)),
+            "Invalid Switchblade key source"
+        );
         if super::keypad::supported(pid) {
             ensure!(
                 super::supported(pid) && matches!(wanted, 0 | AXES),
@@ -235,7 +271,7 @@ impl Listener {
         }
         let accepts = |d: &[u8]| mask(wanted, d);
         #[cfg(target_os = "macos")]
-        let devices = Device::open(pid, accepts)?;
+        let devices = Device::open(pid, |desc| report_ids(accepts(desc)))?;
         #[cfg(not(target_os = "macos"))]
         let devices = open(pid, accepts)?;
         let mut sources = Vec::new();
@@ -316,8 +352,8 @@ impl Listener {
                     if let Some(v) = layout.decode(data).filter(|v| *v != 0) {
                         consume(Signal::Wheel, Sample::Pulse(v))?;
                     }
-                } else if s.mask & SPECIAL != 0 && data[0] == 4 {
-                    let keys = reports::decode(data).context("Unexpected special-key report")?;
+                } else if s.mask & (SPECIAL | DYNAMIC) != 0 && data[0] == 4 {
+                    let keys = key_report(s.mask, data).context("Unexpected special-key report")?;
                     consume(Signal::Special, Sample::Keys(keys))?;
                 } else if s.mask & POD != 0 && data[0] == 1 {
                     if let Some(gesture) = pod::decode(data) {
@@ -363,6 +399,13 @@ impl Sample<'_> {
             (Self::Media(n), Trigger::Pod(gesture)) => n == gesture.media()?.0,
             (Self::Pod(g), Trigger::Pod(gesture)) if g == gesture => true,
             (Self::Keys(keys), Trigger::Special(code)) => keys.contains(&code),
+            // Switchblade sends one key code followed by padding. 04 00
+            // releases it. Other report-4 controls are not key snapshots.
+            (Self::Keys(keys), Trigger::Dynamic(code)) => match *keys.first()? {
+                0 => false,
+                active @ 0x50..=0x59 => active == code,
+                _ => return None,
+            },
             (Self::Button(button, pressed), Trigger::Keypad(id)) if button == id => pressed,
             (Self::Cooling(button), Trigger::Cooling(id)) if button == id => true,
             (Self::Dirs(dirs), Trigger::Stick(id)) => dirs.contains(&Some(id)),
@@ -642,6 +685,44 @@ fn calibration_input_is_bound_to_its_private_report() {
 #[cfg(test)]
 mod travel_tests {
     use super::*;
+    #[test]
+    fn switchblade_accepts_only_private_key_reports() {
+        let desc = [
+            5, 1, 9, 0, 0xa1, 1, 0x85, 4, 9, 3, 0x75, 8, 0x95, 15, 0x81, 0, 0xc0,
+        ];
+        let trigger = Trigger::Dynamic(0x50);
+        assert_eq!(mask(trigger.wanted(), &desc), DYNAMIC);
+        assert_eq!(report_ids(mask(trigger.wanted(), &desc)), 1 << 4);
+        assert_eq!(report_ids(SPECIAL | MEDIA), (1 << 4) | (1 << 2));
+        assert_eq!(report_ids(0), 0);
+        let mut short = desc;
+        short[13] = 7;
+        assert_eq!(mask(trigger.wanted(), &short), DYNAMIC);
+        assert_eq!(mask(Trigger::Special(0x50).wanted(), &short), 0);
+        assert!(key_report(SPECIAL, &[4; 8]).is_none());
+        assert!(key_report(DYNAMIC, &[1; 8]).is_none());
+        for len in 0..=48 {
+            assert_eq!(
+                key_report(DYNAMIC, &vec![4; len]).is_some(),
+                matches!(len, 8 | 16)
+            );
+        }
+        for (offset, byte) in [(3, 6), (7, 1), (9, 4), (11, 16), (13, 21)] {
+            let mut bad = desc;
+            bad[offset] = byte;
+            assert_eq!(mask(trigger.wanted(), &bad), 0);
+        }
+        assert_eq!(Sample::Media(-1).pressed(trigger), None);
+        assert_eq!(Sample::Keys(&[0x50, 0]).pressed(trigger), Some(true));
+        assert_eq!(Sample::Keys(&[0x51, 0x50]).pressed(trigger), Some(false));
+        assert_eq!(Sample::Keys(&[0x00, 0x50]).pressed(trigger), Some(false));
+        assert_eq!(Sample::Keys(&[0x60, 0x50]).pressed(trigger), None);
+        assert_eq!(Sample::Keys(&[]).pressed(trigger), None);
+        assert_eq!(
+            Sample::Media(-1).pressed(Trigger::Special(0x50)),
+            Some(true)
+        );
+    }
     #[test]
     fn switch_ignores_other_events_and_collections() {
         let mut desc = [

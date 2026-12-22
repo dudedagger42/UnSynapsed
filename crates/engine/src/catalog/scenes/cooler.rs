@@ -64,6 +64,7 @@ fn selected(program: &Program) -> Result<[bool; 3]> {
     })
 }
 pub(super) struct Cooler {
+    pub(super) game: Option<crate::chroma::Paint>,
     pub(super) token: u64,
     pub(super) program: Program,
     rows: [bool; 3],
@@ -73,6 +74,28 @@ pub(super) struct Cooler {
     meter: Option<meter::Meter>,
 }
 impl Cooler {
+    pub(super) fn probe(&self) -> Result<Panel> {
+        Lights::open(Some(&self.lights))?;
+        Ok(panel())
+    }
+
+    pub(super) fn attach_game(&mut self, paint: &crate::chroma::Paint) -> Result<()> {
+        let enabled = self.lights.enabled_rows()?;
+        if self.token == 0 {
+            self.rows = enabled;
+            ensure!(self.rows.contains(&true), "Cooler lighting is off");
+        } else {
+            ensure!(
+                self.rows
+                    .iter()
+                    .zip(enabled)
+                    .all(|(&active, on)| !active || on),
+                "Some cooler zones are off"
+            );
+        }
+        self.game = Some(paint.clone());
+        Ok(())
+    }
     pub(super) fn prepare(
         previous: Option<&Self>,
         requested: &Panel,
@@ -90,6 +113,7 @@ impl Cooler {
         ensure!(rows.contains(&true), "Select a light on the cooler.");
         Ok(Self {
             program: p.clone(),
+            game: None,
             rows,
             token: g.token,
             start: g.start,
@@ -103,6 +127,18 @@ impl Cooler {
         self.frame()
     }
     pub(super) fn frame(&mut self) -> Result<()> {
+        if let Some(game) = &self.game {
+            let mut frame = [0u8; 162];
+            for (i, led) in frame.chunks_exact_mut(3).enumerate() {
+                led.copy_from_slice(&game.frame.zone(0, i / 18, 3));
+            }
+            let refresh = self.verified.elapsed() >= Duration::from_secs(1);
+            self.lights.show(self.rows, &frame, refresh)?;
+            if refresh {
+                self.verified = Instant::now();
+            }
+            return Ok(());
+        }
         let peak = self
             .meter
             .as_mut()
@@ -128,32 +164,7 @@ fn render(program: &Program, now: Duration, peak: f32) -> Result<[u8; 162]> {
     let map = layout::find(PID, 0).context("Missing cooler light map")?;
     let mut frame = [0; 162];
     for c in &map.cells {
-        let (color, level) = match program {
-            Program::Preset(l) => {
-                let time = now.as_secs_f32();
-                let rgb = match l.effect {
-                    0 => [0; 3],
-                    1 => l.rgb,
-                    2 if !l.random => l.rgb.map(|v| {
-                        (v as f32 * (0.5 + 0.5 * (time * std::f32::consts::PI).cos())).round() as u8
-                    }),
-                    3 => crate::studio::rainbow(time / 9.),
-                    _ => bail!("Choose a Studio effect for the cooler"),
-                };
-                (rgb, l.brightness())
-            }
-            Program::Layers(t) => (
-                t.pixel(
-                    (now.as_millis() % u128::from(t.length)) as u32,
-                    c.region,
-                    map,
-                    c,
-                    peak,
-                )?,
-                t.level,
-            ),
-        };
-        let rgb = color.map(|x| adaptive::scale(x, level));
+        let rgb = pixel(program, now, peak, map, c)?;
         for a in &c.leds {
             let offset = (usize::from(a / 32) * 18 + usize::from(a % 32)) * 3;
             frame

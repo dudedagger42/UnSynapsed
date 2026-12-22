@@ -3,6 +3,7 @@ use crate::{
     catalog::{
         hanbo,
         presets::{self, LINK_PORTS, port_key},
+        speakers::v2,
         strips,
     },
     studio::{
@@ -91,7 +92,12 @@ fn value(ed: &Editor, k: &str, default: i32) -> i32 {
 fn fields(ui: &mut Ui, p: &Product, form: &mut Form, ids: &[(u8, String)]) {
     let k = port_key(None, LINK_PORTS);
     let mut global = form.get(&k) != Some(&Preference::Toggle(false));
-    if ui.checkbox(&mut global, LINK_PORTS).changed() {
+    let link_label = if v2::lighting(p.pid) {
+        "Use the same effect on both speakers"
+    } else {
+        LINK_PORTS
+    };
+    if ui.checkbox(&mut global, link_label).changed() {
         form.set(k, Preference::Toggle(global));
     }
     let mut zone = None;
@@ -134,6 +140,9 @@ fn zones(
     form: &Form,
     active: Option<&crate::studio::layout::Layout>,
 ) -> Vec<(u8, String)> {
+    if v2::lighting(p.pid) {
+        return vec![(17, "Left speaker".into()), (16, "Right speaker".into())];
+    }
     if p.pid == hanbo::PID {
         return vec![
             (4, "Pump cap".into()),
@@ -195,6 +204,11 @@ impl App {
             caption(
                 ui,
                 "Ambient samples the selected area of your primary display while the effect runs, including in the tray. Only the average color is used. No images are saved.",
+            );
+        } else if v2::lighting(p.pid) {
+            caption(
+                ui,
+                "Keep UnSynapsed open to stream colors. Stop to return to the built-in cycle. Colors cannot be read back. Close other RGB apps first.",
             );
         } else {
             caption(

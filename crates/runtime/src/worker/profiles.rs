@@ -1,9 +1,92 @@
-//! Select an existing profile. This path cannot create a slot, upload a
-//! macro, apply a draft, or change the device operating mode.
+//! Stored switches and local activation are separate operations. Neither
+//! creates a profile slot or changes the device operating mode.
 use super::*;
 use crate::catalog::onboard::{Inventory as Slots, Request, Response};
 use crate::link::commands;
 use anyhow::{bail, ensure};
+
+/// A user-selected local mouse profile. Never turn a live selection into
+/// an Area::All write, even if the current slot is linked to another profile.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Local {
+    pub pid: u16,
+    pub from: Slot,
+    pub profile: Profile,
+    pub macros: Vec<Sequence>,
+}
+
+impl Local {
+    pub fn prepare(pid: u16, from: Slot, library: &Library, name: &str) -> Result<Self> {
+        ensure!(
+            !Profile::reserved_name(name) && !library.onboard.values().any(|s| s == name),
+            "Select an unlinked local profile"
+        );
+        let profile = library
+            .profiles
+            .iter()
+            .find(|p| p.target == Target::Mouse && p.name == name)
+            .context("Local mouse profile no longer exists")?;
+        profile.device_keys_ready()?;
+        let mut macros = Vec::new();
+        for m in &library.macros {
+            if profile.local_names().any(|n| n == &m.name) {
+                macros.push(
+                    m.playable(&library.macros)
+                        .with_context(|| format!("Cannot activate “{}”", m.name))?
+                        .into_owned(),
+                );
+            }
+        }
+        Ok(Self {
+            pid,
+            from,
+            profile: profile.clone(),
+            macros,
+        })
+    }
+
+    pub(super) fn apply(
+        &self,
+        link: &mut Link,
+        upload: bool,
+        active: &mut Option<LocalState>,
+    ) -> Result<Option<KeyRead>> {
+        ensure!(
+            link.pid == self.pid && self.profile.target == Target::Mouse,
+            "Mouse connection changed. Select the profile again."
+        );
+        let mut p = self.profile.clone();
+        [p.hz, p.game_hz] = p.rates(self.pid);
+        let mut check = link.prepare_apply(Area::Keys, &p)?;
+        check.pin_live(link, &self.from)?;
+        let dpi = p.stages[p.active];
+        ensure!(
+            sensitivity::Sensor::new(self.pid)
+                .is_some_and(|s| s.accepts(sensitivity::Action::Clutch(dpi))),
+            "Unsupported profile DPI"
+        );
+        if p.local_names().next().is_some()
+            && let MacroResolution::UploadRequired =
+                link.resolve_for_apply(&check, &mut p, &self.macros, upload)?
+        {
+            return Ok(None);
+        }
+        *active = LocalState::switch(link, &check, &self.from, &p, active.as_ref(), Some(dpi))?;
+        let resolved = self
+            .profile
+            .maps
+            .iter()
+            .filter(|(_, b)| {
+                b.kind == ActionKind::SavedSetting || b.kind.is_macro() && b.value == 0
+            })
+            .map(|(&k, _)| (k, p.maps[&k].clone()))
+            .collect();
+        Ok(Some(KeyRead::Applied {
+            resolved,
+            local: self.macros.clone(),
+        }))
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct Switch {
@@ -73,6 +156,7 @@ fn select_existing(
     };
     ticket.check(&before, &dest)?;
     if old != id {
+        live.end_games(link, &Default::default())?;
         live.stop_preview(link, None)?;
     }
     link.verify()?;
@@ -115,6 +199,11 @@ impl Session {
             let selected = inv.key(ticket.target.id)?;
             ticket.check(&previous, &selected)?;
             let next = if previous == selected {
+                if !ticket.resume_only
+                    && let Some(local) = self.extra.local.get(&pid)
+                {
+                    local.release(pid, &self.radios, selected.id)?;
+                }
                 inv
             } else {
                 let Response::Switched(now) = self
@@ -130,6 +219,7 @@ impl Session {
                 next.key(next.active)? == selected,
                 "Unexpected profile after switching"
             );
+            self.extra.local.remove(&pid);
             return Ok(Switched {
                 previous,
                 selected,
@@ -160,6 +250,11 @@ impl Session {
         let changed = previous != selected;
         if changed {
             self.forget_slot();
+        } else if !ticket.resume_only
+            && let Some(active) = &self.local_profile
+        {
+            active.release(l, &selected)?;
+            self.local_profile = None;
         }
         let l = self.link.as_mut().unwrap();
         let mut snap = l.snapshot(true)?;

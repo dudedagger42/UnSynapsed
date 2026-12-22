@@ -197,7 +197,7 @@ impl App {
                         }
                     } else {
                         let ready = connected
-                            && self.surround.is_none()
+                            && !self.routing_audio()
                             && state.scan.is_none()
                             && state.devices.as_ref().is_some_and(Result::is_ok);
                         if primary(ui, "Start mixer", ready) {
@@ -226,7 +226,7 @@ impl App {
                 if !connected {
                     caption(ui, "Connect the device to start mixing.");
                 }
-                if self.surround.is_some() {
+                if self.routing_audio() {
                     caption(
                         ui,
                         "Stop the current audio preview or routing session first.",
@@ -256,7 +256,7 @@ impl App {
                         );
                     }
                     if matches!(state.dialog, Some(Dialog::Start)) {
-                        let controls = connected && !active && state.scan.is_none() && self.surround.is_none();
+                        let controls = connected && !active && state.scan.is_none() && !self.routing_audio();
                         if let Some(confirmed) = review(ui, p, devices, controls) {
                             state.dialog = None;
                             if confirmed

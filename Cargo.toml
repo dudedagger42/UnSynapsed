@@ -33,12 +33,15 @@ image = { version = "=0.25.10", default-features = false, features = ["png", "jp
 anyhow = "1"
 directories = "6"
 raw-window-handle = "0.6"
+# The Switchblade display uses bulk USB endpoints, separate from its HID keys.
+nusb = { version = "=0.2.9", default-features = false }
 tempfile = "3"
 snap = "1.1.1"
 crc32c = "0.6"
+crossbeam-queue = "0.3"
 roxmltree = "0.21"
 dtls = "=0.17.4"
-tokio = { version = "1", default-features = false, features = ["rt", "time", "net"] }
+tokio = { version = "1", default-features = false, features = ["rt", "time", "net", "io-util", "sync", "macros"] }
 mdns-sd = { version = "0.23", default-features = false }
 if-addrs = "0.15"
 socket2 = { version = "0.6", features = ["all"] }

@@ -34,11 +34,7 @@ impl WindowKeys {
     fn new(target: &Target, config: &Config) -> Result<Self> {
         let display = std::env::var("DISPLAY").unwrap_or_default();
         ensure!(
-            crate::foreground::x11::local_display(
-                &display,
-                std::env::var("XDG_SESSION_TYPE").ok().as_deref(),
-                std::env::var_os("WAYLAND_DISPLAY").is_some()
-            ),
+            crate::foreground::x11::local_display(&display),
             "Local key playback requires a local X11 session"
         );
         let (conn, idx) = x11rb::connect(Some(&format!("unix/{display}")))?;

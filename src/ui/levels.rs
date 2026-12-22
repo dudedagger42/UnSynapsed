@@ -23,6 +23,21 @@ pub(super) struct Shown {
     pub enabled: bool,
 }
 impl State {
+    #[cfg(target_os = "linux")]
+    pub fn mic_still_selected(&self, route: crate::catalog::levels::surround::Route) -> bool {
+        let Some(panel) = self.0.get(&(route.pid, Flow::Capture)) else {
+            return false;
+        };
+        // A page change briefly clears the list while the same selection
+        // is refreshed. Never follow the picker over to another microphone.
+        if panel.result.is_none() {
+            return panel.selected.is_some();
+        }
+        self.preview_channel(route.pid).is_some_and(|mic| {
+            crate::catalog::levels::surround::voice::input_route(route.pid, mic) == route
+        })
+    }
+
     pub fn preview_channel(&self, pid: u16) -> Option<&crate::catalog::levels::Channel> {
         let panel = self.0.get(&(pid, Flow::Capture))?;
         panel
@@ -80,7 +95,11 @@ impl State {
         let channels = match result {
             Ok(rows) => rows,
             Err(message) => {
-                caption(ui, format!("{message} Edits stay in the local profile."));
+                if pid == crate::catalog::kraken::INLINE && flow == Flow::Playback {
+                    caption(ui, message);
+                } else {
+                    caption(ui, format!("{message} Edits stay in the local profile."));
+                }
                 if primary(ui, "Refresh channels", ready) {
                     shown.request = Some(request);
                 }
@@ -104,6 +123,7 @@ impl State {
             ComboBox::from_id_salt(("audio-channel", pid, flow))
                 .selected_text(label)
                 .width(ui.available_width().min(320.))
+                .truncate()
                 .show_ui(ui, |ui| {
                     for (i, row) in channels.iter().enumerate() {
                         let l = format!("{} · {}", i + 1, row.label);
@@ -115,7 +135,9 @@ impl State {
                             panel.percent = None;
                         }
                     }
-                });
+                })
+                .response
+                .on_hover_text(label);
         }
         let Some(active) = channels
             .iter()
@@ -362,6 +384,80 @@ impl App {
                 .show(ui, pid, connected, self.pending.is_none())
         {
             self.send(Job::MicSource(request));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::catalog::{
+        PRODUCTS,
+        kraken::INLINE,
+        levels::{Channel, binding},
+    };
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn mic_route_survives_panel_refresh_but_never_follows_a_new_input() {
+        let mut state = State::default();
+        let channel = |id: &str| Channel {
+            id: id.into(),
+            label: "Headset".into(),
+            levels: vec![0.2],
+            muted: Some(false),
+        };
+        let pid = 0x0555;
+        let route = crate::catalog::levels::surround::voice::input_route(pid, &channel("usb-1"));
+        let key = (pid, Flow::Capture);
+        assert!(!state.mic_still_selected(route));
+        state.0.entry(key).or_default().selected = Some("usb-1".into());
+        assert!(state.mic_still_selected(route));
+        let list = vec![channel("usb-1"), channel("usb-2")];
+        state.received(pid, Flow::Capture, Ok(list));
+        assert!(state.mic_still_selected(route));
+        state.0.get_mut(&key).unwrap().selected = Some("usb-2".into());
+        assert!(!state.mic_still_selected(route));
+        state.0.get_mut(&key).unwrap().selected = Some("usb-1".into());
+        state.received(pid, Flow::Capture, Ok(vec![channel("usb-2")]));
+        assert!(!state.mic_still_selected(route));
+        state.received(pid, Flow::Capture, Err("disconnected".into()));
+        assert!(!state.mic_still_selected(route));
+    }
+
+    #[test]
+    fn tournament_controller_never_chooses_between_game_and_chat() {
+        let ctx = Context::default();
+        let b = binding(&PRODUCTS[&INLINE], Flow::Playback).unwrap();
+        let pair = (INLINE, Flow::Playback);
+        let mut state = State::default();
+        let draw = |state: &mut State, width| {
+            let mut shown = Shown::default();
+            crate::ui::offscreen_frame(&ctx, RawInput::default(), |ui| {
+                ui.set_width(width);
+                shown = state.show(ui, INLINE, b, true, (None, None), false);
+                assert!(ui.min_rect().width() <= width + 1.);
+            });
+            shown
+        };
+        let query = draw(&mut state, 300.).request.unwrap();
+        assert_eq!((query.pid, query.flow), pair);
+        assert!(query.edit.is_none());
+        let channels = ["Game", "Chat"].map(|name| Channel {
+            id: name.to_owned(),
+            label: format!("Razer USB Audio Controller - {name} (Kraken Tournament Edition)"),
+            levels: vec![0.5],
+            muted: Some(false),
+        });
+        state.received(INLINE, b.flow, Ok(channels.to_vec()));
+        assert!(draw(&mut state, 300.).request.is_none());
+        assert!(state.0[&pair].selected.is_none());
+        state.0.get_mut(&pair).unwrap().selected = Some("Chat".into());
+        for width in [300., 405., 550.] {
+            let shown = draw(&mut state, width);
+            assert!(shown.level && shown.enabled);
+            assert!(shown.request.is_none());
+            assert_eq!(state.0[&pair].selected.as_deref(), Some("Chat"));
         }
     }
 }

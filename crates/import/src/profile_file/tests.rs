@@ -238,6 +238,55 @@ fn catalog_rejects_malformed_stages_wrong_sensor_and_slot_claims() -> Result<()>
 }
 
 #[test]
+fn switchblade_profile_keeps_icons_and_bindings_together_only_on_matching_models() -> Result<()> {
+    use crate::catalog::switchblade::{KEY, Screens, Target as Display};
+    use crate::product::{Assignment, Preference};
+
+    let dir = tempfile::tempdir()?;
+    for pid in [0x0114, 0x0116] {
+        let mut lib = Library::default();
+        let set = lib.products.entry(pid).or_default();
+        let mut screens = Screens::blank(Display::PANEL);
+        let key = Display::keys().last().unwrap();
+        screens.set(key, Screens::blank(key).get(key).cloned())?;
+        set.preferences
+            .entry("Default".into())
+            .or_default()
+            .insert(KEY.into(), Preference::Switchblade(Box::new(screens)));
+        set.entries.get_mut("Default").unwrap()[0]
+            .insert("SWITCHBLADE_10".into(), Assignment::default());
+        let path = File::library(&lib, pid)?.export(dir.path())?;
+        let (back, _) = File::open(&path, Some(pid))?.merge(&lib, route(DOCK).model)?;
+        assert_eq!(back, lib);
+        assert!(File::open(&path, Some(0x0210)).is_err());
+        let mut data: Value = serde_json::from_slice(&fs::read(&path)?)?;
+        for bad in 0..3 {
+            let mut import = data.clone();
+            let item = &mut import["profiles"][0]["Controls"];
+            match bad {
+                0 => item["buttons"].as_array_mut().unwrap().swap(0, 1),
+                1 => {
+                    let screens = item["preferences"]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove(KEY)
+                        .unwrap();
+                    item["preferences"]["typo"] = screens;
+                }
+                _ => item["preferences"][KEY] = json!({"Choice": "Other"}),
+            }
+            fs::write(&path, serde_json::to_vec(&import)?)?;
+            assert!(File::open(&path, None).is_err());
+        }
+        data["model"] = json!(0x0210);
+        data["profiles"][0]["Controls"]["buttons"] = json!([{}, {}]);
+        fs::write(&path, serde_json::to_vec(&data)?)?;
+        assert!(File::open(&path, None).is_err());
+    }
+    Ok(())
+}
+
+#[test]
 fn local_stage_profile_round_trip_validates_the_sensor_and_active_row() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let pid = 0x46;

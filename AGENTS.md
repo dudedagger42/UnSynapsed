@@ -1,0 +1,83 @@
+# Working on UnSynapsed
+
+UnSynapsed is a Rust desktop app built with egui for Windows, Linux and macOS. Device configuration works offline without Synapse, an account or telemetry. Keep network features such as update checks and LAN discovery user-initiated.
+
+Read [CONTRIBUTING.md](CONTRIBUTING.md) and the `//!` headers of the modules you touch. Check related issues, pull requests and existing tests. For device changes, start with the [catalog audit](docs/catalog-audit.md) and [device implementation guide](docs/adding-a-mouse.md).
+
+## Protect real hardware
+
+**Start with a simulation.** Launching the desktop app can resume saved automations. Use `ui::offscreen_frame` for UI work and a mock transport for protocol tests. Automated tests must never open physical devices or modify a user's library.
+
+- **Identify the target.** A product ID (PID) selects a protocol. Two identical devices can share it. Check the physical unit, connection, interface and receiver child. Reject ambiguous matches.
+- **Require evidence for each connection.** Cite protocol documentation or capture observed behavior in a sanitized test. Never infer write support from a related model or another control. Start with identification only when evidence is missing.
+- **Before a live write**, get the owner's approval for the change and recovery plan. Back up the original state. Test one reversible setting at a time. Leave firmware flashing to official tools.
+- **Verify and restore.** Read the change back, restore the original and read it again. If the device only acknowledges receipt, explain what remains unknown and how to recover manually.
+- **On timeout**, read back first. The write may have succeeded. Never blindly resend it or overwrite an external change during rollback. Stop and report any uncertainty about identity or restoration.
+
+## Choose a diagnostic
+
+Use the hexadecimal **connection PID** for device commands. In PowerShell, pipe output to `Out-String` to wait for the desktop executable, as in `.\UnSynapsed.exe --catalog keyboard | Out-String`.
+
+| Question | Command | Scope |
+| --- | --- | --- |
+| What does this build support? | `--catalog [FILTER]`, `--audit-catalog` | Offline list or JSON. No device or profile access. |
+| What is connected? | `--inventory` | Enumerates IDs, interfaces and usages. |
+| Which controls respond? | `--read-controls PID` | Reads a catalog connection. |
+| Does a dedicated route work? | `--check-device PID` | Checks settings, bindings and macro references with writes blocked. |
+| Will a draft encode? | `--check-drafts FILE` | Checks local data without opening a mouse. |
+| What would an import change? | `--check-buttons PID [DB]`, `--check-profiles [DB]`, `--check-macros [PATH...]` | Previews without saving. |
+
+**The corresponding `--import-*` commands modify the local library.** Test with isolated copies. Back up the [whole data folder](docs/guide.md#separate-device-libraries), including `devices/`, before a migration.
+
+Exit the app from the tray before `--read-controls`, `--check-device`, `--status` or `--probe`. Closing the window can leave the hardware lock held. See [Diagnostics](docs/guide.md#diagnostics) for all options.
+
+## Find the right layer
+
+The workspace has the app at the root and five crates under `crates/`. Each crate may only use the ones below it: the app, then `import`, `runtime` and `wifi`, then `engine`, then `base`. The [guide](docs/guide.md) lists what each one holds.
+
+| Area | Start here |
+| --- | --- |
+| Entry points | `src/main.rs` handles startup and CLI flags. `src/audit.rs` reports compiled capabilities. |
+| Catalog and layouts | `devices/catalog.tsv` uses hexadecimal IDs. `devices/layouts.json` keys models by decimal ID. Neither a layout nor a field in `devices/panels.json` grants hardware access. |
+| Protocol data | Treat changes to `devices/onboard.tsv`, `devices/cooling.tsv` and `devices/leds.tsv` as protocol changes. Rebuild after editing compiled data. |
+| Hardware | `crates/engine/src/catalog.rs` and `crates/engine/src/catalog/` implement shared controls. `crates/engine/src/routes.rs` and `crates/engine/src/device.rs` handle dedicated routes. `crates/engine/src/link.rs` handles USB reports. |
+| Device identity | `crates/engine/src/catalog/units.rs` and `src/ui/units.rs` scope each unit's editor and worker. See `crates/engine/src/pairing/radio.rs` for shared receivers. |
+| Desktop | Follow an action from `src/ui/` through `Job` and `Reply` in `crates/runtime/src/worker.rs` and back to `src/ui.rs`. Check `src/ui/automatic.rs` for edit-triggered writes. |
+| Profiles | `crates/engine/src/model.rs` and `crates/engine/src/product.rs` hold saved data. `src/ui/switching.rs` and `crates/runtime/src/worker/profiles.rs` handle selection and activation. `crates/engine/src/catalog/onboard.rs` handles catalog storage. |
+| Assignments | `crates/engine/src/bindings.rs` and `crates/engine/src/bindings/` encode actions and macros. See `crates/engine/src/game_keys/` for foreground mappings and `crates/engine/src/catalog/onboard/local.rs` for local playback. |
+| Imports and files | `crates/import/src/synapse/` reads Synapse data. `crates/base/src/storage.rs` provides file locks and checked replacement. |
+| Lighting | `crates/engine/src/studio.rs` and `crates/engine/src/studio/` sample the timeline without I/O. `crates/engine/src/live_effects.rs` handles live device effects. |
+
+## Keep changes compatible
+
+- **Check every affected model and transport.** Share fixes by capability. Derive device and profile names from the catalog and library. Keep general settings device-neutral.
+- **Trace inputs and outputs separately.** The live mouse path maps left tilt to switch 52 in `crates/engine/src/catalog/buttons.rs`. Scroll left is output 104 in `crates/engine/src/bindings.rs`. Never derive either from the diagram order.
+- Keep blocking I/O off the UI thread. Recheck the target, slot, layer and old values before writing. Discard stale replies after reconnects, profile changes or plate swaps.
+- Validate lengths, echoed fields and firmware limits. Preserve unrelated register bits. Explain errors with `anyhow`, `ensure!` and `.context()`. Show failed reads as unknown and never write a fallback value.
+
+### Profiles, macros and imports
+
+- Separate editor drafts, saved profiles, live overrides and onboard slots. Preview and refresh must leave hardware unchanged. Preserve confirmation for full writes and new onboard macro uploads. Respect the lighting opt-out.
+- Slot IDs and names can be reused. Verify macro metadata and events. Keep dedicated recovery in `crates/engine/src/device/flash.rs` separate from `crates/engine/src/catalog/onboard/macros.rs`. After [interrupted uploads](docs/guide.md#interrupted-onboard-writes), leave uncertain slots intact and report their IDs.
+- `product::preference_key` uses section, title and label text. Preserve storage keys and serialized IDs across renames or migrate them and test older files. Use `storage::persist_checked` under the file lock to catch concurrent edits.
+- Treat imported commands as data. Never launch a program, arm playback or write to hardware during import.
+
+## Run the checks
+
+Use the Rust version pinned in [CI](.github/workflows/ci.yml) and the [platform prerequisites](docs/guide.md#building). From the repository root, fetch missing dependencies once with `cargo fetch --locked`. Start with a focused test such as `cargo test --locked --offline worker::preflight_tests`. While you work, `cargo test --locked --offline -p unsynapsed-runtime` tests one crate. Then run the full checks, which cover every crate.
+
+```sh
+cargo fmt --all -- --check
+cargo clippy --locked --offline --all-targets -- -D warnings
+cargo test --locked --offline
+```
+
+- Add regression tests beside the fix. Use `crates/engine/src/simulation.rs` or a nearby mock to assert exact bytes. Cover malformed replies, lost acknowledgments and stale state. See `crates/runtime/src/worker/preflight_tests.rs` for examples that assert **zero writes** on rejection.
+- Keep platform code behind `cfg`. Check affected platforms, window sizes and display scales. The desktop build works without the [optional Windows driver](drivers/windows/README.md).
+
+## Prepare a pull request
+
+- Keep the diff focused. Update user-facing docs and include a screenshot for visible UI changes.
+- Say what changed and what remains unverified. Distinguish simulations, cross-compilation, native tests and physical results. For live tests, report the model, connection, OS, firmware if known, and restoration outcome.
+- Remove serial numbers, personal paths, key assignments and recordings from shared logs and screenshots. Keep raw captures, vendor code, signing secrets and builds out of commits.
+- The maintainer signs releases offline. Leave versions, tags and the public verification key alone unless asked to prepare a [release](docs/releasing.md).
