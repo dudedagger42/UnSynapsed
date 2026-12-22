@@ -58,6 +58,19 @@ jobs:
             codesign --force --sign - --timestamp=none "$out"
             codesign --verify "$out"
           done
+      - name: Check binary sizes for the updater
+        if: github.event_name != 'pull_request'
+        shell: bash
+        run: |
+          for file in candidates/UnSynapsed-*; do
+            bytes=$(wc -c < "$file")
+            if (( bytes > 256 * 1024 * 1024 )); then
+              echo "::error::$file exceeds the 256 MiB signing and update limit."
+              exit 1
+            elif (( bytes > 128 * 1024 * 1024 )); then
+              echo "::warning::$file would block automatic updates from 0.1.0 on every platform."
+            fi
+          done
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: github.event_name != 'pull_request'
         with:

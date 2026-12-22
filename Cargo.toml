@@ -240,3 +240,10 @@ opt-level = 2
 [profile.release]
 strip = true
 lto = "thin"
+
+# Leave the device and playback crates at their normal optimization level.
+# Optimizing the app for size keeps the Linux binary within the 0.1.0 updater limit.
+[profile.release.package.unsynapsed]
+opt-level = "s"
+# Cargo otherwise keeps the symbol table for this package override.
+strip = true
