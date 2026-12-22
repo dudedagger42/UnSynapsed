@@ -296,6 +296,20 @@ pub(super) fn check(ui: &mut Ui, at: Pos2, t: &str, v: &mut bool) {
 }
 /// Flow-layout version of the device page's fixed-position segment group.
 pub(super) fn option_strip(ui: &mut Ui, names: &[&str], selected: usize) -> Option<usize> {
+    let mut index = selected;
+    let (r, row) = ui.allocate_exact_size(strip_size(ui, names), Sense::hover());
+    // Two rows can have the same labels in one editor. Scope both
+    // per-cell hits and the narrow fallback combo to this allocation.
+    segments(
+        ui,
+        r,
+        &format!("choices-{}", row.id.value()),
+        names,
+        &mut index,
+    );
+    (index != selected).then_some(index)
+}
+fn strip_size(ui: &Ui, names: &[&str]) -> Vec2 {
     let width = 12.
         + names
             .iter()
@@ -308,21 +322,108 @@ pub(super) fn option_strip(ui: &mut Ui, names: &[&str], selected: usize) -> Opti
                     + 36.
             })
             .sum::<f32>();
-    let mut index = selected;
-    let (r, row) = ui.allocate_exact_size(
-        vec2(ui.available_width().min(width.max(210.)), 36.),
-        Sense::hover(),
-    );
-    // Two rows can have the same labels in one editor. Scope both
-    // per-cell hits and the narrow fallback combo to this allocation.
-    segments(
-        ui,
-        r,
-        &format!("choices-{}", row.id.value()),
-        names,
-        &mut index,
-    );
-    (index != selected).then_some(index)
+    vec2(ui.available_width().min(width.max(210.)), 36.)
+}
+
+#[derive(Clone)]
+pub(super) struct Segment<'a> {
+    pub name: &'a str,
+    pub enabled: bool,
+    /// Why the segment is there but cannot be chosen.
+    pub tip: Option<&'a str>,
+}
+impl<'a> Segment<'a> {
+    pub fn new(name: &'a str) -> Self {
+        Self {
+            name,
+            enabled: true,
+            tip: None,
+        }
+    }
+}
+/// A strip for a device setting. The filled segment is in use now. The
+/// outlined one is saved but not in use. Reports a click on any enabled
+/// segment, including the filled one, so a saved choice can be taken back.
+pub(super) fn state_strip(
+    ui: &mut Ui,
+    items: &[Segment],
+    filled: Option<usize>,
+    outlined: Option<usize>,
+) -> Option<usize> {
+    let names = items.iter().map(|s| s.name).collect::<Vec<_>>();
+    let outlined = outlined.filter(|i| Some(*i) != filled);
+    let (r, row) = ui.allocate_exact_size(strip_size(ui, &names), Sense::hover());
+    let id = row.id.with("states");
+    let mut clicked = None;
+    let Some(cells) = segment_rects(ui, r, &names) else {
+        let name = |i: Option<usize>| i.and_then(|i| names.get(i)).copied();
+        let label = match (name(filled), name(outlined)) {
+            (Some(now), Some(saved)) => format!("{now} (saved: {saved})"),
+            (None, Some(saved)) => format!("Saved: {saved}"),
+            (now, None) => now.unwrap_or("Select…").into(),
+        };
+        ComboBox::from_id_salt(id)
+            .width(r.width())
+            .truncate()
+            .selected_text(label)
+            .show_ui(&mut child(ui, r, id), |ui| {
+                for (i, item) in items.iter().enumerate() {
+                    let mut res = ui
+                        .add_enabled_ui(item.enabled, |ui| {
+                            ui.selectable_label(filled == Some(i), item.name)
+                        })
+                        .inner;
+                    if let Some(tip) = item.tip {
+                        res = res.on_disabled_hover_text(tip);
+                    }
+                    if res.clicked() {
+                        clicked = Some(i);
+                    }
+                }
+            });
+        return clicked;
+    };
+    ui.painter().rect_filled(r, 18, PANEL);
+    border(ui, r, 18, EDGE);
+    for (i, (item, cell)) in items.iter().zip(cells).enumerate() {
+        let mut hovered = false;
+        if item.enabled {
+            let res = hit(ui, cell, (id, i));
+            hovered = res.hovered();
+            if res.clicked() {
+                clicked = Some(i);
+            }
+        } else if let Some(tip) = item.tip {
+            ui.interact(cell, id.with(i), Sense::hover())
+                .on_hover_text(tip);
+        }
+        if filled == Some(i) {
+            ui.painter().rect_filled(cell, 14, GREEN);
+        } else if hovered {
+            ui.painter().rect_filled(cell, 14, BG);
+        }
+        if outlined == Some(i) {
+            border(ui, cell, 14, GREEN);
+        }
+        let ink = if filled == Some(i) {
+            BLACK
+        } else if outlined == Some(i) {
+            GREEN
+        } else if item.enabled {
+            INK
+        } else {
+            EDGE
+        };
+        text(
+            ui,
+            cell.center(),
+            Align2::CENTER_CENTER,
+            item.name,
+            14.,
+            ink,
+        );
+    }
+    clicked
 }
 
 pub(super) fn segments(ui: &mut Ui, r: Rect, id: &str, names: &[&str], value: &mut usize) {
