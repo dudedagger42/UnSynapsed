@@ -45,6 +45,9 @@ pub fn run(pid: u16) -> Result<String> {
         }
     };
     link.io = Box::new(ReadOnly(link.io));
+    if let Some(warning) = rivals::check() {
+        writeln!(out, "Other apps  {warning}")?;
+    }
     writeln!(out, "Interface   open, read-only")?;
     out.push_str(&steps(&mut link));
     Ok(out)

@@ -7,6 +7,7 @@ pub mod check;
 mod cooler;
 mod matrix;
 mod port;
+pub mod rivals;
 #[cfg(test)]
 mod streams;
 #[cfg(test)]

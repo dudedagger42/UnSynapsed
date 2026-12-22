@@ -205,7 +205,7 @@ pub fn effective(games: &Games, running: &[String], focus: Option<&Path>) -> Vec
 }
 
 #[cfg(windows)]
-fn list(mut visit: impl FnMut(&str, u32, Option<&Path>)) -> Option<()> {
+pub(crate) fn list(mut visit: impl FnMut(&str, u32, Option<&Path>)) -> Option<()> {
     use windows_sys::Win32::{
         Foundation::{CloseHandle, ERROR_NO_MORE_FILES, GetLastError, INVALID_HANDLE_VALUE},
         System::Diagnostics::ToolHelp::*,
@@ -239,7 +239,7 @@ fn list(mut visit: impl FnMut(&str, u32, Option<&Path>)) -> Option<()> {
     }
 }
 #[cfg(target_os = "linux")]
-fn list(mut visit: impl FnMut(&str, u32, Option<&Path>)) -> Option<()> {
+pub(crate) fn list(mut visit: impl FnMut(&str, u32, Option<&Path>)) -> Option<()> {
     for entry in std::fs::read_dir("/proc").ok()?.flatten() {
         if let Some(pid) = entry.file_name().to_str().and_then(|s| s.parse().ok())
             && let Some(path) = process_path(pid)
@@ -251,7 +251,7 @@ fn list(mut visit: impl FnMut(&str, u32, Option<&Path>)) -> Option<()> {
     Some(())
 }
 #[cfg(target_os = "macos")]
-fn list(mut visit: impl FnMut(&str, u32, Option<&Path>)) -> Option<()> {
+pub(crate) fn list(mut visit: impl FnMut(&str, u32, Option<&Path>)) -> Option<()> {
     unsafe extern "C" {
         fn proc_listallpids(buf: *mut std::ffi::c_void, size: i32) -> i32;
     }

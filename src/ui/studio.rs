@@ -515,6 +515,7 @@ impl App {
             .filter(|&&pid| scenes::candidate(pid))
             .filter_map(|pid| PRODUCTS.get(pid))
             .filter_map(|p| Some((p.name, self.lighting_problem(Output::Product(p.model))?)))
+            .chain(scenes::rivals::warning().map(|text| ("Other apps", text)))
             .collect()
     }
     pub(super) fn linked_lighting(&mut self, running: &[String]) {
