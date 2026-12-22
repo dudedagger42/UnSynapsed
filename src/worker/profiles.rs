@@ -44,58 +44,56 @@ impl Switch {
     }
 }
 
-impl Link {
-    fn select_existing(
-        &mut self,
-        ticket: &Switch,
-        live: &mut crate::live_effects::LiveEffects,
-    ) -> Result<(Slot, Slot)> {
-        ensure!(
-            ticket.pid == self.pid && matches!(self.pid, DOCK | DONGLE | WIRED),
-            "Mouse connection changed"
-        );
-        self.verify()?;
-        ensure!(
-            self.onboard_mode()? == 0,
-            "The mouse is in driver mode. Activate standalone operation in Onboard profiles first."
-        );
-        let old = self.slot()?;
-        let id = ticket.target.id;
-        let slots = self.onboard_ids()?;
-        ensure!(
-            slots.contains(&old) && slots.contains(&id),
-            "One of these profiles is no longer on the mouse."
-        );
-        let before = self.mouse_key(old)?;
-        let dest = if id == old {
-            before.clone()
-        } else {
-            self.mouse_key(id)?
-        };
-        ticket.check(&before, &dest)?;
-        if old != id {
-            live.stop_preview(self, None)?;
-        }
-        self.verify()?;
-        ensure!(
-            self.slot()? == old && self.onboard_mode()? == 0,
-            "Profile or mode changed during selection"
-        );
-        if old != id {
-            // A lost write acknowledgement must never issue a second switch.
-            let sent = commands::ACTIVE_SLOT.write(self, 1, &[id]);
-            if let Err(reason) = self.confirm(|l| Ok(l.slot()? == id), "Profile switch") {
-                return Err(sent.err().unwrap_or(reason))
-                    .context("The device did not confirm the profile switch");
-            }
-        }
-        self.verify()?;
-        ensure!(
-            self.slot()? == id && self.mouse_key(id)? == dest,
-            "Profile identity changed during selection"
-        );
-        Ok((before, dest))
+fn select_existing(
+    link: &mut Link,
+    ticket: &Switch,
+    live: &mut crate::live_effects::LiveEffects,
+) -> Result<(Slot, Slot)> {
+    ensure!(
+        ticket.pid == link.pid && matches!(link.pid, DOCK | DONGLE | WIRED),
+        "Mouse connection changed"
+    );
+    link.verify()?;
+    ensure!(
+        link.onboard_mode()? == 0,
+        "The mouse is in driver mode. Activate standalone operation in Onboard profiles first."
+    );
+    let old = link.slot()?;
+    let id = ticket.target.id;
+    let slots = link.onboard_ids()?;
+    ensure!(
+        slots.contains(&old) && slots.contains(&id),
+        "One of these profiles is no longer on the mouse."
+    );
+    let before = link.mouse_key(old)?;
+    let dest = if id == old {
+        before.clone()
+    } else {
+        link.mouse_key(id)?
+    };
+    ticket.check(&before, &dest)?;
+    if old != id {
+        live.stop_preview(link, None)?;
     }
+    link.verify()?;
+    ensure!(
+        link.slot()? == old && link.onboard_mode()? == 0,
+        "Profile or mode changed during selection"
+    );
+    if old != id {
+        // A lost write acknowledgement must never issue a second switch.
+        let sent = commands::ACTIVE_SLOT.write(link, 1, &[id]);
+        if let Err(reason) = link.confirm(|l| Ok(l.slot()? == id), "Profile switch") {
+            return Err(sent.err().unwrap_or(reason))
+                .context("The device did not confirm the profile switch");
+        }
+    }
+    link.verify()?;
+    ensure!(
+        link.slot()? == id && link.mouse_key(id)? == dest,
+        "Profile identity changed during selection"
+    );
+    Ok((before, dest))
 }
 
 impl Session {
@@ -158,7 +156,7 @@ impl Session {
                 "The saved polling rule is unavailable on this connection."
             );
         }
-        let (previous, selected) = l.select_existing(&ticket, &mut self.live)?;
+        let (previous, selected) = select_existing(l, &ticket, &mut self.live)?;
         let changed = previous != selected;
         if changed {
             self.forget_slot();
