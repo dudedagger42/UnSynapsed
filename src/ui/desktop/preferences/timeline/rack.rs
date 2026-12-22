@@ -500,7 +500,12 @@ impl Editor {
     }
     /// The first pick replaces the starting effect. Later ones go on top.
     pub(super) fn add_effect(&mut self, kind: Kind) {
-        if self.draft.layers.len() == 1 && self.loaded.is_none() && self.history.is_empty() {
+        // Arranging the desk first doesn't make it an edited effect.
+        let untouched = || {
+            let starts = self.history.iter().map(|e| &e.draft.layers);
+            starts.into_iter().all(|l| *l == self.draft.layers)
+        };
+        if self.draft.layers.len() == 1 && self.loaded.is_none() && untouched() {
             self.draft.layers[0].change(kind);
             return;
         }

@@ -1,5 +1,6 @@
 //! Every device in one scene. Editing is local to the draft, and the canvas
 //! never opens a transport.
+use super::desk::{Guides, free_spot, snap, to_canvas, to_desk};
 use super::*;
 use crate::studio::layout::{self, Cell, GROUPS, Layout, Part, Selection};
 use std::collections::BTreeSet;
@@ -9,8 +10,6 @@ type Set = BTreeSet<u16>;
 /// Lights chosen on each device. Empty means the effect covers everything.
 type Picks = BTreeMap<Output, Set>;
 
-/// Canvas points per unit of a saved device position.
-const SPACING: f32 = 0.64;
 const FLOOR: Color32 = Color32::from_rgb(13, 14, 16);
 
 #[cfg(test)]
@@ -21,6 +20,8 @@ enum Tool {
     Select,
     Pen,
     Bucket,
+    /// Move whole devices. Lights can't be picked or changed.
+    Arrange,
 }
 #[derive(Clone, Copy, PartialEq)]
 enum Op {
@@ -70,10 +71,13 @@ struct StrokeState {
     initial: Picks,
     op: Op,
 }
+/// A device on the move. Nothing is stored until it is put down.
 struct Carry {
     target: Output,
-    from: Pos2,
-    origin: [i16; 2],
+    /// From the middle of the device to the pointer, in canvas points.
+    grab: Vec2,
+    at: Pos2,
+    moved: bool,
 }
 #[derive(Default)]
 pub(super) struct Canvas {
@@ -88,9 +92,20 @@ pub(super) struct Canvas {
     zoom: f32,
     pan: Vec2,
     fit: Option<(f32, Pos2)>,
+    /// What the fit was made for. Moving a device must not move the view.
+    framed: (Vec<(Output, u8)>, Vec2),
     pub(super) center: bool,
     drawing: Option<StrokeState>,
     carry: Option<Carry>,
+    /// The device that the arrow keys move.
+    focus: Option<Output>,
+    /// The desk changed and needs saving.
+    pub(super) moved: bool,
+    /// An arrow key is still down.
+    pub(super) nudging: bool,
+    hinted: bool,
+    /// A drag that began on the empty desk, so it moves the view.
+    sweep: bool,
     pub(super) rename: bool,
     clipboard: Vec<Layer>,
     pub(super) save: bool,
@@ -150,11 +165,26 @@ fn bucket(c: &Cell, map: &Layout) -> Set {
 }
 
 impl Canvas {
-    pub(super) fn keeping(extra: BTreeSet<Output>) -> Self {
-        Self {
-            extra,
+    /// A new draft on the same desk.
+    pub(super) fn renew(&mut self) {
+        *self = Self {
+            extra: std::mem::take(&mut self.extra),
+            hinted: self.hinted,
             ..Default::default()
+        };
+    }
+    /// Forget a drag that the page did not see the end of.
+    pub(super) fn let_go(&mut self) {
+        self.carry = None;
+        self.drawing = None;
+        self.sweep = false;
+    }
+    fn pick(&mut self, tool: Tool) {
+        if self.tool == Tool::Arrange && tool != Tool::Arrange {
+            self.fit = None;
         }
+        self.tool = tool;
+        self.hinted |= tool == Tool::Arrange;
     }
     fn input(&mut self, ui: &mut Ui, t: &mut Timeline, active: &mut usize) {
         self.save = false;
@@ -179,7 +209,12 @@ impl Canvas {
         if key(ctrl, Key::D) && t.layers.len() < 32 {
             t.layers.insert(*active, t.layers[*active].clone());
         }
-        if (key(Modifiers::NONE, Key::Delete) || key(Modifiers::NONE, Key::Backspace))
+        let arranging = self.tool == Tool::Arrange;
+        if arranging && key(Modifiers::NONE, Key::Escape) {
+            self.pick(Tool::Select);
+        }
+        if !arranging
+            && (key(Modifiers::NONE, Key::Delete) || key(Modifiers::NONE, Key::Backspace))
             && t.layers.len() > 1
         {
             t.layers.remove(*active);
@@ -189,9 +224,10 @@ impl Canvas {
             (Key::S, Tool::Select),
             (Key::P, Tool::Pen),
             (Key::B, Tool::Bucket),
+            (Key::A, Tool::Arrange),
         ] {
             if key(Modifiers::NONE, k) {
-                self.tool = tool;
+                self.pick(tool);
             }
         }
         if key(both, Key::C) {
@@ -454,13 +490,8 @@ fn arrange(sizes: &[(Vec2, bool)]) -> Vec<Pos2> {
     }
     out
 }
-/// The arrangement on screen as saved positions.
-fn places(boards: &[Board<'_>]) -> BTreeMap<Output, [i16; 2]> {
-    let axis = |v: f32| (v / SPACING).round().clamp(-1000., 1000.) as i16;
-    boards
-        .iter()
-        .map(|b| (b.target, [axis(b.center.x), axis(b.center.y)]))
-        .collect()
+fn body(b: &Board<'_>) -> Rect {
+    Rect::from_center_size(b.center, b.size())
 }
 
 impl Editor {
@@ -539,12 +570,59 @@ impl Editor {
                 (b.size(), product.is_some_and(|p| p.family == "Laptop"))
             })
             .collect::<Vec<_>>();
-        for (b, at) in boards.iter_mut().zip(arrange(&sizes)) {
-            b.center = self.draft.positions.get(&b.target).map_or(at, |&[x, y]| {
-                pos2(f32::from(x) * SPACING, f32::from(y) * SPACING)
-            });
+        // Lighting from elsewhere can bring its own arrangement.
+        let own = !self.draft.positions.is_empty() && !self.follows_desk();
+        let saved = if own {
+            &self.draft.positions
+        } else {
+            &self.desk
+        };
+        let mut placed = Vec::new();
+        for b in &mut boards {
+            if let Some(&at) = saved.get(&b.target) {
+                b.center = to_canvas(at);
+                placed.push(body(b));
+            }
+        }
+        if placed.is_empty() {
+            for (b, at) in boards.iter_mut().zip(arrange(&sizes)) {
+                b.center = at;
+            }
+        } else {
+            for b in &mut boards {
+                if !saved.contains_key(&b.target) {
+                    b.center = free_spot(b.size(), &placed);
+                    placed.push(body(b));
+                }
+            }
         }
         boards
+    }
+    /// The effect flows across the saved desk, not an arrangement of its own.
+    fn follows_desk(&self) -> bool {
+        self.draft.positions == desk::flow(&self.desk)
+    }
+    /// Keep what is on screen as the desk. Unplugged devices keep their place.
+    fn keep_desk(&mut self, boards: &[Board<'_>]) {
+        let first = self.desk.is_empty();
+        self.desk
+            .extend(boards.iter().map(|b| (b.target, to_desk(b.center))));
+        if first || !self.draft.positions.is_empty() {
+            self.draft.positions = desk::flow(&self.desk);
+        }
+        self.canvas.moved = true;
+    }
+    fn clear_desk(&mut self, room: &Room<'_>) {
+        let fresh = self.loaded.is_none() && !self.changed(room.prefs);
+        let flows = !std::mem::take(&mut self.draft.positions).is_empty();
+        self.desk.clear();
+        if flows && !fresh {
+            let boards = self.boards(room.zones, room.maps);
+            let places = boards.iter().map(|b| (b.target, to_desk(b.center)));
+            self.draft.positions = desk::flow(&places.collect());
+        }
+        self.canvas.moved = true;
+        self.canvas.reset_view();
     }
 
     /// Say which lights the selected effect covers, and offer quick changes.
@@ -638,15 +716,15 @@ impl Editor {
         if ui
             .checkbox(&mut on, "Flow across devices")
             .on_hover_text(
-                "The effect travels from one device to the next. Drag a device by its name to match your desk.",
+                "The effect travels from one device to the next, using your desk layout.",
             )
             .changed()
         {
-            self.draft.positions = if on {
-                places(&boards)
-            } else {
-                BTreeMap::new()
-            };
+            self.draft.positions.clear();
+            if on {
+                self.keep_desk(&boards);
+                self.draft.positions = desk::flow(&self.desk);
+            }
         }
     }
     /// Point the selected effect at one device, from the device list.
@@ -672,13 +750,18 @@ impl Editor {
                 "P · Draw over lights. Hold Alt to erase",
             ),
             (Tool::Bucket, "Fill", "B · Pick a whole group, such as WASD"),
+            (
+                Tool::Arrange,
+                "Arrange",
+                "A · Move devices to match your desk",
+            ),
         ] {
             if ui
                 .selectable_label(c.tool == tool, name)
                 .on_hover_text(tip)
                 .clicked()
             {
-                c.tool = tool;
+                c.pick(tool);
             }
         }
         if !c.notice.is_empty() && ui.small_button(&c.notice).clicked() {
@@ -711,30 +794,29 @@ impl Editor {
             } else {
                 c.fit.map_or(1., |f| f.0)
             };
+            let roomy = ui.max_rect().width() > 190.;
             let steps = [0.1, 0.25, 0.5, 0.75, 1., 1.5, 2., 3., 4.];
             if ui.button("Fit").on_hover_text("Ctrl + Shift + F").clicked() {
                 c.reset_view();
             }
-            if ui.button("+").clicked() {
-                c.zoom = steps.into_iter().find(|&s| s > zoom + 0.001).unwrap_or(4.);
-            }
-            ui.label(
-                RichText::new(format!("{:.0}%", zoom * 100.))
-                    .size(13.)
-                    .color(SOFT),
-            )
-            .on_hover_text("Ctrl + wheel to zoom. Space + drag to move around");
-            if ui.button("−").clicked() {
-                let mut steps = steps.into_iter().rev();
-                c.zoom = steps.find(|&s| s < zoom - 0.001).unwrap_or(0.1);
+            // The wheel still zooms where the tools need the room.
+            if roomy {
+                if ui.button("+").clicked() {
+                    c.zoom = steps.into_iter().find(|&s| s > zoom + 0.001).unwrap_or(4.);
+                }
+                ui.label(
+                    RichText::new(format!("{:.0}%", zoom * 100.))
+                        .size(13.)
+                        .color(SOFT),
+                )
+                .on_hover_text("Ctrl + wheel to zoom. Space + drag to move around");
+                if ui.button("−").clicked() {
+                    let mut steps = steps.into_iter().rev();
+                    c.zoom = steps.find(|&s| s < zoom - 0.001).unwrap_or(0.1);
+                }
             }
             ui.add_space(6.);
-            let label = if ui.max_rect().width() < 330. {
-                "+"
-            } else {
-                "Add device"
-            };
-            crate::ui::style::editable_menu(ui, label, |ui| {
+            crate::ui::style::editable_menu(ui, "Add device", |ui| {
                 ui.set_width(270.);
                 ui.add(
                     TextEdit::singleline(&mut c.search)
@@ -776,13 +858,15 @@ impl Editor {
 
     pub(super) fn canvas(&mut self, ui: &mut Ui, room: &Room<'_>) {
         self.canvas.input(ui, &mut self.draft, &mut self.selected);
-        let boards = self.boards(room.zones, room.maps);
+        let mut boards = self.boards(room.zones, room.maps);
         ui.horizontal(|ui| self.canvas_bar(ui, &boards, room));
+        self.nudge(ui, &mut boards);
         let (frame, response) =
             ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
         let p = ui.painter_at(frame);
         p.rect_filled(frame, 8, FLOOR);
         if boards.is_empty() {
+            self.canvas.let_go();
             p.text(
                 frame.center(),
                 Align2::CENTER_CENTER,
@@ -792,29 +876,121 @@ impl Editor {
             );
             return;
         }
-        self.stage(ui, &p, response, &boards, room);
+        if self.stage(ui, &p, response, &mut boards, room) {
+            self.keep_desk(&boards);
+        }
+        self.desk_bar(ui, frame, boards.len(), room);
+    }
+    /// Move the chosen device with the arrow keys. One press or hold is one
+    /// undo step and one save.
+    fn nudge(&mut self, ui: &mut Ui, boards: &mut [Board<'_>]) {
+        let c = &mut self.canvas;
+        const ARROWS: [(Key, Vec2); 4] = [
+            (Key::ArrowLeft, vec2(-1., 0.)),
+            (Key::ArrowRight, vec2(1., 0.)),
+            (Key::ArrowUp, vec2(0., -1.)),
+            (Key::ArrowDown, vec2(0., 1.)),
+        ];
+        let free = c.tool == Tool::Arrange && c.carry.is_none() && keys_free(ui);
+        let mut by = Vec2::ZERO;
+        if free {
+            for (key, step) in ARROWS {
+                for (m, size) in [(Modifiers::SHIFT, 10.), (Modifiers::NONE, 1.)] {
+                    by += step * size * ui.input_mut(|i| i.count_and_consume_key(m, key)) as f32;
+                }
+            }
+        }
+        if by != Vec2::ZERO
+            && let Some(b) = boards.iter_mut().find(|b| Some(b.target) == c.focus)
+        {
+            b.center += by * desk::SPACING;
+            c.nudging = true;
+            self.keep_desk(boards);
+        }
+        let down = ui.input(|i| ARROWS.iter().any(|(key, _)| i.key_down(*key)));
+        if !free || !down {
+            self.canvas.nudging = false;
+        }
+    }
+    /// What Arrange offers, drawn over the top of the canvas.
+    fn desk_bar(&mut self, ui: &mut Ui, frame: Rect, count: usize, room: &Room<'_>) {
+        let arranging = self.canvas.tool == Tool::Arrange;
+        let hint = count > 1 && self.desk.is_empty() && !self.canvas.hinted;
+        if !arranging && !hint {
+            return;
+        }
+        let row = Rect::from_min_size(
+            frame.min + vec2(10., 8.),
+            vec2((frame.width() - 20.).max(1.), 60.),
+        );
+        let ui = &mut child(ui, row, "desk-bar");
+        ui.horizontal_wrapped(|ui| {
+            if !arranging {
+                if ui
+                    .button("Arrange your desk")
+                    .on_hover_text(
+                        "Place your devices the way they stand, so effects flow between them",
+                    )
+                    .clicked()
+                {
+                    self.canvas.pick(Tool::Arrange);
+                }
+                let close = ui.button("×").on_hover_text("Not now");
+                close.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, "Not now"));
+                if close.clicked() {
+                    self.canvas.hinted = true;
+                }
+                return;
+            }
+            caption(ui, "Drag devices to match your desk.");
+            if ui
+                .add_enabled(!self.desk.is_empty(), Button::new("Reset layout"))
+                .on_hover_text("Go back to the automatic arrangement")
+                .clicked()
+            {
+                self.clear_desk(room);
+            }
+            if !self.desk.is_empty()
+                && !self.draft.positions.is_empty()
+                && !self.follows_desk()
+                && ui
+                    .button("Use my desk")
+                    .on_hover_text("This lighting has its own arrangement. Use yours instead.")
+                    .clicked()
+            {
+                self.draft.positions = desk::flow(&self.desk);
+                self.canvas.reset_view();
+            }
+        });
     }
 
+    /// True when a device was put down in a new place.
     fn stage(
         &mut self,
         ui: &Ui,
         p: &Painter,
         response: Response,
-        boards: &[Board<'_>],
+        boards: &mut [Board<'_>],
         room: &Room<'_>,
-    ) {
+    ) -> bool {
         const NAME: f32 = 34.;
+        // The Arrange bar lies over the top of the canvas.
+        const BAR: f32 = 30.;
         let frame = response.rect;
         let ms = self.position;
         let active = self.selected;
         let c = &mut self.canvas;
         let t = &mut self.draft;
-        // Hold the view still while a device moves underneath the pointer.
-        if c.carry.is_none() || c.fit.is_none() {
-            let all = boards.iter().fold(Rect::NOTHING, |r, b| {
-                r.union(Rect::from_center_size(b.center, b.size()))
-            });
-            let space = (frame.size() - vec2(72., 60. + NAME)).max(Vec2::splat(40.));
+        let arranging = c.tool == Tool::Arrange;
+        // Hold the view still while devices move, and after they are put down.
+        let framed = (
+            boards.iter().map(|b| (b.target, b.id)).collect::<Vec<_>>(),
+            frame.size(),
+        );
+        if c.fit.is_none() || c.framed != framed {
+            c.framed = framed;
+            let all = boards.iter().fold(Rect::NOTHING, |r, b| r.union(body(b)));
+            let space = (frame.size() - vec2(72., 60. + NAME + BAR)).max(Vec2::splat(40.));
             let zoom = (space.x / all.width()).min(space.y / all.height());
             c.fit = Some((zoom.clamp(0.1, 1.6), all.center()));
         }
@@ -835,58 +1011,72 @@ impl Editor {
         }
         let space =
             ui.input(|i| i.key_down(Key::Space)) && ui.ctx().memory(|m| m.focused().is_none());
-        let panning = space || response.dragged_by(PointerButton::Middle);
+        let press = ui.input(|i| i.pointer.press_origin());
+        let empty = arranging
+            && c.carry.is_none()
+            && response.dragged_by(PointerButton::Primary)
+            && c.sweep;
+        let panning = space || empty || response.dragged_by(PointerButton::Middle);
         if panning && response.dragged() {
             c.pan += response.drag_delta();
             c.drawing = None;
         }
         c.pan = c.pan.clamp(-frame.size(), frame.size());
-        let origin = frame.center() + c.pan - middle.to_vec2() * zoom - vec2(0., NAME * 0.5);
-        let views = boards
-            .iter()
-            .map(|b| b.view(origin, zoom))
-            .collect::<Vec<_>>();
-        let bodies = boards
-            .iter()
-            .zip(&views)
-            .map(|(b, v)| Rect::from_min_max(v.point(b.bounds.min), v.point(b.bounds.max)))
-            .collect::<Vec<_>>();
+        let origin =
+            frame.center() + c.pan - middle.to_vec2() * zoom + vec2(0., (BAR - NAME) * 0.5);
+        let on_screen = |r: Rect| {
+            Rect::from_min_max(
+                origin + r.min.to_vec2() * zoom,
+                origin + r.max.to_vec2() * zoom,
+            )
+        };
+        let world = |at: Pos2| ((at - origin) / zoom).to_pos2();
         dots(p, frame, origin, zoom);
 
+        // Small devices lie on top of large ones, like a mouse on its mat.
+        let mut order = (0..boards.len()).collect::<Vec<_>>();
+        order.sort_by(|&a, &b| {
+            let area = |i: usize| boards[i].size().x * boards[i].size().y;
+            area(b).total_cmp(&area(a))
+        });
+        let under = |at: Pos2| {
+            let at = world(at);
+            let mut top = order.iter().rev();
+            top.find(|&&i| body(&boards[i]).contains(at)).copied()
+        };
+        let mut lift = None;
+        let mut outline = None;
+        if arranging && !space {
+            outline = response.hover_pos().and_then(under);
+            if response.clicked_by(PointerButton::Primary) {
+                c.focus = outline.map(|i| boards[i].target);
+            }
+            if response.drag_started_by(PointerButton::Primary) {
+                lift = press.and_then(under);
+                c.sweep = lift.is_none();
+                if c.sweep {
+                    c.pan += response.drag_delta();
+                }
+            }
+        }
+
         // Names double as handles. They are painted last, above the devices.
+        const GRIP: f32 = 14.;
         let mut tags = Vec::new();
-        for (b, body) in boards.iter().zip(&bodies) {
+        for (i, b) in boards.iter().enumerate() {
+            let body = on_screen(body(b));
             let text = p.layout_no_wrap(b.target.name().into(), FontId::proportional(13.), INK);
             let tag = Rect::from_center_size(
                 pos2(body.center().x, body.bottom() + 24.),
-                text.size() + vec2(20., 6.),
+                text.size() + vec2(20. + GRIP, 6.),
             );
             let grip = ui.interact(
                 tag.intersect(frame),
                 ui.id().with(("device", b.target)),
                 Sense::click_and_drag(),
             );
-            if grip.drag_started() {
-                if t.positions.is_empty() {
-                    t.positions = places(boards);
-                }
-                let here = places(std::slice::from_ref(b))[&b.target];
-                c.carry = ui.input(|i| i.pointer.press_origin()).map(|from| Carry {
-                    target: b.target,
-                    from,
-                    origin: here,
-                });
-            }
-            if let Some(carry) = &c.carry
-                && carry.target == b.target
-                && let Some(at) = grip.interact_pointer_pos()
-            {
-                let step = (at - carry.from) / zoom / SPACING;
-                let axis =
-                    |from: i16, by: f32| (f32::from(from) + by).round().clamp(-1000., 1000.) as i16;
-                let [x, y] = carry.origin;
-                t.positions
-                    .insert(b.target, [axis(x, step.x), axis(y, step.y)]);
+            if grip.drag_started_by(PointerButton::Primary) {
+                lift = Some(i);
             }
             let hot = grip.hovered() || grip.dragged();
             let note = (!b.ready).then(|| {
@@ -896,20 +1086,61 @@ impl Editor {
                     "Not connected"
                 }
             });
-            tags.push((tag, text, hot, note));
-            if grip.clicked() {
+            tags.push((i, tag, text, hot, note));
+            if grip.clicked() && arranging {
+                c.focus = Some(b.target);
+            } else if grip.clicked() {
                 let hits = [(b.target, b.layout.all())].into();
                 assign(&mut t.layers[active], &hits, boards);
             }
-            grip.on_hover_cursor(CursorIcon::Grab)
-                .on_hover_text("Click to light only this device. Drag to match your desk.");
+            grip.on_hover_and_drag_cursor(CursorIcon::Grab)
+                .on_hover_text(if arranging {
+                    "Drag to match your desk. Arrow keys move the device you clicked."
+                } else {
+                    "Click to light only this device. Drag to match your desk."
+                });
         }
-        if !ui.input(|i| i.pointer.primary_down()) {
-            c.carry = None;
+        if let Some((i, press)) = lift.zip(press) {
+            let b = &boards[i];
+            c.focus = Some(b.target);
+            c.carry = Some(Carry {
+                target: b.target,
+                grab: world(press) - b.center,
+                at: b.center,
+                moved: false,
+            });
         }
+        let (guides, dropped) = c.move_device(ui, frame, boards, zoom, world);
+        if let Some(i) = c
+            .carry
+            .as_ref()
+            .and_then(|x| boards.iter().position(|b| b.target == x.target))
+        {
+            order.retain(|&n| n != i);
+            order.push(i);
+            let body = on_screen(body(&boards[i]));
+            for (n, tag, ..) in &mut tags {
+                if *n == i {
+                    *tag = Rect::from_center_size(
+                        pos2(body.center().x, body.bottom() + 24.),
+                        tag.size(),
+                    );
+                }
+            }
+        }
+        let boards = &*boards;
+        let views = boards
+            .iter()
+            .map(|b| b.view(origin, zoom))
+            .collect::<Vec<_>>();
+        let bodies = boards
+            .iter()
+            .map(|b| on_screen(body(b)))
+            .collect::<Vec<_>>();
 
         let hit_at = |pt: Pos2| {
-            boards.iter().zip(&views).rev().find_map(|(b, &v)| {
+            order.iter().rev().find_map(|&i| {
+                let (b, v) = (&boards[i], views[i]);
                 b.layout
                     .visible()
                     .map(|cell| (cell, chip(cell, v)))
@@ -940,10 +1171,15 @@ impl Editor {
         if centering && (response.clicked() || response.drag_stopped()) {
             c.center = false;
         }
-        let enabled = ui.is_enabled() && !panning && !centering && c.carry.is_none();
+        let enabled = ui.is_enabled() && !arranging && !panning && !centering && c.carry.is_none();
         if response.hovered() || response.dragged() {
-            ui.ctx().set_cursor_icon(if panning {
+            ui.ctx().set_cursor_icon(if panning || c.carry.is_some() {
                 CursorIcon::Grabbing
+            } else if arranging && !centering {
+                match outline {
+                    Some(_) => CursorIcon::Grab,
+                    None => CursorIcon::Default,
+                }
             } else if centering || c.tool != Tool::Select {
                 CursorIcon::Crosshair
             } else {
@@ -1042,6 +1278,7 @@ impl Editor {
                     let hit = hit_at(pt).map(|(b, cell)| reach(b, cell, true));
                     stroke.hits = hit.into_iter().collect();
                 }
+                Tool::Arrange => {}
             }
             stroke.last = pt;
             // A plain click on the empty desk lights everything again.
@@ -1055,12 +1292,13 @@ impl Editor {
         }
         if !ui.input(|i| i.pointer.primary_down()) {
             c.drawing = None;
+            c.sweep = false;
         }
 
         let selected = picked(layer, boards);
         let level = 0.5 + f32::from(t.level) * 0.005;
         let live = boards.iter().any(|b| b.ready);
-        for ((b, &v), body) in boards.iter().zip(&views).zip(&bodies) {
+        for (b, v, body) in order.iter().map(|&i| (&boards[i], views[i], &bodies[i])) {
             if !body.expand(30.).intersects(frame) {
                 continue;
             }
@@ -1106,12 +1344,45 @@ impl Editor {
                 }
             });
         }
-        for (tag, text, hot, note) in tags {
+        if arranging {
+            for (i, b) in boards.iter().enumerate() {
+                let ink = if c.focus == Some(b.target) {
+                    GREEN
+                } else if outline == Some(i) {
+                    Color32::from_white_alpha(170)
+                } else {
+                    continue;
+                };
+                let pen = Stroke::new(1.5, ink);
+                p.rect_stroke(bodies[i].expand(7.), 9, pen, StrokeKind::Outside);
+            }
+            for (axis, guide) in guides.into_iter().enumerate() {
+                let Some((at, span)) = guide else { continue };
+                let pen = Stroke::new(1., GREEN);
+                let a = origin[axis] + at * zoom;
+                let (from, to) = (
+                    origin[1 - axis] + span.min * zoom - 14.,
+                    origin[1 - axis] + span.max * zoom + 14.,
+                );
+                if axis == 0 {
+                    p.vline(a, from..=to, pen);
+                } else {
+                    p.hline(from..=to, a, pen);
+                }
+            }
+        }
+        for (_, tag, text, hot, note) in tags {
             if hot {
                 p.rect_filled(tag, 12, Color32::from_gray(38));
             }
-            let at = tag.center() - text.size() * 0.5;
+            let at = tag.center() + vec2(GRIP * 0.5, 0.) - text.size() * 0.5;
             let ink = if hot { Color32::WHITE } else { SOFT };
+            for (x, y) in [0., 4.]
+                .into_iter()
+                .flat_map(|x| [-4., 0., 4.].map(|y| (x, y)))
+            {
+                p.circle_filled(pos2(at.x - GRIP + x, tag.center().y + y), 1.1, ink);
+            }
             p.galley_with_override_text_color(at, text, ink);
             if let Some(note) = note {
                 p.text(
@@ -1145,6 +1416,71 @@ impl Editor {
                 StrokeKind::Inside,
             );
         }
+        dropped
+    }
+}
+
+impl Canvas {
+    /// Follow the pointer with the device it holds. True once it is put down
+    /// somewhere new.
+    fn move_device(
+        &mut self,
+        ui: &Ui,
+        frame: Rect,
+        boards: &mut [Board<'_>],
+        zoom: f32,
+        world: impl Fn(Pos2) -> Pos2,
+    ) -> (Guides, bool) {
+        const EDGE: f32 = 26.;
+        let Some(carry) = &mut self.carry else {
+            return Default::default();
+        };
+        let Some(i) = boards.iter().position(|b| b.target == carry.target) else {
+            self.carry = None;
+            return Default::default();
+        };
+        if ui.input(|i| i.key_pressed(Key::Escape)) {
+            self.carry = None;
+            return Default::default();
+        }
+        let mut guides = Guides::default();
+        let down = ui.input(|i| i.pointer.primary_down());
+        if let Some(pointer) = ui.input(|i| i.pointer.interact_pos()) {
+            let mut at = world(pointer) - carry.grab;
+            if !ui.input(|i| i.modifiers.alt) {
+                let others = boards
+                    .iter()
+                    .filter(|b| b.target != carry.target)
+                    .map(body)
+                    .collect::<Vec<_>>();
+                let moving = Rect::from_center_size(at, boards[i].size());
+                let (by, lines) = snap(moving, &others, 8. / zoom);
+                at += by;
+                guides = lines;
+            }
+            carry.moved |= at != carry.at;
+            carry.at = at;
+            // Near an edge, bring more of the desk into view.
+            let pull = |v: f32, r: Rangef| {
+                f32::from(u8::from(v < r.min + EDGE)) - f32::from(u8::from(v > r.max - EDGE))
+            };
+            let pull = vec2(
+                pull(pointer.x, frame.x_range()),
+                pull(pointer.y, frame.y_range()),
+            );
+            if down && pull != Vec2::ZERO {
+                self.pan += pull * 5.;
+                ui.ctx().request_repaint();
+            }
+        }
+        boards[i].center = carry.at;
+        if down {
+            return (guides, false);
+        }
+        // Only a release puts it down. Losing the pointer doesn't.
+        let moved = carry.moved && ui.input(|i| i.pointer.primary_released());
+        self.carry = None;
+        (Guides::default(), moved)
     }
 }
 

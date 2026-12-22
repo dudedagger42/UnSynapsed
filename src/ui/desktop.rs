@@ -10,6 +10,7 @@ mod tabs;
 #[derive(Default)]
 pub(super) struct Desktop {
     pub(super) tabs: tabs::Visibility,
+    pub(super) places: preferences::Places,
     #[cfg(target_os = "linux")]
     pub(super) raptor_jump: Option<bool>,
     back: Vec<Location>,

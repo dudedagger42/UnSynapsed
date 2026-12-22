@@ -5,6 +5,7 @@ mod art;
 mod canvas;
 mod colors;
 mod controls;
+pub(super) mod desk;
 mod effect;
 mod files;
 mod rack;
@@ -79,15 +80,38 @@ pub(super) struct Editor {
     leave: bool,
     files: Option<Box<files::Transfer>>,
     moving: Option<Drag>,
-    history: Vec<Timeline>,
-    redo: Vec<Timeline>,
-    edit_start: Option<Timeline>,
+    history: Vec<Edit>,
+    redo: Vec<Edit>,
+    edit_start: Option<Edit>,
+    /// A working copy of the saved desk.
+    desk: desk::Desk,
+    /// New lighting flows across the desk from the start.
+    seeded: bool,
+    /// The last frame that showed the Studio.
+    seen: u64,
     canvas: canvas::Canvas,
     rack: rack::Rack,
     colors: colors::Stops,
     tracks: bool,
     /// What the devices were last asked to play from here.
     sent: Option<Sent>,
+}
+
+/// Undo covers the lighting and the place of each device together.
+#[derive(Clone, PartialEq)]
+struct Edit {
+    draft: Timeline,
+    desk: desk::Desk,
+}
+impl Edit {
+    /// The desk changed somewhere else. Keep following it.
+    fn adopt(&mut self, desk: &desk::Desk) {
+        let follows = self.draft.positions == desk::flow(&self.desk);
+        if follows && !self.draft.positions.is_empty() {
+            self.draft.positions = desk::flow(desk);
+        }
+        self.desk.clone_from(desk);
+    }
 }
 
 struct Sent {
@@ -106,6 +130,7 @@ struct Room<'a> {
     playable: bool,
     live: bool,
     prefs: &'a Preferences,
+    desk: &'a desk::Desk,
 }
 /// Anything the editor can't do by itself.
 enum Ask {
@@ -114,6 +139,8 @@ enum Ask {
     Play,
     Stop,
     Check,
+    /// The new desk, and whether more changes are on their way.
+    Desk(desk::Desk, bool),
 }
 
 const AMBER: Color32 = Color32::from_rgb(240, 180, 84);
@@ -212,6 +239,9 @@ impl Default for Editor {
             history: Vec::new(),
             redo: Vec::new(),
             edit_start: None,
+            desk: Default::default(),
+            seeded: false,
+            seen: 0,
             canvas: Default::default(),
             rack: Default::default(),
             colors: Default::default(),
@@ -231,18 +261,26 @@ impl Editor {
         t
     }
     fn load(&mut self, name: &str, t: Timeline) {
+        self.canvas.renew();
         *self = Self {
             name: name.into(),
             loaded: (!name.is_empty()).then(|| name.to_owned()),
             draft: t,
             tracks: self.tracks,
             sent: self.sent.take(),
-            canvas: canvas::Canvas::keeping(std::mem::take(&mut self.canvas.extra)),
+            canvas: std::mem::take(&mut self.canvas),
+            desk: std::mem::take(&mut self.desk),
             ..Default::default()
         };
     }
-    fn remember(&mut self, old: Timeline) {
-        if old != self.draft && self.history.last() != Some(&old) {
+    fn now(&self) -> Edit {
+        Edit {
+            draft: self.draft.clone(),
+            desk: self.desk.clone(),
+        }
+    }
+    fn remember(&mut self, old: Edit) {
+        if old != self.now() && self.history.last() != Some(&old) {
             if self.history.len() >= 60 {
                 self.history.remove(0);
             }
@@ -271,7 +309,15 @@ impl Editor {
         let Some(next) = from.pop() else {
             return false;
         };
-        to.push(std::mem::replace(&mut self.draft, next));
+        to.push(Edit {
+            draft: std::mem::replace(&mut self.draft, next.draft),
+            desk: self.desk.clone(),
+        });
+        if self.desk != next.desk {
+            self.desk = next.desk;
+            self.canvas.moved = true;
+            self.canvas.reset_view();
+        }
         self.selected = self.selected.min(self.draft.layers.len() - 1);
         self.position = self.position.min(self.draft.length - 1);
         true
@@ -508,7 +554,32 @@ impl Editor {
             let wait = if ui.input(|i| i.focused) { 50 } else { 250 };
             ui.ctx().request_repaint_after(Duration::from_millis(wait));
         }
-        let mut original = self.draft.clone();
+        let frame = ui.ctx().cumulative_frame_nr();
+        if frame > self.seen + 1 {
+            self.canvas.let_go();
+        }
+        self.seen = frame;
+        if self.desk != *room.desk {
+            let mut now = self.now();
+            now.adopt(room.desk);
+            // Saved lighting only changes when the user edits it.
+            if self.loaded.is_none() {
+                self.draft = now.draft;
+            }
+            self.desk = now.desk;
+            for edit in self.history.iter_mut().chain(&mut self.redo) {
+                edit.adopt(room.desk);
+            }
+            self.edit_start = None;
+        }
+        if !std::mem::replace(&mut self.seeded, true)
+            && self.loaded.is_none()
+            && self.draft.positions.is_empty()
+            && !self.changed(room.prefs)
+        {
+            self.draft.positions = desk::flow(&self.desk);
+        }
+        let mut original = self.now();
         let all = ui.available_rect_before_wrap();
         ui.painter().rect_filled(all, 0, DESK);
         let all = all.shrink2(vec2(12., 10.));
@@ -519,7 +590,7 @@ impl Editor {
             .horizontal_centered(|ui| self.top_bar(ui, room, &mut asks))
             .inner;
         if self.step(undo, redo) {
-            original = self.draft.clone();
+            original = self.now();
         }
         let rest = rest.with_min_y(rest.top() + gap);
         let (left, rest) = rest.split_left_right_at_x(rest.left() + 236.);
@@ -560,8 +631,11 @@ impl Editor {
             asks.push(Ask::Save);
         }
         ui.advance_cursor_after_rect(all);
-        if ui.input(|i| i.pointer.primary_down()) {
-            if original != self.draft {
+        if std::mem::take(&mut self.canvas.moved) || self.canvas.nudging {
+            asks.push(Ask::Desk(self.desk.clone(), self.canvas.nudging));
+        }
+        if ui.input(|i| i.pointer.primary_down()) || self.canvas.nudging {
+            if original != self.now() {
                 self.edit_start.get_or_insert(original);
             }
         } else {
@@ -838,7 +912,7 @@ mod tests {
         let mut s = Editor::default();
         s.draft.layers.push(Layer::new(Kind::Wave, s.draft.length));
         s.draft.layers[1].start = s.draft.length - 1;
-        let old = s.draft.clone();
+        let old = s.now();
         s.resize(100);
         s.draft.validate().unwrap();
         assert_eq!(s.draft.layers[1].start, 99);

@@ -57,7 +57,14 @@ impl Editor {
         }
         let mut seed = Editor::blank();
         seed.layers[0].target = self.origin;
-        !self.name.trim().is_empty() || self.draft != seed
+        if !self.name.trim().is_empty() {
+            return true;
+        }
+        // Following the desk isn't an edit.
+        self.draft != seed && {
+            seed.positions = desk::flow(&self.desk);
+            self.draft != seed
+        }
     }
     fn validate(&self, p: &Preferences) -> Result<()> {
         let name = self.name.trim();
@@ -226,6 +233,7 @@ impl App {
                 playable,
                 live,
                 prefs: &prefs.data,
+                desk: &self.desk.places.desk,
             },
         );
         for ask in asks {
@@ -237,6 +245,7 @@ impl App {
                 Ask::Play => self.send_studio(false),
                 Ask::Stop => self.stop_studio(),
                 Ask::Check => self.recheck_lighting(),
+                Ask::Desk(desk, hold) => self.desk.places.set(desk, hold),
             }
         }
         // While live, an edit reaches the devices once it settles.

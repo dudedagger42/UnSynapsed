@@ -7,6 +7,8 @@ use serde::{Deserialize, Serialize};
 #[cfg(any(not(windows), test))]
 use std::fs;
 use std::{collections::BTreeMap, io, path::Path};
+pub(in crate::ui) use timeline::desk::Places;
+use timeline::desk::{self, Desk};
 
 // The first nine entries also define the default keyboard shortcuts.
 const DESTINATIONS: &[(Screen, &str)] = &[
@@ -85,6 +87,8 @@ struct Preferences {
     game_lighting: bool,
     #[serde(skip_serializing_if = "std::collections::BTreeSet::is_empty")]
     closed_tabs: std::collections::BTreeSet<String>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    desk: Desk,
     #[serde(skip_serializing_if = "macros::RecordSettings::is_default")]
     record: macros::RecordSettings,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -131,6 +135,7 @@ impl Default for Preferences {
             manage_lighting: true,
             game_lighting: false,
             closed_tabs: Default::default(),
+            desk: Default::default(),
             record: Default::default(),
             tutorials: Vec::new(),
             start_in_tray: false,
@@ -202,6 +207,7 @@ impl Preferences {
             value.speaker_pairs.len() <= 64 && value.speaker_pairs.iter().all(|p| p.valid()),
             "Invalid speaker button settings"
         );
+        ensure!(desk::valid(&value.desk), "Invalid desk layout");
         for (name, t) in &value.timelines {
             ensure!(
                 !name.is_empty() && !value.scenes.contains_key(name),
@@ -474,6 +480,7 @@ impl App {
                 if self.devices.current.is_none() {
                     self.set_lighting_management(data.manage_lighting);
                     self.desk.tabs.closed.clone_from(&data.closed_tabs);
+                    self.desk.places.desk.clone_from(&data.desk);
                 }
                 self.desk.hide_notices = data.hide_notices;
                 self.wifi.hue.presets = data.hue.clone();
@@ -501,6 +508,15 @@ impl App {
     ) -> bool {
         let mut next = self.desk.prefs.data.clone();
         next.closed_tabs = closed;
+        let previous = std::mem::take(&mut self.msg);
+        let saved = self.store_preferences(next);
+        self.msg = previous;
+        saved
+    }
+
+    pub(in crate::ui) fn save_desk(&mut self, desk: Desk) -> bool {
+        let mut next = self.desk.prefs.data.clone();
+        next.desk = desk;
         let previous = std::mem::take(&mut self.msg);
         let saved = self.store_preferences(next);
         self.msg = previous;
@@ -1613,6 +1629,26 @@ mod tests {
         let loaded = Preferences::read(&file)?;
         assert_eq!(loaded.closed_tabs, next.closed_tabs);
         assert_eq!(loaded.extensions, original.extensions);
+        Ok(())
+    }
+
+    #[test]
+    fn the_desk_survives_a_preferences_round_trip_and_a_bad_one_is_refused() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let file = tmp.path().join("desktop.json");
+        let original = Preferences::read(&file)?;
+        assert!(original.desk.is_empty());
+        assert!(!serde_json::to_string(&original)?.contains("desk\":"));
+        let mut next = original.clone();
+        next.desk = [
+            (crate::studio::Output::Mouse, [-4000, 12]),
+            (crate::studio::Output::Product(0xaa), [2100, 0]),
+        ]
+        .into();
+        next.save(&file, &original)?;
+        assert!(Preferences::read(&file)? == next);
+        next.desk.insert(crate::studio::Output::Dock, [0, 4001]);
+        assert!(Preferences::decode(Some(&serde_json::to_vec(&next)?)).is_err());
         Ok(())
     }
 
