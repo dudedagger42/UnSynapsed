@@ -7,7 +7,6 @@ use std::collections::BTreeSet;
 pub(super) struct Rack {
     pub(super) closed: BTreeSet<String>,
     pub(super) rename: Option<(String, String)>,
-    pub(super) width: f32,
 }
 #[derive(Clone, Copy, Default, PartialEq)]
 struct Entry {
@@ -136,7 +135,7 @@ fn row(
     } else {
         &layer.name
     };
-    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 36.), Sense::hover());
+    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 30.), Sense::hover());
     let eye_rect = Rect::from_min_size(r.min, vec2(30., r.height()));
     let mut area = r;
     area.min.x = eye_rect.right();
@@ -153,13 +152,13 @@ fn row(
     let p = ui.painter();
     p.rect_filled(
         r,
-        0,
+        6,
         if active {
-            Color32::from_rgb(31, 72, 27)
+            Color32::from_gray(46)
         } else if body.hovered() || visible.hovered() {
-            Color32::from_gray(51)
+            Color32::from_gray(38)
         } else {
-            BG
+            Color32::TRANSPARENT
         },
     );
     let on = if item.folder {
@@ -395,22 +394,41 @@ impl Editor {
             ui.weak("Choose a unique folder name.");
         }
     }
-    pub(super) fn layer_panel(&mut self, ui: &mut Ui, height: f32) {
+    pub(super) fn layer_panel(&mut self, ui: &mut Ui) {
+        const TILE: f32 = 52.;
         let n = self.draft.layers.len();
+        let active = Entry {
+            index: self.selected,
+            folder: false,
+        };
+        let mut action = None;
         ui.horizontal(|ui| {
-            overline(ui, "EFFECT LAYERS");
+            section(ui, "LAYERS");
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let i = self.selected;
+                ui.spacing_mut().button_padding = vec2(7., 2.);
+                if ui
+                    .add_enabled(n > 1, Button::new("Delete").small())
+                    .clicked()
+                {
+                    action = Some((active, Action::Delete));
+                }
+                if ui
+                    .add_enabled(n < 32, Button::new("Copy").small())
+                    .on_hover_text("Duplicate this layer · Ctrl + D")
+                    .clicked()
+                {
+                    action = Some((active, Action::Duplicate));
+                }
                 if ui
                     .add_enabled(
-                        self.draft.layers[i].folder.is_none(),
-                        Button::new("+ Folder"),
+                        self.draft.layers[self.selected].folder.is_none(),
+                        Button::new("Group").small(),
                     )
-                    .on_hover_text("Group the selected layer")
+                    .on_hover_text("Put this layer in a folder")
                     .clicked()
                 {
                     let name = self.draft.free_name("Folder");
-                    self.draft.layers[i].folder = Some(Folder {
+                    self.draft.layers[self.selected].folder = Some(Folder {
                         name: name.clone(),
                         visible: true,
                     });
@@ -419,13 +437,14 @@ impl Editor {
             });
         });
         self.rename_group(ui);
-        let mut action = None;
+        let rows = choices().count().div_ceil(3) as f32;
+        let palette = rows * (TILE + 5.) + 30.;
         ScrollArea::vertical()
             .id_salt("layers")
             .auto_shrink([false, false])
-            .max_height((height * 0.45).max(148.))
+            .max_height((ui.clip_rect().bottom() - ui.cursor().top() - palette).max(66.))
             .show(ui, |ui| {
-                ui.spacing_mut().item_spacing.y = 1.;
+                ui.spacing_mut().item_spacing.y = 2.;
                 let mut prior = None;
                 for (i, l) in self.draft.layers.iter().enumerate() {
                     let new = l.folder.is_some() && l.folder.as_ref() != prior;
@@ -455,54 +474,97 @@ impl Editor {
         if let Some((item, a)) = action {
             self.act(item, a);
         }
-        ui.horizontal_wrapped(|ui| {
-            let active = Entry {
-                index: self.selected,
-                folder: false,
-            };
-            if ui.add_enabled(n < 32, Button::new("Duplicate")).clicked() {
-                self.act(active, Action::Duplicate);
-            }
-            if ui.add_enabled(n > 1, Button::new("Delete")).clicked() {
-                self.act(active, Action::Delete);
-            }
-        });
-        ui.separator();
-        overline(ui, "ADD EFFECT");
+        ui.add_space(4.);
+        section(ui, "ADD EFFECT");
+        let mut add = None;
         ui.add_enabled_ui(self.draft.layers.len() < 32, |ui| {
-            let col = ((ui.available_width() - ui.spacing().item_spacing.x) * 0.5).floor() - 1.;
-            ui.horizontal_wrapped(|ui| {
-                for kind in choices() {
-                    let (r, response) = ui.allocate_exact_size(vec2(col, 31.), Sense::click());
-                    if response.hovered() {
-                        ui.painter().rect_filled(r, 2, Color32::from_gray(46));
+            ui.spacing_mut().item_spacing = Vec2::splat(5.);
+            let width = ((ui.available_width() - 10.) / 3.).floor();
+            let clock = self.position as f32 / 1000.;
+            Grid::new("effects").num_columns(3).show(ui, |ui| {
+                for (i, kind) in choices().enumerate() {
+                    let (r, hit) = ui.allocate_exact_size(vec2(width, TILE), Sense::click());
+                    tile(ui, r, kind, clock, hit.hovered());
+                    if hit.on_hover_text(format!("Add {}", kind.label())).clicked() {
+                        add = Some(kind);
                     }
-                    badge(ui, r.left_center() + vec2(10., 0.), kind);
-                    let text = input_line(ui, kind.label(), 13., col - 22., INK);
-                    ui.painter().galley(
-                        r.left_center() + vec2(22., -text.size().y / 2.),
-                        text,
-                        INK,
-                    );
-                    if response
-                        .on_hover_text(format!("Add {}", kind.label()))
-                        .clicked()
-                    {
-                        let mut l = Layer::new(kind, self.draft.length);
-                        let current = &self.draft.layers[self.selected];
-                        l.target = current.target;
-                        l.folder = current.folder.clone();
-                        l.mask = current.mask.clone();
-                        l.pixels = current.pixels.clone();
-                        if let Some(f) = &l.folder {
-                            self.rack.closed.remove(&f.name);
-                        }
-                        self.draft.layers.insert(self.selected, l);
+                    if i % 3 == 2 {
+                        ui.end_row();
                     }
                 }
             });
         });
+        if let Some(kind) = add {
+            self.add_effect(kind);
+        }
     }
+    /// The first pick replaces the starting effect. Later ones go on top.
+    pub(super) fn add_effect(&mut self, kind: Kind) {
+        if self.draft.layers.len() == 1 && self.loaded.is_none() && self.history.is_empty() {
+            self.draft.layers[0].change(kind);
+            return;
+        }
+        let mut l = Layer::new(kind, self.draft.length);
+        let current = &self.draft.layers[self.selected];
+        l.target = current.target;
+        l.folder = current.folder.clone();
+        l.mask = current.mask.clone();
+        l.pixels = current.pixels.clone();
+        l.parts = current.parts.clone();
+        if let Some(f) = &l.folder {
+            self.rack.closed.remove(&f.name);
+        }
+        self.draft.layers.insert(self.selected, l);
+    }
+}
+
+/// A small live sample says more than an icon.
+fn tile(ui: &Ui, r: Rect, kind: Kind, clock: f32, hot: bool) {
+    const CELLS: usize = 7;
+    let p = ui.painter();
+    p.rect_filled(r, 6, Color32::from_gray(if hot { 50 } else { 34 }));
+    let l = Layer::new(kind, 4000);
+    let strip = Rect::from_min_size(r.min + vec2(8., 9.), vec2(r.width() - 16., 15.));
+    let step = strip.width() / CELLS as f32;
+    let phase = (clock / 4.).fract();
+    for i in 0..CELLS {
+        let across = i as f32 / CELLS as f32;
+        let (at, index) = match kind {
+            Kind::Wave | Kind::Wheel | Kind::Tidal => ((phase + across).fract(), 0),
+            Kind::Ripple => ((phase + 1. - (across - 0.43).abs()).fract(), 0),
+            _ => (phase, i),
+        };
+        let peak = 0.35 + 0.3 * (clock * 5.).sin();
+        let mut c = l.sample(at, index, Some(70), peak).unwrap_or_default();
+        if kind == Kind::Battery && i >= 5 || kind == Kind::Audio && across > peak + 0.2 {
+            c = [40; 3];
+        }
+        if kind == Kind::Reactive {
+            // One key was pressed and fades out.
+            let fade = if i == CELLS / 2 { 1. - phase } else { 0. };
+            c = l
+                .gradient(0)
+                .map(|v| (f32::from(v) * fade) as u8)
+                .map(|v| v.max(40));
+        }
+        let cell = Rect::from_min_size(
+            strip.min + vec2(i as f32 * step, 0.),
+            vec2(step - 2., strip.height()),
+        );
+        p.rect_filled(cell, 2, swatch(c));
+    }
+    let name = match kind {
+        Kind::Battery => "Battery",
+        Kind::Audio => "Audio",
+        k => k.label(),
+    };
+    p.text(
+        pos2(r.center().x, r.bottom() - 13.),
+        Align2::CENTER_CENTER,
+        name,
+        FontId::proportional(12.),
+        if hot { Color32::WHITE } else { INK },
+    );
 }
 
 #[cfg(test)]

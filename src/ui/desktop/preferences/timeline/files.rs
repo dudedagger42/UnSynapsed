@@ -139,8 +139,9 @@ impl Transfer {
 }
 impl Editor {
     pub(super) fn transfer_buttons(&mut self, ui: &mut Ui, p: &Preferences) {
-        if small(ui, "Import").clicked() {
+        if ui.button("Import").clicked() {
             self.files = Some(Transfer::picker(None));
+            ui.close();
         }
         if ui
             .add_enabled(!p.timelines.is_empty(), Button::new("Export"))
@@ -149,6 +150,7 @@ impl Editor {
         {
             let selected = self.loaded.clone().into_iter().collect();
             self.files = Some(Transfer::picker(Some(selected)));
+            ui.close();
         }
     }
 }
@@ -262,6 +264,8 @@ impl App {
                 let p = &mut self.desk.prefs;
                 if clean && let Some(t) = p.data.timelines.get(&names[0]) {
                     p.studio.load(&names[0], t.clone());
+                    // Importing never changes what the devices show.
+                    self.studio_released();
                 }
                 x.phase = Phase::Done(format!(
                     "Imported {} timeline(s). Saved as {}",

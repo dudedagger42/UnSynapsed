@@ -1030,7 +1030,6 @@ impl App {
                     });
                 })
             }
-            Screen::GamerRoom => self.gamer_room(ui),
             Screen::Shortcuts => self.shortcuts(ui),
             _ => {
                 card(ui, |ui| {

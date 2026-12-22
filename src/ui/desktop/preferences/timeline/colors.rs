@@ -107,7 +107,6 @@ impl Stops {
             || matches!(l.kind, Kind::Fire | Kind::Tidal | Kind::Audio) && !l.motion.palette
         {
             ui.horizontal(|ui| {
-                ui.label("Color");
                 if let Some(rgb) = l.stops.get_mut(&0) {
                     ui.color_edit_button_srgb(rgb);
                 }
@@ -123,7 +122,6 @@ impl Stops {
         if !l.stops.contains_key(&self.selected) {
             self.selected = 0;
         }
-        ui.label("Color");
         self.bar(ui, l);
         ui.horizontal(|ui| {
             if let Some(c) = l.stops.get_mut(&self.selected) {
@@ -154,7 +152,7 @@ impl Stops {
         if ui
             .add_enabled(
                 l.stops.len() < 64 && !l.stops.contains_key(&t),
-                Button::new("Add color at playhead"),
+                Button::new("Add color here"),
             )
             .clicked()
         {

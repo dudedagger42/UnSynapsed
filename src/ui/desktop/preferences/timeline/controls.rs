@@ -8,7 +8,7 @@ pub(super) enum Intent {
     Exit,
 }
 impl Preferences {
-    fn unique_scene(&self, base: &str) -> String {
+    pub(super) fn unique_scene(&self, base: &str) -> String {
         let base = base.trim();
         let mut i = 1;
         let mut name = base.to_owned();
@@ -51,11 +51,11 @@ impl Preferences {
     }
 }
 impl Editor {
-    fn changed(&self, p: &Preferences) -> bool {
+    pub(super) fn changed(&self, p: &Preferences) -> bool {
         if let Some(old) = self.loaded.as_deref() {
             return old != self.name.trim() || p.timelines.get(old) != Some(&self.draft);
         }
-        let mut seed = Timeline::default();
+        let mut seed = Editor::blank();
         seed.layers[0].target = self.origin;
         !self.name.trim().is_empty() || self.draft != seed
     }
@@ -73,59 +73,6 @@ impl Editor {
         );
         self.draft.validate()
     }
-    fn header(&mut self, ui: &mut Ui, p: &Preferences) -> (bool, Option<Intent>) {
-        let mut action = None;
-        let mut save = false;
-        ui.horizontal_wrapped(|ui| {
-            overline(ui, "STUDIO");
-            ComboBox::from_id_salt("scene-list")
-                .width(175.)
-                .truncate()
-                .selected_text(self.loaded.as_deref().unwrap_or("New timeline"))
-                .show_ui(ui, |ui| {
-                    if ui
-                        .selectable_label(self.loaded.is_none(), "New timeline")
-                        .clicked()
-                    {
-                        action = Some(Intent::New(None));
-                    }
-                    for name in p.timelines.keys() {
-                        if ui
-                            .selectable_label(self.loaded.as_ref() == Some(name), name)
-                            .clicked()
-                            && self.loaded.as_ref() != Some(name)
-                        {
-                            action = Some(Intent::Load(name.clone()));
-                        }
-                    }
-                });
-            let field = title_field(ui, &mut self.name, "Timeline name", 175.);
-            let can_save = self.changed(p) && self.validate(p).is_ok();
-            save = primary(ui, "Save", can_save)
-                || can_save && field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-            if small(ui, "+ New").clicked() {
-                action = Some(Intent::New(None));
-            }
-            if ui
-                .add_enabled(self.loaded.is_some(), Button::new("Save as copy"))
-                .clicked()
-            {
-                self.name = p.unique_scene(&format!(
-                    "{} copy",
-                    self.name.trim().chars().take(37).collect::<String>()
-                ));
-                self.loaded = None;
-                save = self.validate(p).is_ok();
-            }
-            if let Some(name) = &self.loaded
-                && small(ui, "Remove").clicked()
-            {
-                action = Some(Intent::Delete(name.clone()));
-            }
-            self.transfer_buttons(ui, p);
-        });
-        (save, action)
-    }
 }
 impl App {
     pub(in crate::ui) fn studio_dirty(&self) -> bool {
@@ -139,23 +86,28 @@ impl App {
         if editor.loaded.is_none() && !dirty {
             editor.origin = Some(target);
             editor.draft.layers[0].target = Some(target);
-            editor.canvas.current = Some(target);
             editor.canvas.reset_view();
         } else if let Some(index) = editor
             .draft
             .layers
             .iter()
-            .position(|l| l.target == Some(target))
-            .or_else(|| editor.draft.layers.iter().position(|l| l.target.is_none()))
+            .position(|l| l.target == Some(target) || l.parts.contains_key(&target))
+            .or_else(|| {
+                let whole = |l: &Layer| l.target.is_none() && l.parts.is_empty();
+                editor.draft.layers.iter().position(whole)
+            })
         {
             editor.selected = index;
-            editor.canvas.current = Some(target);
             editor.canvas.reset_view();
         } else {
             self.studio_request(Intent::New(Some(target)));
         }
     }
     fn store_timeline(&mut self) -> bool {
+        if self.desk.prefs.studio.name.trim().is_empty() {
+            let name = self.desk.prefs.data.unique_scene("My lighting");
+            self.desk.prefs.studio.name = name;
+        }
         let mut next = self.desk.prefs.data.clone();
         if let Err(e) = next.write_timeline(&self.desk.prefs.studio) {
             self.info(format!("{e:#}"));
@@ -189,7 +141,7 @@ impl App {
                 }
             }
             Intent::New(target) => {
-                p.studio.load("", Timeline::default());
+                p.studio.load("", Editor::blank());
                 p.studio.origin = target;
                 p.studio.draft.layers[0].target = target;
             }
@@ -259,41 +211,98 @@ impl App {
             .keys()
             .filter_map(|&t| self.studio_map(t).map(|layout| (t, layout)))
             .collect();
-        self.panel_status(ui);
+        let devices = self.room_devices();
+        let live = self.studio_live();
+        let playable = self.scene_ready() && !self.studio_program().is_empty();
+        let battery = self.snap.battery;
         let prefs = &mut self.desk.prefs;
-        let mut request = None;
-        let mut save = false;
-        let state = &mut prefs.studio;
-        card(ui, |ui| {
-            (save, request) = state.header(ui, &prefs.data);
-            state.draw(ui, &zones, &maps, self.snap.battery);
-            save |= state.canvas.save && state.changed(&prefs.data);
-            if state.changed(&prefs.data)
-                && let Err(error) = state.validate(&prefs.data)
-            {
-                if state.name.trim().is_empty() {
-                    caption(ui, error.to_string());
-                } else {
-                    ui.colored_label(Color32::LIGHT_RED, error.to_string());
+        let asks = prefs.studio.draw(
+            ui,
+            &Room {
+                zones: &zones,
+                maps: &maps,
+                devices: &devices,
+                battery,
+                playable,
+                live,
+                prefs: &prefs.data,
+            },
+        );
+        for ask in asks {
+            match ask {
+                Ask::Save => {
+                    self.store_timeline();
                 }
+                Ask::Switch(action) => self.studio_request(action),
+                Ask::Play => self.send_studio(false),
+                Ask::Stop => self.stop_studio(),
+                Ask::Check => self.recheck_lighting(),
             }
-        });
-        if save {
-            self.store_timeline();
         }
-        if let Some(action) = request {
-            self.studio_request(action);
-        }
-        self.scene_stop_controls(ui);
+        // While live, an edit reaches the devices once it settles.
+        let settled = !ui.input(|i| i.pointer.any_down());
         let state = &self.desk.prefs.studio;
-        if state.draft.validate().is_ok() {
-            let name = if state.name.is_empty() {
-                "Timeline".to_owned()
+        if let Some(sent) = &state.sent
+            && self.starting().is_none()
+            && !self.plays(sent.token)
+        {
+            // It was stopped or replaced elsewhere.
+            self.studio_released();
+        } else if settled
+            && let Some(sent) = &state.sent
+            && sent.draft != state.draft
+        {
+            if sent.at.elapsed() >= Duration::from_millis(250) && self.scene_ready() {
+                self.send_studio(true);
             } else {
-                state.name.clone()
-            };
-            self.scene_play_controls(ui, &name, Program::Layers(state.draft.clone()));
+                ui.ctx().request_repaint_after(Duration::from_millis(60));
+            }
         }
+    }
+    /// The draft, for each connected device that is able to play it.
+    fn studio_program(&self) -> BTreeMap<Output, Program> {
+        let draft = &self.desk.prefs.studio.draft;
+        if draft.validate().is_err() {
+            return BTreeMap::new();
+        }
+        let program = Program::Layers(draft.clone());
+        self.scene_outputs()
+            .into_iter()
+            .filter(|&t| self.can_play_target(t) && self.scene_supported(&program, t))
+            .map(|t| (t, program.clone()))
+            .collect()
+    }
+    fn send_studio(&mut self, update: bool) {
+        let mut targets = self.studio_program();
+        let state = &self.desk.prefs.studio;
+        let draft = state.draft.clone();
+        let old = state.sent.as_ref().map(|s| s.token);
+        let name = state.name.trim();
+        let title = if name.is_empty() { "Studio" } else { name }.to_owned();
+        if update {
+            // An edit never takes a device back from a game or another scene.
+            targets.retain(|&t, _| self.yields(t, old));
+        }
+        if targets.is_empty() {
+            if let Some(old) = old {
+                self.release_scene(old);
+            }
+            self.studio_released();
+            return;
+        }
+        self.start_scene(title, targets, false);
+        let new = self.starting();
+        if new.is_some() {
+            self.take_over(old);
+        }
+        self.desk.prefs.studio.sent = new.or(old).map(|token| Sent {
+            draft,
+            at: Instant::now(),
+            token,
+        });
+    }
+    pub(in crate::ui) fn studio_released(&mut self) {
+        self.desk.prefs.studio.sent = None;
     }
 }
 

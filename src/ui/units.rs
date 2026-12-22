@@ -63,6 +63,7 @@ impl App {
         if !enabled {
             self.writes.cancel_lighting();
             self.studio = Default::default();
+            self.studio_released();
             self.emote_running = false;
             self.snap.rules.clear();
             self.hardware.lighting_rules.clear();

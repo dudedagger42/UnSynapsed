@@ -139,6 +139,11 @@ pub struct Layer {
     pub target: Option<Output>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pixels: Option<layout::Selection>,
+    /// One effect across several devices, resolved to a single one before
+    /// anything is drawn or sent. Target, mask and pixels repeat the first
+    /// part, so a version that ignores this field never lights everything.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub parts: BTreeMap<Output, layout::Part>,
     #[serde(default)]
     pub angle: u16,
     #[serde(default, skip_serializing_if = "Motion::plain")]
@@ -150,6 +155,20 @@ pub struct Layer {
     pub stops: BTreeMap<u16, Rgb>,
 }
 impl Layer {
+    fn only(&mut self, target: Output, part: layout::Part) {
+        self.target = Some(target);
+        (self.pixels, self.mask) = match part {
+            layout::Part::Lights(s) => (Some(s), BTreeSet::new()),
+            layout::Part::Zones(z) => (None, z),
+        };
+    }
+    /// Light these parts of several devices.
+    pub fn cover(&mut self, parts: BTreeMap<Output, layout::Part>) {
+        if let Some((&target, part)) = parts.first_key_value() {
+            self.only(target, part.clone());
+        }
+        self.parts = parts;
+    }
     pub fn new(kind: Kind, end: u32) -> Self {
         Self {
             name: kind.label().into(),
@@ -159,6 +178,7 @@ impl Layer {
             folder: None,
             target: None,
             pixels: None,
+            parts: BTreeMap::new(),
             angle: 0,
             motion: if kind == Kind::Reactive {
                 Motion {
@@ -329,14 +349,23 @@ impl Timeline {
         Ok(())
     }
     fn select_output(&mut self, target: Output) {
-        self.layers.retain(|l| l.target.is_none_or(|t| t == target));
+        self.layers.retain_mut(|l| {
+            if l.parts.is_empty() {
+                return l.target.is_none_or(|t| t == target);
+            }
+            let Some(part) = std::mem::take(&mut l.parts).remove(&target) else {
+                return false;
+            };
+            l.only(target, part);
+            true
+        });
         self.positions.retain(|&t, _| t == target);
     }
     pub fn selected(&self, target: Output) -> std::borrow::Cow<'_, Self> {
         if self
             .layers
             .iter()
-            .all(|l| l.target.is_none_or(|t| t == target))
+            .all(|l| l.parts.is_empty() && l.target.is_none_or(|t| t == target))
             && self.positions.keys().all(|&t| t == target)
         {
             return std::borrow::Cow::Borrowed(self);
@@ -344,6 +373,23 @@ impl Timeline {
         let mut selected = self.clone();
         selected.select_output(target);
         std::borrow::Cow::Owned(selected)
+    }
+    /// A wave over a whole keyboard should cross its keys. Without this, an
+    /// effect that was not painted onto lights gives every key one color.
+    /// Use only on a timeline filtered to one output.
+    pub fn spread_over(&mut self, target: Output, id: u8, map: &layout::Layout) {
+        if !map.frames || self.matrix_layout().is_some_and(|n| n != id) {
+            return;
+        }
+        for l in &mut self.layers {
+            if l.enabled() && l.kind.travels() && l.mask.is_empty() && l.pixels.is_none() {
+                l.target = Some(target);
+                l.pixels = Some(layout::Selection {
+                    layout: id,
+                    cells: map.all(),
+                });
+            }
+        }
     }
     fn phase(&self, l: &Layer, phase: f32) -> f32 {
         let Some(&[x, y]) = self.positions.values().next() else {
@@ -644,6 +690,76 @@ pub struct Request {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_whole_device_wave_crosses_the_keys_but_a_static_color_needs_no_frames() {
+        let out = Output::Product(619);
+        let map = layout::find(619, 1).unwrap();
+        let mut t = Timeline::default();
+        t.layers[0].change(Kind::Static);
+        t.spread_over(out, 1, map);
+        assert_eq!(t.matrix_layout(), None);
+        t.layers[0].change(Kind::Wave);
+        t.spread_over(out, 1, map);
+        t.validate().unwrap();
+        assert_eq!(t.matrix_layout(), Some(1));
+        let colors = map
+            .visible()
+            .map(|c| t.pixel(500, 5, map, c, 0.).unwrap())
+            .collect::<BTreeSet<_>>();
+        assert!(colors.len() > 10);
+        // A zone mask or a mismatched layout stays as the user left it.
+        let mut t = Timeline::default();
+        t.layers[0].change(Kind::Wave);
+        t.layers[0].mask.insert(5);
+        t.spread_over(out, 1, map);
+        assert_eq!(t.matrix_layout(), None);
+    }
+    #[test]
+    fn one_layer_can_cover_lights_on_several_devices() {
+        let out = Output::Product(619);
+        let map = layout::find(619, 1).unwrap();
+        let one = map.visible().next().unwrap().id;
+        let mut t = Timeline::default();
+        t.layers[0].parts = [
+            (
+                out,
+                layout::Part::Lights(layout::Selection {
+                    layout: 1,
+                    cells: [one].into(),
+                }),
+            ),
+            (Output::Mouse, layout::Part::Zones([4].into())),
+        ]
+        .into();
+        t.validate().unwrap();
+        let round: Timeline = serde_json::from_slice(&serde_json::to_vec(&t).unwrap()).unwrap();
+        assert_eq!(round, t);
+        let keyboard = round.selected(out);
+        keyboard.validate().unwrap();
+        assert_eq!(keyboard.matrix_layout(), Some(1));
+        assert!(round.selected(Output::Mouse).uses(4));
+        assert!(!round.selected(Output::Mouse).uses(1));
+        assert!(round.selected(Output::Dock).validate().is_err());
+        t.layers[0].target = Some(out);
+        assert!(t.validate().is_err(), "a part and a target are ambiguous");
+        let parts = t.layers[0].parts.clone();
+        t.layers[0].cover(parts);
+        t.validate().unwrap();
+        // An older version drops the field it doesn't know.
+        let mut old = serde_json::to_value(&t).unwrap();
+        let layer = old["layers"][0].as_object_mut().unwrap();
+        assert!(layer.remove("parts").is_some());
+        let old: Timeline = serde_json::from_value(old).unwrap();
+        old.validate().unwrap();
+        assert_eq!(old.layers[0].target, Some(Output::Mouse));
+        assert_eq!(old.layers[0].mask, [4].into());
+        t.layers[0].mask.clear();
+        t.layers[0].target = None;
+        t.layers[0]
+            .parts
+            .insert(Output::Dock, layout::Part::Zones([].into()));
+        assert!(t.validate().is_err());
+    }
     #[test]
     fn layer_routes_distinguish_equal_zone_ids_without_mutating_the_source() {
         let mut t = Timeline::default();

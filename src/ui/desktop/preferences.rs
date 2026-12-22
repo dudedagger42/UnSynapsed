@@ -1197,9 +1197,18 @@ impl App {
             x += width + 20.;
         }
     }
-    pub(super) fn gamer_room(&mut self, ui: &mut Ui) {
+    pub(in crate::ui) fn gamer_room(&mut self, ui: &mut Ui) {
         if self.desk.prefs.lights {
-            self.room_lights(ui);
+            scroll_page(ui, "room-lights", |ui| {
+                ui.add_space(12.);
+                ui.horizontal_top(|ui| {
+                    ui.add_space(20.);
+                    ui.vertical(|ui| {
+                        ui.set_width(ui.available_width() - 20.);
+                        self.room_lights(ui);
+                    });
+                });
+            });
         } else {
             self.studio_editor(ui);
         }

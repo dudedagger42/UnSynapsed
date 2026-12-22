@@ -35,7 +35,16 @@ fn run(ctx: &Context, editor: &mut Editor, events: Vec<Event>, modifiers: Modifi
         let target = Output::Product(619);
         let zones = [(target, vec![(5, "Backlight")])].into();
         let maps = [(target, (1, true, None))].into();
-        editor.draw(ui, &zones, &maps, None);
+        let room = Room {
+            zones: &zones,
+            maps: &maps,
+            devices: &[],
+            battery: None,
+            playable: true,
+            live: false,
+            prefs: &Preferences::default(),
+        };
+        editor.draw(ui, &room);
     })
 }
 fn label(f: &FullOutput, name: &str) -> Pos2 {
@@ -125,12 +134,75 @@ fn reactive_can_be_added_previewed_and_edited_without_opening_the_keyboard() {
     click(&ctx, &mut e, label(&frame, "Fast"), m);
     assert_eq!(e.draft.layers[e.selected].motion.period, Some(500));
     let frame = run(&ctx, &mut e, vec![], m);
-    click(&ctx, &mut e, label(&frame, "All"), m);
+    click(&ctx, &mut e, label(&frame, "Everything"), m);
     assert!(e.draft.layers[e.selected].pixels.is_none());
     let frame = run(&ctx, &mut e, vec![], m);
     click(&ctx, &mut e, label(&frame, "Random color"), m);
     assert!(e.draft.layers[e.selected].motion.random_color);
     e.draft.validate().unwrap();
+}
+#[test]
+fn a_box_across_two_devices_lights_both_and_an_empty_click_lights_everything() {
+    let (a, b) = (Output::Product(619), Output::Product(550));
+    let zones: Zones = [(a, vec![(5, "Backlight")]), (b, vec![(5, "Backlight")])].into();
+    let maps: Maps = [(a, (1, true, None)), (b, (1, true, None))].into();
+    let mut e = Editor::default();
+    let boards = e.boards(&zones, &maps);
+    assert_eq!(boards.len(), 2);
+    let first = |i: usize| {
+        let cells = boards[i].layout.visible().take(3).map(|c| c.id);
+        (boards[i].target, cells.collect::<Set>())
+    };
+    let picks: Picks = [first(0), first(1)].into();
+    let layer = &mut e.draft.layers[0];
+    assign(layer, &picks, &boards);
+    assert_eq!(layer.parts.len(), 2);
+    assert_eq!(picked(layer, &boards), picks);
+    // One device goes back to the plain form older builds can read.
+    let one: Picks = [first(0)].into();
+    assign(layer, &one, &boards);
+    assert!(layer.parts.is_empty() && layer.pixels.is_some());
+    assert_eq!(layer.target, Some(boards[0].target));
+    let all: Picks = boards.iter().map(|b| (b.target, b.layout.all())).collect();
+    assign(layer, &all, &boards);
+    assert!(layer.target.is_none() && layer.parts.is_empty() && layer.pixels.is_none());
+    assert!(picked(layer, &boards).is_empty());
+    e.draft.validate().unwrap();
+}
+#[test]
+fn devices_are_arranged_without_overlapping() {
+    let sizes = [
+        (vec2(888., 400.), false),
+        (vec2(130., 224.), false),
+        (vec2(966., 420.), true),
+        (vec2(420., 330.), false),
+    ];
+    let at = arrange(&sizes);
+    let boxes = sizes
+        .iter()
+        .zip(at)
+        .map(|(&(s, _), c)| Rect::from_center_size(c, s))
+        .collect::<Vec<_>>();
+    for (i, a) in boxes.iter().enumerate() {
+        for b in &boxes[i + 1..] {
+            assert!(!a.intersects(*b), "{a:?} {b:?}");
+        }
+    }
+    assert!(boxes[2].bottom() < boxes[0].top(), "the laptop goes behind");
+}
+#[test]
+fn shortcuts_wait_for_an_open_menu() {
+    let ctx = Context::default();
+    let mut e = keyboard();
+    e.draft.layers.push(Layer::new(Kind::Static, 4000));
+    let m = Modifiers::NONE;
+    run(&ctx, &mut e, vec![], m);
+    Popup::open_id(&ctx, Id::new("a menu"));
+    run(&ctx, &mut e, vec![key(Key::Delete, m)], m);
+    assert_eq!(e.draft.layers.len(), 2);
+    Popup::close_all(&ctx);
+    run(&ctx, &mut e, vec![key(Key::Delete, m)], m);
+    assert_eq!(e.draft.layers.len(), 1);
 }
 #[test]
 fn invalid_maps_and_visual_ids_do_not_reach_hardware() {

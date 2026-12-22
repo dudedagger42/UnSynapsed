@@ -9,6 +9,7 @@ mod effect;
 mod files;
 mod rack;
 use crate::studio::{Blend, Kind, Layer, Output, Program, Rgb, Timeline};
+use crate::ui::studio::{RoomDevice, RoomState, UNSUPPORTED};
 type Zones = BTreeMap<Output, Vec<(u8, &'static str)>>;
 use std::time::Instant;
 
@@ -66,7 +67,6 @@ impl Drag {
         }
     }
 }
-#[derive(Default)]
 pub(super) struct Editor {
     name: String,
     selected: usize,
@@ -85,72 +85,159 @@ pub(super) struct Editor {
     canvas: canvas::Canvas,
     rack: rack::Rack,
     colors: colors::Stops,
+    tracks: bool,
+    /// What the devices were last asked to play from here.
+    sent: Option<Sent>,
 }
 
-fn preview_chip(ui: &mut Ui, rgb: Rgb, level: u8, label: &str) {
-    let text = ui
-        .painter()
-        .layout_no_wrap(label.into(), FontId::proportional(14.), INK);
-    let (r, _) = ui.allocate_exact_size(vec2(32. + text.size().x, 24.), Sense::hover());
-    ui.painter().rect_filled(
-        Rect::from_min_size(r.min + vec2(0., 2.), vec2(24., 20.)),
-        3,
-        swatch(rgb).gamma_multiply(level as f32 / 100.),
-    );
-    ui.painter().galley(
-        pos2(r.left() + 30., r.center().y - text.size().y / 2.),
-        text,
-        INK,
+struct Sent {
+    draft: Timeline,
+    at: Instant,
+    /// The playback it became. Edits stop following once it has ended.
+    token: u64,
+}
+
+/// What the Studio knows about the desk while it draws one frame.
+struct Room<'a> {
+    zones: &'a Zones,
+    maps: &'a canvas::Maps,
+    devices: &'a [RoomDevice],
+    battery: Option<u8>,
+    playable: bool,
+    live: bool,
+    prefs: &'a Preferences,
+}
+/// Anything the editor can't do by itself.
+enum Ask {
+    Save,
+    Switch(controls::Intent),
+    Play,
+    Stop,
+    Check,
+}
+
+const AMBER: Color32 = Color32::from_rgb(240, 180, 84);
+const DESK: Color32 = Color32::from_gray(19);
+const SIDE: Color32 = Color32::from_gray(26);
+
+/// Rounder and quieter than the rest of the app, so the lights stand out.
+fn soften(ui: &mut Ui) {
+    let s = ui.style_mut();
+    s.spacing.item_spacing = vec2(6., 6.);
+    s.spacing.button_padding = vec2(10., 5.);
+    s.spacing.slider_width = 150.;
+    let w = &mut s.visuals.widgets;
+    for (state, fill, ink) in [
+        (&mut w.inactive, Color32::from_gray(41), INK),
+        (&mut w.hovered, Color32::from_gray(56), Color32::WHITE),
+        (&mut w.active, SELECTED, GREEN),
+        (&mut w.open, Color32::from_gray(56), Color32::WHITE),
+    ] {
+        state.corner_radius = CornerRadius::same(6);
+        state.bg_fill = fill;
+        state.weak_bg_fill = fill;
+        state.bg_stroke = Stroke::NONE;
+        state.fg_stroke = Stroke::new(1.5, ink);
+    }
+    // Checkboxes and sliders use this one. Buttons use the weaker fill.
+    w.inactive.bg_fill = Color32::from_gray(62);
+    w.noninteractive.bg_stroke = Stroke::new(1., Color32::from_gray(42));
+    s.visuals.selection.stroke = Stroke::new(1., GREEN);
+}
+/// Shortcuts belong to an open menu, dialog or text field first.
+fn keys_free(ui: &Ui) -> bool {
+    ui.is_enabled()
+        && !Popup::is_any_open(ui.ctx())
+        && ui.memory(|m| m.focused().is_none() && m.top_modal_layer().is_none())
+}
+fn section(ui: &mut Ui, title: &str) {
+    ui.label(
+        RichText::new(title)
+            .size(11.5)
+            .strong()
+            .color(Color32::from_gray(128)),
     );
 }
-fn panel(ui: &mut Ui, width: f32, height: f32, contents: impl FnOnce(&mut Ui)) {
-    Frame::NONE
-        .fill(Color32::from_gray(26))
-        .inner_margin(10)
-        .show(ui, |ui| {
-            ui.set_width(width - 20.);
-            ui.set_min_height(height - 20.);
-            ui.spacing_mut().item_spacing.x = 7.;
-            ui.vertical(contents);
-        });
+fn side(ui: &mut Ui, r: Rect, id: &'static str, contents: impl FnOnce(&mut Ui)) {
+    ui.painter().rect_filled(r, 8, SIDE);
+    let mut inner = child(ui, r.shrink2(vec2(12., 11.)), id);
+    contents(&mut inner);
 }
 fn title_field(ui: &mut Ui, title: &mut String, placeholder: &str, width: f32) -> Response {
     let id = ui.make_persistent_id(("studio-name", placeholder));
-    if ui.memory(|m| m.has_focus(id)) || title.is_empty() {
-        return ui.add(
-            TextEdit::singleline(title)
-                .desired_width(width)
-                .id(id)
-                .hint_text(placeholder)
-                .char_limit(48),
-        );
-    }
-    let response = ui.add(
+    ui.add(
         TextEdit::singleline(title)
             .desired_width(width)
             .id(id)
-            .text_color(Color32::TRANSPARENT)
+            .hint_text(placeholder)
             .char_limit(48),
-    );
-    let r = response.rect;
-    let text = input_line(ui, title, 14., r.width() - 10., INK);
-    ui.painter()
-        .galley(r.left_center() + vec2(5., -text.size().y * 0.5), text, INK);
-    response.on_hover_text(title.as_str())
+    )
 }
 fn swatch(rgb: Rgb) -> Color32 {
     Color32::from_rgb(rgb[0], rgb[1], rgb[2])
 }
+/// The largest control on the page, because it's the one people look for.
+fn power(ui: &mut Ui, live: bool, enabled: bool) -> bool {
+    let label = if live { "Stop" } else { "Light up devices" };
+    let ink = if live { INK } else { Color32::BLACK };
+    let fill = if live { Color32::from_gray(46) } else { GREEN };
+    let button = Button::new(RichText::new(label).size(14.5).strong().color(ink))
+        .fill(fill)
+        .corner_radius(8)
+        .min_size(vec2(if live { 74. } else { 146. }, 34.));
+    let hit = ui.add_enabled(enabled || live, button);
+    hit.on_hover_text(if live {
+        "Give each device back its own lighting"
+    } else {
+        "Play this on every device marked Ready. Stored lighting isn't changed."
+    })
+    .on_disabled_hover_text("No connected device can play this yet. See the device list.")
+    .clicked()
+}
+
+impl Default for Editor {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            selected: 0,
+            position: 0,
+            draft: Self::blank(),
+            animation: Some((Instant::now(), 0)),
+            loaded: None,
+            origin: None,
+            pending: None,
+            leave: false,
+            files: None,
+            moving: None,
+            history: Vec::new(),
+            redo: Vec::new(),
+            edit_start: None,
+            canvas: Default::default(),
+            rack: Default::default(),
+            colors: Default::default(),
+            tracks: false,
+            sent: None,
+        }
+    }
+}
 impl Editor {
+    /// Start with something alive instead of one flat color.
+    pub(super) fn blank() -> Timeline {
+        let mut t = Timeline {
+            level: 80,
+            ..Default::default()
+        };
+        t.layers[0].change(Kind::Wave);
+        t
+    }
     fn load(&mut self, name: &str, t: Timeline) {
         *self = Self {
             name: name.into(),
             loaded: (!name.is_empty()).then(|| name.to_owned()),
-            rack: rack::Rack {
-                width: self.rack.width,
-                ..Default::default()
-            },
             draft: t,
+            tracks: self.tracks,
+            sent: self.sent.take(),
+            canvas: canvas::Canvas::keeping(std::mem::take(&mut self.canvas.extra)),
             ..Default::default()
         };
     }
@@ -172,54 +259,319 @@ impl Editor {
         }
         self.draft.length = length;
     }
-    fn toolbar(&mut self, ui: &mut Ui) {
-        let can_undo = self.moving.is_none()
-            && self.edit_start.is_none()
-            && ui.ctx().memory(|m| m.focused().is_none())
-            && ui.is_enabled();
-        let redo = can_undo
-            && ui.input_mut(|i| {
-                i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z)
-                    || i.consume_key(Modifiers::COMMAND, Key::Y)
+    /// True when the draft was replaced from the history.
+    fn step(&mut self, undo: bool, redo: bool) -> bool {
+        let (from, to) = if redo {
+            (&mut self.redo, &mut self.history)
+        } else if undo {
+            (&mut self.history, &mut self.redo)
+        } else {
+            return false;
+        };
+        let Some(next) = from.pop() else {
+            return false;
+        };
+        to.push(std::mem::replace(&mut self.draft, next));
+        self.selected = self.selected.min(self.draft.layers.len() - 1);
+        self.position = self.position.min(self.draft.length - 1);
+        true
+    }
+    fn top_bar(&mut self, ui: &mut Ui, room: &Room<'_>, asks: &mut Vec<Ask>) -> (bool, bool) {
+        let mut step = (false, false);
+        ui.menu_button("☰", |ui| {
+            ui.set_min_width(210.);
+            if ui.button("New lighting").clicked() {
+                asks.push(Ask::Switch(controls::Intent::New(None)));
+                ui.close();
+            }
+            if !room.prefs.timelines.is_empty() {
+                ui.separator();
+            }
+            ScrollArea::vertical().max_height(320.).show(ui, |ui| {
+                for name in room.prefs.timelines.keys() {
+                    let on = self.loaded.as_ref() == Some(name);
+                    if ui.selectable_label(on, name).clicked() {
+                        if !on {
+                            asks.push(Ask::Switch(controls::Intent::Load(name.clone())));
+                        }
+                        ui.close();
+                    }
+                }
             });
-        let undo = can_undo && !redo && ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Z));
-        if (ui
-            .add_enabled(!self.history.is_empty(), Button::new("Undo"))
-            .clicked()
-            || undo)
-            && let Some(old) = self.history.pop()
-        {
-            self.redo.push(std::mem::replace(&mut self.draft, old));
+            ui.separator();
+            if ui
+                .add_enabled(self.loaded.is_some(), Button::new("Save as copy"))
+                .clicked()
+            {
+                let base = self.name.trim().chars().take(37).collect::<String>();
+                self.name = room.prefs.unique_scene(&format!("{base} copy"));
+                self.loaded = None;
+                asks.push(Ask::Save);
+                ui.close();
+            }
+            self.transfer_buttons(ui, room.prefs);
+            if let Some(name) = &self.loaded
+                && ui.button("Remove").clicked()
+            {
+                asks.push(Ask::Switch(controls::Intent::Delete(name.clone())));
+                ui.close();
+            }
+        })
+        .response
+        .on_hover_text("Saved lighting");
+        let field = title_field(ui, &mut self.name, "Untitled lighting", 190.);
+        let changed = self.changed(room.prefs);
+        let enter = field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+        if ui.add_enabled(changed, Button::new("Save")).clicked() || changed && enter {
+            asks.push(Ask::Save);
         }
-        if (ui
-            .add_enabled(!self.redo.is_empty(), Button::new("Redo"))
-            .clicked()
-            || redo)
-            && let Some(next) = self.redo.pop()
-        {
-            self.history.push(std::mem::replace(&mut self.draft, next));
+        ui.add_space(8.);
+        let free = self.moving.is_none() && self.edit_start.is_none() && keys_free(ui);
+        let keys = |ui: &Ui, m, k| free && ui.input_mut(|i| i.consume_key(m, k));
+        let redo = keys(ui, Modifiers::COMMAND | Modifiers::SHIFT, Key::Z)
+            || keys(ui, Modifiers::COMMAND, Key::Y);
+        let undo = !redo && keys(ui, Modifiers::COMMAND, Key::Z);
+        step.0 = undo
+            | ui.add_enabled(!self.history.is_empty(), Button::new("Undo"))
+                .clicked();
+        step.1 = redo
+            | ui.add_enabled(!self.redo.is_empty(), Button::new("Redo"))
+                .clicked();
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if power(ui, room.live, room.playable) {
+                asks.push(if room.live { Ask::Stop } else { Ask::Play });
+            }
+            if room.live {
+                let (dot, _) = ui.allocate_exact_size(vec2(12., 34.), Sense::hover());
+                ui.painter().circle_filled(dot.center(), 4., GREEN);
+                ui.label(RichText::new("Live").color(GREEN).strong())
+                    .on_hover_text("Edits reach your devices as you make them");
+            }
+            ui.add_space(10.);
+            ui.add(Slider::new(&mut self.draft.level, 0..=100).suffix("%"));
+            ui.label(RichText::new("Brightness").size(13.).color(SOFT));
+        });
+        step
+    }
+    fn device_list(&mut self, ui: &mut Ui, room: &Room<'_>, asks: &mut Vec<Ask>) {
+        section(ui, "DEVICES");
+        if room.devices.is_empty() {
+            caption(ui, "No lighting devices connected");
         }
+        let layer = &self.draft.layers[self.selected];
+        let own = layer.target;
+        let mut aim = None;
+        let mut retry = false;
+        for d in room.devices {
+            let (color, note) = match &d.state {
+                RoomState::Live => (GREEN, None),
+                RoomState::Ready => (GREEN, None),
+                RoomState::Checking => (SOFT, Some("Checking…")),
+                RoomState::Unavailable(why) => (AMBER, Some(why.as_str())),
+            };
+            let tall = note.is_some();
+            let size = vec2(ui.available_width(), if tall { 38. } else { 26. });
+            let (r, hit) = ui.allocate_exact_size(size, Sense::click());
+            let p = ui.painter();
+            if own == Some(d.output) || hit.hovered() {
+                let shade = if own == Some(d.output) { 46 } else { 36 };
+                p.rect_filled(r, 6, Color32::from_gray(shade));
+            }
+            let dot = pos2(r.left() + 11., r.top() + 13.);
+            if matches!(d.state, RoomState::Live) {
+                p.circle_filled(dot, 7., GREEN.gamma_multiply(0.25));
+            }
+            p.circle_filled(dot, 3.5, color);
+            let room_for = r.width() - 28.;
+            let name = input_line(ui, d.name, 14., room_for, INK);
+            p.galley(
+                pos2(r.left() + 23., r.top() + 13. - name.size().y / 2.),
+                name,
+                INK,
+            );
+            if let Some(note) = note {
+                let text = input_line(ui, note, 11.5, room_for, color);
+                p.galley(pos2(r.left() + 23., r.top() + 22.), text, color);
+            }
+            if hit.clicked() {
+                aim = Some(d.output);
+            }
+            let problem = matches!(&d.state, RoomState::Unavailable(why) if why != UNSUPPORTED);
+            hit.on_hover_ui(|ui| {
+                ui.set_max_width(300.);
+                ui.label(match &d.state {
+                    RoomState::Live => "Playing now. Click to light only this device.",
+                    RoomState::Ready => "Ready. Click to light only this device.",
+                    RoomState::Checking => "Reading what this device supports.",
+                    RoomState::Unavailable(why) => why,
+                });
+            });
+            retry |= problem;
+        }
+        if retry && ui.small_button("Check again").clicked() {
+            asks.push(Ask::Check);
+        }
+        if let Some(target) = aim {
+            self.aim(target, room);
+        }
+    }
+    fn play_bar(&mut self, ui: &mut Ui) {
         let playing = self.animation.is_some();
-        if command(
-            ui,
-            if playing {
-                "Pause preview"
+        let (r, hit) = ui.allocate_exact_size(vec2(30., 26.), Sense::click());
+        let p = ui.painter();
+        let ink = if hit.hovered() { Color32::WHITE } else { INK };
+        if hit.hovered() {
+            p.rect_filled(r, 6, Color32::from_gray(46));
+        }
+        let c = r.center();
+        if playing {
+            for x in [-3.5, 3.5] {
+                let bar = Rect::from_center_size(c + vec2(x, 0.), vec2(3.5, 12.));
+                p.rect_filled(bar, 1, ink);
+            }
+        } else {
+            let points = vec![c + vec2(-4., -6.5), c + vec2(7., 0.), c + vec2(-4., 6.5)];
+            p.add(Shape::convex_polygon(points, ink, Stroke::NONE));
+        }
+        if hit
+            .on_hover_text(if playing {
+                "Pause the preview"
             } else {
-                "Play preview"
-            },
-        )
-        .clicked()
+                "Play the preview"
+            })
+            .clicked()
         {
             self.animation = (!playing).then(|| (Instant::now(), self.position));
         }
-        if command(ui, "Rewind").clicked() {
-            self.animation = None;
-            self.position = 0;
-        }
-        ui.label(format!("{:.2} s", self.position as f32 / 1000.));
-        self.selected = self.selected.min(self.draft.layers.len() - 1);
-        self.position = self.position.min(self.draft.length - 1);
+        ui.label(
+            RichText::new(format!(
+                "{:.1} / {:.1} s",
+                self.position as f32 / 1000.,
+                self.draft.length as f32 / 1000.
+            ))
+            .size(12.5)
+            .color(SOFT),
+        );
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let label = if self.tracks {
+                "Hide timeline"
+            } else {
+                "Timeline"
+            };
+            if ui.button(label).clicked() {
+                self.tracks = !self.tracks;
+            }
+            if self.tracks {
+                let mut seconds = f64::from(self.draft.length) / 1000.;
+                if ui
+                    .add(
+                        DragValue::new(&mut seconds)
+                            .range(0.1..=300.)
+                            .speed(0.05)
+                            .fixed_decimals(1)
+                            .suffix(" s"),
+                    )
+                    .changed()
+                {
+                    self.resize((seconds * 1000.).round() as u32);
+                }
+                ui.label(RichText::new("Loop length").size(13.).color(SOFT));
+                return;
+            }
+            let (r, hit) = ui.allocate_exact_size(
+                vec2(ui.available_width() - 6., 26.),
+                Sense::click_and_drag(),
+            );
+            let track = Rect::from_center_size(r.center(), vec2(r.width() - 12., 4.));
+            let last = self.draft.length - 1;
+            if (hit.dragged() || hit.clicked())
+                && let Some(at) = hit.interact_pointer_pos()
+            {
+                let part = ((at.x - track.left()) / track.width()).clamp(0., 1.);
+                self.animation = None;
+                self.position = (part * last as f32).round() as u32;
+            }
+            let x = lerp(track.x_range(), self.position as f32 / last.max(1) as f32);
+            let p = ui.painter();
+            p.rect_filled(track, 2, Color32::from_gray(48));
+            p.rect_filled(track.with_max_x(x), 2, GREEN.gamma_multiply(0.7));
+            p.circle_filled(pos2(x, track.center().y), 5., INK);
+        });
     }
+    fn draw(&mut self, ui: &mut Ui, room: &Room<'_>) -> Vec<Ask> {
+        soften(ui);
+        let mut asks = Vec::new();
+        if let Some((since, at)) = self.animation {
+            self.position = ((u128::from(at) + since.elapsed().as_millis())
+                % u128::from(self.draft.length)) as u32;
+            // Nobody watches the preview closely behind another window.
+            let wait = if ui.input(|i| i.focused) { 50 } else { 250 };
+            ui.ctx().request_repaint_after(Duration::from_millis(wait));
+        }
+        let mut original = self.draft.clone();
+        let all = ui.available_rect_before_wrap();
+        ui.painter().rect_filled(all, 0, DESK);
+        let all = all.shrink2(vec2(12., 10.));
+        let gap = 8.;
+        let (top, rest) = all.split_top_bottom_at_y(all.top() + 38.);
+        let mut bar = child(ui, top, "studio-top");
+        let (undo, redo) = bar
+            .horizontal_centered(|ui| self.top_bar(ui, room, &mut asks))
+            .inner;
+        if self.step(undo, redo) {
+            original = self.draft.clone();
+        }
+        let rest = rest.with_min_y(rest.top() + gap);
+        let (left, rest) = rest.split_left_right_at_x(rest.left() + 236.);
+        let (middle, right) = rest.split_left_right_at_x(rest.right() - 262.);
+        let middle = middle.shrink2(vec2(gap, 0.));
+        let low = if self.tracks {
+            (74. + self.draft.layers.len() as f32 * 41.).min(all.height() * 0.42)
+        } else {
+            30.
+        };
+        let (stage, strip) = middle.split_top_bottom_at_y(middle.bottom() - low);
+        self.canvas(
+            &mut child(ui, stage.with_max_y(stage.bottom() - gap), "studio-stage"),
+            room,
+        );
+        let mut strip = child(ui, strip, "studio-time");
+        strip.horizontal(|ui| self.play_bar(ui));
+        if self.tracks {
+            self.tracks(&mut strip);
+        }
+        side(ui, left, "studio-left", |ui| {
+            ScrollArea::vertical()
+                .id_salt("rack")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    self.device_list(ui, room, &mut asks);
+                    ui.add_space(8.);
+                    self.layer_panel(ui);
+                });
+        });
+        side(ui, right, "studio-right", |ui| {
+            ScrollArea::vertical()
+                .id_salt("inspector")
+                .auto_shrink([false, false])
+                .show(ui, |ui| self.inspector(ui, room));
+        });
+        if self.canvas.save && self.changed(room.prefs) {
+            asks.push(Ask::Save);
+        }
+        ui.advance_cursor_after_rect(all);
+        if ui.input(|i| i.pointer.primary_down()) {
+            if original != self.draft {
+                self.edit_start.get_or_insert(original);
+            }
+        } else {
+            let old = self.edit_start.take().unwrap_or(original);
+            self.remember(old);
+        }
+        asks
+    }
+}
+impl Editor {
     fn tracks(&mut self, ui: &mut Ui) {
         let length = self.draft.length;
         let to_time = |fraction: f32| (fraction.clamp(0., 1.) * length as f32).round() as u32;
@@ -238,7 +590,7 @@ impl Editor {
         ui.painter().text(
             r.left_center(),
             Align2::LEFT_CENTER,
-            "TIMELINE",
+            "",
             FontId::proportional(13.),
             SOFT,
         );
@@ -271,12 +623,8 @@ impl Editor {
                         let painter = ui.painter();
                         painter.rect_filled(
                             r,
-                            2,
-                            if self.selected == i {
-                                Color32::from_rgb(31, 58, 29)
-                            } else {
-                                Color32::from_gray(34)
-                            },
+                            6,
+                            Color32::from_gray(if self.selected == i { 44 } else { 27 }),
                         );
                         let left = Rect::from_min_max(r.min, pos2(x(0) - 5., r.bottom()));
                         for col in [6., 10.] {
@@ -422,212 +770,6 @@ impl Editor {
                 );
             }
             self.moving = None;
-        }
-    }
-    fn properties(&mut self, ui: &mut Ui, zones: &Zones) {
-        let l = &mut self.draft.layers[self.selected];
-        overline(ui, &l.kind.label().to_uppercase());
-        ui.add_space(7.);
-        ui.spacing_mut().slider_width = 109.;
-        ui.spacing_mut().combo_width = 80.;
-        ui.horizontal_wrapped(|ui| {
-            let name_response =
-                title_field(ui, &mut l.name, "Layer name", ui.available_width() - 10.);
-            if std::mem::take(&mut self.canvas.rename) {
-                name_response.request_focus();
-            }
-        });
-        ui.horizontal_wrapped(|ui| {
-            ComboBox::from_id_salt("kind")
-                .selected_text(l.kind.label())
-                .show_ui(ui, |ui| {
-                    for kind in Kind::ALL {
-                        if (kind != Kind::Audio || crate::meter::AVAILABLE)
-                            && ui.selectable_label(l.kind == kind, kind.label()).clicked()
-                        {
-                            l.change(kind);
-                            ui.close();
-                        }
-                    }
-                });
-            ComboBox::from_id_salt("blend")
-                .selected_text(format!("{:?}", l.blend))
-                .show_ui(ui, |ui| {
-                    for b in Blend::ALL {
-                        ui.selectable_value(&mut l.blend, b, format!("{b:?}"));
-                    }
-                });
-        });
-        ui.horizontal_wrapped(|ui| {
-            ui.checkbox(&mut l.visible, "Visible");
-            if small(ui, "Reset effect").clicked() {
-                l.reset();
-            }
-        });
-        ui.horizontal_wrapped(|ui| {
-            ui.add(
-                Slider::new(&mut l.opacity, 0..=100)
-                    .suffix("%")
-                    .text("Opacity"),
-            );
-            if !matches!(
-                l.kind,
-                Kind::Static | Kind::Battery | Kind::Audio | Kind::Reactive
-            ) {
-                ui.checkbox(
-                    &mut l.reverse,
-                    if l.kind == Kind::Wheel {
-                        "Counterclockwise"
-                    } else {
-                        "Reverse"
-                    },
-                );
-            }
-            if matches!(l.kind, Kind::Wave | Kind::Tidal | Kind::Fire) {
-                ui.label("Angle");
-                ui.add(DragValue::new(&mut l.angle).range(0..=359).suffix("°"));
-            }
-        });
-        ui.horizontal_wrapped(|ui| {
-            ui.label("Start");
-            ui.add(
-                DragValue::new(&mut l.start)
-                    .range(0..=l.end - 1)
-                    .suffix(" ms"),
-            );
-            ui.label("End");
-            ui.add(
-                DragValue::new(&mut l.end)
-                    .range(l.start + 1..=self.draft.length)
-                    .suffix(" ms"),
-            );
-        });
-        ui.horizontal_wrapped(|ui| {
-            ui.label("Zones");
-            if ui
-                .selectable_label(l.mask.is_empty() && l.pixels.is_none(), "All zones")
-                .clicked()
-            {
-                l.mask.clear();
-                l.pixels = None;
-            }
-            let available: BTreeMap<_, _> = zones
-                .iter()
-                .filter(|(t, _)| l.target.is_none_or(|v| v == **t))
-                .flat_map(|(_, items)| items.iter().copied())
-                .collect();
-            if l.target.is_some() && available.is_empty() && l.pixels.is_none() {
-                ui.label("Device unavailable");
-            }
-            for (id, label) in available {
-                if ui.selectable_label(l.mask.contains(&id), label).clicked() && !l.mask.remove(&id)
-                {
-                    l.pixels = None;
-                    l.mask.insert(id);
-                }
-            }
-        });
-        effect::motion(ui, l, &mut self.canvas.center);
-        self.colors.show(ui, l, self.position);
-    }
-    fn draw(&mut self, ui: &mut Ui, zones: &Zones, maps: &canvas::Maps, battery: Option<u8>) {
-        if let Some((since, at)) = self.animation {
-            self.position = ((u128::from(at) + since.elapsed().as_millis())
-                % u128::from(self.draft.length)) as u32;
-            ui.ctx().request_repaint_after(Duration::from_millis(30));
-        }
-        let original = ui
-            .horizontal_wrapped(|ui| {
-                self.toolbar(ui);
-                let prior = self.draft.clone();
-                let mut length = self.draft.length;
-                ui.label("Duration");
-                if ui
-                    .add(
-                        DragValue::new(&mut length)
-                            .range(100..=300000)
-                            .speed(10)
-                            .suffix(" ms"),
-                    )
-                    .changed()
-                {
-                    self.resize(length);
-                }
-                ui.add(
-                    Slider::new(&mut self.draft.level, 0..=100)
-                        .suffix("%")
-                        .text("Brightness"),
-                );
-                prior
-            })
-            .inner;
-        let width = ui.available_width();
-        let side = 254.;
-        let height = (ui.ctx().content_rect().height() - 245.).clamp(525., 740.);
-        let gap = 6.;
-        let left = self
-            .rack
-            .width
-            .clamp(250., (width - side - 438.).clamp(250., 450.));
-        let middle = width - left - side - gap * 2.;
-        ui.scope(|ui| {
-            ui.spacing_mut().item_spacing.x = 0.;
-            ui.horizontal_top(|ui| {
-                panel(ui, left, height, |ui| {
-                    self.layer_panel(ui, height);
-                });
-                let (r, handle) = ui.allocate_exact_size(vec2(gap, height), Sense::drag());
-                let handle = handle.on_hover_and_drag_cursor(CursorIcon::ResizeHorizontal);
-                if handle.hovered() || handle.dragged() {
-                    ui.painter().rect_filled(r.shrink2(vec2(1., 0.)), 1, GREEN);
-                }
-                if handle.dragged() {
-                    self.rack.width = left + handle.drag_delta().x;
-                }
-                if handle.double_clicked() {
-                    self.rack.width = 250.;
-                }
-                panel(ui, middle, height, |ui| {
-                    self.canvas(ui, zones, maps, battery);
-                    ui.add_space(5.);
-                    self.tracks(ui);
-                });
-                ui.add_space(gap);
-                panel(ui, side, height, |ui| {
-                    self.properties(ui, zones);
-                });
-            });
-        });
-        if zones.is_empty()
-            && let Ok(rgb) = self.draft.sample(self.position, 0, 0, battery, 0.)
-        {
-            preview_chip(ui, rgb, self.draft.level, "Preview");
-        }
-        for (&target, items) in zones {
-            let selected = self.draft.selected(target);
-            if selected.matrix_layout().is_some() || !items.iter().any(|(id, _)| selected.uses(*id))
-            {
-                continue;
-            }
-            ui.horizontal_wrapped(|ui| {
-                ui.label(target.name());
-                for (rank, &(id, label)) in items.iter().enumerate() {
-                    if selected.uses(id)
-                        && let Ok(rgb) = selected.sample(self.position, id, rank, battery, 0.)
-                    {
-                        preview_chip(ui, rgb, selected.level, label);
-                    }
-                }
-            });
-        }
-
-        if ui.input(|i| i.pointer.primary_down()) {
-            if original != self.draft {
-                self.edit_start.get_or_insert(original);
-            }
-        } else {
-            let old = self.edit_start.take().unwrap_or(original);
-            self.remember(old);
         }
     }
 }

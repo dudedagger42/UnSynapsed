@@ -11,6 +11,21 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     time::Instant,
 };
+pub(super) const UNSUPPORTED: &str = "This model can't play effects yet.";
+/// A device in the Studio list. Say why one can't play instead of hiding it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct RoomDevice {
+    pub output: Output,
+    pub name: &'static str,
+    pub state: RoomState,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum RoomState {
+    Live,
+    Ready,
+    Checking,
+    Unavailable(String),
+}
 #[derive(Clone, PartialEq, Eq)]
 struct Link {
     game: String,
@@ -46,6 +61,8 @@ pub(super) struct State {
     requested: BTreeMap<Output, Link>,
     /// Scenes to stop as soon as the worker is free, one at a time.
     release: BTreeSet<u64>,
+    /// The scene that the pending one takes over from.
+    replaces: Option<u64>,
 }
 impl State {
     fn running(&self, t: Output) -> Option<(u64, &Run)> {
@@ -226,21 +243,79 @@ impl App {
         }
         zones
     }
-    pub(super) fn panel_status(&mut self, ui: &mut Ui) {
-        let mut retry = false;
-        for (&pid, r) in &self.studio.panels {
-            if let Err(reason) = r
-                && let Some(p) = PRODUCTS.get(&pid)
-            {
-                ui.horizontal_wrapped(|ui| {
-                    caption(ui, format!("{} · {reason}", p.name));
-                    retry |= command(ui, "Check lighting again").clicked();
+    pub(super) fn recheck_lighting(&mut self) {
+        self.studio.retry();
+    }
+    pub(super) fn room_devices(&self) -> Vec<RoomDevice> {
+        let mut list = Vec::<RoomDevice>::new();
+        for output in [Output::Mouse, Output::Dock] {
+            if self.can_play_target(output) {
+                list.push(RoomDevice {
+                    output,
+                    name: output.name(),
+                    state: self.room_state(output, RoomState::Ready),
                 });
             }
         }
-        if retry {
-            self.studio.retry();
+        for &pid in &self.hardware.connected {
+            let Some(p) = PRODUCTS.get(&pid) else {
+                continue;
+            };
+            let output = Output::Product(p.model);
+            let lit = scenes::candidate(pid)
+                || matches!(p.family, "Keyboard" | "Mouse" | "Mouse mat" | "Laptop");
+            if !lit
+                || p.dedicated()
+                || p.variant == "Shared"
+                || list.iter().any(|d| d.output == output)
+            {
+                continue;
+            }
+            let state = if self.hardware.lighting_disabled {
+                RoomState::Unavailable("Turn on Manage device lighting in Settings.".into())
+            } else if !scenes::candidate(pid) {
+                RoomState::Unavailable(UNSUPPORTED.into())
+            } else if !self.hardware.allows_lighting(pid) {
+                RoomState::Unavailable(
+                    "Windows Dynamic Lighting controls this device. Turn it off in Windows Settings to use the Studio.".into(),
+                )
+            } else {
+                match self.studio.panels.get(&pid) {
+                    None => RoomState::Checking,
+                    Some(Err(why)) => RoomState::Unavailable(why.clone()),
+                    Some(Ok(_)) => self.room_state(output, RoomState::Ready),
+                }
+            };
+            list.push(RoomDevice {
+                output,
+                name: p.name,
+                state,
+            });
         }
+        list.sort_by_key(|d| d.name);
+        list
+    }
+    fn room_state(&self, output: Output, other: RoomState) -> RoomState {
+        if self.playing_on(output) {
+            RoomState::Live
+        } else {
+            other
+        }
+    }
+    /// Give each light of a frame-capable device its own color when an
+    /// effect covers the whole device.
+    fn resolved(&self, p: &Program, target: Output) -> Program {
+        let mut p = p.for_output(target).into_owned();
+        if let Program::Layers(t) = &mut p
+            && let Output::Product(model) = target
+            && let Some((id, true, own)) = self.studio_map(target)
+            && let Some(map) = own
+                .as_ref()
+                .or_else(|| crate::studio::layout::find(model, id))
+        {
+            t.spread_over(target, id, map);
+        }
+        p
     }
     pub(super) fn scene_outputs(&self) -> BTreeSet<Output> {
         let mut list = BTreeSet::from([Output::Mouse, Output::Dock]);
@@ -285,10 +360,12 @@ impl App {
             start: Instant::now(),
         });
     }
-    fn play_scene(&mut self, run: Run) {
+    fn play_scene(&mut self, mut run: Run) {
         if !self.scene_ready() || run.targets.is_empty() {
             return;
         }
+        let resolve = |(&t, p): (&Output, &Program)| (t, self.resolved(p, t));
+        run.targets = run.targets.iter().map(resolve).collect();
         let mut panels = BTreeMap::new();
         for (&target, p) in &run.targets {
             if !self.can_play_target(target) || !self.scene_supported(p, target) {
@@ -334,6 +411,7 @@ impl App {
         self.studio.current.values().any(|r| !r.game)
     }
     pub(super) fn stop_studio(&mut self) {
+        self.studio_released();
         let s = &mut self.studio;
         // A linked game must not bring stopped lighting back when it ends.
         s.paused.clear();
@@ -345,6 +423,26 @@ impl App {
             s.release.insert(*id);
         }
         self.release_scenes();
+    }
+    pub(super) fn starting(&self) -> Option<u64> {
+        match &self.studio.pending {
+            Some(Pending::Start(id, _)) => Some(*id),
+            _ => None,
+        }
+    }
+    pub(super) fn plays(&self, id: u64) -> bool {
+        self.studio.current.contains_key(&id)
+    }
+    /// Nothing else is lighting this device.
+    pub(super) fn yields(&self, t: Output, to: Option<u64>) -> bool {
+        self.studio.running(t).is_none_or(|(id, _)| Some(id) == to)
+    }
+    /// Once the pending scene plays, stop what is left of an earlier one.
+    pub(super) fn take_over(&mut self, id: Option<u64>) {
+        self.studio.replaces = id;
+    }
+    pub(super) fn release_scene(&mut self, id: u64) {
+        self.studio.release.insert(id);
     }
     pub(super) fn release_scenes(&mut self) {
         if self.stopped || self.pending.is_some() || self.studio.pending.is_some() {
@@ -365,14 +463,16 @@ impl App {
                 self.notify_scene(&run.title);
                 self.msg = format!("Playing “{}”", run.title);
                 self.studio.started(token, run);
+                self.studio.release.extend(self.studio.replaces.take());
             }
             Pending::Stop(token, only) => {
                 self.studio.stopped(token, only);
                 self.msg = "Stopped live lighting.".into();
             }
-            _ => {}
+            _ => self.studio.replaces = None,
         }
         if let Err(e) = result {
+            self.studio_released();
             self.info(e);
         }
     }
@@ -455,8 +555,8 @@ impl App {
         }
     }
     pub(super) fn scene_supported(&self, p: &Program, t: Output) -> bool {
-        let selected = p.for_output(t);
-        let p = selected.as_ref();
+        let selected = self.resolved(p, t);
+        let p = &selected;
         if let Output::Product(model) = t {
             return self.panel(model).is_some_and(|panel| panel.supports(p));
         }
@@ -618,6 +718,27 @@ mod tests {
         assert_eq!(app.studio.running(Output::Mouse).unwrap().0, 2);
         app.release_scenes();
         assert!(app.studio.release.is_empty() && app.studio.pending.is_none());
+    }
+    #[test]
+    fn an_edit_stops_the_devices_it_leaves_and_never_takes_one_from_another_scene() {
+        let mut app = App::workspace(&Context::default());
+        let (a, b) = (Output::Product(0xc0), Output::Dock);
+        app.studio.started(1, run("Studio", &[a, b], false));
+        app.studio.pending = Some(Pending::Start(2, run("Studio", &[a], false)));
+        assert_eq!(app.starting(), Some(2));
+        app.take_over(Some(1));
+        app.scene_result(Ok(()));
+        assert!(app.plays(1) && app.plays(2));
+        assert_eq!(app.studio.release, BTreeSet::from([1]));
+        assert!(app.yields(a, Some(2)) && !app.yields(b, Some(2)));
+        assert!(app.yields(Output::Mouse, Some(2)));
+        // A scene that couldn't start leaves the old one alone.
+        app.studio.release.clear();
+        app.studio.pending = Some(Pending::Start(3, run("Studio", &[a], false)));
+        app.take_over(Some(2));
+        app.scene_result(Err("Busy".into()));
+        assert!(app.studio.release.is_empty() && app.studio.replaces.is_none());
+        assert!(app.plays(2) && !app.plays(3));
     }
     #[test]
     fn game_can_pause_one_target_but_a_manual_change_cancels_restore() {

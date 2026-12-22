@@ -1862,6 +1862,8 @@ impl eframe::App for App {
         }
         if self.page == Screen::Macro {
             body.add_enabled_ui(!self.editor.loading, |ui| self.macros(ui));
+        } else if self.page == Screen::GamerRoom {
+            self.gamer_room(&mut body);
         } else {
             scroll_page(
                 &mut body,
@@ -1884,11 +1886,7 @@ impl eframe::App for App {
                     _ => {
                         ui.add_space(12.);
                         ui.horizontal_top(|ui| {
-                            let width = if self.page == Screen::GamerRoom {
-                                ui.available_width() - 40.
-                            } else {
-                                660.
-                            };
+                            let width = 660.;
                             ui.add_space(((ui.available_width() - width) * 0.5).max(10.));
                             ui.vertical(|ui| {
                                 ui.set_width(width);
