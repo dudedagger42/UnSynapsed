@@ -178,9 +178,9 @@ impl Product {
             let usable = (self.pid == crate::pairing::DOCK_PRO && t == "Customize")
                 || (self.pid == 0x301 && t == "Home")
                 || (self.pid == crate::catalog::emote::PID && t == "Lighting")
-                || (crate::wifi::supported(self.pid)
+                || (crate::catalog::room_lights::supported(self.pid)
                     && (t == "Lighting"
-                        || (self.pid == crate::wifi::strip::PID && t == "Customized")))
+                        || (self.pid == crate::catalog::room_lights::STRIP && t == "Customized")))
                 || (t == "Customize"
                     && (can_assign || self.pid == crate::catalog::onboard::local::StandInput::PID))
                 || (t == "Calibration"

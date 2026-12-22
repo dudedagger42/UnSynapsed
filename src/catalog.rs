@@ -49,6 +49,7 @@ pub mod power;
 pub(crate) mod presets;
 pub mod prompts;
 pub mod quick_lighting;
+pub(crate) mod room_lights;
 pub(crate) mod saved;
 pub(crate) mod scenes;
 pub(crate) mod scroll;
@@ -501,7 +502,7 @@ impl Product {
         match self.pid {
             0x30a => "USB 26CE:01A2".into(),
             0x301 => "Hue Bridge · Local network".into(),
-            id if crate::wifi::supported(id) => format!("Wi-Fi {id:04X}"),
+            id if room_lights::supported(id) => format!("Wi-Fi {id:04X}"),
             id if self.bluetooth => format!("Bluetooth {id:04X}"),
             id if display::supported(id) => "Display · DDC/CI and USB lighting".into(),
             id if self.family == "Other" => format!("Catalog ID {id:04X}"),
@@ -519,7 +520,7 @@ impl Product {
             || (onboard::bluetooth(self.pid) && onboard::MODELS[&self.model].slots > 1)
             || self.pid == 0x301
             || self.controls.iter().any(|c| !c.read_only())
-            || crate::wifi::supported(self.pid)
+            || room_lights::supported(self.pid)
             || crate::pairing::RECEIVERS.iter().any(|r| r.0 == self.pid)
     }
     pub(crate) fn separate_actions(&self) -> &'static [&'static str] {
@@ -554,7 +555,7 @@ impl Product {
         if self.pid == 0x301 {
             return "Hue Bridge · Local network".into();
         }
-        if crate::wifi::supported(self.pid) {
+        if room_lights::supported(self.pid) {
             return "Wi-Fi lighting · Gamer Room".into();
         }
         if crate::pairing::RECEIVERS.iter().any(|r| r.0 == self.pid) {

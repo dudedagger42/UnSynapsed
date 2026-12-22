@@ -141,7 +141,7 @@ impl App {
     pub(in crate::ui) fn refresh_light(&mut self, ctx: &Context) -> bool {
         if self.page == Screen::Product
             && let Some(pid) = self.hardware.selected
-            && wifi::supported(pid)
+            && crate::catalog::room_lights::supported(pid)
         {
             if let Some(l) = self.wifi.selected.filter(|l| l.pid == pid) {
                 self.wifi.route_light(ctx, l, Action::Refresh);

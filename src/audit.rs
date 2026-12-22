@@ -155,7 +155,7 @@ fn connection(p: &Product) -> Value {
         "read_only": read_only,
         "dedicated": dedicated.is_some(),
         "import": crate::synapse::profiles::can_import(p) || dedicated.is_some(),
-        "wifi": crate::wifi::supported(p.pid),
+        "wifi": crate::catalog::room_lights::supported(p.pid),
         "hue_bridge": p.pid == 0x301,
         "pairing_receiver": crate::pairing::RECEIVERS.iter().any(|x| x.0 == p.pid),
         "controls": p.controls.iter().map(|c| c.label()).collect::<Vec<_>>(),

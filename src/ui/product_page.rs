@@ -52,8 +52,12 @@ impl DevicePanel {
             "Lighting" if p.pid == crate::catalog::emote::PID => Self::Emote,
             "Home" if p.pid == 0x301 => Self::Hue,
             "Customize" if p.pid == crate::pairing::DOCK_PRO => Self::Dock,
-            "Lighting" if crate::wifi::supported(p.pid) => Self::Room { layout: false },
-            "Customized" if p.pid == crate::wifi::strip::PID => Self::Room { layout: true },
+            "Lighting" if crate::catalog::room_lights::supported(p.pid) => {
+                Self::Room { layout: false }
+            }
+            "Customized" if p.pid == crate::catalog::room_lights::STRIP => {
+                Self::Room { layout: true }
+            }
             "Customize" if p.pid == StandInput::PID => Self::Stand,
             "Calibration" => {
                 return magnetic::kind(p.pid)
@@ -641,7 +645,7 @@ impl App {
                     }
                 });
         }
-        if crate::wifi::supported(p.pid) || p.pid == 0x301 {
+        if crate::catalog::room_lights::supported(p.pid) || p.pid == 0x301 {
             self.light_header(ui, o, p.pid);
         } else if tabs.len() == 1 && !onboard {
             if link_at(ui, o + vec2(23., 101.), "Devices & Modules") {
@@ -761,7 +765,7 @@ impl App {
                 overview
             });
         }
-        if crate::wifi::supported(p.pid) || p.pid == 0x301 {
+        if crate::catalog::room_lights::supported(p.pid) || p.pid == 0x301 {
             return;
         }
         if !self.stopped
@@ -925,7 +929,7 @@ impl App {
 
     fn product_support(&mut self, ui: &mut Ui, p: &Product) {
         heading(ui, "Device support");
-        if crate::wifi::supported(p.pid) {
+        if crate::catalog::room_lights::supported(p.pid) {
             self.wifi_support(ui, p.pid);
             return;
         }
@@ -1035,7 +1039,9 @@ impl App {
             if !p.controls.is_empty() || memory::available(p) {
                 self.bluetooth_scan_button(ui);
             }
-        } else if !crate::wifi::supported(p.pid) && command(ui, "Rescan USB").clicked() {
+        } else if !crate::catalog::room_lights::supported(p.pid)
+            && command(ui, "Rescan USB").clicked()
+        {
             self.discover();
         }
     }
@@ -3065,7 +3071,10 @@ mod tests {
         for pid in [780, 781, 782, 783, 784, 790, 791] {
             let tabs = PRODUCTS[&pid].tabs();
             assert!(tabs.contains(&"Lighting"), "{pid} {tabs:?}");
-            assert_eq!(tabs.contains(&"Customized"), pid == crate::wifi::strip::PID);
+            assert_eq!(
+                tabs.contains(&"Customized"),
+                pid == crate::catalog::room_lights::STRIP
+            );
         }
         assert_eq!(PRODUCTS[&0x301].tabs().first(), Some(&"Home"));
         assert_eq!(

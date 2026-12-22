@@ -2,7 +2,6 @@
 //! on this computer. Never send a fabricated length to a controller.
 use super::*;
 
-pub const PID: u16 = 0x310;
 pub const LIMIT: u8 = 240;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

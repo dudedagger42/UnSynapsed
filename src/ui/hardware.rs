@@ -800,7 +800,7 @@ impl App {
             self.wifi.hue.launcher(ui);
             return;
         }
-        if crate::wifi::supported(pid) {
+        if crate::catalog::room_lights::supported(pid) {
             caption(ui, "Gamer Room   ·   Local Wi-Fi");
             if primary(ui, "Add WiFi Device", true) {
                 self.wifi.open = true;
