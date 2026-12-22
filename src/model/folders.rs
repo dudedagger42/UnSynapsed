@@ -266,6 +266,42 @@ impl Folders {
             .entry(name.into())
             .or_insert_with(|| p.to_vec());
     }
+    /// Preserve the user's local organization when a source is reimported.
+    pub fn import(&mut self, src: &Self, new: &[Sequence], names: Option<&BTreeMap<&str, String>>) {
+        let included = new.iter().map(|m| m.name.as_str()).collect::<BTreeSet<_>>();
+        let existed = self.paths.clone();
+        for (name, &mode) in &src.delay_modes {
+            let local = names.and_then(|map| map.get(name.as_str())).unwrap_or(name);
+            if included.contains(local.as_str()) {
+                self.delay_modes.entry(local.clone()).or_insert(mode);
+            }
+        }
+        for (name, &date) in &src.created {
+            let local = names.and_then(|map| map.get(name.as_str())).unwrap_or(name);
+            if included.contains(local.as_str()) {
+                self.created.entry(local.clone()).or_insert(date);
+            }
+        }
+        if !new.is_empty() {
+            for p in &src.paths {
+                if let Some((name, parent)) = p.split_last() {
+                    let _ = self.add(parent, name);
+                }
+            }
+        }
+        for (name, path) in &src.entries {
+            let local = names.and_then(|map| map.get(name.as_str())).unwrap_or(name);
+            if included.contains(local.as_str()) {
+                self.attach(local, path);
+            }
+        }
+        self.folder_dates.extend(
+            src.folder_dates
+                .iter()
+                .filter(|(p, _)| !existed.contains(p) && self.paths.contains(p))
+                .cloned(),
+        );
+    }
 }
 
 #[cfg(test)]
