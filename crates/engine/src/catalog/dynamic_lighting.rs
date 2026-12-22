@@ -140,8 +140,32 @@ pub fn supported() -> bool {
 #[cfg(windows)]
 pub type Owners = BTreeMap<u16, Owner>;
 
+/// How many LampArray collections one physical device has. The Basilisk V3
+/// Pro receiver has two. Anything else is ambiguous.
+#[cfg(any(windows, test))]
+fn arrays(lamps: &[(u16, Option<[u8; 16]>)], pid: u16) -> Option<usize> {
+    let mut own = lamps.iter().filter(|(id, _)| *id == pid).map(|(_, c)| c);
+    match (own.next(), own.next(), own.next()) {
+        (Some(_), None, _) => Some(1),
+        (Some(Some(a)), Some(Some(b)), None) if a == b => Some(2),
+        _ => None,
+    }
+}
+/// Ask once per collection. Unless every answer is the app, Windows owns it.
+#[cfg(any(windows, test))]
+fn settle(l: &mut Link, tx: u8, arrays: usize) -> Result<Owner> {
+    let mut owner = Owner::App;
+    for _ in 0..arrays {
+        if read(l, tx)? == Owner::Windows {
+            owner = Owner::Windows;
+        }
+    }
+    Ok(owner)
+}
+
+/// The product and physical device of every LampArray collection.
 #[cfg(windows)]
-fn lamps() -> Result<Vec<u16>> {
+fn lamps() -> Result<Vec<(u16, Option<[u8; 16]>)>> {
     let api = hidapi::HidApi::new()?;
     Ok(api
         .device_list()
@@ -151,7 +175,11 @@ fn lamps() -> Result<Vec<u16>> {
                 && matches!(d.bus_type(), hidapi::BusType::Usb)
                 && (d.usage_page(), d.usage()) == (0x59, 1)
         })
-        .map(|d| d.product_id())
+        .map(|d| {
+            let path = d.path().to_str().ok();
+            let parent = path.and_then(|p| super::devnode::interface_container(p).ok());
+            (d.product_id(), parent)
+        })
         .collect())
 }
 
@@ -164,9 +192,9 @@ pub fn scan(usb: &[u16]) -> Owners {
     let Ok(devices) = lamps() else { return out };
     for &pid in usb {
         let Some(tx) = address(pid) else { continue };
-        if devices.iter().filter(|&&id| id == pid).count() == 1
+        if let Some(count) = arrays(&devices, pid)
             && let Ok(mut link) = PRODUCTS[&pid].open_controls()
-            && let Ok(owner) = read(&mut link, tx)
+            && let Ok(owner) = settle(&mut link, tx, count)
         {
             out.insert(pid, owner);
         }
@@ -177,9 +205,7 @@ pub fn scan(usb: &[u16]) -> Owners {
 #[cfg(windows)]
 pub fn switch(pid: u16, expected: Owner, stop: impl FnMut() -> Result<()>) -> Result<Owner> {
     ensure!(
-        supported()
-            && address(pid).is_some()
-            && lamps()?.iter().filter(|&&id| id == pid).count() == 1,
+        supported() && address(pid).is_some() && arrays(&lamps()?, pid).is_some(),
         "Reconnect one compatible USB device, then refresh."
     );
     change(&mut PRODUCTS[&pid].open_controls()?, expected, stop)
@@ -227,6 +253,40 @@ mod tests {
             }
             b[88] = b[2..88].iter().fold(0, |acc, v| acc ^ v);
             Ok(b)
+        }
+    }
+    #[test]
+    fn two_arrays_of_one_device_count_and_any_windows_answer_wins() {
+        let (a, b) = (Some([1; 16]), Some([2; 16]));
+        for (list, expected) in [
+            (vec![(0xab, a)], Some(1)),
+            (vec![(0xab, None)], Some(1)),
+            (vec![(0xab, a), (0x75, b), (0xab, a)], Some(2)),
+            (vec![(0xab, a), (0xab, b)], None),
+            (vec![(0xab, None), (0xab, None)], None),
+            (vec![(0xab, a), (0xab, a), (0xab, a)], None),
+            (vec![(0x75, a)], None),
+        ] {
+            assert_eq!(arrays(&list, 0xab), expected);
+        }
+        assert_eq!(address(0xab), Some(0x1f));
+        for (replies, expected) in [
+            (vec![1, 1], Owner::App),
+            (vec![1, 0], Owner::Windows),
+            (vec![0, 1], Owner::Windows),
+            (vec![0, 0], Owner::Windows),
+        ] {
+            let writes = Rc::new(RefCell::new(vec![]));
+            let mut link = Link {
+                pid: 0xab,
+                io: Box::new(Mock {
+                    replies: replies.into(),
+                    writes: writes.clone(),
+                    header: [0; 90],
+                }),
+            };
+            assert_eq!(settle(&mut link, 0x1f, 2).unwrap(), expected);
+            assert!(writes.borrow().is_empty());
         }
     }
     fn run(expected: Owner, replies: &[u8], stop: bool) -> (Result<Owner>, Vec<u8>) {
