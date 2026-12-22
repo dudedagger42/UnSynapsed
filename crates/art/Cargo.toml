@@ -1,0 +1,12 @@
+[package]
+name = "unsynapsed-art"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Embedded device pictures and outlines for UnSynapsed"
+publish = false
+
+[lib]
+# There is no code to test. Skip a second binary holding every picture.
+test = false
+doctest = false

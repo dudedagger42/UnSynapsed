@@ -18,20 +18,12 @@ type Index<'a> = BTreeMap<u16, &'a [u8]>;
 type Hotspots = BTreeMap<u16, BTreeMap<String, Vec<[f32; 2]>>>;
 const MAX_IMAGE: usize = 2 * 1024 * 1024;
 const MAX_ENTRIES: usize = 1024;
-static SURFACES: &[u8] = include_bytes!("../../assets/devices/surfaces.art");
-
-static PRODUCTS: &[u8] = include_bytes!("../../assets/devices/products.art");
-static BOARDS: &[u8] = include_bytes!("../../assets/devices/boards.art");
-static TOP: &[u8] = include_bytes!("../../assets/devices/top.art");
-static GUIDES: &[u8] = include_bytes!("../../assets/devices/guides.art");
-static SIDES: &[u8] = include_bytes!("../../assets/devices/sides.art");
 static PADDLES: LazyLock<Hotspots> = LazyLock::new(|| {
-    serde_json::from_slice(include_bytes!("../../assets/devices/paddles.json"))
-        .expect("embedded paddle contours")
+    serde_json::from_slice(unsynapsed_art::PADDLES).expect("embedded paddle contours")
 });
 
 static OUTLINES: LazyLock<Hotspots> = LazyLock::new(|| {
-    let json: &[u8] = include_bytes!("../../assets/devices/sides.json");
+    let json = unsynapsed_art::SIDE_OUTLINES;
     if json.len() > 512 * 1024 {
         return Hotspots::new();
     }
@@ -71,10 +63,10 @@ pub(super) struct Photos {
 }
 impl Photos {
     pub fn guides() -> Self {
-        Self::png(GUIDES)
+        Self::png(unsynapsed_art::GUIDES)
     }
     pub fn products() -> Self {
-        Self::png(PRODUCTS)
+        Self::png(unsynapsed_art::PRODUCTS)
     }
     fn png(bytes: &'static [u8]) -> Self {
         Self {
@@ -87,7 +79,7 @@ impl Photos {
 
     pub fn surfaces() -> Self {
         Self {
-            entries: index(SURFACES).unwrap_or_default(),
+            entries: index(unsynapsed_art::SURFACES).unwrap_or_default(),
             hotspots: None,
             visible: VecDeque::new(),
             encoding: Encoding::Surface,
@@ -95,7 +87,7 @@ impl Photos {
     }
     pub fn boards() -> Self {
         Self {
-            entries: index(BOARDS).unwrap_or_default(),
+            entries: index(unsynapsed_art::BOARDS).unwrap_or_default(),
             hotspots: None,
             visible: VecDeque::new(),
             encoding: Encoding::Board,
@@ -104,7 +96,7 @@ impl Photos {
 
     pub fn top() -> Self {
         Self {
-            entries: index(TOP).unwrap_or_default(),
+            entries: index(unsynapsed_art::TOP).unwrap_or_default(),
             hotspots: Some(&PADDLES),
             visible: VecDeque::new(),
             encoding: Encoding::Photo,
@@ -113,7 +105,7 @@ impl Photos {
 
     pub fn sides() -> Self {
         Self {
-            entries: index(SIDES).unwrap_or_default(),
+            entries: index(unsynapsed_art::SIDES).unwrap_or_default(),
             hotspots: Some(&OUTLINES),
             visible: VecDeque::new(),
             encoding: Encoding::Photo,

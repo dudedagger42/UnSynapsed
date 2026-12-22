@@ -44,8 +44,7 @@ impl Diagram {
 }
 
 pub(super) static DIAGRAMS: LazyLock<BTreeMap<u16, Diagram>> = LazyLock::new(|| {
-    serde_json::from_slice(include_bytes!("../../assets/devices/diagrams.json"))
-        .expect("embedded device diagrams")
+    serde_json::from_slice(unsynapsed_art::DIAGRAMS).expect("embedded device diagrams")
 });
 
 pub(super) fn draw_top(

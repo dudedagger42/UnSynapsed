@@ -1,12 +1,11 @@
 use super::*;
 use oled::Banner;
 
-const ART: &[u8] = include_bytes!("../../../../../assets/devices/oled/banners.art");
 fn strip(index: u8) -> Option<ColorImage> {
     if index >= 8 {
         return None;
     }
-    let mut data = ART;
+    let mut data = unsynapsed_art::BANNERS;
     for n in 0..=index {
         let len = u16::from_le_bytes(data.get(..2)?.try_into().ok()?) as usize;
         let source = data.get(2..2 + len)?;

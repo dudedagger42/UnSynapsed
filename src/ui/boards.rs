@@ -11,10 +11,8 @@ struct Library {
     shapes: Vec<Vec<[f32; 2]>>,
     boards: BTreeMap<u16, (f32, BTreeMap<String, usize>)>,
 }
-static KEYS: LazyLock<Library> = LazyLock::new(|| {
-    serde_json::from_slice(include_bytes!("../../assets/devices/keys.json"))
-        .expect("embedded key contours")
-});
+static KEYS: LazyLock<Library> =
+    LazyLock::new(|| serde_json::from_slice(unsynapsed_art::KEYS).expect("embedded key contours"));
 
 // The dashboard thumbnail is cropped. Customize uses the full image, including
 // margins and any wrist rest. Its key extents are in the original view box.
