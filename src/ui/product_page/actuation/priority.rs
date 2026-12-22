@@ -49,7 +49,7 @@ fn row_ui(
             kind.limit(p.pid),
             |usage| {
                 p.layout().buttons.iter().find_map(|b| {
-                    (crate::synapse::profiles::keyboard_usage(&b.input).ok() == Some(usage))
+                    (crate::bindings::keycodes::keyboard_usage(&b.input).ok() == Some(usage))
                         .then(|| table::address(p, b))
                         .flatten()
                 })

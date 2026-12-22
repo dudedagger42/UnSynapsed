@@ -28,7 +28,7 @@ pub(crate) fn key(p: &Product) -> Option<Shortcut> {
         if a.kind != ActionKind::NativeDefault || a.value != 0x1104 {
             return None;
         }
-        let usage = crate::synapse::profiles::keyboard_usage(&b.input).ok()?;
+        let usage = crate::bindings::keycodes::keyboard_usage(&b.input).ok()?;
         let name = match usage {
             66 => "Fn + F9",
             28 => "Fn + Y",

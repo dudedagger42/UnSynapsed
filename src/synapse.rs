@@ -9,7 +9,7 @@ mod multimedia;
 mod value;
 mod xml;
 use crate::{
-    bindings::{MacroPart, Sequence, Step, parts::Layout},
+    bindings::{MacroPart, Sequence, Step, keycodes::scan, parts::Layout},
     model::{Library, Model},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -653,44 +653,6 @@ fn mouse(mask: &mut u8, key: u8, down: bool) -> Result<Step> {
     Ok(Step::Buttons(*mask))
 }
 
-// PC set 1 scan codes to USB HID keyboard usages. Extended keys must
-// remain distinct from numpad keys and left-side modifiers.
-pub(crate) fn scan(code: i64, extended: bool) -> Result<u8> {
-    if extended || code & 0xff00 == 0xe000 {
-        return Ok(match code & 255 {
-            0x1c => 88,
-            0x1d => 228,
-            0x35 => 84,
-            0x37 => 70,
-            0x38 => 230,
-            0x47 => 74,
-            0x48 => 82,
-            0x49 => 75,
-            0x4b => 80,
-            0x4d => 79,
-            0x4f => 77,
-            0x50 => 81,
-            0x51 => 78,
-            0x52 => 73,
-            0x53 => 76,
-            0x5b => 227,
-            0x5c => 231,
-            0x5d => 101,
-            _ => bail!("Unsupported extended scan code {code}"),
-        });
-    }
-    const USAGES: &[u8] = &[
-        0, 41, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 45, 46, 42, 43, 20, 26, 8, 21, 23, 28, 24,
-        12, 18, 19, 47, 48, 40, 224, 4, 22, 7, 9, 10, 11, 13, 14, 15, 51, 52, 53, 225, 49, 29, 27,
-        6, 25, 5, 17, 16, 54, 55, 56, 229, 85, 226, 44, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67,
-        83, 71, 95, 96, 97, 86, 92, 93, 94, 87, 89, 90, 91, 98, 99, 0, 0, 100, 68, 69,
-    ];
-    USAGES
-        .get(code as usize)
-        .copied()
-        .filter(|x| *x != 0)
-        .with_context(|| format!("Unsupported scan code {code}"))
-}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -852,7 +814,7 @@ mod tests {
         assert_eq!(count, 10);
         let onboard = Sequence::decode(seq.name.clone(), &data)?;
         assert!(seq.matches_onboard(&onboard));
-        assert_eq!(seq.duration_ms(), 450);
+        assert_eq!(seq.duration_range_ms().1, 450);
         Ok(())
     }
 

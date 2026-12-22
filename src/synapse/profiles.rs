@@ -2,7 +2,7 @@
 //! Resolve GUIDs against the original macro records before assigning local names.
 use super::{from_engine, store};
 use crate::{
-    bindings::{ActionKind, Binding, key_id},
+    bindings::{ActionKind, Binding, keycodes::keyboard_usage},
     catalog::{Product, onboard::keypad::NUMBERS},
     model::*,
     product::{Assignment, Layers},
@@ -11,7 +11,6 @@ use anyhow::{Context, Result, bail, ensure};
 use serde_json::Value;
 use std::{collections::BTreeMap, path::Path};
 mod actions;
-pub(crate) use actions::keyboard_usage;
 mod effects;
 mod keymaps;
 pub(crate) mod package;
