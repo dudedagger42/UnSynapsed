@@ -27,6 +27,7 @@ pub(super) enum Screen {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Workspace {
     Dashboard,
+    Studio,
     Macros,
     Games,
     Settings,
@@ -38,9 +39,8 @@ pub(super) enum Workspace {
 impl Screen {
     pub(super) fn group(self) -> Workspace {
         match self {
-            Self::Dashboard | Self::GamerRoom | Self::Devices | Self::Shortcuts => {
-                Workspace::Dashboard
-            }
+            Self::Dashboard | Self::Devices | Self::Shortcuts => Workspace::Dashboard,
+            Self::GamerRoom => Workspace::Studio,
             Self::Macro => Workspace::Macros,
             Self::Games | Self::LinkedDevices => Workspace::Games,
             Self::Settings | Self::Profiles | Self::General => Workspace::Settings,

@@ -7,7 +7,6 @@ use std::collections::BTreeSet;
 pub(super) struct Rack {
     pub(super) closed: BTreeSet<String>,
     pub(super) rename: Option<(String, String)>,
-    pub(super) width: f32,
 }
 #[derive(Clone, Copy, Default, PartialEq)]
 struct Entry {
@@ -24,7 +23,7 @@ enum Action {
     Leave,
     Drop(Entry, bool),
 }
-fn choices() -> impl Iterator<Item = Kind> {
+pub(super) fn choices() -> impl Iterator<Item = Kind> {
     Kind::ALL
         .into_iter()
         .filter(|&k| k != Kind::Audio || crate::meter::AVAILABLE)
@@ -136,7 +135,7 @@ fn row(
     } else {
         &layer.name
     };
-    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 36.), Sense::hover());
+    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 30.), Sense::hover());
     let eye_rect = Rect::from_min_size(r.min, vec2(30., r.height()));
     let mut area = r;
     area.min.x = eye_rect.right();
@@ -153,13 +152,13 @@ fn row(
     let p = ui.painter();
     p.rect_filled(
         r,
-        0,
+        6,
         if active {
-            Color32::from_rgb(31, 72, 27)
+            Color32::from_gray(46)
         } else if body.hovered() || visible.hovered() {
-            Color32::from_gray(51)
+            Color32::from_gray(38)
         } else {
-            BG
+            Color32::TRANSPARENT
         },
     );
     let on = if item.folder {
@@ -395,22 +394,41 @@ impl Editor {
             ui.weak("Choose a unique folder name.");
         }
     }
-    pub(super) fn layer_panel(&mut self, ui: &mut Ui, height: f32) {
+    pub(super) fn layer_panel(&mut self, ui: &mut Ui) {
+        const GAP: Vec2 = vec2(7., 7.);
         let n = self.draft.layers.len();
+        let active = Entry {
+            index: self.selected,
+            folder: false,
+        };
+        let mut action = None;
         ui.horizontal(|ui| {
-            overline(ui, "EFFECT LAYERS");
+            section(ui, "LAYERS");
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let i = self.selected;
+                ui.spacing_mut().button_padding = vec2(7., 2.);
+                if ui
+                    .add_enabled(n > 1, Button::new("Delete").small())
+                    .clicked()
+                {
+                    action = Some((active, Action::Delete));
+                }
+                if ui
+                    .add_enabled(n < 32, Button::new("Copy").small())
+                    .on_hover_text("Duplicate this layer · Ctrl + D")
+                    .clicked()
+                {
+                    action = Some((active, Action::Duplicate));
+                }
                 if ui
                     .add_enabled(
-                        self.draft.layers[i].folder.is_none(),
-                        Button::new("+ Folder"),
+                        self.draft.layers[self.selected].folder.is_none(),
+                        Button::new("Group").small(),
                     )
-                    .on_hover_text("Group the selected layer")
+                    .on_hover_text("Put this layer in a folder")
                     .clicked()
                 {
                     let name = self.draft.free_name("Folder");
-                    self.draft.layers[i].folder = Some(Folder {
+                    self.draft.layers[self.selected].folder = Some(Folder {
                         name: name.clone(),
                         visible: true,
                     });
@@ -419,13 +437,14 @@ impl Editor {
             });
         });
         self.rename_group(ui);
-        let mut action = None;
+        let rows = choices().count().div_ceil(2) as f32;
+        let palette = rows * (31. + GAP.y) + 30.;
         ScrollArea::vertical()
             .id_salt("layers")
             .auto_shrink([false, false])
-            .max_height((height * 0.45).max(148.))
+            .max_height((ui.clip_rect().bottom() - ui.cursor().top() - palette).max(66.))
             .show(ui, |ui| {
-                ui.spacing_mut().item_spacing.y = 1.;
+                ui.spacing_mut().item_spacing.y = 2.;
                 let mut prior = None;
                 for (i, l) in self.draft.layers.iter().enumerate() {
                     let new = l.folder.is_some() && l.folder.as_ref() != prior;
@@ -455,21 +474,10 @@ impl Editor {
         if let Some((item, a)) = action {
             self.act(item, a);
         }
-        ui.horizontal_wrapped(|ui| {
-            let active = Entry {
-                index: self.selected,
-                folder: false,
-            };
-            if ui.add_enabled(n < 32, Button::new("Duplicate")).clicked() {
-                self.act(active, Action::Duplicate);
-            }
-            if ui.add_enabled(n > 1, Button::new("Delete")).clicked() {
-                self.act(active, Action::Delete);
-            }
-        });
-        ui.separator();
-        overline(ui, "ADD EFFECT");
+        ui.add_space(4.);
+        section(ui, "ADD EFFECT");
         ui.add_enabled_ui(self.draft.layers.len() < 32, |ui| {
+            ui.spacing_mut().item_spacing = GAP;
             let col = ((ui.available_width() - ui.spacing().item_spacing.x) * 0.5).floor() - 1.;
             ui.horizontal_wrapped(|ui| {
                 for kind in choices() {
@@ -494,6 +502,7 @@ impl Editor {
                         l.folder = current.folder.clone();
                         l.mask = current.mask.clone();
                         l.pixels = current.pixels.clone();
+                        l.parts = current.parts.clone();
                         if let Some(f) = &l.folder {
                             self.rack.closed.remove(&f.name);
                         }
@@ -508,6 +517,52 @@ impl Editor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_picked_effect_goes_above_the_selected_layer_with_the_same_lights() {
+        let ctx = Context::default();
+        let mut e = Editor::default();
+        e.draft.layers[0].mask = [4].into();
+        let mut frame = |events| {
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(212., 700.))),
+                events,
+                ..Default::default()
+            };
+            crate::ui::offscreen_frame(&ctx, input, |ui| e.layer_panel(ui))
+        };
+        frame(vec![]);
+        let shown = frame(vec![]);
+        let spot = |name: &str| {
+            shown.shapes.iter().rev().find_map(|s| match &s.shape {
+                Shape::Text(t) if t.galley.text() == name => Some(t.visual_bounding_rect()),
+                _ => None,
+            })
+        };
+        // Two columns in the engine's order.
+        let all: Vec<_> = choices().map(|k| spot(k.label()).unwrap()).collect();
+        for pair in all.chunks(2) {
+            assert!(
+                pair.iter()
+                    .all(|r| (r.center().y - pair[0].center().y).abs() < 3.)
+            );
+            assert!(pair.len() == 1 || pair[0].right() < pair[1].left());
+        }
+        let pos = spot(Kind::Fire.label()).unwrap().center();
+        for pressed in [true, false] {
+            frame(vec![
+                Event::PointerMoved(pos),
+                Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                },
+            ]);
+        }
+        let kinds: Vec<_> = e.draft.layers.iter().map(|l| l.kind).collect();
+        assert_eq!(kinds, [Kind::Fire, Editor::default().draft.layers[0].kind]);
+        assert_eq!((e.selected, &e.draft.layers[0].mask), (0, &[4].into()));
+    }
     #[test]
     fn group_operations_keep_selected_layer_and_valid_timing() {
         let mut e = Editor::default();

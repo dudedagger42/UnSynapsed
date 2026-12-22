@@ -11,6 +11,23 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     time::Instant,
 };
+pub(super) const UNSUPPORTED: &str = "This model can't play effects yet.";
+/// A device in the Studio list. Say why one can't play instead of hiding it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct RoomDevice {
+    pub output: Output,
+    pub name: &'static str,
+    pub state: RoomState,
+    /// What to expect from a device that can play.
+    pub note: Option<String>,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum RoomState {
+    Live,
+    Ready,
+    Checking,
+    Unavailable(String),
+}
 #[derive(Clone, PartialEq, Eq)]
 struct Link {
     game: String,
@@ -25,6 +42,8 @@ struct Run {
     start: Instant,
     /// Requested devices that were left out before starting.
     skipped: scenes::Failures,
+    /// Follows an edit of lighting that already plays.
+    edit: bool,
 }
 impl Run {
     fn single(&self, t: Output) -> Self {
@@ -49,6 +68,27 @@ pub(super) struct State {
     requested: BTreeMap<Output, Link>,
     // Waiting for consent to replace another app's custom lighting.
     review: Option<Run>,
+    /// Scenes to stop as soon as the worker is free, one at a time.
+    release: BTreeSet<u64>,
+    /// The scene that the pending one takes over from.
+    replaces: Option<u64>,
+}
+#[cfg(test)]
+impl State {
+    pub(super) fn panel_sample(&mut self, pid: u16, panel: Panel) {
+        self.panels.insert(pid, Ok(panel));
+    }
+    pub(super) fn start_sample(&mut self, id: u64, targets: BTreeMap<Output, Program>) {
+        let run = Run {
+            title: "Studio".into(),
+            targets,
+            game: false,
+            start: Instant::now(),
+            skipped: Default::default(),
+            edit: false,
+        };
+        self.pending = Some(Pending::Start(id, run));
+    }
 }
 impl State {
     fn running(&self, t: Output) -> Option<(u64, &Run)> {
@@ -229,20 +269,76 @@ impl App {
         }
         zones
     }
-    pub(super) fn panel_status(&mut self, ui: &mut Ui) {
-        let mut retry = false;
-        for (&pid, r) in &self.studio.panels {
-            if let Err(reason) = r
-                && let Some(p) = PRODUCTS.get(&pid)
-            {
-                ui.horizontal_wrapped(|ui| {
-                    caption(ui, format!("{} · {reason}", p.name));
-                    retry |= command(ui, "Check lighting again").clicked();
+    pub(super) fn recheck_lighting(&mut self) {
+        self.studio.retry();
+    }
+    pub(super) fn room_devices(&self) -> Vec<RoomDevice> {
+        let mut list = Vec::<RoomDevice>::new();
+        for output in [Output::Mouse, Output::Dock] {
+            if self.can_play_target(output) {
+                list.push(RoomDevice {
+                    output,
+                    name: output.name(),
+                    state: self.room_state(output, RoomState::Ready),
+                    note: None,
                 });
             }
         }
-        if retry {
-            self.studio.retry();
+        for &pid in &self.hardware.connected {
+            let Some(p) = PRODUCTS.get(&pid) else {
+                continue;
+            };
+            let output = Output::Product(p.model);
+            let lit = scenes::candidate(pid)
+                || matches!(p.family, "Keyboard" | "Mouse" | "Mouse mat" | "Laptop");
+            if !lit
+                || p.dedicated()
+                || p.variant == "Shared"
+                || list.iter().any(|d| d.output == output)
+            {
+                continue;
+            }
+            let problem = self.lighting_problem(output);
+            let mut note = None;
+            let state = if self.hardware.lighting_disabled {
+                RoomState::Unavailable("Turn on Manage device lighting in Settings.".into())
+            } else if !scenes::candidate(pid) {
+                RoomState::Unavailable(UNSUPPORTED.into())
+            } else if !self.hardware.allows_lighting(pid) {
+                RoomState::Unavailable(problem.unwrap_or_else(|| "Lighting is not ready.".into()))
+            } else {
+                match self.studio.panels.get(&pid) {
+                    None => RoomState::Checking,
+                    Some(Err(why)) => RoomState::Unavailable(why.clone()),
+                    Some(Ok(panel)) => {
+                        note = panel
+                            .takeover()
+                            .filter(|_| !self.playing_on(output))
+                            .map(|t| t.notice().into())
+                            .or(problem);
+                        self.room_state(output, RoomState::Ready)
+                    }
+                }
+            };
+            list.push(RoomDevice {
+                output,
+                name: p.name,
+                state,
+                note,
+            });
+        }
+        list.sort_by_key(|d| d.name);
+        list
+    }
+    /// Other lighting software that can replace the colors.
+    pub(super) fn lighting_rivals(&self) -> Option<String> {
+        scenes::rivals::warning()
+    }
+    fn room_state(&self, output: Output, other: RoomState) -> RoomState {
+        if self.playing_on(output) {
+            RoomState::Live
+        } else {
+            other
         }
     }
     pub(super) fn scene_outputs(&self) -> BTreeSet<Output> {
@@ -287,6 +383,21 @@ impl App {
             game,
             start: Instant::now(),
             skipped: Default::default(),
+            edit: false,
+        });
+    }
+    /// Send an edit of lighting that plays. It never takes over foreign
+    /// lighting and never asks.
+    pub(super) fn update_scene(&mut self, title: String, mut targets: BTreeMap<Output, Program>) {
+        targets
+            .retain(|&t, _| self.studio.running(t).is_some() || self.needs_takeover(t).is_none());
+        self.play_scene(Run {
+            title,
+            targets,
+            game: false,
+            start: Instant::now(),
+            skipped: Default::default(),
+            edit: true,
         });
     }
     /// Start from a visible Play button. If another app's custom lighting
@@ -299,6 +410,7 @@ impl App {
             game: false,
             start: Instant::now(),
             skipped: Default::default(),
+            edit: false,
         };
         if self.takeovers(&run).is_empty() {
             self.play_scene(run);
@@ -315,10 +427,16 @@ impl App {
             run.start = Instant::now();
             if let Some(group) = self.group(&mut run, true) {
                 self.launch(run, group);
+                self.studio_answered(true);
             } else {
                 self.msg = "The lighting device changed. Try again.".into();
             }
         }
+        self.studio_answered(false);
+    }
+    /// Waiting for the user to allow a takeover.
+    pub(super) fn asking(&self) -> bool {
+        self.studio.review.is_some()
     }
     pub(super) fn takeover_message(&self, group: &Group) -> String {
         let mut text = String::from("Replace the live lighting?");
@@ -384,12 +502,12 @@ impl App {
             run.targets.remove(&t);
             run.skipped.insert(
                 t,
-                "Press Play in Gamer Room to replace its current lighting.".into(),
+                "Press Light up devices in Studio to replace its current lighting.".into(),
             );
         }
         if run.targets.is_empty() && !run.skipped.is_empty() {
             self.msg =
-                "The current lighting cannot be restored. Press Play in Gamer Room to replace it."
+                "The current lighting cannot be restored. Press Light up devices in Studio to replace it."
                     .into();
             return;
         }
@@ -457,6 +575,54 @@ impl App {
             self.studio.pending = Some(Pending::Stop(id, only));
         }
     }
+    /// Lighting that was started by hand, not by a game.
+    pub(super) fn studio_live(&self) -> bool {
+        self.studio.current.values().any(|r| !r.game)
+    }
+    pub(super) fn stop_studio(&mut self) {
+        self.studio_released();
+        let s = &mut self.studio;
+        // A linked game must not bring stopped lighting back when it ends.
+        s.paused.clear();
+        let manual = s.current.iter().filter(|(_, r)| !r.game);
+        s.release.extend(manual.map(|(&id, _)| id));
+        if let Some(Pending::Start(id, run)) = &s.pending
+            && !run.game
+        {
+            s.release.insert(*id);
+        }
+        self.release_scenes();
+    }
+    pub(super) fn starting(&self) -> Option<u64> {
+        match &self.studio.pending {
+            Some(Pending::Start(id, _)) => Some(*id),
+            _ => None,
+        }
+    }
+    pub(super) fn plays(&self, id: u64) -> bool {
+        self.studio.current.contains_key(&id)
+    }
+    /// Nothing else is lighting this device.
+    pub(super) fn yields(&self, t: Output, to: Option<u64>) -> bool {
+        self.studio.running(t).is_none_or(|(id, _)| Some(id) == to)
+    }
+    /// Once the pending scene plays, stop what is left of an earlier one.
+    pub(super) fn take_over(&mut self, id: Option<u64>) {
+        self.studio.replaces = id;
+    }
+    pub(super) fn release_scene(&mut self, id: u64) {
+        self.studio.release.insert(id);
+    }
+    pub(super) fn release_scenes(&mut self) {
+        if self.stopped || self.pending.is_some() || self.studio.pending.is_some() {
+            return;
+        }
+        let s = &mut self.studio;
+        s.release.retain(|id| s.current.contains_key(id));
+        if let Some(&id) = s.release.first() {
+            self.stop_scene(id, None);
+        }
+    }
     pub(super) fn scene_result(&mut self, result: Result<scenes::Started, String>) {
         let Some(op) = self.studio.pending.take() else {
             return;
@@ -474,7 +640,7 @@ impl App {
                 self.msg = format!("Playing “{}”", run.title);
                 if !failed.is_empty() {
                     let missing = scenes::describe(&failed);
-                    if run.game {
+                    if run.game || run.edit {
                         self.msg.push_str(&format!(". Not playing on {missing}"));
                     } else {
                         self.info(format!(
@@ -491,8 +657,12 @@ impl App {
                     ));
                 }
                 self.studio.started(token, run);
+                self.studio.release.extend(self.studio.replaces.take());
             }
-            Pending::Start(_, run) => self.inspect_again(run.targets.into_keys()),
+            Pending::Start(_, run) => {
+                self.studio.replaces = None;
+                self.inspect_again(run.targets.into_keys());
+            }
             Pending::Stop(token, only) => {
                 self.studio.stopped(token, only);
                 // The next check sees what the device shows now.
@@ -503,6 +673,7 @@ impl App {
             }
         }
         if let Err(e) = result {
+            self.studio_released();
             self.info(e);
         }
     }
@@ -695,56 +866,6 @@ impl App {
             .filter(|&t| self.can_play_target(t) && self.scene_supported(program, t))
             .collect()
     }
-    /// Why nothing can play this program. Always gives a reason.
-    fn apply_blocked(&self) -> String {
-        if self.hardware.lighting_disabled {
-            return "Manage device lighting is off in Settings → UnSynapsed.".into();
-        }
-        let candidates: Vec<_> = self
-            .hardware
-            .connected
-            .iter()
-            .filter(|&&pid| scenes::candidate(pid))
-            .filter_map(|pid| PRODUCTS.get(pid))
-            .collect();
-        if candidates.is_empty() {
-            return "No connected device has lighting this app can play.".into();
-        }
-        candidates
-            .into_iter()
-            .map(|p| {
-                let reason = if self.panel(p.model).is_some() {
-                    "This device cannot play this effect.".into()
-                } else {
-                    self.lighting_problem(Output::Product(p.model))
-                        .unwrap_or_else(|| "Lighting is not ready.".into())
-                };
-                format!("{} · {reason}", p.name)
-            })
-            .collect::<Vec<_>>()
-            .join("\n")
-    }
-    /// The main button. It never disappears. When it cannot work it says why.
-    pub(super) fn apply_control(&mut self, ui: &mut Ui, name: &str, program: Option<Program>) {
-        let targets = program
-            .as_ref()
-            .map(|p| self.playable(p))
-            .unwrap_or_default();
-        let ready = !targets.is_empty() && self.scene_ready();
-        if primary(ui, "Apply to devices", ready)
-            && let Some(program) = &program
-        {
-            self.request_scene(
-                name.into(),
-                targets.iter().map(|t| (*t, program.clone())).collect(),
-            );
-        }
-        if program.is_none() {
-            caption(ui, "Finish editing this lighting first.");
-        } else if targets.is_empty() {
-            caption(ui, self.apply_blocked());
-        }
-    }
     pub(super) fn scene_play_controls(&mut self, ui: &mut Ui, name: &str, program: Program) {
         let targets = self.playable(&program);
         for (device, reason) in self.lighting_problems() {
@@ -795,7 +916,54 @@ mod tests {
             game,
             start: Instant::now(),
             skipped: Default::default(),
+            edit: false,
         }
+    }
+    #[test]
+    fn stop_covers_every_scene_started_by_hand_but_no_game() {
+        let mut app = App::workspace(&Context::default());
+        assert!(!app.studio_live());
+        let two = [Output::Mouse, Output::Product(0xc0)];
+        app.studio.started(1, run("One", &two, false));
+        app.studio.started(2, run("Linked", &[Output::Mouse], true));
+        assert!(app.studio.paused.contains_key(&Output::Mouse));
+        // Another scene is on its way to the devices when Stop is pressed.
+        let next = run("Two", &[Output::Dock], false);
+        app.studio.pending = Some(Pending::Start(3, next));
+        app.stop_studio();
+        assert_eq!(app.studio.release, BTreeSet::from([1, 3]));
+        assert!(app.studio.paused.is_empty());
+        app.scene_result(Ok(Default::default()));
+        assert!(app.studio_live());
+        for id in [1, 3] {
+            app.studio.pending = Some(Pending::Stop(id, None));
+            app.scene_result(Ok(Default::default()));
+        }
+        assert!(!app.studio_live());
+        assert_eq!(app.studio.running(Output::Mouse).unwrap().0, 2);
+        app.release_scenes();
+        assert!(app.studio.release.is_empty() && app.studio.pending.is_none());
+    }
+    #[test]
+    fn an_edit_stops_the_devices_it_leaves_and_never_takes_one_from_another_scene() {
+        let mut app = App::workspace(&Context::default());
+        let (a, b) = (Output::Product(0xc0), Output::Dock);
+        app.studio.started(1, run("Studio", &[a, b], false));
+        app.studio.pending = Some(Pending::Start(2, run("Studio", &[a], false)));
+        assert_eq!(app.starting(), Some(2));
+        app.take_over(Some(1));
+        app.scene_result(Ok(Default::default()));
+        assert!(app.plays(1) && app.plays(2));
+        assert_eq!(app.studio.release, BTreeSet::from([1]));
+        assert!(app.yields(a, Some(2)) && !app.yields(b, Some(2)));
+        assert!(app.yields(Output::Mouse, Some(2)));
+        // A scene that couldn't start leaves the old one alone.
+        app.studio.release.clear();
+        app.studio.pending = Some(Pending::Start(3, run("Studio", &[a], false)));
+        app.take_over(Some(2));
+        app.scene_result(Err("Busy".into()));
+        assert!(app.studio.release.is_empty() && app.studio.replaces.is_none());
+        assert!(app.plays(2) && !app.plays(3));
     }
     #[test]
     fn game_can_pause_one_target_but_a_manual_change_cancels_restore() {

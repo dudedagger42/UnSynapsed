@@ -10,6 +10,7 @@ mod tabs;
 #[derive(Default)]
 pub(super) struct Desktop {
     pub(super) tabs: tabs::Visibility,
+    pub(super) places: preferences::Places,
     #[cfg(target_os = "linux")]
     pub(super) raptor_jump: Option<bool>,
     back: Vec<Location>,
@@ -294,9 +295,12 @@ impl App {
             ui.id().with("drag"),
             Sense::click_and_drag(),
         );
+        if drag.secondary_clicked() {
+            self.desk.tabs.open_menu(ui, None);
+        }
         if drag.double_clicked() {
             ctx.send_viewport_cmd(ViewportCommand::Maximized(!max));
-        } else if drag.drag_started() {
+        } else if drag.drag_started_by(PointerButton::Primary) {
             ctx.send_viewport_cmd(ViewportCommand::StartDrag);
         }
         for i in 0..3 {
@@ -415,6 +419,7 @@ impl App {
             Workspace::Dock => device_title(self.profile_device_name(Target::Dock)),
             Workspace::Mouse => device_title(self.profile_device_name(Target::Mouse)),
             Workspace::Dashboard => crate::APP_NAME.into(),
+            Workspace::Studio => "STUDIO".into(),
             Workspace::Macros => "MACRO".into(),
             Workspace::Games => "LINKED GAMES".into(),
             Workspace::Settings => "SETTINGS".into(),
@@ -422,7 +427,7 @@ impl App {
         let title = if let Some((unit, n)) = self.devices.current {
             if matches!(
                 self.page.group(),
-                Workspace::Settings | Workspace::Games | Workspace::Macros
+                Workspace::Settings | Workspace::Games | Workspace::Macros | Workspace::Studio
             ) {
                 format!("{title} · {} ({n})", PRODUCTS[&unit.pid].name)
             } else {
@@ -442,13 +447,28 @@ impl App {
         // Keep temporary system-wide changes visible on every page. Measure
         // against the actual title so long model names never cover Stop.
         let mut start = o + vec2(135., 60.);
+        // Hiding the Studio tab must never hide the way to stop its lighting.
+        let lit = self.studio_live() && self.page.group() != Workspace::Studio;
         let count = usize::from(self.surround.is_some())
+            + usize::from(lit)
             + usize::from(self.freyja.active())
             + usize::from(self.mixer.session.is_some())
             + usize::from(self.game_keys.blocks.is_some());
         #[cfg(target_os = "linux")]
         let count = count + usize::from(!self.app_audio.is_empty());
         let wide = title.left() - start.x > 115. * count as f32;
+        if lit {
+            if stop_session(
+                ui,
+                start,
+                wide,
+                "Lighting live",
+                "Stop the lighting started in Studio",
+            ) {
+                self.stop_studio();
+            }
+            start.x += if wide { 115. } else { 36. };
+        }
         if self.freyja.active() {
             if stop_session(
                 ui,
@@ -550,10 +570,13 @@ impl App {
             }
             Workspace::Dashboard => tabs.extend([
                 (Screen::Dashboard, "DASHBOARD", 90.),
-                (Screen::GamerRoom, "GAMER ROOM", 98.),
                 (Screen::Devices, "DEVICES & MODULES", 136.),
                 (Screen::Shortcuts, "APP SHORTCUTS", 120.),
             ]),
+            Workspace::Studio => {
+                self.studio_header(ui, o, w);
+                return;
+            }
             Workspace::Macros => {
                 self.macro_header(ui, o);
                 return;
@@ -1008,7 +1031,6 @@ impl App {
                     });
                 })
             }
-            Screen::GamerRoom => self.gamer_room(ui),
             Screen::Shortcuts => self.shortcuts(ui),
             _ => {
                 card(ui, |ui| {
@@ -1354,6 +1376,23 @@ mod tests {
         assert_eq!(app.desk.dock, dock);
         assert!(app.library == library);
         assert!(!app.needs_apply(Section::All));
+    }
+
+    #[test]
+    fn studio_has_its_own_tab_and_views() {
+        let ctx = Context::default();
+        let mut app = App::workspace(&ctx);
+        let home = labels(&ctx, &mut app);
+        assert!(home.iter().any(|s| s == "STUDIO"));
+        assert!(
+            !home
+                .iter()
+                .any(|s| s == "GAMER ROOM" || s == "WI-FI LIGHTS")
+        );
+        app.open_wifi_lights();
+        let studio = labels(&ctx, &mut app);
+        assert!(studio.iter().any(|s| s == "WI-FI LIGHTS"));
+        assert!(!studio.iter().any(|s| s == "DASHBOARD"));
     }
 
     #[test]

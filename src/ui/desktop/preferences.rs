@@ -7,6 +7,8 @@ use serde::{Deserialize, Serialize};
 #[cfg(any(not(windows), test))]
 use std::fs;
 use std::{collections::BTreeMap, io, path::Path};
+pub(in crate::ui) use timeline::desk::Places;
+use timeline::desk::{self, Desk};
 
 // The first nine entries also define the default keyboard shortcuts.
 const DESTINATIONS: &[(Screen, &str)] = &[
@@ -15,7 +17,7 @@ const DESTINATIONS: &[(Screen, &str)] = &[
     (Screen::Macro, "Macro"),
     (Screen::Games, "Linked Games"),
     (Screen::Settings, "Settings"),
-    (Screen::GamerRoom, "Gamer Room"),
+    (Screen::GamerRoom, "Studio"),
     (Screen::Profiles, "Profiles"),
     (Screen::Customize, "Mouse buttons"),
     (Screen::Lighting, "Mouse lighting"),
@@ -85,6 +87,8 @@ struct Preferences {
     game_lighting: bool,
     #[serde(skip_serializing_if = "std::collections::BTreeSet::is_empty")]
     closed_tabs: std::collections::BTreeSet<String>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    desk: Desk,
     #[serde(skip_serializing_if = "macros::RecordSettings::is_default")]
     record: macros::RecordSettings,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -131,6 +135,7 @@ impl Default for Preferences {
             manage_lighting: true,
             game_lighting: false,
             closed_tabs: Default::default(),
+            desk: Default::default(),
             record: Default::default(),
             tutorials: Vec::new(),
             start_in_tray: false,
@@ -202,6 +207,7 @@ impl Preferences {
             value.speaker_pairs.len() <= 64 && value.speaker_pairs.iter().all(|p| p.valid()),
             "Invalid speaker button settings"
         );
+        ensure!(desk::valid(&value.desk), "Invalid desk layout");
         for (name, t) in &value.timelines {
             ensure!(
                 !name.is_empty() && !value.scenes.contains_key(name),
@@ -234,6 +240,8 @@ pub(super) struct State {
     name: String,
     delete: bool,
     studio: timeline::Editor,
+    /// Show Wi-Fi lights and quick scenes instead of the Studio.
+    lights: bool,
     skipped: std::collections::BTreeSet<&'static str>,
 }
 
@@ -472,6 +480,7 @@ impl App {
                 if self.devices.current.is_none() {
                     self.set_lighting_management(data.manage_lighting);
                     self.desk.tabs.closed.clone_from(&data.closed_tabs);
+                    self.desk.places.desk.clone_from(&data.desk);
                 }
                 self.desk.hide_notices = data.hide_notices;
                 self.wifi.hue.presets = data.hue.clone();
@@ -499,6 +508,15 @@ impl App {
     ) -> bool {
         let mut next = self.desk.prefs.data.clone();
         next.closed_tabs = closed;
+        let previous = std::mem::take(&mut self.msg);
+        let saved = self.store_preferences(next);
+        self.msg = previous;
+        saved
+    }
+
+    pub(in crate::ui) fn save_desk(&mut self, desk: Desk) -> bool {
+        let mut next = self.desk.prefs.data.clone();
+        next.desk = desk;
         let previous = std::mem::take(&mut self.msg);
         let saved = self.store_preferences(next);
         self.msg = previous;
@@ -1011,10 +1029,11 @@ impl App {
                 if command(ui, "Connection status").clicked() {
                     self.go(Screen::General);
                 }
-                if command(ui, "Gamer Room").clicked() {
+                if command(ui, "Studio").clicked() {
+                    self.desk.prefs.lights = false;
                     self.go(Screen::GamerRoom);
                 }
-                if !self.desk.tabs.closed.is_empty() && command(ui, "Restore closed tabs").clicked() {
+                if !self.desk.tabs.closed.is_empty() && command(ui, "Show all tabs").clicked() {
                     self.desk.tabs.restore_all();
                 }
             });
@@ -1180,8 +1199,37 @@ impl App {
         });
     }
 
-    pub(super) fn gamer_room(&mut self, ui: &mut Ui) {
-        self.studio_editor(ui);
+    pub(in crate::ui) fn open_wifi_lights(&mut self) {
+        self.desk.prefs.lights = true;
+        self.go(Screen::GamerRoom);
+    }
+    pub(super) fn studio_header(&mut self, ui: &mut Ui, o: Pos2, w: f32) {
+        let mut x = (w - 220.) / 2.;
+        for (lights, title, width) in [(false, "STUDIO", 80.), (true, "WI-FI LIGHTS", 120.)] {
+            let current = self.desk.prefs.lights == lights;
+            if tab(ui, rect(o, x, 87., width, 28.), title, current) {
+                self.desk.prefs.lights = lights;
+            }
+            x += width + 20.;
+        }
+    }
+    pub(in crate::ui) fn gamer_room(&mut self, ui: &mut Ui) {
+        if self.desk.prefs.lights {
+            scroll_page(ui, "room-lights", |ui| {
+                ui.add_space(12.);
+                ui.horizontal_top(|ui| {
+                    ui.add_space(20.);
+                    ui.vertical(|ui| {
+                        ui.set_width(ui.available_width() - 20.);
+                        self.room_lights(ui);
+                    });
+                });
+            });
+        } else {
+            self.studio_editor(ui);
+        }
+    }
+    fn room_lights(&mut self, ui: &mut Ui) {
         card(ui, |ui| {
             heading(ui, "Wi-Fi lights");
             ui.horizontal_wrapped(|ui| {
@@ -1589,6 +1637,26 @@ mod tests {
     }
 
     #[test]
+    fn the_desk_survives_a_preferences_round_trip_and_a_bad_one_is_refused() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let file = tmp.path().join("desktop.json");
+        let original = Preferences::read(&file)?;
+        assert!(original.desk.is_empty());
+        assert!(!serde_json::to_string(&original)?.contains("desk\":"));
+        let mut next = original.clone();
+        next.desk = [
+            (crate::studio::Output::Mouse, [-4000, 12]),
+            (crate::studio::Output::Product(0xaa), [2100, 0]),
+        ]
+        .into();
+        next.save(&file, &original)?;
+        assert!(Preferences::read(&file)? == next);
+        next.desk.insert(crate::studio::Output::Dock, [0, 4001]);
+        assert!(Preferences::decode(Some(&serde_json::to_vec(&next)?)).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn saved_navigation_ids_roundtrip_and_retired_previews_stay_closed() {
         assert_eq!(
             Preferences::default().pages,
@@ -1664,6 +1732,7 @@ mod tests {
                 })
                 .collect::<Vec<_>>()
         };
+        app.desk.prefs.lights = true;
         let scenes = room(&mut app);
         assert!(scenes.iter().any(|s| s == "LIGHTING SCENES"));
         assert!(!scenes.iter().any(|s| s == "SYNC LIGHTING"));

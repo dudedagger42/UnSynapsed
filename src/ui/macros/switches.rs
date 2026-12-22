@@ -81,7 +81,7 @@ impl App {
                         }
                     }
                     if !available {
-                        caption(ui, "Save a compatible scene in Gamer Room first.");
+                        caption(ui, "Save a compatible scene in Studio first.");
                     }
                 })
                 .response
@@ -138,7 +138,7 @@ impl App {
             if !available {
                 caption(
                     ui,
-                    "Connect a lighting device and save a compatible scene in Gamer Room.",
+                    "Connect a lighting device and save a compatible scene in Studio.",
                 );
             }
         } else {

@@ -169,6 +169,23 @@ fn open(pid: u16, routes: &radio::Routes) -> Result<Link> {
 }
 
 impl Panel {
+    /// One zone that shows another app's custom lighting.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn foreign_sample(pid: u16) -> Self {
+        let zone = Region {
+            tx: 0x1F,
+            id: 5,
+            mask: FRAMES,
+        };
+        Self {
+            pid,
+            receiver: None,
+            zones: BTreeMap::from([(5, zone)]),
+            map: None,
+            wiring: None,
+            foreign: BTreeMap::from([(5, None)]),
+        }
+    }
     pub fn probe(pid: u16, routes: &radio::Routes) -> Result<Self> {
         if pid == hanbo::PID {
             hanbo::Lights::open(None)?;

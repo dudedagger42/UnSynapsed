@@ -80,6 +80,19 @@ impl Kind {
             _ => 10,
         }
     }
+    /// Looks different from one light to the next at the same moment.
+    pub fn travels(self) -> bool {
+        matches!(
+            self,
+            Self::Wave
+                | Self::Wheel
+                | Self::Ripple
+                | Self::Starlight
+                | Self::Fire
+                | Self::Tidal
+                | Self::Audio
+        )
+    }
     pub fn has_gradient(self) -> bool {
         matches!(self, Self::Wave | Self::Wheel | Self::Spectrum)
     }

@@ -35,7 +35,18 @@ fn run(ctx: &Context, editor: &mut Editor, events: Vec<Event>, modifiers: Modifi
         let target = Output::Product(619);
         let zones = [(target, vec![(5, "Backlight")])].into();
         let maps = [(target, (1, true, None))].into();
-        editor.draw(ui, &zones, &maps, None);
+        let room = Room {
+            zones: &zones,
+            maps: &maps,
+            devices: &[],
+            battery: None,
+            blocked: None,
+            rivals: None,
+            live: false,
+            prefs: &Preferences::default(),
+            desk: &desk::Desk::new(),
+        };
+        editor.draw(ui, &room);
     })
 }
 fn label(f: &FullOutput, name: &str) -> Pos2 {
@@ -125,12 +136,419 @@ fn reactive_can_be_added_previewed_and_edited_without_opening_the_keyboard() {
     click(&ctx, &mut e, label(&frame, "Fast"), m);
     assert_eq!(e.draft.layers[e.selected].motion.period, Some(500));
     let frame = run(&ctx, &mut e, vec![], m);
-    click(&ctx, &mut e, label(&frame, "All"), m);
+    click(&ctx, &mut e, label(&frame, "Everything"), m);
     assert!(e.draft.layers[e.selected].pixels.is_none());
     let frame = run(&ctx, &mut e, vec![], m);
     click(&ctx, &mut e, label(&frame, "Random color"), m);
     assert!(e.draft.layers[e.selected].motion.random_color);
     e.draft.validate().unwrap();
+}
+#[test]
+fn a_box_across_two_devices_lights_both_and_an_empty_click_lights_everything() {
+    let (a, b) = (Output::Product(619), Output::Product(550));
+    let zones: Zones = [(a, vec![(5, "Backlight")]), (b, vec![(5, "Backlight")])].into();
+    let maps: Maps = [(a, (1, true, None)), (b, (1, true, None))].into();
+    let mut e = Editor::default();
+    let boards = e.boards(&zones, &maps);
+    assert_eq!(boards.len(), 2);
+    let first = |i: usize| {
+        let cells = boards[i].layout.visible().take(3).map(|c| c.id);
+        (boards[i].target, cells.collect::<Set>())
+    };
+    let picks: Picks = [first(0), first(1)].into();
+    let layer = &mut e.draft.layers[0];
+    assign(layer, &picks, &boards);
+    assert_eq!(layer.parts.len(), 2);
+    assert_eq!(picked(layer, &boards), picks);
+    // One device goes back to the plain form older builds can read.
+    let one: Picks = [first(0)].into();
+    assign(layer, &one, &boards);
+    assert!(layer.parts.is_empty() && layer.pixels.is_some());
+    assert_eq!(layer.target, Some(boards[0].target));
+    let all: Picks = boards.iter().map(|b| (b.target, b.layout.all())).collect();
+    assign(layer, &all, &boards);
+    assert!(layer.target.is_none() && layer.parts.is_empty() && layer.pixels.is_none());
+    assert!(picked(layer, &boards).is_empty());
+    e.draft.validate().unwrap();
+}
+#[test]
+fn devices_are_arranged_without_overlapping() {
+    let sizes = [
+        (vec2(888., 400.), false),
+        (vec2(130., 224.), false),
+        (vec2(966., 420.), true),
+        (vec2(420., 330.), false),
+    ];
+    let at = arrange(&sizes);
+    let boxes = sizes
+        .iter()
+        .zip(at)
+        .map(|(&(s, _), c)| Rect::from_center_size(c, s))
+        .collect::<Vec<_>>();
+    for (i, a) in boxes.iter().enumerate() {
+        for b in &boxes[i + 1..] {
+            assert!(!a.intersects(*b), "{a:?} {b:?}");
+        }
+    }
+    assert!(boxes[2].bottom() < boxes[0].top(), "the laptop goes behind");
+}
+/// A keyboard and a mouse, with the desk saved the way the app does it.
+struct Rig {
+    ctx: Context,
+    e: Editor,
+    desk: desk::Places,
+    saves: usize,
+    here: Vec<u16>,
+}
+const KEYS: Output = Output::Product(619);
+const MOUSE: Output = Output::Product(0xaa);
+impl Rig {
+    fn new() -> Self {
+        let mut rig = Self {
+            ctx: Context::default(),
+            e: Editor::default(),
+            desk: Default::default(),
+            saves: 0,
+            here: vec![619, 0xaa],
+        };
+        rig.settle();
+        rig
+    }
+    fn parts(&self) -> (Zones, Maps) {
+        let zones = |id| match id {
+            0xaa => vec![(1, "Scroll wheel"), (4, "Logo"), (10, "Underglow")],
+            _ => vec![(5, "Backlight")],
+        };
+        let of = |id: &u16| Output::Product(*id);
+        let map = |id: &u16| {
+            layout::variants(*id)
+                .next()
+                .map(|v| (of(id), (v.0, true, None)))
+        };
+        (
+            self.here.iter().map(|id| (of(id), zones(*id))).collect(),
+            self.here.iter().filter_map(map).collect(),
+        )
+    }
+    fn frame(&mut self, events: Vec<Event>, m: Modifiers) -> FullOutput {
+        let (zones, maps) = self.parts();
+        let input = RawInput {
+            events: [Event::ModifiersChanged(m)]
+                .into_iter()
+                .chain(events)
+                .collect(),
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280., 784.))),
+            ..Default::default()
+        };
+        let mut asks = Vec::new();
+        let out = crate::ui::offscreen_frame(&self.ctx, input, |ui| {
+            asks = self.e.draw(
+                ui,
+                &Room {
+                    zones: &zones,
+                    maps: &maps,
+                    devices: &[],
+                    battery: None,
+                    blocked: None,
+                    rivals: None,
+                    live: false,
+                    prefs: &Preferences::default(),
+                    desk: &self.desk.desk,
+                },
+            );
+        });
+        for ask in asks {
+            if let Ask::Desk(desk, hold) = ask {
+                self.desk.set(desk, hold);
+            }
+        }
+        self.saves += usize::from(self.desk.take_changes().is_some());
+        out
+    }
+    fn settle(&mut self) -> FullOutput {
+        self.frame(vec![], Modifiers::NONE);
+        self.frame(vec![], Modifiers::NONE)
+    }
+    fn press(&mut self, k: Key, m: Modifiers) {
+        let up = Event::Key {
+            key: k,
+            physical_key: Some(k),
+            pressed: false,
+            repeat: false,
+            modifiers: m,
+        };
+        self.frame(vec![key(k, m)], m);
+        self.frame(vec![up], m);
+    }
+    fn center(&self, t: Output) -> Pos2 {
+        let (zones, maps) = self.parts();
+        let boards = self.e.boards(&zones, &maps);
+        boards.iter().find(|b| b.target == t).unwrap().center
+    }
+    fn zoom(&self) -> f32 {
+        let c = &self.e.canvas;
+        if c.zoom > 0. {
+            c.zoom
+        } else {
+            c.fit.unwrap().0
+        }
+    }
+    /// Where the name of a device is on screen, and the middle of its body.
+    fn spots(&mut self, t: Output) -> (Pos2, Pos2) {
+        let f = self.settle();
+        let name = label(&f, t.name());
+        let (zones, maps) = self.parts();
+        let boards = self.e.boards(&zones, &maps);
+        let b = boards.iter().find(|b| b.target == t).unwrap();
+        // The name also leaves room for its grip.
+        let up = b.size().y * 0.5 * self.zoom() + 24.;
+        (name, name - vec2(7., up))
+    }
+    /// Hold Alt so that snapping can't change the distance.
+    fn drag(&mut self, from: Pos2, by: Vec2, m: Modifiers) {
+        self.frame(vec![Event::PointerMoved(from)], m);
+        self.frame(vec![pointer(from, true, m)], m);
+        for part in [0.5, 1.] {
+            self.frame(vec![Event::PointerMoved(from + by * part)], m);
+        }
+        self.frame(vec![pointer(from + by, false, m)], m);
+        self.settle();
+    }
+}
+fn near(a: Vec2, b: Vec2) -> bool {
+    (a - b).length() < 1.5
+}
+#[test]
+fn a_name_moves_its_device_in_every_tool_without_changing_the_effect_or_the_view() {
+    let mut r = Rig::new();
+    let layer = r.e.draft.layers.clone();
+    let (name, _) = r.spots(MOUSE);
+    let (other, _) = r.spots(KEYS);
+    let (mouse, keys) = (r.center(MOUSE), r.center(KEYS));
+    let by = vec2(60., -40.);
+    r.drag(name, by, Modifiers::ALT);
+    assert!(near(r.center(MOUSE) - mouse, by / r.zoom()));
+    assert!(near(r.center(KEYS) - keys, Vec2::ZERO));
+    assert_eq!(r.e.draft.layers, layer);
+    assert_eq!(r.saves, 1);
+    // The view stays put after the drop.
+    assert!(near(r.spots(KEYS).0 - other, Vec2::ZERO));
+    assert!(near(r.spots(MOUSE).0 - name, by));
+}
+#[test]
+fn a_body_moves_in_arrange_but_selects_lights_in_select() {
+    let mut r = Rig::new();
+    let (_, body) = r.spots(KEYS);
+    let before = r.center(KEYS);
+    r.drag(body, vec2(50., 30.), Modifiers::NONE);
+    assert_eq!(r.center(KEYS), before);
+    assert_eq!(r.saves, 0);
+    assert_ne!(r.e.draft.layers, Editor::blank().layers);
+
+    let mut r = Rig::new();
+    r.press(Key::A, Modifiers::NONE);
+    assert_eq!(r.e.canvas.tool, Tool::Arrange);
+    let (_, body) = r.spots(KEYS);
+    let layers = r.e.draft.layers.clone();
+    for zoom in [0.5, 2.] {
+        r.e.canvas.zoom = zoom;
+        // Keep the keyboard in view.
+        r.e.canvas.pan = (r.e.canvas.fit.unwrap().1 - r.center(KEYS)) * zoom;
+        let (_, body) = r.spots(KEYS);
+        let before = r.center(KEYS);
+        r.drag(body, vec2(40., 20.), Modifiers::ALT);
+        assert!(
+            near(r.center(KEYS) - before, vec2(40., 20.) / zoom),
+            "{zoom}"
+        );
+    }
+    let saves = r.saves;
+    r.e.canvas.reset_view();
+    r.settle();
+    // A click chooses a device, and the empty desk moves the view.
+    r.drag(body, Vec2::ZERO, Modifiers::NONE);
+    let pan = r.e.canvas.pan;
+    r.drag(pos2(270., 640.), vec2(30., -10.), Modifiers::NONE);
+    assert!(near(r.e.canvas.pan - pan, vec2(30., -10.)));
+    assert_eq!(r.saves, saves);
+    assert_eq!(r.e.draft.layers, layers);
+}
+#[test]
+fn escape_puts_a_device_back_and_then_leaves_arrange() {
+    let mut r = Rig::new();
+    r.press(Key::A, Modifiers::NONE);
+    let (_, body) = r.spots(KEYS);
+    let before = r.center(KEYS);
+    let m = Modifiers::NONE;
+    r.frame(vec![Event::PointerMoved(body)], m);
+    r.frame(vec![pointer(body, true, m)], m);
+    r.frame(vec![Event::PointerMoved(body + vec2(90., 0.))], m);
+    r.frame(vec![key(Key::Escape, m)], m);
+    r.frame(vec![Event::PointerMoved(body + vec2(120., 0.))], m);
+    r.frame(vec![pointer(body + vec2(120., 0.), false, m)], m);
+    assert_eq!(r.center(KEYS), before);
+    assert_eq!((r.saves, r.e.canvas.tool), (0, Tool::Arrange));
+    r.press(Key::Escape, m);
+    assert_eq!(r.e.canvas.tool, Tool::Select);
+}
+#[test]
+fn arrow_keys_move_the_chosen_device_and_save_once() {
+    let mut r = Rig::new();
+    r.press(Key::A, Modifiers::NONE);
+    let (_, body) = r.spots(MOUSE);
+    r.drag(body, vec2(30., 0.), Modifiers::ALT);
+    let (saves, at) = (r.saves, r.desk.desk[&MOUSE]);
+    let steps = r.e.history.len();
+    r.frame(vec![key(Key::ArrowRight, Modifiers::NONE)], Modifiers::NONE);
+    r.frame(vec![key(Key::ArrowRight, Modifiers::NONE)], Modifiers::NONE);
+    assert_eq!(r.saves, saves, "still down");
+    r.press(Key::ArrowRight, Modifiers::SHIFT);
+    assert_eq!(r.desk.desk[&MOUSE], [at[0] + 12, at[1]]);
+    assert_eq!(r.saves, saves + 1);
+    assert_eq!(r.e.history.len(), steps + 1);
+}
+#[test]
+fn the_desk_outlives_flow_new_lighting_and_undo() {
+    let mut r = Rig::new();
+    let blank = Preferences::default();
+    let (name, _) = r.spots(MOUSE);
+    r.drag(name, vec2(70., 50.), Modifiers::ALT);
+    let desk = r.desk.desk.clone();
+    assert_eq!(desk.len(), 2);
+    assert_eq!(
+        r.e.draft.positions,
+        desk::flow(&desk),
+        "the first one flows"
+    );
+    assert!(!r.e.changed(&blank), "arranging isn't an edit");
+    // Undo brings back the desk and the effect in one step.
+    r.press(Key::Z, Modifiers::COMMAND);
+    assert!(r.desk.desk.is_empty() && r.e.draft.positions.is_empty());
+    r.press(Key::Y, Modifiers::COMMAND);
+    assert_eq!(r.desk.desk, desk);
+
+    let place = r.center(MOUSE);
+    r.e.draft.positions.clear();
+    r.settle();
+    assert_eq!(r.center(MOUSE), place);
+    // Moving with Flow off leaves both Flow and the lighting alone.
+    let before = r.e.draft.clone();
+    let (name, _) = r.spots(MOUSE);
+    r.drag(name, vec2(20., 0.), Modifiers::ALT);
+    assert_ne!(r.desk.desk, desk);
+    assert_eq!(r.e.draft, before);
+
+    r.e.load("", Editor::blank());
+    r.settle();
+    assert_eq!(r.e.draft.positions, desk::flow(&r.desk.desk));
+    assert!(!r.e.changed(&blank));
+    // Lighting from elsewhere keeps its own arrangement until asked.
+    let mut own = Editor::blank();
+    own.layers[0].change(Kind::Fire);
+    own.positions = [(KEYS, [0, 0]), (MOUSE, [0, -400])].into();
+    r.e.load("", own.clone());
+    r.settle();
+    assert_eq!(r.e.draft, own);
+    assert!(!r.e.follows_desk());
+    r.e.canvas.pick(Tool::Arrange);
+    let f = r.settle();
+    r.drag(label(&f, "Use my desk"), Vec2::ZERO, Modifiers::NONE);
+    assert!(r.e.follows_desk());
+    // Reset returns to the automatic arrangement, and the effect still flows.
+    let f = r.settle();
+    r.drag(label(&f, "Reset layout"), Vec2::ZERO, Modifiers::NONE);
+    assert!(r.desk.desk.is_empty() && !r.e.draft.positions.is_empty());
+    assert!(near(r.center(KEYS) - r.center(MOUSE), {
+        let fresh = Rig::new();
+        fresh.center(KEYS) - fresh.center(MOUSE)
+    }));
+}
+#[test]
+fn a_move_that_leaves_the_studio_is_saved_or_dropped_never_guessed() {
+    let mut r = Rig::new();
+    let m = Modifiers::NONE;
+    r.press(Key::A, m);
+    let (_, body) = r.spots(KEYS);
+    let before = r.center(KEYS);
+    r.frame(vec![Event::PointerMoved(body)], m);
+    r.frame(vec![pointer(body, true, m)], m);
+    r.frame(vec![Event::PointerMoved(body + vec2(90., 0.))], m);
+    // Another page is on screen when the button comes up.
+    let away = |r: &Rig, events| {
+        let input = RawInput {
+            events,
+            ..Default::default()
+        };
+        crate::ui::offscreen_frame(&r.ctx, input, |_| {});
+    };
+    away(&r, vec![pointer(body, false, m)]);
+    away(&r, vec![Event::PointerMoved(body + vec2(200., 0.))]);
+    r.settle();
+    assert_eq!((r.center(KEYS), r.saves), (before, 0));
+    // An arrow key that is still down holds the save only while it's seen.
+    r.e.canvas.focus = Some(KEYS);
+    r.frame(vec![key(Key::ArrowLeft, m)], m);
+    assert_eq!(r.saves, 0);
+    assert!(r.desk.take_changes().is_some());
+}
+#[test]
+fn a_desk_arranged_elsewhere_is_followed_and_undo_keeps_it() {
+    let mut r = Rig::new();
+    let (name, _) = r.spots(MOUSE);
+    r.drag(name, vec2(70., 50.), Modifiers::ALT);
+    assert_eq!(r.e.history.len(), 1);
+    r.e.draft.level = 55;
+    r.settle();
+    let other: desk::Desk = [(KEYS, [0, 0]), (MOUSE, [900, 100])].into();
+    r.desk.desk.clone_from(&other);
+    r.settle();
+    assert_eq!(r.e.draft.positions, desk::flow(&other));
+    assert_eq!(r.e.draft.level, 55);
+    r.press(Key::Z, Modifiers::COMMAND);
+    r.settle();
+    assert_eq!(r.desk.desk, other);
+    // Saved lighting keeps what was saved.
+    let mut saved = Editor::blank();
+    saved.positions = desk::flow(&other);
+    r.e.load("Saved", saved.clone());
+    r.settle();
+    r.desk.desk = [(KEYS, [0, 0]), (MOUSE, [-900, 0])].into();
+    r.settle();
+    assert_eq!(r.e.draft, saved);
+}
+#[test]
+fn an_unplugged_device_keeps_its_place_and_a_new_one_moves_nothing() {
+    let mut r = Rig::new();
+    let (name, _) = r.spots(MOUSE);
+    r.drag(name, vec2(80., 60.), Modifiers::ALT);
+    let (mouse, keys) = (r.center(MOUSE), r.center(KEYS));
+    r.here = vec![619];
+    r.settle();
+    assert_eq!(r.center(KEYS), keys);
+    r.here = vec![550, 619, 0xaa];
+    r.settle();
+    assert_eq!((r.center(MOUSE), r.center(KEYS)), (mouse, keys));
+    let (zones, maps) = r.parts();
+    let boards = r.e.boards(&zones, &maps);
+    let (new, old): (Vec<_>, Vec<_>) = boards
+        .iter()
+        .partition(|b| b.target == Output::Product(550));
+    assert!(old.iter().all(|b| !body(b).intersects(body(new[0]))));
+    assert_eq!(r.saves, 1);
+}
+#[test]
+fn shortcuts_wait_for_an_open_menu() {
+    let ctx = Context::default();
+    let mut e = keyboard();
+    e.draft.layers.push(Layer::new(Kind::Static, 4000));
+    let m = Modifiers::NONE;
+    run(&ctx, &mut e, vec![], m);
+    Popup::open_id(&ctx, Id::new("a menu"));
+    run(&ctx, &mut e, vec![key(Key::Delete, m)], m);
+    assert_eq!(e.draft.layers.len(), 2);
+    Popup::close_all(&ctx);
+    run(&ctx, &mut e, vec![key(Key::Delete, m)], m);
+    assert_eq!(e.draft.layers.len(), 1);
 }
 #[test]
 fn invalid_maps_and_visual_ids_do_not_reach_hardware() {

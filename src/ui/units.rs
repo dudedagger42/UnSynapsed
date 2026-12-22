@@ -63,6 +63,7 @@ impl App {
         if !enabled {
             self.writes.cancel_lighting();
             self.studio = Default::default();
+            self.studio_released();
             self.emote_running = false;
             self.snap.rules.clear();
             self.hardware.lighting_rules.clear();
@@ -115,6 +116,7 @@ impl App {
         self.poll_headsets(ctx);
         self.poll_controls(ctx);
         self.poll_panels(ctx);
+        self.release_scenes();
         self.poll_playback(ctx);
     }
 
@@ -139,6 +141,7 @@ impl App {
         std::mem::swap(&mut self.startup, &mut other.startup);
         std::mem::swap(&mut self.updates, &mut other.updates);
         std::mem::swap(&mut self.desk.tabs, &mut other.desk.tabs);
+        std::mem::swap(&mut self.desk.places, &mut other.desk.places);
     }
 }
 
@@ -333,7 +336,7 @@ impl eframe::App for Window {
         self.tick(ctx);
     }
     fn ui(&mut self, root: &mut Ui, frame: &mut eframe::Frame) {
-        let (next, lighting, games, tabs) = self.foreground(|a| {
+        let (next, lighting, games, tabs, places) = self.foreground(|a| {
             if let Some((unit, _)) = a.devices.current {
                 root.push_id(unit, |ui| a.ui(ui, frame));
             } else {
@@ -344,6 +347,7 @@ impl eframe::App for Window {
                 a.devices.lighting_request.take(),
                 a.devices.game_request.take(),
                 a.desk.tabs.take_changes(),
+                a.desk.places.take_changes(),
             )
         });
         if let Some(closed) = tabs {
@@ -351,6 +355,14 @@ impl eframe::App for Window {
             {
                 self.foreground(|app| {
                     app.info("Could not save tab visibility for the next launch.")
+                });
+            }
+            root.ctx().request_repaint();
+        }
+        if let Some(desk) = places {
+            if !self.primary.run(|| self.main.save_desk(desk)) && self.active.is_some() {
+                self.foreground(|app| {
+                    app.info("Could not save the desk layout for the next launch.")
                 });
             }
             root.ctx().request_repaint();
