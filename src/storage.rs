@@ -5,11 +5,14 @@ use std::{
     path::{Path, PathBuf},
 };
 
+/// Names the settings folder. The executable has the same name.
+pub(crate) const APP_NAME: &str = "UnSynapsed";
+
 pub fn directory() -> Result<PathBuf> {
     Ok(directories::BaseDirs::new()
         .ok_or_else(|| anyhow::anyhow!("No configuration folder"))?
         .config_local_dir()
-        .join(crate::APP_NAME))
+        .join(APP_NAME))
 }
 
 pub(crate) fn exports() -> Result<PathBuf> {
