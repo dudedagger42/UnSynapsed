@@ -176,8 +176,11 @@ impl Sink for LinuxOutput {
         match self {
             Self::X11(x) => x.send(key, down),
             Self::Portal(a) => match key {
-                Key::Keyboard(k) => a.key(output::code(k).context("Unmapped key")?, down),
-                Key::Media(k) => a.key(output::media_code(k).context("Unmapped media key")?, down),
+                Key::Keyboard(k) => a.key(crate::keycodes::code(k).context("Unmapped key")?, down),
+                Key::Media(k) => a.key(
+                    crate::keycodes::media_code(k).context("Unmapped media key")?,
+                    down,
+                ),
                 Key::Mouse(b) => a.mouse(b, down),
                 _ => bail!("This action needs a window-aware desktop."),
             },

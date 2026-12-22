@@ -184,26 +184,8 @@ fn volume(step: i8) -> Result<()> {
 }
 
 pub(in crate::catalog::onboard::local) fn check_desktop() -> Result<()> {
-    use windows_sys::Win32::System::{
-        StationsAndDesktops::{GetThreadDesktop, GetUserObjectInformationW, UOI_IO},
-        Threading::GetCurrentThreadId,
-    };
-    let mut active = 0i32;
-    // SAFETY: the calling thread owns this desktop association. UOI_IO
-    // writes a BOOL indicating whether it currently receives user input.
-    let ok = unsafe {
-        let desk = GetThreadDesktop(GetCurrentThreadId());
-        !desk.is_null()
-            && GetUserObjectInformationW(
-                desk,
-                UOI_IO,
-                std::ptr::from_mut(&mut active).cast(),
-                size_of::<i32>() as u32,
-                std::ptr::null_mut(),
-            ) != 0
-    };
     ensure!(
-        ok && active != 0,
+        crate::foreground::interactive(),
         "The Windows desktop changed. Local playback stopped."
     );
     Ok(())

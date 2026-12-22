@@ -13,6 +13,7 @@ mod game_keys;
 mod games;
 mod hotkeys;
 mod instance;
+mod keycodes;
 mod launcher;
 mod lighting;
 mod link;

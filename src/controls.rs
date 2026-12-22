@@ -1,6 +1,6 @@
 //! State of explicitly selected game controls. No keyboard hooks, character
 //! conversion, event logs or background collection.
-use crate::catalog::onboard::output;
+use crate::keycodes;
 use anyhow::{Context, Result, ensure};
 
 pub(crate) fn pressed(usage: u8) -> Result<bool> {
@@ -19,7 +19,7 @@ pub(crate) struct State {
 pub(crate) fn read(keys: &[u8], pointer: bool) -> Result<State> {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
     ensure!(
-        keys.len() <= 16 && crate::catalog::onboard::local::interactive(),
+        keys.len() <= 16 && crate::foreground::interactive(),
         "The active desktop changed."
     );
     // SAFETY: test only the high (currently down) bit of a selected control.
@@ -27,7 +27,7 @@ pub(crate) fn read(keys: &[u8], pointer: bool) -> Result<State> {
     let down = |vk: u32| unsafe { GetAsyncKeyState(vk as i32) < 0 };
     let mut state = State::default();
     for (i, &usage) in keys.iter().enumerate() {
-        let scan = output::code(usage).context("Unsupported game control")?;
+        let scan = keycodes::code(usage).context("Unsupported game control")?;
         // SAFETY: this operation converts a hardware scan code, not text.
         let vk = unsafe { MapVirtualKeyW(scan.into(), MAPVK_VSC_TO_VK_EX) };
         ensure!(
@@ -59,7 +59,7 @@ pub(crate) fn read(keys: &[u8], pointer: bool) -> Result<State> {
         keys.len() <= 16
             && keys
                 .iter()
-                .all(|k| output::code(*k).is_some_and(|n| n < 248)),
+                .all(|k| keycodes::code(*k).is_some_and(|n| n < 248)),
         "Invalid X11 game controls."
     );
     crate::foreground::x11::query(|d| {
@@ -67,7 +67,7 @@ pub(crate) fn read(keys: &[u8], pointer: bool) -> Result<State> {
         let down = |n: usize| map[n / 8] & (1 << (n % 8)) != 0;
         let mut state = State::default();
         for (i, &usage) in keys.iter().enumerate() {
-            if down(usize::from(output::code(usage).unwrap()) + 8) {
+            if down(usize::from(keycodes::code(usage).unwrap()) + 8) {
                 state.keys |= 1 << i;
             }
         }
@@ -110,7 +110,7 @@ pub(crate) fn read(keys: &[u8], pointer: bool) -> Result<State> {
             "Allow Input Monitoring to use game controls."
         );
         for (i, &usage) in keys.iter().enumerate() {
-            let code = output::code(usage).context("This key has no macOS equivalent.")?;
+            let code = keycodes::code(usage).context("This key has no macOS equivalent.")?;
             if CGEventSourceKeyState(0, code) {
                 state.keys |= 1 << i;
             }

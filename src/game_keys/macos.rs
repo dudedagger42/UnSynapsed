@@ -2,7 +2,8 @@
 //! and its data. Never fall back to intercepting the entire login session.
 use super::pointer::Button;
 use super::*;
-use crate::catalog::onboard::output::{Output, code};
+use crate::catalog::onboard::output::Output;
+use crate::keycodes::code;
 use crate::mac::tap::Tap;
 use anyhow::Context;
 use objc2_core_graphics::{CGEvent, CGEventField, CGEventTapOptions, CGEventTapProxy, CGEventType};

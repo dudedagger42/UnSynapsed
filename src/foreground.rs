@@ -46,6 +46,29 @@ pub fn active() -> Option<(bool, String)> {
         Some((full && !name.eq_ignore_ascii_case("explorer.exe"), name))
     }
 }
+/// Whether the calling thread's desktop currently receives user input.
+#[cfg(windows)]
+pub(crate) fn interactive() -> bool {
+    use windows_sys::Win32::System::{
+        StationsAndDesktops::{GetThreadDesktop, GetUserObjectInformationW, UOI_IO},
+        Threading::GetCurrentThreadId,
+    };
+    let mut active = 0i32;
+    // SAFETY: the calling thread owns this desktop association. UOI_IO
+    // writes a BOOL indicating whether it currently receives user input.
+    let ok = unsafe {
+        let desk = GetThreadDesktop(GetCurrentThreadId());
+        !desk.is_null()
+            && GetUserObjectInformationW(
+                desk,
+                UOI_IO,
+                std::ptr::from_mut(&mut active).cast(),
+                size_of::<i32>() as u32,
+                std::ptr::null_mut(),
+            ) != 0
+    };
+    ok && active != 0
+}
 #[cfg(target_os = "linux")]
 pub use x11::active;
 

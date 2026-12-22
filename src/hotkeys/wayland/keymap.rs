@@ -58,7 +58,7 @@ impl Keymap {
                 return;
             }
             for usage in 104..=115 {
-                let Some(code) = crate::catalog::onboard::output::code(usage) else {
+                let Some(code) = crate::keycodes::code(usage) else {
                     continue;
                 };
                 let mut syms = std::ptr::null();

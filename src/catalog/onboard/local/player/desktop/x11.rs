@@ -53,7 +53,7 @@ impl Desktop {
     // XTest would hit the game's own passive grab again. Send a key that
     // doubles as its own output directly to the selected game, once.
     fn grabbed(&self, window: Window, k: u8, down: bool) -> Result<()> {
-        let detail = u8::try_from(output::code(k).context("Unmapped key")? + 8)?;
+        let detail = u8::try_from(crate::keycodes::code(k).context("Unmapped key")? + 8)?;
         let position = self.conn.query_pointer(window)?.reply()?;
         let event = KeyPressEvent {
             detail,
@@ -155,10 +155,10 @@ impl Sink for Desktop {
                 {
                     self.grabbed(*window, k, down)
                 } else {
-                    self.keyboard(output::code(k), down)
+                    self.keyboard(crate::keycodes::code(k), down)
                 }
             }
-            Key::Media(k) => self.keyboard(output::media_code(k), down),
+            Key::Media(k) => self.keyboard(crate::keycodes::media_code(k), down),
             Key::Cursor(x, y) => {
                 let r = self.conn.get_geometry(self.root)?.reply()?;
                 let axis = |pos: u16, size: u16| {
