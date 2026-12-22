@@ -257,7 +257,7 @@ impl App {
             // A partial discovery must never enable a subset of a linked
             // zone edit. The separate keyboard endpoint needs no Chroma data.
             .filter(|(c, _, _)| {
-                !incomplete || (pid == static_frame::PID && *c == Control::BladeBrightness)
+                !incomplete || (static_frame::supported(pid) && *c == Control::BladeBrightness)
             })
             .filter_map(|(c, v, _)| v.as_ref().ok().map(|v| (*c, *v)))
             .collect()

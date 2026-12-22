@@ -13,6 +13,7 @@ mod streams;
 mod takeover;
 use super::hanbo;
 use super::strips;
+use super::system::static_frame;
 use super::{Control, Link, PRODUCTS, Readings, Session, Value, effect_control, onboard, regions};
 use crate::{
     meter,
@@ -46,8 +47,19 @@ impl Region {
             mask: self.mask,
         }
     }
+    /// The firmware reports effects here without showing them. Its color
+    /// is sent as a whole frame and can never be read back.
+    fn framed(self, pid: u16) -> bool {
+        static_frame::live(pid, self.level())
+    }
     fn read(self, l: &mut Link) -> Result<Frame> {
         let level = self.level().read_at(l, 0)?;
+        if self.framed(l.pid) {
+            return Ok(Frame {
+                level,
+                color: matrix::CUSTOM,
+            });
+        }
         let color = self.color().read_at(l, 0)?;
         ensure!(
             color == matrix::CUSTOM || super::presets::supported(self.mask, color),
@@ -58,6 +70,9 @@ impl Region {
     }
     /// The effect kept in an onboard profile. Never a guess or a default.
     fn stored(self, l: &mut Link, slot: Option<u8>) -> Option<Value> {
+        if self.framed(l.pid) {
+            return None;
+        }
         let color = self.color().read_at(l, slot?).ok()?;
         (color != matrix::CUSTOM && super::presets::supported(self.mask, color)).then_some(color)
     }
@@ -82,6 +97,8 @@ pub enum Takeover {
     StoredEffect,
     /// No stored effect can be read. Stopping leaves the last picture.
     KeepsLast,
+    /// This keyboard never reports what it shows, whoever set it.
+    Unreadable,
 }
 impl Takeover {
     pub fn notice(self) -> &'static str {
@@ -91,6 +108,9 @@ impl Takeover {
             }
             Self::KeepsLast => {
                 "This device is showing custom lighting from another app. UnSynapsed cannot read it back or restore it, and no saved effect could be read. When you stop, the last colors stay until you choose another effect or reconnect the device. Close other lighting apps first."
+            }
+            Self::Unreadable => {
+                "This keyboard cannot report its current colors, so UnSynapsed cannot restore them. It shows one color at a time on the whole keyboard. When you stop, the last color stays until you choose another one or the computer sleeps."
             }
         }
     }
@@ -201,7 +221,10 @@ impl Panel {
     /// The live lighting belongs to another program. Playing needs consent.
     pub fn takeover(&self) -> Option<Takeover> {
         (!self.foreign.is_empty()).then(|| {
-            if self.foreign.values().all(Option::is_some) {
+            let framed = |id: &u8| self.zones.get(id).is_some_and(|r| r.framed(self.pid));
+            if self.foreign.keys().all(framed) {
+                Takeover::Unreadable
+            } else if self.foreign.values().all(Option::is_some) {
                 Takeover::StoredEffect
             } else {
                 Takeover::KeepsLast
@@ -243,6 +266,7 @@ impl Panel {
             Program::Preset(l) => {
                 l.effect <= 3
                     && !(l.effect == 2 && l.random)
+                    && (l.effect <= 1 || !self.zones.values().any(|r| r.framed(self.pid)))
                     && l.level <= 100
                     && self.zones.values().all(|r| r.mask & (1 << l.effect) != 0)
             }
@@ -378,6 +402,8 @@ struct Player {
     meter: Option<meter::Meter>,
     ambient: ambient::Ambient,
     stream: Option<matrix::Stream>,
+    // The last whole-keyboard color on a model without readable effects.
+    keyboard: Option<[u8; 3]>,
 }
 impl Player {
     fn prepare(
@@ -404,7 +430,7 @@ impl Player {
         );
         ensure!(
             foreign.is_empty() || group.takeover,
-            "Another app is controlling this lighting. Confirm the takeover in Studio first."
+            "The current lighting cannot be restored. Confirm the takeover in Studio first."
         );
         ensure!(
             foreign.is_empty() || foreign == panel.foreign,
@@ -456,6 +482,7 @@ impl Player {
             meter,
             ambient: Default::default(),
             stream,
+            keyboard: None,
             verified: Instant::now(),
             scale: 100,
         })
@@ -508,8 +535,22 @@ impl Player {
             if let Value::Brightness(level) = frame.level {
                 frame.level = Value::Brightness(adaptive::scale(level, self.scale));
             }
+            let framed = zone.region.framed(self.link.pid);
+            let color = frame.color;
+            if framed {
+                frame.color = matrix::CUSTOM;
+            }
             if full || zone.last != frame {
                 zone.put(&mut self.link, &self.key, frame)?;
+            }
+            if framed
+                && let Value::Effect(_, rgb) = color
+                && (full || self.keyboard != Some(rgb))
+            {
+                self.key.check(&mut self.link, false)?;
+                static_frame::send(&mut self.link, rgb, true)?;
+                self.keyboard = Some(rgb);
+                zone.foreign = false;
             }
         }
         Ok(())

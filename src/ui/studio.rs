@@ -378,7 +378,7 @@ impl App {
     fn play_scene(&mut self, run: Run) {
         if !self.takeovers(&run).is_empty() {
             self.msg =
-                "Another app is controlling this lighting. Press Play in Gamer Room to replace it."
+                "The current lighting cannot be restored. Press Play in Gamer Room to replace it."
                     .into();
             return;
         }

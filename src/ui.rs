@@ -1085,17 +1085,11 @@ impl App {
                         );
                     }
                 }
-                Reply::QuickLighting(pid, result) => {
+                Reply::QuickLighting(pid, outcome, result) => {
                     let ok = result.is_ok();
                     self.hardware.received(pid, result);
                     if ok && self.hardware.selected == Some(pid) {
-                        self.hardware.message = if pid == crate::catalog::system::static_frame::PID
-                        {
-                            "Lighting command acknowledged. Check the keyboard for the result."
-                        } else {
-                            "Live lighting verified. Onboard profile settings unchanged."
-                        }
-                        .into();
+                        self.hardware.message = outcome.into();
                     }
                 }
                 Reply::Wheel(pid, result, write, monitor) => {

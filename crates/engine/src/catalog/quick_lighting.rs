@@ -81,7 +81,9 @@ impl Plan {
         level: Option<u8>,
         effect: Option<Value>,
     ) -> Result<Self> {
-        if let (static_frame::PID, Some(Value::Effect(1, color))) = (pid, effect) {
+        if static_frame::supported(pid)
+            && let Some(Value::Effect(1, color)) = effect
+        {
             ensure!(
                 level.is_none(),
                 "Apply keyboard color and brightness separately."
@@ -140,6 +142,18 @@ impl Plan {
             frame: None,
             zones: zones.into_iter().map(Zone::control).collect(),
         })
+    }
+    /// What to report once every step succeeded. A read-back effect counts
+    /// as verified only on a model that is not known to ignore it.
+    pub fn outcome(&self) -> &'static str {
+        if self.frame.is_some() || self.pid == 0x02b7 {
+            return static_frame::sent(self.pid);
+        }
+        self.edits
+            .iter()
+            .filter(|c| c.previous != c.next)
+            .find_map(|c| static_frame::outcome(self.pid, c.control, c.next))
+            .unwrap_or("Live lighting verified. Onboard profile settings unchanged.")
     }
     pub fn external(&self) -> bool {
         self.frame.is_some()

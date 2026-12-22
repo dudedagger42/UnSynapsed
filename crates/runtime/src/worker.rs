@@ -292,7 +292,12 @@ pub enum Reply {
         u16,
         Result<crate::catalog::calibration::surfaces::Mat, String>,
     ),
-    QuickLighting(u16, Result<crate::catalog::Readings, String>),
+    /// The text describes a success. It never claims more than was read back.
+    QuickLighting(
+        u16,
+        &'static str,
+        Result<crate::catalog::Readings, String>,
+    ),
     Wheel(
         u16,
         Result<Box<crate::wheel::Snapshot>, String>,
@@ -1029,7 +1034,9 @@ fn aborted(job: Job, reason: String) -> Reply {
         Job::Fans(r) => Reply::Controls(r.pid, Err(reason)),
         Job::Cooling(r) => Reply::Controls(r.pid, Err(reason)),
         Job::Screen(r) => Reply::ScreenStatus(r.before.pid, Err(reason)),
-        Job::QuickLighting(plan) => Reply::QuickLighting(plan.pid, Err(reason)),
+        Job::QuickLighting(plan) => {
+            Reply::QuickLighting(plan.pid, plan.outcome(), Err(reason))
+        },
         _ => Reply::Error(reason),
     }
 }
@@ -1667,7 +1674,7 @@ impl Session {
                 ));
             }
             Job::QuickLighting(plan) => {
-                let pid = plan.pid;
+                let (pid, outcome) = (plan.pid, plan.outcome());
                 let result = self
                     .extra
                     .get(pid)
@@ -1675,7 +1682,7 @@ impl Session {
                     .context("Lighting could not be verified. Partial changes may remain. Read controls again")
                     .and_then(|()| self.extra.get(pid).read_via(pid, &self.radios))
                     .map_err(|e| format!("{e:#}"));
-                return Ok(Reply::QuickLighting(pid, result));
+                return Ok(Reply::QuickLighting(pid, outcome, result));
             }
             Job::Change(change) => {
                 if let crate::catalog::Value::UsbMode(mode) = change.next {
@@ -1705,13 +1712,21 @@ impl Session {
                 {
                     self.shows.stop(change.pid);
                 }
+                let outcome = crate::catalog::system::static_frame::outcome(
+                    change.pid,
+                    change.control,
+                    change.next,
+                );
                 let result = self
                     .extra
                     .select_audio(change)
                     .context("Change could not be verified. Read the device again")
                     .and_then(|_| self.read_base_controls(change.pid))
                     .map_err(|e| format!("{e:#}"));
-                return Ok(Reply::Controls(change.pid, result));
+                return Ok(match outcome {
+                    Some(text) => Reply::QuickLighting(change.pid, text, result),
+                    None => Reply::Controls(change.pid, result),
+                });
             }
             _ => (),
         }

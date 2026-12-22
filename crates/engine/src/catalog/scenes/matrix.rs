@@ -44,6 +44,10 @@ pub(super) fn probe(l: &mut Link, zones: &BTreeMap<u8, Region>) -> Option<Map> {
         .flatten()
         .filter(|p| p.limits(l.pid).is_ok() && p.total() > 0);
     let check = (|| {
+        ensure!(
+            zones.values().all(|z| !z.framed(l.pid)),
+            "Individual keys are untested on this model"
+        );
         ensure!(geometry.frames, "This model has no verified frame format");
         ensure!(
             !external

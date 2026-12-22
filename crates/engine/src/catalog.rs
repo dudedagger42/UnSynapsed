@@ -2543,6 +2543,13 @@ impl Session {
                 "Unsupported effect options for this device"
             );
         }
+        // An ignored Static effect would read back correctly and stay dark.
+        if let (Control::Effect { tx, zone, .. }, Value::Effect(1, color)) = (c.control, c.next)
+            && system::static_frame::live(c.pid, Control::Zone { tx, zone })
+        {
+            return system::static_frame::Frame::prepare(c.pid, &allowed, color)?
+                .apply(&mut l, &allowed);
+        }
         c.control.change(&mut l, c.previous, c.next)
     }
 }

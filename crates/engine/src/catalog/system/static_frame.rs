@@ -1,10 +1,111 @@
-//! The 2024 Blade 16 accepts a normal Static preset without showing the
-//! selected color. Use its volatile 6×16 standard matrix for this action.
+//! Some Blade 16 keyboards accept a normal Static preset without showing the
+//! selected color. Use their volatile 6×16 standard matrix for this action.
 use super::{Control, Link, Value};
+use crate::link::Pace;
 use anyhow::{Context, Result, ensure};
 
-pub const PID: u16 = 0x02b7;
+/// How one model takes the standard matrix. The bytes differ by model and
+/// must come from a keyboard that visibly changed color.
+#[derive(Debug, PartialEq, Eq)]
+struct Format {
+    pid: u16,
+    tx: u8,
+    /// Declared row length. The 2024 model needs a padded payload.
+    len: u8,
+    /// Require a reply to every row. Without this, only a refusal stops the
+    /// frame, because the reply of this model is not documented.
+    strict: bool,
+    /// Studio sends its colors this way too.
+    live: bool,
+}
+const FORMATS: [Format; 2] = [
+    Format {
+        pid: 0x02b7,
+        tx: 0xff,
+        len: 70,
+        strict: true,
+        live: false,
+    },
+    // Confirmed on hardware with one color on the whole keyboard. Separate
+    // key columns are not confirmed.
+    Format {
+        pid: 0x029f,
+        tx: 0x1f,
+        len: 52,
+        strict: false,
+        live: true,
+    },
+];
 const BACKLIGHT: Control = Control::Zone { tx: 31, zone: 5 };
+
+fn format(pid: u16) -> Option<&'static Format> {
+    FORMATS.iter().find(|f| f.pid == pid)
+}
+pub fn supported(pid: u16) -> bool {
+    format(pid).is_some()
+}
+/// The keyboard ignores Chroma effects and Studio must send frames instead.
+pub(in crate::catalog) fn live(pid: u16, zone: Control) -> bool {
+    zone == BACKLIGHT && format(pid).is_some_and(|f| f.live)
+}
+/// What can honestly be said after this keyboard accepted an effect.
+pub fn outcome(pid: u16, control: Control, next: Value) -> Option<&'static str> {
+    let Control::Effect { tx, zone, .. } = control else {
+        return None;
+    };
+    live(pid, Control::Zone { tx, zone }).then_some(if matches!(next, Value::Effect(1, _)) {
+        SENT
+    } else {
+        "The keyboard accepted this effect, but this model is known to ignore it. Use Static to set a color."
+    })
+}
+const SENT: &str =
+    "Keyboard color sent. This model cannot report it back. Check the keyboard for the result.";
+pub(in crate::catalog) fn sent(pid: u16) -> &'static str {
+    if format(pid).is_some_and(|f| !f.strict) {
+        SENT
+    } else {
+        "Lighting command acknowledged. Check the keyboard for the result."
+    }
+}
+
+/// One color for the whole keyboard, then a single activation.
+pub(in crate::catalog) fn send(link: &mut Link, color: [u8; 3], animated: bool) -> Result<()> {
+    let f = format(link.pid).context("This keyboard has no known frame format")?;
+    let mut data = [0u8; 4 + 16 * 3];
+    data[0] = 0xff;
+    data[3] = 15;
+    for key in data[4..].chunks_exact_mut(3) {
+        key.copy_from_slice(&color);
+    }
+    let (row_pace, commit_pace) = if animated {
+        (Pace::Row, Pace::Commit)
+    } else {
+        (Pace::Still, Pace::Still)
+    };
+    for row in 0..6 {
+        data[1] = row;
+        let sent = if f.strict {
+            // The firmware requires a 70-byte report payload, padded after column 15.
+            link.request(f.tx, 3, 11, f.len, &data)
+                .with_context(|| format!("Keyboard row {} was not acknowledged", row + 1))
+                .map(|_| ())
+        } else {
+            link.lighting_report(f.tx, 3, 11, f.len, &data, row_pace)
+                .with_context(|| format!("Keyboard row {}", row + 1))
+                .map(|_| ())
+        };
+        sent?;
+    }
+    if f.strict {
+        link.request(f.tx, 3, 10, 2, &[5, 0])
+            .context("Keyboard did not confirm frame activation")?;
+    } else {
+        link.lighting_report(f.tx, 3, 10, 2, &[5, 0], commit_pace)
+            .context("Keyboard frame was not shown")?;
+    }
+    Ok(())
+}
 
 pub(in crate::catalog) struct Frame {
     guard: (Control, Value),
@@ -14,9 +115,7 @@ pub(in crate::catalog) struct Frame {
 // A readable keyboard endpoint is required even if effect discovery failed.
 // A logo, stored profile or another laptop's lighting cannot unlock a frame.
 fn keyboard(pid: u16, rows: &[(Control, Value)]) -> Option<(Control, Value)> {
-    if pid != PID {
-        return None;
-    }
+    format(pid)?;
     [BACKLIGHT, Control::BladeBrightness]
         .into_iter()
         .find_map(|control| {
@@ -54,30 +153,16 @@ impl Frame {
     ) -> Result<()> {
         let (control, before) = self.guard;
         ensure!(
-            link.pid == PID && allowed.contains(&self.guard) && control.read(link)? == before,
+            supported(link.pid) && allowed.contains(&self.guard) && control.read(link)? == before,
             "Keyboard lighting changed. Read controls again."
         );
-        let mut data = [0u8; 4 + 16 * 3];
-        data[0] = 0xff;
-        data[3] = 15;
-        for key in data[4..].chunks_exact_mut(3) {
-            key.copy_from_slice(&self.color);
-        }
-        for row in 0..6 {
-            data[1] = row;
-            // The firmware requires a 70-byte report payload, padded after column 15.
-            link.request(0xff, 3, 11, 70, &data)
-                .with_context(|| format!("Keyboard row {} was not acknowledged", row + 1))?;
-        }
-        link.request(0xff, 3, 10, 2, &[5, 0])
-            .context("Keyboard did not confirm frame activation")?;
-        Ok(())
+        send(link, self.color, false)
     }
 }
 
 // Only these volatile, idempotent packets may be resent on an explicit BUSY.
 pub fn retry_busy(pid: u16, cmd: &[u8; 90]) -> bool {
-    pid == PID
+    pid == 0x02b7
         && cmd[1] == 0xff
         && matches!(
             &cmd[5..],
@@ -94,6 +179,7 @@ mod tests {
     };
     use std::{cell::RefCell, rc::Rc};
 
+    const PID: u16 = 0x02b7;
     const COLOR: [u8; 3] = [5, 91, 213];
     struct Keyboard {
         writes: Rc<RefCell<Vec<[u8; 90]>>>,
@@ -166,7 +252,7 @@ mod tests {
 
     #[test]
     fn stale_brightness_or_partial_frames_do_not_activate() {
-        assert!(!available(0x29f, &[(BACKLIGHT, Value::Brightness(120))]));
+        assert!(!available(0x29e, &[(BACKLIGHT, Value::Brightness(120))]));
         assert!(!available(
             PID,
             &[(Control::Zone { tx: 31, zone: 4 }, Value::Brightness(120))]
@@ -177,5 +263,127 @@ mod tests {
             assert_eq!(writes.len(), count);
             assert!(writes.iter().all(|packet| packet[7] == 11));
         }
+    }
+
+    /// Accepts only the reports known to light the 2023 Blade 16.
+    struct Blade {
+        writes: Rc<RefCell<Vec<[u8; 90]>>>,
+        reply: [u8; 90],
+        status: u8,
+    }
+    impl Transport for Blade {
+        fn send(&mut self, data: &[u8; 90]) -> Result<()> {
+            self.reply = *data;
+            self.reply[0] = 2;
+            if data[7] >= 0x80 {
+                assert_eq!(data[5..10], [3, 15, 0x84, 0, 5]);
+                self.reply[10] = 120;
+            } else {
+                self.writes.borrow_mut().push(*data);
+                self.reply[0] = self.status;
+            }
+            self.reply[88] = self.reply[2..88].iter().fold(0, |v, x| v ^ x);
+            Ok(())
+        }
+        fn recv(&mut self) -> Result<[u8; 90]> {
+            Ok(self.reply)
+        }
+    }
+    fn blade(status: u8, single_zone: bool) -> (Result<()>, Vec<[u8; 90]>) {
+        let effect = Control::Effect {
+            tx: 31,
+            zone: 5,
+            mask: 0x10f,
+        };
+        let old = Value::Effect(3, [0; 3]);
+        let rows = vec![(BACKLIGHT, Value::Brightness(120)), (effect, old)];
+        let writes = Rc::new(RefCell::new(Vec::new()));
+        let link = Link {
+            pid: 0x029f,
+            io: Box::new(Blade {
+                writes: writes.clone(),
+                reply: [0; 90],
+                status,
+            }),
+        };
+        let next = Value::Effect(1, COLOR);
+        let plan = Plan::build(0x029f, &rows, None, Some(next)).unwrap();
+        assert!(plan.external());
+        assert_eq!(plan.outcome(), SENT);
+        let mut session = Session(Some((link, rows)), None, None);
+        let result = if single_zone {
+            session.apply(crate::catalog::Change {
+                pid: 0x029f,
+                control: effect,
+                previous: old,
+                next,
+            })
+        } else {
+            session.apply_quick_lighting(plan)
+        };
+        (result, writes.take())
+    }
+
+    #[test]
+    fn the_2023_model_gets_its_own_exact_bytes() {
+        for single_zone in [false, true] {
+            for status in [0, 2] {
+                let (result, writes) = blade(status, single_zone);
+                result.unwrap();
+                assert_eq!(writes.len(), 7);
+                for (row, packet) in writes[..6].iter().enumerate() {
+                    let mut expected = [0; 90];
+                    expected[1] = 0x1f;
+                    expected[5..12].copy_from_slice(&[0x34, 3, 0x0b, 0xff, row as u8, 0, 15]);
+                    for key in expected[12..60].chunks_exact_mut(3) {
+                        key.copy_from_slice(&COLOR);
+                    }
+                    expected[88] = expected[2..88].iter().fold(0, |v, x| v ^ x);
+                    assert_eq!(*packet, expected);
+                    assert!(!retry_busy(0x029f, packet));
+                }
+                let mut commit = [0; 90];
+                commit[1] = 0x1f;
+                commit[5..9].copy_from_slice(&[2, 3, 0x0a, 5]);
+                commit[88] = 2 ^ 3 ^ 0x0a ^ 5;
+                assert_eq!(writes[6], commit);
+            }
+            let (result, writes) = blade(3, single_zone);
+            assert!(result.is_err());
+            assert_eq!(writes.len(), 1);
+        }
+    }
+
+    #[test]
+    fn an_ignored_effect_is_never_called_verified() {
+        let effect = |zone| Control::Effect {
+            tx: 31,
+            zone,
+            mask: 0x10f,
+        };
+        let spectrum = Value::Effect(3, [0; 3]);
+        assert!(
+            outcome(0x029f, effect(5), spectrum)
+                .unwrap()
+                .contains("ignore")
+        );
+        assert_eq!(outcome(0x029f, effect(4), spectrum), None);
+        assert_eq!(outcome(0x0226, effect(5), spectrum), None);
+        let rows = [
+            (BACKLIGHT, Value::Brightness(120)),
+            (effect(5), Value::Effect(1, COLOR)),
+        ];
+        let plan = |pid, level, effect| Plan::build(pid, &rows, level, effect).unwrap();
+        assert!(
+            plan(0x029f, None, Some(spectrum))
+                .outcome()
+                .contains("ignore")
+        );
+        assert!(plan(0x029f, Some(9), None).outcome().contains("verified"));
+        assert!(
+            plan(PID, None, Some(Value::Effect(1, COLOR)))
+                .outcome()
+                .contains("acknowledged")
+        );
     }
 }

@@ -213,3 +213,69 @@ fn a_refused_row_stops_and_a_missing_reply_does_not() -> Result<()> {
     }
     Ok(())
 }
+
+// Captured from a Blade 16 (029F): the keyboard and its lid logo.
+const BLADE: [u8; 10] = [5, 0x19, 3, 6, 16, 4, 0x19, 5, 1, 1];
+#[test]
+fn the_blade_16_keyboard_streams_whole_board_frames() -> Result<()> {
+    let state = device(&BLADE);
+    let panel = Panel::capture(&mut link(0x029f, &state), &Default::default())?.0;
+    assert_eq!(panel.takeover(), Some(Takeover::Unreadable));
+    assert_eq!(panel.lighting_map().map(|m| m.1), Some(false));
+    assert!(panel.frames_blocked().unwrap().contains("untested"));
+    for (effect, works) in [(0, true), (1, true), (2, false), (3, false)] {
+        let preset = Program::Preset(Light {
+            effect,
+            ..Default::default()
+        });
+        assert_eq!(panel.supports(&preset), works, "effect {effect}");
+    }
+    let blue = [0, 0, 255];
+    let mut p = player(0x029f, &state, program(Kind::Static, blue))?;
+    assert!(p.stream.is_none());
+    p.frame()?;
+    let frame = {
+        let s = state.borrow();
+        assert!(s.writes.iter().all(|b| b[1] == 0x1f));
+        // The keyboard never gets the Chroma effect that it ignores.
+        assert!(!s.writes.iter().any(|b| b[6..8] == [15, 2] && b[9] != 4));
+        let frame: Vec<_> = s.writes.iter().filter(|b| b[6] == 3).copied().collect();
+        assert_eq!(frame.len(), 7);
+        for (row, b) in frame[..6].iter().enumerate() {
+            let mut args = vec![0xff, row as u8, 0, 15];
+            args.extend(blue.repeat(16));
+            assert_eq!(*b, report([0x1f, 52, 3, 11], &args));
+        }
+        assert_eq!(frame[6], report([0x1f, 2, 3, 10], &[5, 0]));
+        s.writes.len()
+    };
+    p.frame()?;
+    assert_eq!(state.borrow().writes.len(), frame);
+    // Our own scene needs no second consent and still reads as ours.
+    let own = Panel::capture_playing(&mut link(0x029f, &state), &Default::default(), Some(&p))?.0;
+    assert_eq!(own.takeover(), None);
+    p.restore()?;
+    let s = state.borrow();
+    // No invented color: only the brightness and the logo are restored.
+    assert!(s.writes[frame..].iter().all(|b| b[6] == 15));
+    assert_eq!(s.levels[&5], 200);
+    assert_eq!(s.live[&4], [0, 4, 1, 0, 0, 1, 9, 8, 7]);
+    Ok(())
+}
+
+#[test]
+fn a_blade_row_or_activation_that_is_refused_stops_the_scene() -> Result<()> {
+    for (row, commit, sent) in [(3, 2, 1), (2, 3, 7)] {
+        let state = device(&BLADE);
+        {
+            let mut s = state.borrow_mut();
+            s.row_status = row;
+            s.commit_status = commit;
+        }
+        let mut p = player(0x029f, &state, program(Kind::Static, [0, 0, 255]))?;
+        assert!(p.frame().is_err());
+        let s = state.borrow();
+        assert_eq!(s.writes.iter().filter(|b| b[6] == 3).count(), sent);
+    }
+    Ok(())
+}
