@@ -354,8 +354,10 @@ fn exported_catalog_slots_become_importable_files() -> Result<()> {
             }
             _ => "BUTTON_M1".into(),
         };
-        let mut set = Profiles::default();
-        set.selected = "Second".into();
+        let mut set = Profiles {
+            selected: "Second".into(),
+            ..Default::default()
+        };
         set.entries.clear();
         let layers = set.entries.entry("Second".into()).or_default();
         layers[0].insert(input, Assignment { binding, name });

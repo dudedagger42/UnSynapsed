@@ -9,6 +9,9 @@ publish = false
 [lib]
 doctest = false
 
+[lints]
+workspace = true
+
 [dependencies]
 unsynapsed-base.workspace = true
 unsynapsed-engine.workspace = true

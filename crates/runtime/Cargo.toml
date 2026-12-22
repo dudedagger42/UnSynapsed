@@ -13,6 +13,9 @@ doctest = false
 # See the same feature in unsynapsed-engine.
 test-support = ["unsynapsed-engine/test-support"]
 
+[lints]
+workspace = true
+
 [dependencies]
 unsynapsed-base.workspace = true
 unsynapsed-engine.workspace = true
