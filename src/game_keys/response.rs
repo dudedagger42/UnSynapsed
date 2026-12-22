@@ -107,7 +107,7 @@ impl Settings {
             p.pid != 0x244 && delta.point.is_some()
         });
     }
-    pub(super) fn armed(&self, p: &Product) -> impl Iterator<Item = (&str, Key)> {
+    pub(crate) fn armed(&self, p: &Product) -> impl Iterator<Item = (&str, Key)> {
         let fixed = p.pid == 0x244;
         self.0.iter().filter_map(move |(id, k)| {
             (k.rapid.is_some_and(|r| r.enabled) || (fixed && k.point != Some(15)))
@@ -120,13 +120,13 @@ impl Settings {
 /// next press. Units are ten-thousandths of a mm to avoid rounding across
 /// the configured sensitivity. A fully released key forgets both extrema.
 #[derive(Default, Clone, Copy)]
-pub(super) struct Motion {
+pub(crate) struct Motion {
     high: u16,
     low: Option<u16>,
     held: bool,
 }
 impl Motion {
-    pub(super) fn update(&mut self, key: Key, depth: u16) -> Option<depth::Edge> {
+    pub(crate) fn update(&mut self, key: Key, depth: u16) -> Option<depth::Edge> {
         let point = u16::from(key.point?) * 1000;
         let rapid = key.rapid.filter(|r| r.enabled);
         if depth == 0 {
@@ -161,7 +161,7 @@ impl Motion {
         }
         None
     }
-    pub(super) fn held(&self) -> bool {
+    pub(crate) fn held(&self) -> bool {
         self.held
     }
 }

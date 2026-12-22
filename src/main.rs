@@ -9,6 +9,7 @@ mod daytime;
 mod device;
 mod equalizer;
 mod foreground;
+mod game_input;
 mod game_keys;
 mod games;
 mod hotkeys;

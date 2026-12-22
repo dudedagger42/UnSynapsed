@@ -1,9 +1,10 @@
 //! Optional desktop key priority, limited to the selected foreground game.
 //! The low-level callback runs on the owner thread. It rejects injected
 //! events and all unrelated switches before consulting the state machine.
+use super::blocking::Held;
 use super::*;
-use super::{blocking::Held, pointer::Button};
 use crate::catalog::onboard::output::{Output, code};
+use crate::game_keys::pointer::Button;
 use crate::product::Preferences;
 use anyhow::{Context, bail};
 use std::{

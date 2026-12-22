@@ -8,13 +8,11 @@ use crate::{
 use anyhow::{Context, bail};
 
 mod output;
-mod quick;
 pub(crate) use output::Digital;
 pub(crate) use output::Frame;
-pub(super) use output::Output;
-pub(super) use output::frame;
+pub(crate) use output::Output;
+pub(crate) use output::frame;
 pub(crate) use output::physical;
-pub(crate) use quick::{INPUT_PANEL, Keyboard, Quick, can_toggle_input};
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(any(test, target_os = "macos"))]

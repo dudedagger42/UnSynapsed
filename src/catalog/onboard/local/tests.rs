@@ -930,7 +930,6 @@ fn pod_gestures_preserve_the_other_media_defaults_and_block_double_actions() -> 
 #[test]
 fn joystick_directions_take_priority_over_default_arrows_only_in_local_playback() -> Result<()> {
     use crate::game_keys::{
-        Config,
         depth::Action,
         pad::{Destination, Direction, Mapping},
     };
@@ -945,7 +944,6 @@ fn joystick_directions_take_priority_over_default_arrows_only_in_local_playback(
             m.validate(p)?;
             m.save(s.preferences.entry(s.selected.clone()).or_default());
             assert_eq!(inputs::stick_preference(p, s), Some(eight));
-            assert!(Config::saved(p, Some(s))?.travel.is_none());
             let (items, warnings, defaults) = playback_rules(p, &lib, eight);
             assert!(warnings.is_empty());
             let matched: Vec<_> = items

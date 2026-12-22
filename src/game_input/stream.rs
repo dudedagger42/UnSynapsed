@@ -5,7 +5,7 @@
 use super::{
     Product, Result, Target,
     depth::{self, Edge, Mappings, Travel},
-    ensure, pad, response,
+    ensure, pad, quick, response,
 };
 use crate::{
     catalog::onboard::{
@@ -126,8 +126,8 @@ impl Plan {
         self.quiet.iter().copied()
     }
     pub(super) fn keyboard(&mut self, p: &Product, profile: &super::Profiles, pairs: &[[u8; 2]]) {
-        let prefs = pad::Keyboard::get(profile);
-        let pass = prefs.passthrough || !pad::can_toggle_input(p);
+        let prefs = quick::Keyboard::get(profile);
+        let pass = prefs.passthrough || !quick::can_toggle_input(p);
         self.keep_mapped = pass && !prefs.override_mapped;
         self.quiet.clear();
         if pass || !self.rows.iter().any(|a| a.rule.mapping().is_some()) {
@@ -793,7 +793,7 @@ mod tests {
     use super::*;
     use crate::{
         catalog::PRODUCTS,
-        game_keys::{Change, Config, State},
+        game_input::{Change, Config, State},
         product::Profiles,
     };
     #[test]
@@ -905,9 +905,9 @@ mod tests {
     fn disabling_passthrough_does_not_change_the_override_or_watch_more_sensors() -> Result<()> {
         let p = &PRODUCTS[&719];
         let mut profile = Profiles::default();
-        pad::Quick::Movement.set(p, &mut profile, true)?;
+        quick::Quick::Movement.set(p, &mut profile, true)?;
         let config = Config::saved(p, Some(&profile))?;
-        let mut kept = pad::Keyboard::get(&profile);
+        let mut kept = quick::Keyboard::get(&profile);
         kept.override_mapped = false;
         kept.passthrough = false;
         kept.save(&mut profile);
@@ -924,7 +924,7 @@ mod tests {
         let keys = quiet.sources().copied().collect::<BTreeSet<_>>();
         assert_eq!(keys.len(), quiet.sources().count());
         assert!(keys.len() > 30);
-        assert_eq!(pad::Keyboard::get(&profile), kept);
+        assert_eq!(quick::Keyboard::get(&profile), kept);
         kept.passthrough = true;
         kept.save(&mut profile);
         assert!(!Config::saved(p, Some(&profile))?.needs_filter());
@@ -935,11 +935,11 @@ mod tests {
     fn preview_uses_the_same_curve_and_axes_as_the_game() -> Result<()> {
         let p = &PRODUCTS[&719];
         let mut profile = Profiles::default();
-        for q in pad::Quick::ALL {
+        for q in quick::Quick::ALL {
             q.set(p, &mut profile, true)?;
         }
         assert!(Config::saved(p, Some(&profile))?.needs_filter());
-        pad::Keyboard {
+        quick::Keyboard {
             override_mapped: false,
             ..Default::default()
         }
@@ -1066,6 +1066,43 @@ mod tests {
         clock.expire(now + Duration::from_secs(1), |_| panic!())?;
         frame[31] = 0;
         clock.update(&plan, &frame, |i, e| assert_eq!((i, e), (0, Edge::Release)));
+        Ok(())
+    }
+    #[test]
+    fn a_plan_triggers_on_mapped_keys_and_their_outputs() {
+        let p = &PRODUCTS[&719];
+        let lt = pad::Destination::Controller(pad::Control::Lt);
+        let mut stroke = depth::Stroke::new(p.model);
+        stroke.rows[0].key = 9;
+        stroke.rows[0].span(1, 3);
+        let mut map = Mappings::default();
+        map.0.insert(
+            "KEY_A".into(),
+            depth::Action::Pad(pad::Mapping::new(p.model, lt)),
+        );
+        map.0.insert("KEY_D".into(), depth::Action::Keys(stroke));
+        let plan = Plan::new(p, &map, &[]).unwrap();
+        assert!(plan.triggers(4));
+        assert!(plan.triggers(9));
+        assert!(!plan.triggers(10));
+        assert_eq!(plan.ports().len(), 1);
+    }
+    #[test]
+    fn a_keypad_stick_mapping_never_needs_a_travel_stream() -> Result<()> {
+        for pid in [0x22b, 0x244, 0x2eb] {
+            for key in ["KEY_LEFT_ARROW", "KEY_UP_LEFT_ARROW"] {
+                let p = &PRODUCTS[&pid];
+                let mut set = Profiles::default();
+                let mut map = Mappings::default();
+                let dest = pad::Destination::Axis(pad::Direction::Left);
+                map.0.insert(
+                    key.into(),
+                    depth::Action::Pad(pad::Mapping::new(p.model, dest)),
+                );
+                map.save(set.preferences.entry(set.selected.clone()).or_default());
+                assert!(Config::saved(p, Some(&set))?.travel.is_none());
+            }
+        }
         Ok(())
     }
 }

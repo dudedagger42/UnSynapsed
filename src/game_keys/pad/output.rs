@@ -84,12 +84,7 @@ impl Aggregate {
         self.frame
     }
 }
-pub(in crate::game_keys) fn frame(
-    model: u16,
-    port: Port,
-    rows: &[(u8, Mapping)],
-    values: &[u16; 256],
-) -> Frame {
+pub(crate) fn frame(model: u16, port: Port, rows: &[(u8, Mapping)], values: &[u16; 256]) -> Frame {
     let mut a = Aggregate::default();
     for &(scan, rule) in rows {
         let mm = physical(model, values[usize::from(scan)]);
@@ -97,7 +92,7 @@ pub(in crate::game_keys) fn frame(
     }
     a.finish(port)
 }
-pub(in crate::game_keys) struct Output {
+pub(crate) struct Output {
     port: Port,
     model: u16,
     rows: Vec<(u8, Mapping)>,
