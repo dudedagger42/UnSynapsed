@@ -208,6 +208,37 @@ fn sample(pid: u16) -> Source {
     }
 }
 
+/// The conditions the profile file format sets for an exported slot.
+fn assert_portable(set: &crate::product::Profiles, model: u16) {
+    let p = &PRODUCTS[&model];
+    assert!(set.validate());
+    for layers in set.entries.values() {
+        for (shift, layer) in layers.iter().enumerate() {
+            for (key, a) in layer {
+                let b = &a.binding;
+                assert!(crate::product::defaults::allows_extra(
+                    p,
+                    key,
+                    shift == 1,
+                    b
+                ));
+                assert!(
+                    p.layout()
+                        .buttons
+                        .iter()
+                        .any(|i| i.id == *key && i.editable(p))
+                );
+            }
+        }
+    }
+    for (&pid, values) in set.settings.values().flatten() {
+        assert_eq!(PRODUCTS[&pid].model, model);
+        for (key, &value) in values {
+            assert!(crate::catalog::saved::accepts(pid, key, value), "{key}");
+        }
+    }
+}
+
 #[test]
 fn preview_store_with_macro_then_switch_without_replaying_the_profile() -> Result<()> {
     let (mut link, state) = device(0xa7);
@@ -260,9 +291,7 @@ fn preview_store_with_macro_then_switch_without_replaying_the_profile() -> Resul
     );
     assert_eq!(snapshot.macros, local.macros);
     assert_eq!(profiles.entries["Second"][0], local.layers[0]);
-    let dir = tempfile::tempdir()?;
-    let file = crate::profile_file::File::library(&snapshot, model)?.export(dir.path())?;
-    crate::profile_file::File::open(&file, Some(model))?;
+    assert_portable(profiles, model);
     assert!(state.borrow().writes.is_empty());
     assert_eq!(state.borrow().active, 1);
 
@@ -380,8 +409,7 @@ fn controller_store_targets_inactive_preset_and_preserves_other_slots() -> Resul
         let set = &snapshot.products[&model];
         let mute = &set.entries[&set.selected][0]["BUTTON_M1"].binding;
         assert_eq!((mute.kind, mute.value), (ActionKind::Media, 0xe2));
-        let dir = tempfile::tempdir()?;
-        crate::profile_file::File::library(&snapshot, model)?.export(dir.path())?;
+        assert_portable(set, model);
         assert_eq!(inv.activate(&mut link, 4)?.active, 4);
         assert_eq!(state.borrow().writes, [(2, 12), (5, 4)]);
     }

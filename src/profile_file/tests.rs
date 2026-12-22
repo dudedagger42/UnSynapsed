@@ -278,3 +278,107 @@ fn local_stage_profile_round_trip_validates_the_sensor_and_active_row() -> Resul
     }
     Ok(())
 }
+
+// The libraries below have the shape of an exported hardware slot. The
+// onboard modules test the export itself.
+#[test]
+fn exported_mouse_slot_with_both_layers_becomes_an_importable_file() -> Result<()> {
+    let tap = Binding {
+        kind: ActionKind::MacroRepeat,
+        value: 0,
+        mods: 0,
+        count: 2,
+    };
+    let mut p = Profile {
+        name: "Work".into(),
+        hz: 500,
+        stages: vec![[1600, 1800]],
+        active: 0,
+        mode: 2,
+        ..Profile::default()
+    };
+    for k in [64, 320] {
+        p.maps.insert(k, tap.clone());
+        p.macro_names.insert(k, "Tap".into());
+    }
+    let snapshot = Library {
+        profiles: vec![p],
+        macros: vec![Sequence {
+            name: "Tap".into(),
+            steps: vec![Step::Down(4), Step::Up(4)],
+        }],
+        ..Library::default()
+    };
+    let dir = tempfile::tempdir()?;
+    let path = File::library(&snapshot, WIRED)?.export(dir.path())?;
+    let (imported, _) =
+        File::open(&path, Some(WIRED))?.merge(&Library::default(), route(DOCK).model)?;
+    assert_eq!(imported.macros, snapshot.macros);
+    assert_eq!(imported.profiles, snapshot.profiles);
+    assert!(imported.onboard.is_empty() && imported.stored_slots.is_empty());
+    Ok(())
+}
+
+#[test]
+fn exported_catalog_slots_become_importable_files() -> Result<()> {
+    use crate::{catalog::Value as Setting, product::Assignment};
+    let tap = Sequence {
+        name: "Example".into(),
+        steps: vec![Step::Down(4), Step::Up(4)],
+    };
+    let media = Binding {
+        value: 0xe2,
+        ..Binding::new(ActionKind::Media)
+    };
+    for (pid, binding, macros) in [
+        (
+            0xa7,
+            Binding {
+                value: 0,
+                ..Binding::new(ActionKind::MacroRepeat)
+            },
+            vec![tap],
+        ),
+        (0xa4c, media.clone(), vec![]),
+        (0xa74, media.clone(), vec![]),
+        (0xa79, media, vec![]),
+    ] {
+        let p = &PRODUCTS[&pid];
+        let name = macros.first().map(|m| m.name.clone());
+        let input = match pid {
+            0xa7 => {
+                let physical = crate::catalog::buttons::physical;
+                let mut keys = p.layout().buttons.iter();
+                let key = keys.find(|b| physical(p, &b.input, &b.view) == Some(64));
+                key.unwrap().id.clone()
+            }
+            _ => "BUTTON_M1".into(),
+        };
+        let mut set = Profiles::default();
+        set.selected = "Second".into();
+        set.entries.clear();
+        let layers = set.entries.entry("Second".into()).or_default();
+        layers[0].insert(input, Assignment { binding, name });
+        if pid == 0xa7 {
+            let settings = set.settings.entry("Second".into()).or_default();
+            settings
+                .entry(pid)
+                .or_default()
+                .insert("DPI".into(), Setting::Dpi(1600, 1600));
+        }
+        let snapshot = Library {
+            macros,
+            products: [(p.model, set.clone())].into(),
+            ..Library::default()
+        };
+        let dir = tempfile::tempdir()?;
+        let path = File::library(&snapshot, p.model)?.export(dir.path())?;
+        let (back, _) =
+            File::open(&path, Some(p.model))?.merge(&Library::default(), route(DOCK).model)?;
+        assert_eq!(back.macros, snapshot.macros);
+        let got = &back.products[&p.model];
+        assert_eq!(got.entries["Second"], set.entries["Second"]);
+        assert_eq!(got.settings, set.settings);
+    }
+    Ok(())
+}
