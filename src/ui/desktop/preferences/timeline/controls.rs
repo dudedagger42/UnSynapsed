@@ -220,7 +220,7 @@ impl App {
             .collect();
         let devices = self.room_devices();
         let live = self.studio_live();
-        let playable = self.scene_ready() && !self.studio_program().is_empty();
+        let blocked = self.studio_blocked(&devices);
         let battery = self.snap.battery;
         let prefs = &mut self.desk.prefs;
         let asks = prefs.studio.draw(
@@ -230,7 +230,7 @@ impl App {
                 maps: &maps,
                 devices: &devices,
                 battery,
-                playable,
+                blocked: blocked.as_deref(),
                 live,
                 prefs: &prefs.data,
                 desk: &self.desk.places.desk,
@@ -242,7 +242,9 @@ impl App {
                     self.store_timeline();
                 }
                 Ask::Switch(action) => self.studio_request(action),
-                Ask::Play => self.send_studio(false),
+                Ask::Play if self.scene_ready() => self.send_studio(false),
+                // Still busy with the last edit. The next one follows by itself.
+                Ask::Play => {}
                 Ask::Stop => self.stop_studio(),
                 Ask::Check => self.recheck_lighting(),
                 Ask::Desk(desk, hold) => self.desk.places.set(desk, hold),
@@ -267,6 +269,34 @@ impl App {
                 ui.ctx().request_repaint_after(Duration::from_millis(60));
             }
         }
+    }
+    /// Why the draft can't be sent to the devices.
+    fn studio_blocked(&self, devices: &[RoomDevice]) -> Option<String> {
+        if let Err(e) = self.desk.prefs.studio.draft.validate() {
+            return Some(format!("{e:#}"));
+        }
+        if self.hardware.lighting_disabled {
+            return Some("Turn on Manage device lighting in Settings.".into());
+        }
+        if self.studio_program().is_empty() {
+            let ready = |d: &RoomDevice| matches!(d.state, RoomState::Ready | RoomState::Live);
+            if devices.is_empty() {
+                return Some("No lighting devices connected".into());
+            } else if !devices.iter().any(ready) {
+                if devices.iter().any(|d| d.state == RoomState::Checking) {
+                    return Some("Reading what this device supports.".into());
+                }
+                for d in devices {
+                    if let RoomState::Unavailable(why) = &d.state {
+                        return Some(format!("{}: {why}", d.name));
+                    }
+                }
+            }
+            return Some("No connected device can play this yet. See the device list.".into());
+        }
+        // While it plays, edits wait for their turn by themselves.
+        let follows = self.studio_live() && self.desk.prefs.studio.sent.is_some();
+        (!follows && !self.scene_ready()).then(|| "Finish the current operation first.".into())
     }
     /// The draft, for each connected device that is able to play it.
     fn studio_program(&self) -> BTreeMap<Output, Program> {
@@ -344,6 +374,120 @@ mod tests {
         assert!(!p.timelines.contains_key("Stars"));
         p.remove_timeline("Sky");
         assert!(p.games["game.exe"].scenes.is_empty());
+    }
+
+    #[test]
+    fn the_light_up_button_is_always_in_view_and_says_why_it_is_off() {
+        let ctx = Context::default();
+        let mut app = App::workspace(&ctx);
+        app.desk.prefs.lights = false;
+        app.page = Screen::GamerRoom;
+        let why = app.studio_blocked(&app.room_devices());
+        assert!(why.is_some(), "nothing is connected");
+        let device = |state| {
+            let output = Output::Product(0x226);
+            let name = output.name();
+            vec![RoomDevice {
+                output,
+                name,
+                state,
+            }]
+        };
+        let off = device(RoomState::Unavailable("Broken.".into()));
+        let text = app.studio_blocked(&off).unwrap();
+        assert!(text.contains("Broken.") && text.contains(off[0].name));
+        assert!(app.studio_blocked(&device(RoomState::Checking)).is_some());
+        app.hardware.lighting_disabled = true;
+        assert!(app.studio_blocked(&off).unwrap().contains("Settings"));
+
+        let long = "Windows Dynamic Lighting controls this device. Turn it off in Windows Settings to use the Studio.";
+        for (w, h) in [
+            (480., 400.),
+            (640., 504.),
+            (800., 504.),
+            (920., 504.),
+            (1280., 674.),
+            (2560., 1300.),
+        ] {
+            for (live, blocked) in [
+                (false, None),
+                (true, None),
+                (false, Some(long)),
+                (true, Some(long)),
+            ] {
+                let ctx = Context::default();
+                let mut e = Editor::default();
+                let size = Rect::from_min_size(Pos2::ZERO, vec2(w, h));
+                let mut frame = |events| {
+                    let input = RawInput {
+                        screen_rect: Some(size),
+                        events,
+                        ..Default::default()
+                    };
+                    let mut asks = vec![];
+                    let out = crate::ui::offscreen_frame(&ctx, input, |ui| {
+                        let room = Room {
+                            zones: &Zones::new(),
+                            maps: &Default::default(),
+                            devices: &[],
+                            battery: None,
+                            blocked,
+                            live,
+                            prefs: &Preferences::default(),
+                            desk: &Default::default(),
+                        };
+                        asks = e.draw(ui, &room);
+                    });
+                    (out, asks)
+                };
+                frame(vec![]);
+                let (out, _) = frame(vec![]);
+                let find = |text: &str| {
+                    out.shapes.iter().find_map(|s| match &s.shape {
+                        Shape::Text(t) if t.galley.text() == text => {
+                            Some((t.visual_bounding_rect(), s.clip_rect))
+                        }
+                        _ => None,
+                    })
+                };
+                let case = format!("{w}x{h} live {live} {blocked:?}");
+                let (button, clip) = find("Light up devices").expect(&case);
+                assert!(
+                    size.contains_rect(button) && clip.contains_rect(button),
+                    "{case}"
+                );
+                assert_eq!(find("Stop").is_some(), live, "{case}");
+                if let Some((stop, _)) = find("Stop") {
+                    assert!(stop.right() < button.left(), "{case}");
+                }
+                for text in ["Undo", "Save"] {
+                    let (r, clip) = find(text).expect(&case);
+                    assert!(
+                        clip.contains_rect(r) && !r.intersects(button),
+                        "{case} {text}"
+                    );
+                }
+                if let Some(why) = blocked {
+                    let (r, clip) = find(why).expect(&case);
+                    assert!(
+                        clip.contains_rect(r) && size.contains_rect(r),
+                        "{case} {r:?}"
+                    );
+                    assert!(r.top() > button.bottom() && r.top() < button.bottom() + 24.);
+                }
+                let pos = button.center();
+                let press = |pressed| Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                };
+                frame(vec![Event::PointerMoved(pos), press(true)]);
+                let (_, asks) = frame(vec![press(false)]);
+                let played = asks.iter().any(|a| matches!(a, Ask::Play));
+                assert_eq!(played, blocked.is_none(), "{case}");
+            }
+        }
     }
 
     #[test]

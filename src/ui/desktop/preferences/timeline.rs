@@ -127,7 +127,8 @@ struct Room<'a> {
     maps: &'a canvas::Maps,
     devices: &'a [RoomDevice],
     battery: Option<u8>,
-    playable: bool,
+    /// Why the devices can't be lit now.
+    blocked: Option<&'a str>,
     live: bool,
     prefs: &'a Preferences,
     desk: &'a desk::Desk,
@@ -204,22 +205,59 @@ fn swatch(rgb: Rgb) -> Color32 {
     Color32::from_rgb(rgb[0], rgb[1], rgb[2])
 }
 /// The largest control on the page, because it's the one people look for.
-fn power(ui: &mut Ui, live: bool, enabled: bool) -> bool {
-    let label = if live { "Stop" } else { "Light up devices" };
-    let ink = if live { INK } else { Color32::BLACK };
-    let fill = if live { Color32::from_gray(46) } else { GREEN };
+fn power(ui: &mut Ui, label: &str, width: f32, enabled: bool) -> Response {
+    let stop = label == "Stop";
+    let ink = if stop { INK } else { Color32::BLACK };
+    let fill = if stop { Color32::from_gray(46) } else { GREEN };
     let button = Button::new(RichText::new(label).size(14.5).strong().color(ink))
         .fill(fill)
         .corner_radius(8)
-        .min_size(vec2(if live { 74. } else { 146. }, 34.));
-    let hit = ui.add_enabled(enabled || live, button);
-    hit.on_hover_text(if live {
-        "Give each device back its own lighting"
-    } else {
-        "Play this on every device marked Ready. Stored lighting isn't changed."
+        .min_size(vec2(width, 34.));
+    ui.add_enabled(enabled, button)
+}
+/// Play and Stop, always in the top right corner. Returns their left edge.
+fn power_bar(ui: &mut Ui, bar: Rect, room: &Room<'_>, asks: &mut Vec<Ask>) -> f32 {
+    let mut ui = child(ui, bar, "studio-power");
+    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+        let play = power(ui, "Light up devices", 146., room.blocked.is_none());
+        if play
+            .on_hover_text("Play this on every device marked Ready. Stored lighting isn't changed.")
+            .clicked()
+        {
+            asks.push(Ask::Play);
+        }
+        if room.live {
+            let stop = power(ui, "Stop", 74., true);
+            if stop
+                .on_hover_text("Give each device back its own lighting")
+                .clicked()
+            {
+                asks.push(Ask::Stop);
+            }
+            if bar.width() > 1100. {
+                let (dot, _) = ui.allocate_exact_size(vec2(12., 34.), Sense::hover());
+                ui.painter().circle_filled(dot.center(), 4., GREEN);
+                ui.label(RichText::new("Live").color(GREEN).strong())
+                    .on_hover_text("Edits reach your devices as you make them");
+            }
+        }
+        ui.min_rect().left()
     })
-    .on_disabled_hover_text("No connected device can play this yet. See the device list.")
-    .clicked()
+    .inner
+}
+/// Why the devices can't be lit, right under the button. The line is always
+/// there, so the page doesn't jump while a device is busy.
+fn power_note(ui: &Ui, bar: Rect, why: Option<&str>) -> f32 {
+    let Some(why) = why else {
+        return 16.;
+    };
+    let mut job =
+        text::LayoutJob::simple(why.into(), FontId::proportional(12.5), AMBER, bar.width());
+    job.halign = Align::RIGHT;
+    let text = ui.painter().layout_job(job);
+    let height = text.size().y.max(16.);
+    ui.painter().galley(bar.right_bottom(), text, AMBER);
+    height
 }
 
 impl Default for Editor {
@@ -322,8 +360,7 @@ impl Editor {
         self.position = self.position.min(self.draft.length - 1);
         true
     }
-    fn top_bar(&mut self, ui: &mut Ui, room: &Room<'_>, asks: &mut Vec<Ask>) -> (bool, bool) {
-        let mut step = (false, false);
+    fn title_bar(&mut self, ui: &mut Ui, room: &Room<'_>, asks: &mut Vec<Ask>, width: f32) {
         ui.menu_button("☰", |ui| {
             ui.set_min_width(210.);
             if ui.button("New lighting").clicked() {
@@ -365,12 +402,15 @@ impl Editor {
         })
         .response
         .on_hover_text("Saved lighting");
-        let field = title_field(ui, &mut self.name, "Untitled lighting", 190.);
+        let field = title_field(ui, &mut self.name, "Untitled lighting", width);
         let changed = self.changed(room.prefs);
         let enter = field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
         if ui.add_enabled(changed, Button::new("Save")).clicked() || changed && enter {
             asks.push(Ask::Save);
         }
+    }
+    fn edit_bar(&mut self, ui: &mut Ui) -> (bool, bool) {
+        let mut step = (false, false);
         ui.add_space(8.);
         let free = self.moving.is_none() && self.edit_start.is_none() && keys_free(ui);
         let keys = |ui: &Ui, m, k| free && ui.input_mut(|i| i.consume_key(m, k));
@@ -384,18 +424,11 @@ impl Editor {
             | ui.add_enabled(!self.redo.is_empty(), Button::new("Redo"))
                 .clicked();
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if power(ui, room.live, room.playable) {
-                asks.push(if room.live { Ask::Stop } else { Ask::Play });
-            }
-            if room.live {
-                let (dot, _) = ui.allocate_exact_size(vec2(12., 34.), Sense::hover());
-                ui.painter().circle_filled(dot.center(), 4., GREEN);
-                ui.label(RichText::new("Live").color(GREEN).strong())
-                    .on_hover_text("Edits reach your devices as you make them");
-            }
-            ui.add_space(10.);
+            ui.add_space(4.);
             ui.add(Slider::new(&mut self.draft.level, 0..=100).suffix("%"));
-            ui.label(RichText::new("Brightness").size(13.).color(SOFT));
+            if ui.available_width() > 70. {
+                ui.label(RichText::new("Brightness").size(13.).color(SOFT));
+            }
         });
         step
     }
@@ -525,7 +558,7 @@ impl Editor {
                 return;
             }
             let (r, hit) = ui.allocate_exact_size(
-                vec2(ui.available_width() - 6., 26.),
+                vec2((ui.available_width() - 6.).max(16.), 26.),
                 Sense::click_and_drag(),
             );
             let track = Rect::from_center_size(r.center(), vec2(r.width() - 12., 4.));
@@ -585,14 +618,39 @@ impl Editor {
         let all = all.shrink2(vec2(12., 10.));
         let gap = 8.;
         let (top, rest) = all.split_top_bottom_at_y(all.top() + 38.);
-        let mut bar = child(ui, top, "studio-top");
-        let (undo, redo) = bar
-            .horizontal_centered(|ui| self.top_bar(ui, room, &mut asks))
+        // The button is placed first. Everything else gets what is left.
+        let edge = power_bar(ui, top, room, &mut asks);
+        let note = power_note(ui, top, room.blocked);
+        let mut rest = rest.with_min_y(rest.top() + note);
+        let title = top.with_max_x(edge - 8.);
+        let two_rows = title.width() < 640.;
+        let field = if two_rows {
+            (title.width() - 110.).clamp(40., 190.)
+        } else {
+            190.
+        };
+        let (undo, redo) = child(ui, title, "studio-top")
+            .horizontal_centered(|ui| {
+                self.title_bar(ui, room, &mut asks, field);
+                if two_rows {
+                    (false, false)
+                } else {
+                    self.edit_bar(ui)
+                }
+            })
             .inner;
+        let (undo, redo) = if two_rows {
+            let (row, below) = rest.split_top_bottom_at_y(rest.top() + 34.);
+            rest = below.with_min_y(below.top() + gap);
+            child(ui, row, "studio-edit")
+                .horizontal_centered(|ui| self.edit_bar(ui))
+                .inner
+        } else {
+            (undo, redo)
+        };
         if self.step(undo, redo) {
             original = self.now();
         }
-        let rest = rest.with_min_y(rest.top() + gap);
         let (left, rest) = rest.split_left_right_at_x(rest.left() + 236.);
         let (middle, right) = rest.split_left_right_at_x(rest.right() - 262.);
         let middle = middle.shrink2(vec2(gap, 0.));

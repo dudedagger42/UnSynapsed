@@ -15,7 +15,7 @@ Use [Devices & Modules](guide.md#device-support) to choose a specific connection
 For RGB effects sent directly by compatible games, enable [game lighting](guide.md#game-lighting). To design your own lighting, use the Studio.
 
 1. Open the **Studio** tab. Every connected lighting device appears on one canvas. The list on the left says which ones are ready to play and why others can’t. Use **Add device** to design for a device you don’t have here.
-2. Pick an effect under **Add effect**. The first one replaces the starting effect and later ones go on top as layers. Set its color, speed and direction on the right. **More options** holds opacity, blending and clip times.
+2. Pick an effect under **Add effect**. It goes above the selected layer. Set its color, speed and direction on the right. **More options** holds opacity, blending and clip times.
 3. An effect lights everything until you choose lights. Click a light, or use **Select** to drag a box across any devices. **Paint** draws over lights and **Fill** picks a whole group, such as WASD. Click an empty part of the canvas to light everything again.
 4. Choose **Arrange** and drag your devices to match your desk. They snap to each other, hold Alt to place them freely, and arrow keys move the one you clicked. You can also drag a device by its name in any tool. The layout is saved for every effect, and an effect with **Flow across devices** travels along it. **Reset layout** returns to the automatic arrangement.
 5. Choose **Light up devices** to play it on every device marked ready. Edits reach the devices as you make them. Choose **Stop** before handing lighting to another controller. A saved scene or offline layout alone does not establish hardware support.

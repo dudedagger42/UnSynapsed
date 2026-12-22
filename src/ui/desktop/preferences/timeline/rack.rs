@@ -23,7 +23,7 @@ enum Action {
     Leave,
     Drop(Entry, bool),
 }
-fn choices() -> impl Iterator<Item = Kind> {
+pub(super) fn choices() -> impl Iterator<Item = Kind> {
     Kind::ALL
         .into_iter()
         .filter(|&k| k != Kind::Audio || crate::meter::AVAILABLE)
@@ -395,7 +395,7 @@ impl Editor {
         }
     }
     pub(super) fn layer_panel(&mut self, ui: &mut Ui) {
-        const TILE: f32 = 52.;
+        const GAP: Vec2 = vec2(7., 7.);
         let n = self.draft.layers.len();
         let active = Entry {
             index: self.selected,
@@ -437,8 +437,8 @@ impl Editor {
             });
         });
         self.rename_group(ui);
-        let rows = choices().count().div_ceil(3) as f32;
-        let palette = rows * (TILE + 5.) + 30.;
+        let rows = choices().count().div_ceil(2) as f32;
+        let palette = rows * (31. + GAP.y) + 30.;
         ScrollArea::vertical()
             .id_salt("layers")
             .auto_shrink([false, false])
@@ -476,105 +476,93 @@ impl Editor {
         }
         ui.add_space(4.);
         section(ui, "ADD EFFECT");
-        let mut add = None;
         ui.add_enabled_ui(self.draft.layers.len() < 32, |ui| {
-            ui.spacing_mut().item_spacing = Vec2::splat(5.);
-            let width = ((ui.available_width() - 10.) / 3.).floor();
-            let clock = self.position as f32 / 1000.;
-            Grid::new("effects").num_columns(3).show(ui, |ui| {
-                for (i, kind) in choices().enumerate() {
-                    let (r, hit) = ui.allocate_exact_size(vec2(width, TILE), Sense::click());
-                    tile(ui, r, kind, clock, hit.hovered());
-                    if hit.on_hover_text(format!("Add {}", kind.label())).clicked() {
-                        add = Some(kind);
+            ui.spacing_mut().item_spacing = GAP;
+            let col = ((ui.available_width() - ui.spacing().item_spacing.x) * 0.5).floor() - 1.;
+            ui.horizontal_wrapped(|ui| {
+                for kind in choices() {
+                    let (r, response) = ui.allocate_exact_size(vec2(col, 31.), Sense::click());
+                    if response.hovered() {
+                        ui.painter().rect_filled(r, 2, Color32::from_gray(46));
                     }
-                    if i % 3 == 2 {
-                        ui.end_row();
+                    badge(ui, r.left_center() + vec2(10., 0.), kind);
+                    let text = input_line(ui, kind.label(), 13., col - 22., INK);
+                    ui.painter().galley(
+                        r.left_center() + vec2(22., -text.size().y / 2.),
+                        text,
+                        INK,
+                    );
+                    if response
+                        .on_hover_text(format!("Add {}", kind.label()))
+                        .clicked()
+                    {
+                        let mut l = Layer::new(kind, self.draft.length);
+                        let current = &self.draft.layers[self.selected];
+                        l.target = current.target;
+                        l.folder = current.folder.clone();
+                        l.mask = current.mask.clone();
+                        l.pixels = current.pixels.clone();
+                        l.parts = current.parts.clone();
+                        if let Some(f) = &l.folder {
+                            self.rack.closed.remove(&f.name);
+                        }
+                        self.draft.layers.insert(self.selected, l);
                     }
                 }
             });
         });
-        if let Some(kind) = add {
-            self.add_effect(kind);
-        }
     }
-    /// The first pick replaces the starting effect. Later ones go on top.
-    pub(super) fn add_effect(&mut self, kind: Kind) {
-        // Arranging the desk first doesn't make it an edited effect.
-        let untouched = || {
-            let starts = self.history.iter().map(|e| &e.draft.layers);
-            starts.into_iter().all(|l| *l == self.draft.layers)
-        };
-        if self.draft.layers.len() == 1 && self.loaded.is_none() && untouched() {
-            self.draft.layers[0].change(kind);
-            return;
-        }
-        let mut l = Layer::new(kind, self.draft.length);
-        let current = &self.draft.layers[self.selected];
-        l.target = current.target;
-        l.folder = current.folder.clone();
-        l.mask = current.mask.clone();
-        l.pixels = current.pixels.clone();
-        l.parts = current.parts.clone();
-        if let Some(f) = &l.folder {
-            self.rack.closed.remove(&f.name);
-        }
-        self.draft.layers.insert(self.selected, l);
-    }
-}
-
-/// A small live sample says more than an icon.
-fn tile(ui: &Ui, r: Rect, kind: Kind, clock: f32, hot: bool) {
-    const CELLS: usize = 7;
-    let p = ui.painter();
-    p.rect_filled(r, 6, Color32::from_gray(if hot { 50 } else { 34 }));
-    let l = Layer::new(kind, 4000);
-    let strip = Rect::from_min_size(r.min + vec2(8., 9.), vec2(r.width() - 16., 15.));
-    let step = strip.width() / CELLS as f32;
-    let phase = (clock / 4.).fract();
-    for i in 0..CELLS {
-        let across = i as f32 / CELLS as f32;
-        let (at, index) = match kind {
-            Kind::Wave | Kind::Wheel | Kind::Tidal => ((phase + across).fract(), 0),
-            Kind::Ripple => ((phase + 1. - (across - 0.43).abs()).fract(), 0),
-            _ => (phase, i),
-        };
-        let peak = 0.35 + 0.3 * (clock * 5.).sin();
-        let mut c = l.sample(at, index, Some(70), peak).unwrap_or_default();
-        if kind == Kind::Battery && i >= 5 || kind == Kind::Audio && across > peak + 0.2 {
-            c = [40; 3];
-        }
-        if kind == Kind::Reactive {
-            // One key was pressed and fades out.
-            let fade = if i == CELLS / 2 { 1. - phase } else { 0. };
-            c = l
-                .gradient(0)
-                .map(|v| (f32::from(v) * fade) as u8)
-                .map(|v| v.max(40));
-        }
-        let cell = Rect::from_min_size(
-            strip.min + vec2(i as f32 * step, 0.),
-            vec2(step - 2., strip.height()),
-        );
-        p.rect_filled(cell, 2, swatch(c));
-    }
-    let name = match kind {
-        Kind::Battery => "Battery",
-        Kind::Audio => "Audio",
-        k => k.label(),
-    };
-    p.text(
-        pos2(r.center().x, r.bottom() - 13.),
-        Align2::CENTER_CENTER,
-        name,
-        FontId::proportional(12.),
-        if hot { Color32::WHITE } else { INK },
-    );
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_picked_effect_goes_above_the_selected_layer_with_the_same_lights() {
+        let ctx = Context::default();
+        let mut e = Editor::default();
+        e.draft.layers[0].mask = [4].into();
+        let mut frame = |events| {
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(212., 700.))),
+                events,
+                ..Default::default()
+            };
+            crate::ui::offscreen_frame(&ctx, input, |ui| e.layer_panel(ui))
+        };
+        frame(vec![]);
+        let shown = frame(vec![]);
+        let spot = |name: &str| {
+            shown.shapes.iter().rev().find_map(|s| match &s.shape {
+                Shape::Text(t) if t.galley.text() == name => Some(t.visual_bounding_rect()),
+                _ => None,
+            })
+        };
+        // Two columns in the engine's order.
+        let all: Vec<_> = choices().map(|k| spot(k.label()).unwrap()).collect();
+        for pair in all.chunks(2) {
+            assert!(
+                pair.iter()
+                    .all(|r| (r.center().y - pair[0].center().y).abs() < 3.)
+            );
+            assert!(pair.len() == 1 || pair[0].right() < pair[1].left());
+        }
+        let pos = spot(Kind::Fire.label()).unwrap().center();
+        for pressed in [true, false] {
+            frame(vec![
+                Event::PointerMoved(pos),
+                Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                },
+            ]);
+        }
+        let kinds: Vec<_> = e.draft.layers.iter().map(|l| l.kind).collect();
+        assert_eq!(kinds, [Kind::Fire, Editor::default().draft.layers[0].kind]);
+        assert_eq!((e.selected, &e.draft.layers[0].mask), (0, &[4].into()));
+    }
     #[test]
     fn group_operations_keep_selected_layer_and_valid_timing() {
         let mut e = Editor::default();

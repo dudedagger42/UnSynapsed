@@ -59,6 +59,17 @@ impl Editor {
                 }
             });
         });
+        ui.spacing_mut().combo_width = 80.;
+        ComboBox::from_id_salt("kind")
+            .selected_text(l.kind.label())
+            .show_ui(ui, |ui| {
+                for kind in rack::choices() {
+                    if ui.selectable_label(l.kind == kind, kind.label()).clicked() {
+                        l.change(kind);
+                        ui.close();
+                    }
+                }
+            });
         ui.add_space(4.);
         section(ui, "LIGHTS");
         self.coverage(ui, room);
