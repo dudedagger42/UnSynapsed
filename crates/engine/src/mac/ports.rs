@@ -1,6 +1,6 @@
 //! Match the BSD callout node to its USB parent. Use the IORegistry entry
 //! ID to reject a new attachment that reuses a path during discovery.
-//! https://developer.apple.com/documentation/iokit/communicating_with_a_modem_on_a_serial_port
+//! <https://developer.apple.com/documentation/iokit/communicating_with_a_modem_on_a_serial_port>
 use super::{
     CFGetTypeID, IOObjectRelease, IORegistryEntryCreateCFProperty, IORegistryEntryGetParentEntry,
     Owned, Ref, cf_string, number,

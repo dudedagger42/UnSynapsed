@@ -1,8 +1,8 @@
 //! Naga V3 Pro Smart Tracking. Synapse product 231 selects the Orca 5 Plus
 //! engine. Both modes enable the sensor. Lift mode distinguishes them.
-//! https://apps.razer.com/synapse/products/231/mw/2545.fe74b9fd54a641cd5aa1.js
+//! <https://apps.razer.com/synapse/products/231/mw/2545.fe74b9fd54a641cd5aa1.js>
 //! The extra byte in a configuration reply was also observed on the
-//! DeathAdder V4 Pro: https://github.com/JohnsonRan/OpenSynapse/blob/a7986f14475cb7338a0047955fa605b3a1634f9c/internal/razer/info.go#L62-L95
+//! DeathAdder V4 Pro: <https://github.com/JohnsonRan/OpenSynapse/blob/a7986f14475cb7338a0047955fa605b3a1634f9c/internal/razer/info.go#L62-L95>
 use crate::{
     link::Link,
     model::{DOCK, DONGLE, Tracking, WIRED},

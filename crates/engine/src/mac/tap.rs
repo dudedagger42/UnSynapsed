@@ -37,7 +37,7 @@ pub struct Tap<T> {
 }
 impl<T> Tap<T> {
     /// # Safety
-    /// The callback must treat its data as a borrowed RefCell<T> on this
+    /// The callback must treat its data as a borrowed `RefCell<T>` on this
     /// thread, check for a null event and never retain either pointer.
     pub unsafe fn attach(
         pid: i32,

@@ -1,14 +1,14 @@
 //! Kraken lighting and the Tournament Edition USB controller use paired
 //! output and input reports. Lighting register references:
-//! https://github.com/openrazer/openrazer/blob/master/driver/razerkraken_driver.h
-//! https://github.com/openrazer/openrazer/blob/master/driver/razerkraken_driver.c
+//! <https://github.com/openrazer/openrazer/blob/master/driver/razerkraken_driver.h>
+//! <https://github.com/openrazer/openrazer/blob/master/driver/razerkraken_driver.c>
 //! For 1532:0520, Synapse product 1312 selects AudioKrakenTE (interface 5).
 //! Its get/setSidetoneVolume use a single RAM byte at 0x1277. The physical
 //! controller's THX indicator is separate from decorative headset lighting.
-//! https://apps.razer.com/synapse/products/1312/mw/AudioKrakenTE.ff11f2fdb12390a3ddd9.js
-//! https://github.com/openrazer/openrazer/issues/2472 (USB and HID descriptors)
-//! https://github.com/openrazer/openrazer/issues/836#issuecomment-877762693 (interface 5)
-//! https://github.com/openrazer/openrazer/issues/836#issuecomment-887771574 (0..=16)
+//! <https://apps.razer.com/synapse/products/1312/mw/AudioKrakenTE.ff11f2fdb12390a3ddd9.js>
+//! <https://github.com/openrazer/openrazer/issues/2472> (USB and HID descriptors)
+//! <https://github.com/openrazer/openrazer/issues/836#issuecomment-877762693> (interface 5)
+//! <https://github.com/openrazer/openrazer/issues/836#issuecomment-887771574> (0..=16)
 use super::{Change, Control, Value};
 use anyhow::{Context, Result, bail, ensure};
 

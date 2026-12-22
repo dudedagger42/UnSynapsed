@@ -2,8 +2,8 @@
 //! Only edit the live color of an independent ARGB header already in
 //! static mode. No initialization, mode switch, header write or NVM commit.
 //!
-//! Board/USB pairing: https://lkml.iu.edu/2303.1/07834.html
-//! Packet fields: https://gitlab.com/OpenRGBDevelopers/OpenRGB-Wiki/-/issues/1
+//! Board/USB pairing: <https://lkml.iu.edu/2303.1/07834.html>
+//! Packet fields: <https://gitlab.com/OpenRGBDevelopers/OpenRGB-Wiki/-/issues/1>
 //! Color order and availability: OpenRGB ASRockPolychromeUSBController,
 //! ReadConfigTables, GetZoneConfig and WriteZone.
 use super::{Change, Control, Readings, Value};

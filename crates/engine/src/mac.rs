@@ -1,7 +1,7 @@
 //! Non-exclusive IOHID access. Unnumbered feature reports omit the zero prefix.
 //! Numbered reports include their ID in both the buffer and the IOHID call.
-//! https://github.com/apple-oss-distributions/IOKitUser/blob/main/hid.subproj/IOHIDDevice.h
-//! https://github.com/libusb/hidapi/blob/master/mac/hid.c
+//! <https://github.com/apple-oss-distributions/IOKitUser/blob/main/hid.subproj/IOHIDDevice.h>
+//! <https://github.com/libusb/hidapi/blob/master/mac/hid.c>
 pub mod comparison;
 mod local;
 pub mod ports;
