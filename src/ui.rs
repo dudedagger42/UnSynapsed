@@ -59,6 +59,11 @@ mod wireless;
 pub use art::icon;
 use style::*;
 
+fn wake(ctx: &Context) -> crate::wake::Wake {
+    let ctx = ctx.clone();
+    crate::wake::Wake::new(move || ctx.request_repaint())
+}
+
 /// Run a frame without a renderer. egui requires texture uploads to be
 /// consumed or explicitly discarded, even when only inspecting geometry.
 pub(crate) fn offscreen_frame(
@@ -235,7 +240,7 @@ impl App {
             startup: window::Startup::Normal,
             updates: Default::default(),
             firmware: Default::default(),
-            worker: Worker::start(ctx.clone()),
+            worker: Worker::start(wake(ctx)),
             writes: Default::default(),
             switching: Default::default(),
             studio: Default::default(),

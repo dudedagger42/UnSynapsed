@@ -15,6 +15,7 @@ use crate::{
     foreground,
     link::Link,
     model::*,
+    wake::Wake,
 };
 use anyhow::{Context, Result};
 use std::{
@@ -384,7 +385,8 @@ impl Worker {
         self.tx.send(Request { id, job }).map_err(|_| ())?;
         Ok(id)
     }
-    pub fn start(ctx: eframe::egui::Context) -> Self {
+    /// `wake` runs on the worker thread after each delivery.
+    pub fn start(wake: Wake) -> Self {
         let (tx, request) = channel::<Request>();
         let (res, rx) = channel();
         let monitor_dpi = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -394,7 +396,7 @@ impl Worker {
         let handle = thread::spawn(crate::catalog::units::scoped(move || {
             let deliver = |completed, reply| {
                 let _ = res.send(Delivery { completed, reply });
-                ctx.request_repaint();
+                wake.now();
             };
             let send = |reply| deliver(None, reply);
             let finish = |id, reply| deliver(Some(id), reply);

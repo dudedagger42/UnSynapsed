@@ -1,7 +1,9 @@
 //! Register only the user's explicit shortcuts with the desktop. A listener
 //! receives shortcut IDs, never a stream of keystrokes or typed characters.
-use crate::bindings::{ActionKind, Binding, key_name};
-use eframe::egui::Context;
+use crate::{
+    bindings::{ActionKind, Binding, key_name},
+    wake::Wake,
+};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -57,13 +59,13 @@ impl Chord {
 }
 
 struct Events {
-    ctx: Context,
+    wake: Wake,
     tx: mpsc::SyncSender<(Chord, Instant)>,
 }
 impl Events {
     fn notify(&self, key: Chord) {
         if self.tx.try_send((key, Instant::now())).is_ok() {
-            self.ctx.request_repaint();
+            self.wake.now();
         }
     }
 }
@@ -103,7 +105,7 @@ pub(crate) struct Registry {
 pub(crate) const TRIGGER_LIFETIME: Duration = Duration::from_millis(250);
 impl Registry {
     #[cfg(target_os = "linux")]
-    pub fn prepare_portal(&mut self, ctx: &Context, routes: BTreeSet<(Chord, wayland::Kind)>) {
+    pub fn prepare_portal(&mut self, wake: &Wake, routes: BTreeSet<(Chord, wayland::Kind)>) {
         let keys = routes
             .into_iter()
             .filter(|(key, kind)| kind.accepts(*key))
@@ -118,7 +120,7 @@ impl Registry {
             self.portal = Some(wayland::Listener::start(
                 keys,
                 Events {
-                    ctx: ctx.clone(),
+                    wake: wake.clone(),
                     tx,
                 },
             ));
@@ -137,12 +139,12 @@ impl Registry {
                 && (kind != wayland::Kind::Macro || listener.access(chord).is_some())
         })
     }
-    pub fn set(&mut self, ctx: &Context, keys: BTreeSet<Chord>) {
-        self.set_with_mouse(ctx, keys, BTreeSet::new());
+    pub fn set(&mut self, wake: &Wake, keys: BTreeSet<Chord>) {
+        self.set_with_mouse(wake, keys, BTreeSet::new());
     }
     pub fn set_with_mouse(
         &mut self,
-        ctx: &Context,
+        wake: &Wake,
         keys: BTreeSet<Chord>,
         mut mouse: BTreeSet<Chord>,
     ) {
@@ -180,7 +182,7 @@ impl Registry {
             let (owner, errors) = match platform::Owner::new(
                 keys,
                 Events {
-                    ctx: ctx.clone(),
+                    wake: wake.clone(),
                     tx,
                 },
             ) {

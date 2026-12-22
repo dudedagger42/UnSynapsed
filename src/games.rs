@@ -1,6 +1,6 @@
 //! Process and foreground links. Keep only configured names or paths and never run an
 //! executable. A failed scan is unknown rather than a game exit.
-use crate::model::Slot;
+use crate::{model::Slot, wake::Wake};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::mpsc,
@@ -366,7 +366,12 @@ impl Monitor {
         }
         self.last = found;
     }
-    pub fn poll(&mut self, ctx: &eframe::egui::Context, games: &Games) {
+    /// When to poll again without other input, or never with no games.
+    pub fn interval(&self) -> Option<Duration> {
+        (!self.watch.is_empty()).then_some(Duration::from_millis(600))
+    }
+    /// `wake` runs once a scan has a result to collect.
+    pub fn poll(&mut self, wake: &Wake, games: &Games) {
         let mut watch = BTreeSet::new();
         let mut paths = BTreeMap::new();
         for (name, g) in games.iter().filter(|(_, g)| !g.removed) {
@@ -389,7 +394,6 @@ impl Monitor {
             self.failed = false;
             return;
         }
-        ctx.request_repaint_after(Duration::from_millis(600));
         if let Some(rx) = &self.pending {
             match rx.try_recv() {
                 Ok(Some(found)) => {
@@ -414,7 +418,7 @@ impl Monitor {
         }
         let paths = self.paths.clone();
         let (tx, rx) = mpsc::channel();
-        let repaint = ctx.clone();
+        let wake = wake.clone();
         self.pending = Some(rx);
         std::thread::spawn(move || {
             let mut found = BTreeSet::new();
@@ -440,7 +444,7 @@ impl Monitor {
                 }
             });
             let _ = tx.send(ok.map(|_| found));
-            repaint.request_repaint();
+            wake.now();
         });
     }
 }

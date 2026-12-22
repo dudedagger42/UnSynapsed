@@ -302,7 +302,7 @@ impl Session {
         crate::controls::pressed(trigger.usage)?;
         desktop_output(&Program::Direct(Key::Mouse(6))).map(drop)
     }
-    pub fn button6(trigger: Chord, ctx: &eframe::egui::Context) -> Result<Self> {
+    pub fn button6(trigger: Chord, wake: &crate::wake::Wake) -> Result<Self> {
         Self::button6_trigger(trigger)?;
         crate::controls::pressed(trigger.usage)?;
         let target = foreground::target().map(Target::Window);
@@ -314,7 +314,7 @@ impl Session {
             Some(trigger),
             None,
             &Writer::default(),
-            ctx,
+            wake,
         )
     }
     pub fn start(
@@ -323,32 +323,28 @@ impl Session {
         call: Shortcut<'_>,
         writer: &Writer,
         next: usize,
-        ctx: &eframe::egui::Context,
+        wake: &crate::wake::Wake,
     ) -> Result<Self> {
         ensure!(
             trigger.mods == 0 && trigger.valid(),
             "Choose a free function key for macro playback."
         );
-        Self::start_with(Some((trigger, registry)), call, writer, next, ctx)
+        Self::start_with(Some((trigger, registry)), call, writer, next, wake)
     }
     /// A headset sensor sends a single action, with no keyboard trigger to poll.
-    pub fn on_event(
-        call: Shortcut<'_>,
-        writer: &Writer,
-        ctx: &eframe::egui::Context,
-    ) -> Result<Self> {
+    pub fn on_event(call: Shortcut<'_>, writer: &Writer, wake: &crate::wake::Wake) -> Result<Self> {
         ensure!(
             call.method == Playback::Once,
             "Choose single playback for a headset action."
         );
-        Self::start_with(None, call, writer, 0, ctx)
+        Self::start_with(None, call, writer, 0, wake)
     }
     fn start_with(
         source: Option<(Chord, &crate::hotkeys::Registry)>,
         call: Shortcut<'_>,
         writer: &Writer,
         next: usize,
-        ctx: &eframe::egui::Context,
+        wake: &crate::wake::Wake,
     ) -> Result<Self> {
         let trigger = source.map(|s| s.0);
         let window = || {
@@ -388,7 +384,7 @@ impl Session {
             trigger,
             Some((method, approved, next)),
             writer,
-            ctx,
+            wake,
         )
     }
     fn spawn(
@@ -397,15 +393,15 @@ impl Session {
         trigger: Option<Chord>,
         playback: Option<(Playback, [u8; 32], usize)>,
         writer: &Writer,
-        ctx: &eframe::egui::Context,
+        wake: &crate::wake::Wake,
     ) -> Result<Self> {
         let running_target = target.clone();
         let (method, approved, next) = playback.unwrap_or((Playback::Held, [0; 32], 0));
         let writer = writer.clone();
         let command = advance(&program, next);
         let (stop, cancel) = std::sync::mpsc::channel();
-        let (device, requests) = controls::channel(ctx);
-        let ctx = ctx.clone();
+        let (device, requests) = controls::channel(wake);
+        let wake = wake.clone();
         let join = std::thread::Builder::new()
             .name("shortcut playback".into())
             .spawn(crate::catalog::units::scoped(move || {
@@ -418,7 +414,7 @@ impl Session {
                     writer,
                     device,
                 );
-                ctx.request_repaint();
+                wake.now();
                 result
             }))?;
         Ok(Self {

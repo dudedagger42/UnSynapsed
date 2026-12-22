@@ -36,6 +36,7 @@ mod tracking;
 mod tray;
 mod ui;
 mod update;
+mod wake;
 mod wheel;
 mod wifi;
 mod worker;

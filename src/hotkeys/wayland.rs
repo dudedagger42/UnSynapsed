@@ -289,7 +289,7 @@ impl Listener {
                 if let Err(e) = result {
                     *state.status.lock().unwrap() =
                         Some(Err(format!("Wayland shortcut access failed. {e:#}")));
-                    events.ctx.request_repaint();
+                    events.wake.now();
                 }
             });
         if let Err(e) = started {
@@ -733,7 +733,7 @@ async fn listen(keys: &Routes, events: &Events, state: &Arc<State>) -> Result<()
         bound: review.bound.clone(),
         playback,
     }));
-    events.ctx.request_repaint();
+    events.wake.now();
     loop {
         let msg = portal.signal().await?;
         let hdr = msg.header();
