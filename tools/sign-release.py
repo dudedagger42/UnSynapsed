@@ -13,6 +13,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 ROOT = Path(__file__).resolve().parents[1]
 MANIFEST = "UnSynapsed-release.json"
+MAX_SIZE = 256 * 1024 * 1024
 ASSET = re.compile(r"UnSynapsed-(?:Windows-(?:arm64|x64)\.(?:exe|zip)|(?:macOS|Linux)-(?:arm64|x64)(?:\.tar\.gz)?)")
 
 
@@ -46,16 +47,20 @@ def main():
         parser.error("Use an external folder with reviewed release binaries and archives")
     for file in assets:
         if (file.is_symlink() or not file.is_file() or not ASSET.fullmatch(file.name)
-                or not 0 < file.stat().st_size <= 128 * 1024 * 1024):
+                or not 0 < file.stat().st_size <= MAX_SIZE):
             parser.error(f"Unexpected file or size for {file.name}")
     key = load_key(args.key)
     manifest = {"schema": 1, "product": "UnSynapsed", "version": version, "assets": []}
     outputs = {}
     for file in assets:
-        data = file.read_bytes()
+        with file.open("rb") as stream:
+            data = stream.read(MAX_SIZE + 1)
+        if not 0 < len(data) <= MAX_SIZE:
+            parser.error(f"Unexpected size for {file.name}")
         manifest["assets"].append({"name": file.name, "size": len(data),
                                    "sha256": hashlib.sha256(data).hexdigest()})
         outputs[file.name + ".sig"] = key.sign(data)
+        del data
     raw = (json.dumps(manifest, indent=2) + "\n").encode("utf-8")
     outputs[MANIFEST] = raw
     outputs[MANIFEST + ".sig"] = key.sign(raw)

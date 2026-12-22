@@ -581,7 +581,7 @@ Choose the archive for your operating system and processor from the [latest rele
 
 ```sh
 python -m pip install "cryptography>=41"
-python tools/verify-release.py --version 0.1.0 ../downloads/UnSynapsed-Windows-x64.zip
+python tools/verify-release.py --version 0.2.0 ../downloads/UnSynapsed-Windows-x64.zip
 ```
 
 The verifier checks both Ed25519 signatures and matches the file name, size and SHA-256 checksum to the signed release. It also accepts standalone executables with their signatures. Stop if any check fails. Extract a verified archive before running it. For a standalone executable, rename it to `UnSynapsed.exe` on Windows or `UnSynapsed` on Linux and macOS. On Unix, use `chmod +x UnSynapsed` if needed.
@@ -607,6 +607,8 @@ If Razer lists an updater guide, confirm the exact model and connection on that 
 Save device edits first. **Yes, install and restart** downloads the matching portable executable, checks the signed size and SHA-256 digest, closes the app normally and restarts it. The replacement must complete its first frame before it acknowledges startup. If startup fails, the updater tries to restore and reopen the previous executable. The updater leaves settings and companion files alone.
 
 The portable app needs its original filename and a writable folder. The updater replaces only the executable. Use a full archive when companion files change.
+
+**Upgrading from 0.1.0 on Linux?** The 0.2.0 archive includes updated [device access rules](#linux-device-permissions) and new [USB audio rules](#usb-audio-permissions). Review the rules for your device. An in-app update leaves previously installed rules unchanged.
 
 Maintainers can find build and signing instructions in [Preparing a release](releasing.md).
 

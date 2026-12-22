@@ -12,8 +12,7 @@ struct Library {
     boards: BTreeMap<u16, (f32, BTreeMap<String, usize>)>,
 }
 static KEYS: LazyLock<Library> = LazyLock::new(|| {
-    serde_json::from_slice(include_bytes!("../../assets/devices/keys.json"))
-        .expect("embedded key contours")
+    crate::product::embedded_json(include_bytes!(concat!(env!("OUT_DIR"), "/keys.json.snap")))
 });
 
 // The dashboard thumbnail is cropped. Customize uses the full image, including
