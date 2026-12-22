@@ -29,6 +29,8 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: cargo clippy --locked --offline --all-targets -- -D warnings
       - run: cargo test --locked --offline
+      # The steps above enable test-only features. Check the app as it ships.
+      - run: cargo check --locked --offline
 
       # Build unsigned candidates. Release signatures are created offline.
       - name: Build Windows and Linux binaries

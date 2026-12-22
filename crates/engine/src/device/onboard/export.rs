@@ -120,7 +120,10 @@ impl Link {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
+pub use tests::mouse;
+#[cfg(any(test, feature = "test-support"))]
+#[cfg_attr(not(test), allow(dead_code, unused_imports))]
 mod tests {
     use super::*;
     use crate::link::Transport;
@@ -187,7 +190,7 @@ mod tests {
         }
     }
 
-    fn mouse(slot: u8, changed: bool) -> Link {
+    pub fn mouse(slot: u8, changed: bool) -> Link {
         Link {
             pid: DONGLE,
             io: Box::new(Saved {
@@ -200,7 +203,7 @@ mod tests {
     }
 
     #[test]
-    fn inactive_slot_exports_both_layers_and_shared_macro_to_a_portable_library() -> Result<()> {
+    fn inactive_slot_exports_both_layers_and_shared_macro_to_a_library() -> Result<()> {
         let (snapshot, warnings) = mouse(3, false).export_onboard(3)?;
         assert_eq!(warnings.len(), 1);
         assert!(warnings[0].contains("Hypershift"));

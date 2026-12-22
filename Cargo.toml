@@ -1,6 +1,8 @@
 [workspace]
 members = ["crates/*"]
 default-members = [".", "crates/*"]
+# Keeps features that only tests enable out of normal builds.
+resolver = "3"
 
 [workspace.package]
 # Only the application is released. Its version is in [package] below.

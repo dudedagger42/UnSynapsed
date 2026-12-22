@@ -30,6 +30,12 @@ fn app_name_matches_the_executable() {
 const _: () = assert!(!unsynapsed_engine::TEST_SUPPORT);
 
 fn main() -> eframe::Result {
+    // `cargo build --all-targets` builds a debug app with the test features on.
+    #[cfg(not(test))]
+    if unsynapsed_engine::TEST_SUPPORT {
+        eprintln!("This build is for tests only. Use `cargo run` or `cargo build`.");
+        std::process::exit(1);
+    }
     // wayland-client removes WAYLAND_SOCKET when the event loop connects.
     #[cfg(target_os = "linux")]
     std::sync::LazyLock::force(&foreground::LINUX_SESSION);

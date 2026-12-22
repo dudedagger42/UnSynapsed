@@ -251,35 +251,58 @@ fn sample(pid: u16) -> Source {
     }
 }
 
-/// The conditions the profile file format sets for an exported slot.
-fn assert_portable(set: &crate::product::Profiles, model: u16) {
-    let p = &PRODUCTS[&model];
-    assert!(set.validate());
-    for layers in set.entries.values() {
-        for (shift, layer) in layers.iter().enumerate() {
-            for (key, a) in layer {
-                let b = &a.binding;
-                assert!(crate::product::defaults::allows_extra(
-                    p,
-                    key,
-                    shift == 1,
-                    b
-                ));
-                assert!(
-                    p.layout()
-                        .buttons
-                        .iter()
-                        .any(|i| i.id == *key && i.editable(p))
-                );
-            }
-        }
+/// A keyboard profile with a macro and a profile key.
+fn macro_sample(pid: u16) -> Source {
+    let mut local = sample(pid);
+    local.macros.push(Sequence {
+        name: "Example".into(),
+        steps: vec![Step::Down(4), Step::Up(4)],
+    });
+    for (id, kind, value, name) in [
+        (64, ActionKind::MacroRepeat, 0, Some("Example".to_string())),
+        (65, ActionKind::Profile, 4, None),
+    ] {
+        let p = &PRODUCTS[&pid];
+        let key = p
+            .layout()
+            .buttons
+            .iter()
+            .find(|b| buttons::physical(p, &b.input, &b.view) == Some(id))
+            .unwrap();
+        let mut binding = Binding::new(kind);
+        binding.value = value;
+        binding.count = 1;
+        local.layers[0].insert(key.id.clone(), Assignment { binding, name });
     }
-    for (&pid, values) in set.settings.values().flatten() {
-        assert_eq!(PRODUCTS[&pid].model, model);
-        for (key, &value) in values {
-            assert!(crate::catalog::saved::accepts(pid, key, value), "{key}");
-        }
-    }
+    local
+}
+/// A controller preset with one remapped button.
+fn mute_sample(pid: u16) -> Source {
+    let mut local = sample(pid);
+    local.settings.clear();
+    let mut binding = Binding::new(ActionKind::Media);
+    binding.value = 0xe2;
+    local.layers[0].insert(
+        "BUTTON_M1".into(),
+        Assignment {
+            binding,
+            name: None,
+        },
+    );
+    local
+}
+
+/// Store a sample on a simulated device, then export it from there. Lets the
+/// file format be tested with what a device export really contains.
+pub fn exported_sample(pid: u16) -> Result<crate::model::Library> {
+    let ((mut link, state), local, slot) = if pid == 0xa7 {
+        (device(pid), macro_sample(pid), 2)
+    } else {
+        (controller(pid, &[1, 2, 4]), mute_sample(pid), 4)
+    };
+    let inventory = Review::read(&mut link, local, slot)?.store(&mut link)?;
+    state.borrow_mut().export_reads = true;
+    Ok(inventory.export(&mut link, slot)?.0)
 }
 
 #[test]
@@ -325,27 +348,7 @@ fn trinity_reviews_both_slots_then_saves_only_the_confirmed_assignments() -> Res
 #[test]
 fn preview_store_with_macro_then_switch_without_replaying_the_profile() -> Result<()> {
     let (mut link, state) = device(0xa7);
-    let mut local = sample(link.pid);
-    local.macros.push(Sequence {
-        name: "Example".into(),
-        steps: vec![Step::Down(4), Step::Up(4)],
-    });
-    for (id, kind, value, name) in [
-        (64, ActionKind::MacroRepeat, 0, Some("Example".to_string())),
-        (65, ActionKind::Profile, 4, None),
-    ] {
-        let p = &PRODUCTS[&link.pid];
-        let key = p
-            .layout()
-            .buttons
-            .iter()
-            .find(|b| buttons::physical(p, &b.input, &b.view) == Some(id))
-            .unwrap();
-        let mut binding = Binding::new(kind);
-        binding.value = value;
-        binding.count = 1;
-        local.layers[0].insert(key.id.clone(), Assignment { binding, name });
-    }
+    let local = macro_sample(link.pid);
     let review = Review::read(&mut link, local.clone(), 2)?;
     assert_eq!(review.missing().count(), 1);
     assert!(state.borrow().writes.is_empty());
@@ -374,7 +377,6 @@ fn preview_store_with_macro_then_switch_without_replaying_the_profile() -> Resul
     );
     assert_eq!(snapshot.macros, local.macros);
     assert_eq!(profiles.entries["Second"][0], local.layers[0]);
-    assert_portable(profiles, model);
     assert!(state.borrow().writes.is_empty());
     assert_eq!(state.borrow().active, 1);
 
@@ -467,17 +469,7 @@ fn controller_directory_authorizes_only_reported_presets_on_pc_routes() -> Resul
 fn controller_store_targets_inactive_preset_and_preserves_other_slots() -> Result<()> {
     for pid in [0xa4c, 0xa74, 0xa79] {
         let (mut link, state) = controller(pid, &[1, 2, 4]);
-        let mut local = sample(pid);
-        local.settings.clear();
-        let mut binding = Binding::new(ActionKind::Media);
-        binding.value = 0xe2;
-        local.layers[0].insert(
-            "BUTTON_M1".into(),
-            Assignment {
-                binding,
-                name: None,
-            },
-        );
+        let local = mute_sample(pid);
         assert!(Review::read(&mut link, local.clone(), 3).is_err());
         let review = Review::read(&mut link, local, 4)?;
         assert!(state.borrow().writes.is_empty());
@@ -492,7 +484,6 @@ fn controller_store_targets_inactive_preset_and_preserves_other_slots() -> Resul
         let set = &snapshot.products[&model];
         let mute = &set.entries[&set.selected][0]["BUTTON_M1"].binding;
         assert_eq!((mute.kind, mute.value), (ActionKind::Media, 0xe2));
-        assert_portable(set, model);
         assert_eq!(inv.activate(&mut link, 4)?.active, 4);
         assert_eq!(state.borrow().writes, [(2, 12), (5, 4)]);
     }

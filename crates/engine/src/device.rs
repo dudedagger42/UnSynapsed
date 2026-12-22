@@ -7,6 +7,8 @@ mod onboard;
 mod onboard_keys;
 pub mod onboard_meta;
 mod onboard_settings;
+#[cfg(any(test, feature = "test-support"))]
+pub use onboard::simulated_mouse;
 pub use onboard::{OnboardRequest, OnboardReview};
 mod polling;
 pub use polling::Polling;
