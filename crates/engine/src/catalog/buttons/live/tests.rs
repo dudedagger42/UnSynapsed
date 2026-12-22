@@ -109,7 +109,7 @@ fn request() -> Result<Request> {
     }
     set.entries.insert("Game".into(), keys);
     let plan = Plan::manual(&PRODUCTS[&0xa7], &set, "Game", Some(6), Some(1), &[], false)?.unwrap();
-    assert_eq!(plan.len(), 2);
+    assert_eq!(plan.key_count(), 2);
     Ok(Request { plan, focus: None })
 }
 #[test]

@@ -123,7 +123,7 @@ pub fn bass(l: &mut Link) -> Result<Value> {
         _ => bail!("Invalid bass level or profile"),
     }
 }
-pub fn set_bass(l: &mut Link, n: u8) -> Result<()> {
+pub(crate) fn set_bass(l: &mut Link, n: u8) -> Result<()> {
     ensure!(l.pid == PID && n <= 100, "Invalid bass setting");
     l.request(TX, 8, 7, 2, &[0, n])?;
     Ok(())

@@ -15,7 +15,7 @@ pub enum Button {
     RightTilt,
 }
 impl Button {
-    pub fn from_code(value: u16) -> Option<Self> {
+    pub(crate) fn from_code(value: u16) -> Option<Self> {
         Some(match value {
             2 => Self::Right,
             3 => Self::Middle,
@@ -28,7 +28,7 @@ impl Button {
             _ => return None,
         })
     }
-    pub fn from_input(b: &Input) -> Option<Self> {
+    pub(crate) fn from_input(b: &Input) -> Option<Self> {
         Some(match b.input.as_str() {
             "RightClick" => Self::Right,
             "ScrollButton" => Self::Middle,

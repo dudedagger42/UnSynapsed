@@ -115,7 +115,7 @@ impl Link {
 
     // A live button can temporarily hide a reference to an onboard macro.
     // Its number may be reused before we restore the original binding.
-    pub fn macro_stamp(&mut self, id: u16) -> Result<[u8; 32]> {
+    pub(crate) fn macro_stamp(&mut self, id: u16) -> Result<[u8; 32]> {
         use ring::digest::{Context, SHA256};
         let header = self.macro_header(id)?;
         let mut stamp = Context::new(&SHA256);
@@ -142,7 +142,7 @@ impl Link {
         self.read_macro_body(id)
     }
     // The caller must already have verified its own transport and inventory.
-    pub fn read_macro_body(&mut self, id: u16) -> Result<Sequence> {
+    pub(crate) fn read_macro_body(&mut self, id: u16) -> Result<Sequence> {
         let name = self
             .macro_name(id)
             .unwrap_or_else(|_| format!("Onboard slot {id}"));
@@ -154,7 +154,7 @@ impl Link {
         Ok(self.upload_batch(&[seq], slot)?[0])
     }
 
-    pub fn flash_space(&mut self) -> Result<(u16, usize)> {
+    pub(crate) fn flash_space(&mut self) -> Result<(u16, usize)> {
         let mem = cmd::FLASH_SPACE.read(self, 14, &[])?;
         Ok((
             word(&mem, 0)?,
@@ -208,7 +208,7 @@ impl Link {
         Ok(planned)
     }
 
-    pub fn upload_into(
+    pub(crate) fn upload_into(
         &mut self,
         id: u16,
         seq: &Sequence,

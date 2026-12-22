@@ -25,13 +25,13 @@ fn payload_len(bytes: u32) -> bool {
     (3..=255).contains(&bytes)
 }
 
-pub fn accepts_descriptor(desc: &[u8]) -> bool {
+pub(crate) fn accepts_descriptor(desc: &[u8]) -> bool {
     super::reports::accepts_snapshot(desc, REPORT.into(), payload_len)
 }
 
 /// Each valid report replaces both axes. A missing axis is released even
 /// when the packet still contains other keys. Never retain those keys.
-pub fn decode_all(report: &[u8], eight_way: bool) -> Option<[Option<&'static str>; 2]> {
+pub(crate) fn decode_all(report: &[u8], eight_way: bool) -> Option<[Option<&'static str>; 2]> {
     let (&REPORT, mut data) = report.split_first()? else {
         return None;
     };

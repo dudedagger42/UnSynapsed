@@ -5,7 +5,7 @@ mod local;
 pub use local::LocalState;
 mod onboard;
 mod onboard_keys;
-pub mod onboard_meta;
+pub(crate) mod onboard_meta;
 mod onboard_settings;
 #[cfg(any(test, feature = "test-support"))]
 pub use onboard::simulated_mouse;
@@ -386,7 +386,7 @@ impl Link {
     }
     /// V3 Smart Illumination Control is indexed by onboard profile.
     /// Device modes are half, quarter and off in that order.
-    pub fn smart_dim(&mut self, slot: u8) -> Result<(bool, usize)> {
+    pub(crate) fn smart_dim(&mut self, slot: u8) -> Result<(bool, usize)> {
         ensure!((1..=5).contains(&slot), "Unknown onboard slot");
         let reply = cmd::SMART_DIMMING.read(self, 3, &[slot])?;
         let [echo, on @ 0..=1, mode @ 0..=2] = reply[..] else {

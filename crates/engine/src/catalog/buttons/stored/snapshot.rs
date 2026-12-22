@@ -3,7 +3,7 @@
 use super::*;
 use crate::{bindings::Binding, catalog::onboard::inputs};
 
-pub fn snapshot_keys(l: &mut Link, slot: u8, warnings: &mut Vec<String>) -> Result<Layers> {
+pub(crate) fn snapshot_keys(l: &mut Link, slot: u8, warnings: &mut Vec<String>) -> Result<Layers> {
     let p = &PRODUCTS[&l.pid];
     let s = *spec(l.pid).context("No profile storage")?;
     ensure!((1..=s.slots).contains(&slot), "Invalid profile slot");

@@ -181,7 +181,7 @@ pub enum Event {
 
 // Only retain discovery and pairing notifications. A scan-end record has
 // a count followed by four-byte entries (PID high, PID low, layout, edition).
-pub fn parse_event(data: &[u8]) -> Result<Option<Event>> {
+pub(crate) fn parse_event(data: &[u8]) -> Result<Option<Event>> {
     let [5 | 9, code @ (0x36 | 0x37), tail @ ..] = data else {
         return Ok(None);
     };
@@ -217,8 +217,8 @@ pub fn parse_event(data: &[u8]) -> Result<Option<Event>> {
 // Receiver interfaces may also carry unrelated high-rate pointer reports.
 // Bound work separately from retained events. Never act on a partial batch:
 // there could be a conflicting scan result immediately behind it.
-pub const REPORT_BUDGET: usize = 2048;
-pub const EVENT_BUDGET: usize = 128;
+pub(crate) const REPORT_BUDGET: usize = 2048;
+pub(crate) const EVENT_BUDGET: usize = 128;
 
 trait Events {
     fn drain(&mut self) -> Result<Vec<Event>>;
@@ -227,7 +227,7 @@ trait Events {
 // USB HID short items. Accept only a Report ID followed by an Input main
 // item. A byte pattern inside a usage, output or feature isn't evidence.
 // The supported layouts need no long items or global push/pop.
-pub fn notification_mask(mut descriptor: &[u8]) -> Result<u8> {
+pub(crate) fn notification_mask(mut descriptor: &[u8]) -> Result<u8> {
     let mut id = 0;
     let mut mask = 0;
     while let Some((&tag, rest)) = descriptor.split_first() {
@@ -250,7 +250,7 @@ pub fn notification_mask(mut descriptor: &[u8]) -> Result<u8> {
     Ok(mask)
 }
 
-pub fn validate_reports(receiver: u16, mask: u8) -> Result<()> {
+pub(crate) fn validate_reports(receiver: u16, mask: u8) -> Result<()> {
     ensure!(
         mask & 1 != 0 && (receiver != DOCK || mask == 3),
         "Receiver lacks the expected pairing notifications"

@@ -374,7 +374,7 @@ impl App {
             if !self.load_catalog_editor(p, name, false) {
                 return;
             }
-            self.msg = match (plan.len(), plan.dpi) {
+            self.msg = match (plan.key_count(), plan.dpi) {
                 (0, None) => format!("{name} · Previous live settings released"),
                 (0, Some(_)) => format!("{name} · Live DPI verified"),
                 (n, dpi) => format!(

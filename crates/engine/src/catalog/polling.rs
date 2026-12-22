@@ -127,7 +127,7 @@ fn bundled_threshold(pid: u16) -> Option<[u8; 4]> {
     }
 }
 
-pub fn mouse_firmware(link: &mut Link) -> Option<[u8; 4]> {
+pub(crate) fn mouse_firmware(link: &mut Link) -> Option<[u8; 4]> {
     let version: [u8; 4] = link.request(MOUSE, 0, 0x87, 4, &[]).ok()?.try_into().ok()?;
     (version != [0; 4] && version != [255; 4]).then_some(version)
 }
@@ -392,7 +392,7 @@ pub(super) fn fits_link(l: &mut Link, rate: u16) -> bool {
     rate <= limit(l.pid, radio.map(|s| s.0), radio.is_some_and(|s| s.1))
 }
 
-pub fn request_size(pid: u16) -> u8 {
+pub(crate) fn request_size(pid: u16) -> u8 {
     // OpenRazer razermouse_driver.c uses get_polling_rate2 (one byte)
     // for live GETs on these exact mouse IDs. Synapse's two-byte query
     // applies to all stored selectors and newer direct connections.

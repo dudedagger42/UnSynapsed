@@ -208,7 +208,7 @@ pub fn check(pid: u16) -> Result<()> {
     Ok(())
 }
 
-pub static LAYOUT: LazyLock<Layout> = LazyLock::new(|| Layout {
+pub(crate) static LAYOUT: LazyLock<Layout> = LazyLock::new(|| Layout {
     tabs: vec!["Customize".into()],
     buttons: (1..=10)
         .map(|key| Input {

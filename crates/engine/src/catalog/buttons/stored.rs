@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 mod diagnostic;
 pub(super) mod keyboard;
 mod snapshot;
-pub use snapshot::snapshot_keys;
+pub(crate) use snapshot::snapshot_keys;
 #[cfg(test)]
 mod tests;
 
@@ -415,14 +415,19 @@ pub fn validate_stored(pid: u16, layers: &Layers) -> Result<()> {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct StoredKeys {
+pub(crate) struct StoredKeys {
     route: Route,
     slot: u8,
     edits: Changes,
     original: BTreeMap<u8, Vec<Record>>,
 }
 
-pub fn review_stored(link: &mut Link, tx: u8, slot: u8, layers: &Layers) -> Result<StoredKeys> {
+pub(crate) fn review_stored(
+    link: &mut Link,
+    tx: u8,
+    slot: u8,
+    layers: &Layers,
+) -> Result<StoredKeys> {
     let (route, edits) = plan(link.pid, layers)?;
     route.check(link, tx)?;
     let s = spec(link.pid).context("No profile storage")?;
@@ -455,7 +460,7 @@ pub fn review_stored(link: &mut Link, tx: u8, slot: u8, layers: &Layers) -> Resu
 }
 
 impl StoredKeys {
-    pub fn expect_thresholds(&mut self, prior: [u8; 5], after: [u8; 2]) -> Result<()> {
+    pub(crate) fn expect_thresholds(&mut self, prior: [u8; 5], after: [u8; 2]) -> Result<()> {
         let [slot, id, layer, press, release] = prior;
         ensure!(
             self.route.op == ANALOG && self.slot == slot && layer < 2,
@@ -473,11 +478,11 @@ impl StoredKeys {
         }
         Ok(())
     }
-    pub fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         self.edits.values().flatten().flatten().count()
     }
 
-    pub fn macro_names(&self) -> Vec<String> {
+    pub(crate) fn macro_names(&self) -> Vec<String> {
         self.edits
             .values()
             .flatten()
@@ -488,7 +493,7 @@ impl StoredKeys {
             .collect()
     }
 
-    pub fn commit(
+    pub(crate) fn commit(
         &self,
         link: &mut Link,
         resolved: &BTreeMap<String, u16>,
@@ -556,7 +561,7 @@ impl StoredKeys {
 
 /// Reserve even dangling macro IDs before allocating new macros. An unknown
 /// function may reference storage that looks free in the macro directory.
-pub fn reserved(link: &mut Link, tx: u8, slots: &[u8]) -> Result<BTreeSet<u16>> {
+pub(crate) fn reserved(link: &mut Link, tx: u8, slots: &[u8]) -> Result<BTreeSet<u16>> {
     let p = PRODUCTS.get(&link.pid).context("Unknown device")?;
     let s = *spec(link.pid).context("No profile storage")?;
     let route = Route::new(p, s)?;
@@ -600,7 +605,7 @@ pub fn reserved(link: &mut Link, tx: u8, slots: &[u8]) -> Result<BTreeSet<u16>> 
     Ok(reserved)
 }
 
-pub fn verify_key(link: &mut Link, slot: u8, id: u8, usage: u8) -> Result<()> {
+pub(crate) fn verify_key(link: &mut Link, slot: u8, id: u8, usage: u8) -> Result<()> {
     let p = PRODUCTS.get(&link.pid).context("Unknown keyboard")?;
     let s = *spec(link.pid).context("Unknown keyboard route")?;
     let route = Route::new(p, s)?;

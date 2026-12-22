@@ -12,14 +12,18 @@ mod paired;
 #[cfg_attr(target_os = "linux", path = "ble/bluez.rs")]
 mod transport;
 #[cfg(unix)]
-use paired::shared;
+pub(crate) use paired::known_units;
 #[cfg(unix)]
-pub use paired::{known_units, scan_for};
+pub use paired::scan_for;
+#[cfg(unix)]
+use paired::shared;
 use transport::Connection;
 #[cfg(windows)]
-use transport::shared;
+pub(crate) use transport::known_units;
 #[cfg(windows)]
-pub use transport::{known_units, scan_for};
+pub use transport::scan_for;
+#[cfg(windows)]
+use transport::shared;
 pub fn connected() -> Vec<u16> {
     known_units()
         .into_iter()
@@ -110,7 +114,7 @@ fn profile_capacity(pid: u16) -> Option<u8> {
     (p.variant == "BLE" && supported && (1..=8).contains(&spec.slots)).then_some(spec.slots)
 }
 
-pub fn supports_profiles(pid: u16) -> bool {
+pub(crate) fn supports_profiles(pid: u16) -> bool {
     profile_capacity(pid).is_some()
 }
 
@@ -210,7 +214,7 @@ pub fn profiles(pid: u16) -> Result<(u8, u8, Vec<u8>)> {
     accessory::profiles(shared(pid)?.as_ref(), capacity)
 }
 
-pub fn activate_profile(pid: u16, slot: u8) -> Result<()> {
+pub(crate) fn activate_profile(pid: u16, slot: u8) -> Result<()> {
     let capacity = profile_capacity(pid).context("No Bluetooth profile support")?;
     ensure!(
         capacity > 1 && (1..=capacity).contains(&slot),

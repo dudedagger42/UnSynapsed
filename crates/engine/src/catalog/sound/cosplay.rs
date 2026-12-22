@@ -46,14 +46,14 @@ pub(super) fn write(io: &mut dyn Reports, value: Value) -> Result<()> {
     Ok(())
 }
 
-pub fn numbered_read(l: &mut Link) -> Result<Value> {
+pub(crate) fn numbered_read(l: &mut Link) -> Result<Value> {
     ensure!(l.pid == 0x5b6, "Unexpected lighting interface");
     let reply = l.request(31, 15, 0x82, 80, &[2, 0])?;
     let v = presets::decode(&reply, MASK, 2, 0)?;
     ensure!(valid(v), "Unsupported stored effect");
     Ok(v)
 }
-pub fn numbered_write(l: &mut Link, v: Value) -> Result<()> {
+pub(crate) fn numbered_write(l: &mut Link, v: Value) -> Result<()> {
     ensure!(
         l.pid == 0x5b6 && valid(v),
         "Unsupported headset lighting setting"

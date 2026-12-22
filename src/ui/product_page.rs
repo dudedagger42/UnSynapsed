@@ -2915,7 +2915,7 @@ mod tests {
         };
         assert!(request.focus.is_none());
         assert_eq!(request.plan.selection(), Some("Game"));
-        assert_eq!(request.plan.len(), 1);
+        assert_eq!(request.plan.key_count(), 1);
         assert_eq!(app.library.products[&p.model].selected, previous);
         let pending = request.plan.clone();
         app.hardware.plates.insert(p.pid, 12);

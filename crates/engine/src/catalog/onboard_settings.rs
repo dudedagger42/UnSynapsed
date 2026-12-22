@@ -119,7 +119,7 @@ impl Plan {
 
     // An unallocated slot has no settings to inspect yet. Compare the
     // approved destinations and values with the newly allocated slot.
-    pub fn same_scope(&self, other: &Self) -> bool {
+    pub(crate) fn same_scope(&self, other: &Self) -> bool {
         let scope = |e: &Entry| (e.control, e.target);
         self.pid == other.pid
             && self.included == other.included
@@ -538,7 +538,7 @@ fn destinations(
     Ok(found)
 }
 
-pub fn review(l: &mut Link, slot: u8, settings: &BTreeMap<String, Value>) -> Result<Plan> {
+pub(crate) fn review(l: &mut Link, slot: u8, settings: &BTreeMap<String, Value>) -> Result<Plan> {
     let spec = onboard::spec(l.pid).context("Unsupported profile route")?;
     ensure!((1..=spec.slots).contains(&slot), "Invalid profile slot");
     let mut settings = settings.clone();
@@ -620,7 +620,7 @@ pub fn review(l: &mut Link, slot: u8, settings: &BTreeMap<String, Value>) -> Res
     Ok(plan)
 }
 
-pub fn store(
+pub(crate) fn store(
     l: &mut Link,
     plan: &Plan,
     mut check: impl FnMut(&mut Link) -> Result<()>,

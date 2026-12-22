@@ -49,7 +49,7 @@ pub fn supported(pid: u16) -> bool {
 }
 
 /// Descriptor and access check only. Do not read or replay any key events.
-pub fn check_switchblade(pid: u16) -> Result<()> {
+pub(crate) fn check_switchblade(pid: u16) -> Result<()> {
     ensure!(
         crate::catalog::switchblade::supported(pid),
         "Unsupported Switchblade product"

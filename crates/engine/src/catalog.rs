@@ -7,7 +7,7 @@ use std::{collections::BTreeMap, sync::LazyLock};
 mod accessory;
 pub mod advanced;
 #[cfg(not(target_os = "macos"))]
-pub mod asrock;
+pub(crate) mod asrock;
 mod audio;
 pub mod audio_presence;
 pub mod audio_restore;
@@ -2226,7 +2226,7 @@ fn flux_tx(pid: u16) -> Result<u8> {
 /// The five-byte records of a Chroma region list. Blade laptops (seen on
 /// the Blade 16 029F) declare one more byte than their records and send a
 /// zero there. Only zero padding shorter than a record is ignored.
-pub fn region_records(data: &[u8]) -> Result<&[u8]> {
+pub(crate) fn region_records(data: &[u8]) -> Result<&[u8]> {
     let end = data.len() - data.len() % 5;
     ensure!(
         end > 0 && data[end..].iter().all(|&b| b == 0),
@@ -2342,7 +2342,11 @@ pub fn read_paired_mouse(pid: u16, receiver: u16) -> Result<(Readings, String)> 
     Ok((rows, format!("{info}\n{summary}")))
 }
 
-pub fn paired_readings(p: &Product, receiver: u16, link: Link) -> Result<(Readings, String)> {
+pub(crate) fn paired_readings(
+    p: &Product,
+    receiver: u16,
+    link: Link,
+) -> Result<(Readings, String)> {
     ensure!(
         link.pid == p.pid
             && link

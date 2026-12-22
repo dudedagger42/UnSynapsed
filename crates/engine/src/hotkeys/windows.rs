@@ -16,7 +16,7 @@ fn vk(k: u8) -> u32 {
         _ => 0,
     }
 }
-pub struct Owner {
+pub(crate) struct Owner {
     thread_id: u32,
     join: Option<thread::JoinHandle<()>>,
 }

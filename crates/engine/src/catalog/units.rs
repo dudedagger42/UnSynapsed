@@ -293,7 +293,7 @@ fn windows_unit(pid: u16, container: [u8; 16]) -> Option<Unit> {
 }
 
 #[cfg(windows)]
-pub fn matches_input(pid: u16, path: &str, token: [u8; 24]) -> bool {
+pub(crate) fn matches_input(pid: u16, path: &str, token: [u8; 24]) -> bool {
     token == [0; 24]
         || super::devnode::interface_container(path)
             .ok()
@@ -314,7 +314,7 @@ pub fn node(pid: u16, id: &str) -> bool {
 mod audio_access;
 
 #[cfg(not(target_os = "macos"))]
-pub fn open_hid(d: &hidapi::DeviceInfo, api: &hidapi::HidApi) -> Result<hidapi::HidDevice> {
+pub(crate) fn open_hid(d: &hidapi::DeviceInfo, api: &hidapi::HidApi) -> Result<hidapi::HidDevice> {
     // hidraw numbers can be recycled between enumeration and open.
     let opened = d.open_device(api);
     #[cfg(target_os = "linux")]

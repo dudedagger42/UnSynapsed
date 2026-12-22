@@ -110,7 +110,7 @@ impl Object {
 
 /// Resolve the exact Core Audio engine UID back to the USB host device.
 /// Display names and the order of Core Audio's device list are unstable.
-pub fn audio_parent(uid: &str) -> Option<Unit> {
+pub(crate) fn audio_parent(uid: &str) -> Option<Unit> {
     let mut engines = enumerate_class(c"IOAudioEngine", |entry| {
         let label = entry.property(c"IOAudioEngineGlobalUniqueID")?;
         let mut name = [0; 1024];

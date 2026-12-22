@@ -626,7 +626,7 @@ impl App {
                             caption(ui, "Games using raw input may ignore these mappings.");
                         }
                         if let Some(buttons) = &c.live_buttons {
-                            ui.label(format!("Temporary side buttons   {}", buttons.len()));
+                            ui.label(format!("Temporary side buttons   {}", buttons.key_count()));
                             caption(ui, "These buttons change directly on the mouse while this program has focus. UnSynapsed restores them when you switch away.");
                         }
                         if let Some((_, [x,y])) = c.live_dpi {

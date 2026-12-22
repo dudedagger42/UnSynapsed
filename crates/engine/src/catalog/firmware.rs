@@ -190,7 +190,7 @@ fn query(link: &mut Link, protocol: Protocol, via: Option<u16>) -> Result<Instal
 
 /// Use the already opened mouse or dock in a read-only diagnostic. Only
 /// issue its registered standard GETs, with no scan or network lookup.
-pub fn diagnostic_versions(link: &mut Link) -> Installed {
+pub(crate) fn diagnostic_versions(link: &mut Link) -> Installed {
     let Some(kind @ Protocol::Standard { .. }) = PRODUCTS.get(&link.pid).and_then(protocol) else {
         return Installed::default();
     };

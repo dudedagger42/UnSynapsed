@@ -7,7 +7,7 @@ mod local;
 pub mod ports;
 pub mod tap;
 mod virtual_pad;
-pub mod vitals;
+pub(crate) mod vitals;
 pub use local::LocalInput;
 pub use virtual_pad::VirtualPad;
 
@@ -297,7 +297,7 @@ impl Transport for Device {
 /// Numbered audio feature reports include the ID as the first byte.
 pub struct Audio(Device);
 impl Audio {
-    pub fn mixer_output(&self, data: &[u8; 66]) -> Result<()> {
+    pub(crate) fn mixer_output(&self, data: &[u8; 66]) -> Result<()> {
         let id = isize::from(data[0]);
         ensure!(matches!(id, 4 | 19), "Unexpected mixer DSP request");
         // SAFETY: synchronous output, including the report ID.
@@ -307,7 +307,7 @@ impl Audio {
         );
         Ok(())
     }
-    pub fn mixer_input(&self, data: &mut [u8; 16]) -> Result<()> {
+    pub(crate) fn mixer_input(&self, data: &mut [u8; 16]) -> Result<()> {
         let mut len = 16isize;
         // SAFETY: the buffer remains live for this synchronous request.
         ensure!(
@@ -317,7 +317,7 @@ impl Audio {
         );
         Ok(())
     }
-    pub fn open_usage(pid: u16, interface: i32, usage: (u16, u16)) -> Result<Self> {
+    pub(crate) fn open_usage(pid: u16, interface: i32, usage: (u16, u16)) -> Result<Self> {
         let device = open_device(pid, interface, Some(usage))?;
         ensure!(
             is_usb(&device.0)?
@@ -354,7 +354,7 @@ impl Audio {
         ensure!(n == bytes.len(), "Incomplete IOHID audio feature response");
         Ok(n)
     }
-    pub fn recv_feature(&self, bytes: &mut [u8]) -> Result<usize> {
+    pub(crate) fn recv_feature(&self, bytes: &mut [u8]) -> Result<usize> {
         ensure!(
             matches!(bytes.len(), 17 | 64 | 65 | 91),
             "Invalid audio reply size"
@@ -482,10 +482,10 @@ impl Interrupt {
     pub fn open(pid: u16, interface: i32) -> Result<Self> {
         Ok(Self(Headset::open_mode(pid, interface, Framing::Numbered)?))
     }
-    pub fn open_oled(pid: u16, interface: i32) -> Result<Self> {
+    pub(crate) fn open_oled(pid: u16, interface: i32) -> Result<Self> {
         Ok(Self(Headset::open_mode(pid, interface, Framing::Oled)?))
     }
-    pub fn write_oled(&self, report: &[u8; 64]) -> Result<()> {
+    pub(crate) fn write_oled(&self, report: &[u8; 64]) -> Result<()> {
         // SAFETY: Unnumbered IOHID output takes the raw payload. The HIDAPI
         // convention of prepending zero does not apply here.
         ensure!(
@@ -494,12 +494,12 @@ impl Interrupt {
         );
         Ok(())
     }
-    pub fn read_timeout(&self, data: &mut [u8], timeout: i32) -> Result<usize> {
+    pub(crate) fn read_timeout(&self, data: &mut [u8], timeout: i32) -> Result<usize> {
         self.0.state.inbox.receive(data, timeout, |seconds| unsafe {
             CFRunLoopRunInMode(self.0.mode.0, seconds, 1)
         })
     }
-    pub fn mixer_status(&self, data: &mut [u8; 16]) -> Result<usize> {
+    pub(crate) fn mixer_status(&self, data: &mut [u8; 16]) -> Result<usize> {
         let mut n = data.len() as isize;
         ensure!(data[0] == 9, "Unexpected mixer status request");
         // SAFETY: IOHID writes synchronously into the sized buffer on the open device.
@@ -511,7 +511,7 @@ impl Interrupt {
         );
         Ok(n as usize)
     }
-    pub fn input_status(&self, data: &mut [u8; 64]) -> Result<()> {
+    pub(crate) fn input_status(&self, data: &mut [u8; 64]) -> Result<()> {
         let mut n = data.len() as isize;
         // SAFETY: the open device and report buffer live through this synchronous read.
         ensure!(

@@ -45,7 +45,7 @@ pub struct Spec {
 impl Spec {
     // Capability of the mapping format. Slot and transport checks are
     // separate, so a local-only keyboard keeps its existing editor.
-    pub fn allows_macro_bindings(self) -> bool {
+    pub(crate) fn allows_macro_bindings(self) -> bool {
         !self.controller() && self.feature("macroGroup") && !self.feature("noMacros")
     }
 
@@ -254,7 +254,7 @@ fn mode_bytes(l: &mut Link, tx: u8) -> Result<[u8; 2]> {
     }
 }
 
-pub fn driver_mode(l: &mut Link, tx: u8) -> Result<bool> {
+pub(crate) fn driver_mode(l: &mut Link, tx: u8) -> Result<bool> {
     let [mode, param] = mode_bytes(l, tx)?;
     // Mode changes and restoration only know how to write parameter zero.
     ensure!(

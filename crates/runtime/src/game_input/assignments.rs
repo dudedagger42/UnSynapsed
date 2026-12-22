@@ -618,7 +618,7 @@ mod tests {
         let mouse = numbered_plate(33)?;
         assert!(!mouse.empty() && !mouse.needs_filter());
         assert!(!mouse.uses(31) && !mouse.uses(32) && !mouse.uses(33));
-        assert_eq!(mouse.live_buttons.as_ref().unwrap().len(), 1);
+        assert_eq!(mouse.live_buttons.as_ref().unwrap().key_count(), 1);
         assert_eq!(mouse.assigned().len(), 1);
         assert!(
             mouse

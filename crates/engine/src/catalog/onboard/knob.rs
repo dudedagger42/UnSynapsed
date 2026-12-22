@@ -111,7 +111,7 @@ impl Plan {
     }
 
     // A newly allocated slot can have different colors and a different cycle.
-    pub fn same_scope(&self, other: &Self) -> bool {
+    pub(crate) fn same_scope(&self, other: &Self) -> bool {
         self.pid == other.pid && self.preset == other.preset
     }
 

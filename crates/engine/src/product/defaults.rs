@@ -157,7 +157,7 @@ pub fn binding(model: u16, id: &str, shift: bool) -> Option<Binding> {
     ORIGINAL.get(&model)?.get(id)?.actions[usize::from(shift)].clone()
 }
 
-pub fn has_category(model: u16, key: &str) -> bool {
+pub(crate) fn has_category(model: u16, key: &str) -> bool {
     ORIGINAL
         .get(&model)
         .is_some_and(|items| items.values().any(|e| e.menu.has(key)))

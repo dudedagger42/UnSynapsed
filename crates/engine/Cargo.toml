@@ -14,9 +14,6 @@ doctest = false
 # Only enable in dev-dependencies. Tests must still supply a mock transport.
 test-support = []
 
-[lints]
-workspace = true
-
 [build-dependencies]
 snap.workspace = true
 

@@ -32,7 +32,7 @@ fn get(dict: Ref, key: &CStr) -> Option<Ref> {
     }
 }
 
-pub fn battery() -> Option<Supply> {
+pub(crate) fn battery() -> Option<Supply> {
     // SAFETY: balance Copy with Owned. The snapshot retains each description.
     unsafe {
         let raw = IOPSCopyPowerSourcesInfo();
@@ -76,7 +76,7 @@ pub fn battery() -> Option<Supply> {
         None
     }
 }
-pub fn gpu() -> Option<u8> {
+pub(crate) fn gpu() -> Option<u8> {
     let key = cf_string(c"PerformanceStatistics").ok()?;
     // SAFETY: the service lookup consumes the match dictionary. We release
     // the service immediately after copying its property.

@@ -83,7 +83,7 @@ fn controller(api: &HidApi) -> Option<&DeviceInfo> {
     Some(first)
 }
 
-pub fn present(api: &HidApi) -> bool {
+pub(crate) fn present(api: &HidApi) -> bool {
     controller(api).is_some()
 }
 
