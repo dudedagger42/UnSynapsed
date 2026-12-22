@@ -2664,7 +2664,7 @@ impl App {
                 assignments.remove(&input.id);
             }
             let stored = set.then(|| self.product.draft.binding.clone());
-            if self.commit_button_link(ctx, stored.as_ref(), Some(next)) {
+            if self.commit_button_link(stored.as_ref(), Some(next)) {
                 self.desk.changes.saved = true;
                 self.product.editing = None;
                 if let Some(job) = write {

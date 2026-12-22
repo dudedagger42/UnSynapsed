@@ -136,7 +136,7 @@ impl App {
             self.reset_assignment_link();
             return;
         };
-        let success = self.commit_button_link(ui.ctx(), Some(&binding), Some(next));
+        let success = self.commit_button_link(Some(&binding), Some(next));
         self.reset_assignment_link();
         if !success {
             return;

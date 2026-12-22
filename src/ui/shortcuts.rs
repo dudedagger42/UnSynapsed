@@ -665,12 +665,12 @@ impl App {
                 return;
             }
             Combined(c) => {
-                self.start_combination(ctx, key, c);
+                self.start_combination(key, c);
                 return;
             }
             MouseButton6 { model } => {
                 if self.button6_available(model) && self.shortcuts.button6.is_none() {
-                    match playback::Session::button6(key, &wake(ctx)) {
+                    match playback::Session::button6(key, &self.wake) {
                         Ok(s) => self.shortcuts.button6 = Some(s),
                         Err(e) => self.info(e.to_string()),
                     }
@@ -682,15 +682,12 @@ impl App {
                 revision,
                 method,
             } => {
-                self.play_link(
-                    ctx,
-                    play::Request {
-                        key,
-                        name,
-                        revision,
-                        method,
-                    },
-                );
+                self.play_link(play::Request {
+                    key,
+                    name,
+                    revision,
+                    method,
+                });
                 return;
             }
         };
@@ -730,7 +727,7 @@ impl App {
             self.shortcuts.waiting.clear();
             self.shortcuts
                 .registry
-                .set(&wake(ctx), BTreeSet::from([take.key]));
+                .set(&self.wake, BTreeSet::from([take.key]));
             if self.shortcuts.registry.poll() == Some(take.key) {
                 take.trigger(crate::foreground::target());
                 ctx.request_repaint();
@@ -762,7 +759,7 @@ impl App {
                 routes.retain(|(key, _)| *key != l.chord);
                 routes.insert((l.chord, kind));
             }
-            self.shortcuts.registry.prepare_portal(&wake(ctx), routes);
+            self.shortcuts.registry.prepare_portal(&self.wake, routes);
             keys
         } else {
             keys
@@ -770,7 +767,7 @@ impl App {
         let mouse = Link::mouse_triggers(self.global_links());
         self.shortcuts
             .registry
-            .set_with_mouse(&wake(ctx), keys, mouse);
+            .set_with_mouse(&self.wake, keys, mouse);
         let blocked = self.recorder.is_some()
             || self.product.calibrating_switch()
             || self.macro_update_open()
@@ -958,7 +955,7 @@ impl App {
                 {
                     self.shortcuts
                         .registry
-                        .prepare_portal(&wake(ui.ctx()), BTreeSet::new());
+                        .prepare_portal(&self.wake, BTreeSet::new());
                 }
             }
             if !portal {

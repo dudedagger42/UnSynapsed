@@ -285,7 +285,7 @@ impl App {
         Ok((draft, Some(next)))
     }
 
-    pub(super) fn save_assignment(&mut self, ctx: &Context, key: u16, binding: Option<Binding>) {
+    pub(super) fn save_assignment(&mut self, key: u16, binding: Option<Binding>) {
         let local = match self.button_target(key) {
             assignment::MouseTarget::Local(name) => Some(name.to_owned()),
             _ => None,
@@ -299,7 +299,7 @@ impl App {
             }
         };
         let saved = next.is_some();
-        if !self.commit_button_link(ctx, draft.maps.get(&key), next) {
+        if !self.commit_button_link(draft.maps.get(&key), next) {
             return;
         }
         if let Some(name) = local {
