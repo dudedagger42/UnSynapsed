@@ -3,8 +3,9 @@
 //! events and all unrelated switches before consulting the state machine.
 use super::blocking::Held;
 use super::*;
-use crate::catalog::onboard::output::{Output, code};
+use crate::catalog::onboard::output::Output;
 use crate::game_keys::pointer::Button;
+use crate::keycodes::code;
 use crate::product::Preferences;
 use anyhow::{Context, bail};
 use std::{

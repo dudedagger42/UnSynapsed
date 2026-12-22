@@ -27,8 +27,7 @@ impl Owner {
         let mut errors = Errors::new();
         let mut registered = BTreeMap::new();
         for k in keys {
-            let Some(code) = crate::catalog::onboard::output::code(k.usage)
-                .and_then(|c| u8::try_from(c + 8).ok())
+            let Some(code) = crate::keycodes::code(k.usage).and_then(|c| u8::try_from(c + 8).ok())
             else {
                 errors.insert(k, "No matching keyboard code on this desktop.".into());
                 continue;

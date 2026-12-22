@@ -26,7 +26,7 @@ pub(crate) struct Take {
 impl Take {
     pub fn arm(app: String, keys: Vec<u8>, key: Chord, seconds: u8) -> Result<Self> {
         ensure!(
-            crate::games::basename(&app).as_ref() == Some(&app),
+            crate::programs::basename(&app).as_ref() == Some(&app),
             "Choose a linked game."
         );
         ensure!(

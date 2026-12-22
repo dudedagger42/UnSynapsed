@@ -116,7 +116,7 @@ impl Owner {
                     signature: SIGNATURE,
                     index: index as u32,
                 };
-                if let Some(code) = crate::catalog::onboard::output::code(k.usage)
+                if let Some(code) = crate::keycodes::code(k.usage)
                     && RegisterEventHotKey(code.into(), mods, key, app, 0, &mut handle) == 0
                 {
                     registrations.push(handle);

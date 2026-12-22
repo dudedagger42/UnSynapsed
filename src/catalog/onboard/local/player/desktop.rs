@@ -140,7 +140,7 @@ impl Target {
         match self {
             Self::Window(t) => t.focused(),
             #[cfg(target_os = "macos")]
-            Self::MouseApp(pid) => crate::mac::active_pid() == Some(*pid),
+            Self::MouseApp(pid) => foreground::macos::active_pid() == Some(*pid),
             #[cfg(target_os = "linux")]
             Self::Portal(a) => a.active(),
         }
@@ -176,8 +176,11 @@ impl Sink for LinuxOutput {
         match self {
             Self::X11(x) => x.send(key, down),
             Self::Portal(a) => match key {
-                Key::Keyboard(k) => a.key(output::code(k).context("Unmapped key")?, down),
-                Key::Media(k) => a.key(output::media_code(k).context("Unmapped media key")?, down),
+                Key::Keyboard(k) => a.key(crate::keycodes::code(k).context("Unmapped key")?, down),
+                Key::Media(k) => a.key(
+                    crate::keycodes::media_code(k).context("Unmapped media key")?,
+                    down,
+                ),
                 Key::Mouse(b) => a.mouse(b, down),
                 _ => bail!("This action needs a window-aware desktop."),
             },
@@ -307,7 +310,7 @@ impl Session {
         crate::controls::pressed(trigger.usage)?;
         let target = foreground::target().map(Target::Window);
         #[cfg(target_os = "macos")]
-        let target = target.or_else(|| crate::mac::active_pid().map(Target::MouseApp));
+        let target = target.or_else(|| foreground::macos::active_pid().map(Target::MouseApp));
         Self::spawn(
             Program::Direct(Key::Mouse(6)),
             target.context("Focus the target application first.")?,

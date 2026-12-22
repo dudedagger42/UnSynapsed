@@ -1,8 +1,9 @@
 //! Use only a per-process event tap. The main loop owns the tap, its source
 //! and its data. Never fall back to intercepting the entire login session.
 use super::*;
-use crate::catalog::onboard::output::{Output, code};
+use crate::catalog::onboard::output::Output;
 use crate::game_keys::pointer::Button;
+use crate::keycodes::code;
 use crate::mac::tap::Tap;
 use anyhow::Context;
 use objc2_core_graphics::{CGEvent, CGEventField, CGEventTapOptions, CGEventTapProxy, CGEventType};

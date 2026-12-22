@@ -27,10 +27,6 @@ pub(crate) use listener::{
 mod player;
 pub(crate) use player::desktop;
 #[cfg(windows)]
-pub(crate) fn interactive() -> bool {
-    replacement::check_desktop().is_ok()
-}
-#[cfg(windows)]
 pub(crate) mod raw_wheel;
 mod replacement;
 #[cfg(test)]

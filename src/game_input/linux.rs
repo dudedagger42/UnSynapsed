@@ -2,8 +2,8 @@
 //! game window, never the root. The game's real key press is replayed as
 //! soon as its paired release has been sent. No XTest or device grab.
 use super::*;
-use crate::catalog::onboard::output::code;
 use crate::game_keys::pointer::Button;
+use crate::keycodes::code;
 use anyhow::{Context, bail};
 use std::{
     sync::mpsc,

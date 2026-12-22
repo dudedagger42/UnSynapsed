@@ -15,6 +15,7 @@ mod games;
 mod hotkeys;
 mod input_mode;
 mod instance;
+mod keycodes;
 mod launcher;
 mod lighting;
 mod link;
@@ -29,6 +30,7 @@ mod panels;
 mod pointer;
 mod product;
 mod profile_file;
+mod programs;
 mod recorder;
 mod routes;
 mod storage;
@@ -43,8 +45,12 @@ mod wheel;
 mod wifi;
 mod worker;
 use eframe::egui;
+use storage::APP_NAME;
 
-const APP_NAME: &str = env!("CARGO_BIN_NAME");
+#[test]
+fn app_name_matches_the_executable() {
+    assert_eq!(APP_NAME, env!("CARGO_BIN_NAME"));
+}
 
 fn main() -> eframe::Result {
     let args: Vec<_> = std::env::args().skip(1).collect();

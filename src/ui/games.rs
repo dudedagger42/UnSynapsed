@@ -342,7 +342,7 @@ impl App {
                         && g.program.as_ref().is_none_or(|v| {
                             test.program
                                 .as_ref()
-                                .is_some_and(|p| crate::games::same_path(p, v))
+                                .is_some_and(|p| crate::programs::same_path(p, v))
                         })
                 })
                 .map(|(key, _)| key.clone());

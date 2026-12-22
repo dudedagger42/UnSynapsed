@@ -355,7 +355,7 @@ impl App {
             .game_keys
             .linked
             .iter()
-            .any(|s| crate::games::same_path(path, &s.path))
+            .any(|s| crate::programs::same_path(path, &s.path))
             || self
                 .game_keys
                 .retry_link
@@ -431,7 +431,7 @@ impl App {
         let active = self.games.focus.as_deref().and_then(|p| {
             sessions
                 .iter()
-                .position(|s| crate::games::same_path(p, &s.path))
+                .position(|s| crate::programs::same_path(p, &s.path))
         });
         // Release the old mapping before installing the next one, even when
         // tabbing backwards through the list of enabled applications.
@@ -578,7 +578,7 @@ impl App {
                     .game_keys
                     .linked
                     .iter()
-                    .any(|s| crate::games::same_path(&s.path, path))
+                    .any(|s| crate::programs::same_path(&s.path, path))
             })
             .collect();
         if waiting.is_empty() {

@@ -46,6 +46,29 @@ pub fn active() -> Option<(bool, String)> {
         Some((full && !name.eq_ignore_ascii_case("explorer.exe"), name))
     }
 }
+/// Whether the calling thread's desktop currently receives user input.
+#[cfg(windows)]
+pub(crate) fn interactive() -> bool {
+    use windows_sys::Win32::System::{
+        StationsAndDesktops::{GetThreadDesktop, GetUserObjectInformationW, UOI_IO},
+        Threading::GetCurrentThreadId,
+    };
+    let mut active = 0i32;
+    // SAFETY: the calling thread owns this desktop association. UOI_IO
+    // writes a BOOL indicating whether it currently receives user input.
+    let ok = unsafe {
+        let desk = GetThreadDesktop(GetCurrentThreadId());
+        !desk.is_null()
+            && GetUserObjectInformationW(
+                desk,
+                UOI_IO,
+                std::ptr::from_mut(&mut active).cast(),
+                size_of::<i32>() as u32,
+                std::ptr::null_mut(),
+            ) != 0
+    };
+    ok && active != 0
+}
 #[cfg(target_os = "linux")]
 pub use x11::active;
 
@@ -201,7 +224,7 @@ pub(crate) mod x11 {
                 .and_then(|mut a| a.next())
                 .filter(|id| *id != 0 && *id != std::process::id()))
         })?;
-        crate::games::process_path(pid)
+        crate::programs::process_path(pid)
     }
 
     #[test]
@@ -217,8 +240,10 @@ pub(crate) mod x11 {
 }
 
 #[cfg(target_os = "macos")]
+pub(crate) mod macos;
+#[cfg(target_os = "macos")]
 pub fn active() -> Option<(bool, String)> {
-    crate::mac::foreground()
+    macos::foreground()
 }
 
 /// A change of focus invalidates a running local gesture, even when the new
@@ -243,17 +268,17 @@ impl Target {
                     &mut pid,
                 );
             }
-            crate::games::process_path(pid)
+            crate::programs::process_path(pid)
         };
         #[cfg(target_os = "linux")]
         let file = x11::executable(self.window as u32);
         #[cfg(target_os = "macos")]
-        let file = crate::games::process_path((self.window >> 32) as i32);
+        let file = crate::programs::process_path((self.window >> 32) as i32);
         file.filter(|_| self.focused())
     }
     pub fn matches_program(&self, expected: &std::path::Path) -> bool {
         self.executable()
-            .is_some_and(|p| crate::games::same_path(expected, &p))
+            .is_some_and(|p| crate::programs::same_path(expected, &p))
     }
 }
 pub(crate) fn target() -> Option<Target> {
@@ -266,7 +291,7 @@ pub(crate) fn target() -> Option<Target> {
         .to_str()?
         .to_owned();
     #[cfg(target_os = "macos")]
-    let app = crate::games::process_path((window >> 32) as i32)?
+    let app = crate::programs::process_path((window >> 32) as i32)?
         .file_name()?
         .to_str()?
         .to_owned();
@@ -304,5 +329,5 @@ fn identity() -> Option<u64> {
 }
 #[cfg(target_os = "macos")]
 fn identity() -> Option<u64> {
-    crate::mac::active_window()
+    macos::active_window()
 }
