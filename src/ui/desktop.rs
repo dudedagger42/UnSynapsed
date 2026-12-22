@@ -4,7 +4,7 @@ use super::*;
 use crate::catalog::PRODUCTS;
 use eframe::emath::GuiRounding;
 
-mod preferences;
+pub(super) mod preferences;
 mod tabs;
 
 #[derive(Default)]

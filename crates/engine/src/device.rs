@@ -678,7 +678,7 @@ impl Link {
                 ensure!(
                     macro_ids.contains(&a.value),
                     "{} is missing from the mouse. Reassign it in Customize",
-                    expected.map_or("A macro", String::as_str)
+                    expected.map_or("A macro".to_owned(), |name| format!("“{name}”"))
                 );
                 if let Some(expected) = expected {
                     ensure!(

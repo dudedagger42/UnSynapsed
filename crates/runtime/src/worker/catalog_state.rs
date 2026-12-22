@@ -526,6 +526,9 @@ impl Devices {
         }
         Ok(())
     }
+    pub fn regulates(&self, pid: u16) -> bool {
+        self.fans.contains_key(&pid) || self.cooling.contains_key(&pid)
+    }
     pub fn tick_cooling(&mut self, send: &impl Fn(Reply)) -> system::cooling::session::Active {
         if self.cooling.is_empty() {
             return BTreeMap::new();

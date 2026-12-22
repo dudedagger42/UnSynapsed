@@ -48,6 +48,8 @@ pub enum Job {
     Screen(Box<crate::catalog::system::screen::Request>),
     SelectMap(u16, Slot, crate::bindings::keymaps::Action, u8),
     Panel(u16),
+    /// Read-only facts about one device or all of them, for a bug report.
+    Report(Box<crate::report::Facts>),
     Scene(Group),
     StopScene(u64, Option<Output>),
     Switch(profiles::Switch),
@@ -242,6 +244,7 @@ pub enum Reply {
     #[cfg(windows)]
     InputSupport(u16, String),
     Panel(u16, Result<scenes::Panel, String>),
+    Report(Result<String, String>),
     SceneTokens(BTreeMap<Output, u64>),
     LightingRules(scenes::adaptive::Status),
     PowerRules(crate::catalog::system::follow::Active),
@@ -348,9 +351,65 @@ pub enum Reply {
     Error(String),
     Tick(Option<u8>, bool, Option<u16>, String),
 }
+impl Reply {
+    /// The device error in this reply, for the in-memory problem log.
+    fn failure(&self) -> Option<(Option<u16>, &str)> {
+        let (pid, error) = match self {
+            Self::Error(e) | Self::WriteFailed(e) | Self::LightingStopped(_, e) => (None, e),
+            Self::Scene(Err(e))
+            | Self::Switched(Err(e))
+            | Self::Sensitivity(Err(e))
+            | Self::Products(Err(e), _) => (None, e),
+            Self::Panel(pid, Err(e))
+            | Self::StaticColorReview(pid, Err(e))
+            | Self::Controls(pid, Err(e))
+            | Self::Memory(pid, Err(e))
+            | Self::Backlight(pid, Err(e))
+            | Self::Actuation(pid, Err(e))
+            | Self::LightingRule(pid, Err(e))
+            | Self::QuickLighting(pid, _, _, Err(e))
+            | Self::Wheel(pid, Err(e), ..) => (Some(*pid), e),
+            Self::Button(target, Err(e), ..) | Self::ButtonStored(target, Err(e)) => {
+                (Some(target.pid), e)
+            }
+            Self::Firmware(target, Err(e)) => (Some(target.pid), e),
+            Self::SentEffect(change, _, Err(e)) => (Some(change.pid), e),
+            _ => return None,
+        };
+        Some((pid, error))
+    }
+}
+/// The last lighting start in one text. The scene's own name stays out.
+fn started(devices: &str, result: &Result<scenes::Started, String>) -> String {
+    let s = match result {
+        Err(e) => return format!("{devices} · FAILED · {e}"),
+        Ok(s) => s,
+    };
+    let mut text = format!(
+        "{devices} · {}",
+        if s.failed.is_empty() {
+            "started"
+        } else {
+            "started, but not on every device"
+        }
+    );
+    if !s.failed.is_empty() {
+        text.push('\n');
+        text.push_str(&scenes::describe(&s.failed));
+    }
+    if !s.unconfirmed.is_empty() {
+        let names: Vec<_> = s.unconfirmed.iter().map(|t| t.name()).collect();
+        text.push_str(&format!("\nNot confirmed by {}", names.join(", ")));
+    }
+    text
+}
 /// An operation owns its completion. Unsolicited updates never have an ID.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RequestId(u64);
+#[cfg(any(test, feature = "test-support"))]
+pub fn test_request_id(n: u64) -> RequestId {
+    RequestId(n)
+}
 
 struct Request {
     id: RequestId,
@@ -439,7 +498,10 @@ impl Worker {
         let chroma = std::sync::Arc::new(std::sync::OnceLock::<crate::chroma::Feed>::new());
         let events = chroma.clone();
         let handle = thread::spawn(crate::catalog::units::scoped(move || {
-            let deliver = |completed, reply| {
+            let deliver = |completed, reply: Reply| {
+                if let Some((pid, error)) = reply.failure() {
+                    crate::report::log::error(pid, error);
+                }
                 let _ = res.send(Delivery { completed, reply });
                 wake.now();
             };
@@ -900,7 +962,11 @@ impl Worker {
                         } else {
                             None
                         };
-                        match state.dispatch(job) {
+                        let result = match job {
+                            Job::Report(facts) => Ok(state.report(*facts, &send)),
+                            job => state.dispatch(job),
+                        };
+                        match result {
                             Ok(reply) if inspecting.is_some() => {
                                 // The OS enumerates panel modes independently of access
                                 // to the keyboard's or monitor stand's USB controls.
@@ -1107,6 +1173,7 @@ fn aborted(job: Job, reason: String) -> Reply {
         #[cfg(windows)]
         Job::LightingOwner(pid, _) => Reply::LightingOwner(pid, Err(reason)),
         Job::Panel(pid) => Reply::Panel(pid, Err(reason)),
+        Job::Report(_) => Reply::Report(Err(reason)),
         Job::LightingRule(r) => Reply::LightingRule(r.pid, Err(reason)),
         Job::InspectDock(..) => Reply::Dock(Err(reason)),
         Job::Pair(..) => Reply::Paired(Err(reason)),
@@ -1421,6 +1488,28 @@ impl Session {
             "{reason} Automatic polling is off. Refresh the mouse and check the original profile's rate."
         ))
     }
+    /// Fan rules keep running while the report waits, except on the device
+    /// that it reads at that moment.
+    fn report(&mut self, mut facts: crate::report::Facts, send: &impl Fn(Reply)) -> Reply {
+        facts.routes.clone_from(&self.radios);
+        facts.manage_lighting = Some(!self.lighting_disabled);
+        facts.playing = self
+            .panels
+            .tokens()
+            .filter_map(|(output, _)| match output {
+                Output::Product(model) => Some(model),
+                _ => None,
+            })
+            .collect();
+        let extra = &mut self.extra;
+        let text = crate::report::run(&facts, &mut |reading| {
+            if reading.is_none_or(|pid| !extra.regulates(pid)) {
+                extra.tick_fans(send);
+                extra.tick_cooling(send);
+            }
+        });
+        Reply::Report(Ok(text))
+    }
     fn dispatch(&mut self, job: Job) -> Result<Reply> {
         match job {
             Job::CalibrateKeys(r) => {
@@ -1493,10 +1582,12 @@ impl Session {
                         .map_err(|e| format!("{e:#}")),
                 ));
             }
+            Job::Report(facts) => return Ok(self.report(*facts, &|_| {})),
             Job::Scene(request) => {
-                return Ok(Reply::Scene(
-                    self.play_group(request).map_err(|e| format!("{e:#}")),
-                ));
+                let names: Vec<_> = request.targets.keys().map(|t| t.name()).collect();
+                let result = self.play_group(request).map_err(|e| format!("{e:#}"));
+                crate::report::log::lighting(started(&names.join(", "), &result));
+                return Ok(Reply::Scene(result));
             }
             Job::StopScene(token, only) => {
                 return Ok(Reply::Scene(

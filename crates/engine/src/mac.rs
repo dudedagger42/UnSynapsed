@@ -224,6 +224,68 @@ pub fn inventory() -> Result<String> {
         })
         .collect())
 }
+pub fn collections() -> Result<Vec<crate::link::Collection>> {
+    Ok(devices()?
+        .iter()
+        .filter(|d| prop(d, c"VendorID") == 0x1532)
+        .filter_map(|d| {
+            Some(crate::link::Collection {
+                pid: u16::try_from(prop(d, c"ProductID")).ok()?,
+                interface: usb_interface(d),
+                usage: (
+                    u16::try_from(prop(d, c"PrimaryUsagePage")).ok()?,
+                    u16::try_from(prop(d, c"PrimaryUsage")).ok()?,
+                ),
+            })
+        })
+        .collect())
+}
+/// Registry properties only. Nothing is opened.
+pub(crate) fn passive() -> Result<Vec<crate::report::MacHid>> {
+    use crate::report::MacBus as Bus;
+    Ok(devices()?
+        .iter()
+        .filter(|d| matches!(prop(d, c"VendorID"), 0x1532 | 0x068e))
+        .filter_map(|d| {
+            let bus = if is_usb(d).unwrap_or(false) {
+                Bus::Usb
+            } else {
+                Bus::Bluetooth
+            };
+            if prop(d, c"VendorID") != 0x1532 && bus == Bus::Usb {
+                return None;
+            }
+            Some(crate::report::MacHid {
+                vid: prop(d, c"VendorID") as u16,
+                pid: u16::try_from(prop(d, c"ProductID")).ok()?,
+                interface: usb_interface(d),
+                usage: (
+                    u16::try_from(prop(d, c"PrimaryUsagePage")).ok()?,
+                    u16::try_from(prop(d, c"PrimaryUsage")).ok()?,
+                ),
+                bus,
+                release: u16::try_from(prop(d, c"VersionNumber")).ok(),
+                product: local::string_property(d, c"Product").ok().flatten(),
+                open: None,
+                descriptor: descriptor(d).ok_or_else(|| "not available".into()),
+            })
+        })
+        .collect())
+}
+fn descriptor(d: &Owned) -> Option<Vec<u8>> {
+    let key = cf_string(c"ReportDescriptor").ok()?;
+    // SAFETY: the retained device owns this data. Check its type and copy it
+    // before the device is released.
+    unsafe {
+        let raw = IOHIDDeviceGetProperty(d.0, key.0);
+        if raw.is_null() || CFGetTypeID(raw) != CFDataGetTypeID() {
+            return None;
+        }
+        let len = usize::try_from(CFDataGetLength(raw)).ok()?;
+        let ptr = CFDataGetBytePtr(raw);
+        (!ptr.is_null()).then(|| std::slice::from_raw_parts(ptr, len).to_vec())
+    }
+}
 pub fn connected() -> Result<Vec<u16>> {
     Ok(devices()?
         .iter()

@@ -29,6 +29,7 @@ pub mod model;
 pub mod pairing;
 pub mod panels;
 pub mod product;
+pub mod report;
 pub mod routes;
 #[cfg(any(test, feature = "test-support"))]
 pub mod simulation;

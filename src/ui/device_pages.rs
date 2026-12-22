@@ -840,6 +840,10 @@ impl App {
                 {
                     self.go(Screen::Scrolling);
                 }
+                if command(ui, "Report a problem").clicked() {
+                    self.desk.more = false;
+                    self.report_problem(Some(route(self.pid).pid));
+                }
                 if command(ui, "Close").clicked() {
                     self.desk.more = false;
                 }

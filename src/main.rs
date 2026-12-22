@@ -16,7 +16,7 @@ use unsynapsed_base::{
 use unsynapsed_engine::mac;
 use unsynapsed_engine::{
     bindings, brightness, catalog, chroma, device, equalizer, game_keys, games, hotkeys, link,
-    matching, model, pairing, panels, product, routes, studio, wheel,
+    matching, model, pairing, panels, product, report, routes, studio, wheel,
 };
 use unsynapsed_import::{profile_file, synapse};
 use unsynapsed_runtime::{game_input, worker};
@@ -72,6 +72,9 @@ fn main() -> eframe::Result {
         }
         let _hardware = instance::diagnostic(&args[0]).unwrap_or_else(|e| {
             eprintln!("Device check stopped: {e:#}");
+            if args[0] == "--device-report" {
+                eprintln!("You can also use Settings → Report a problem in the open app.");
+            }
             std::process::exit(1)
         });
         if matches!(args[0].as_str(), "--check-macros" | "--import-macros") {
@@ -318,6 +321,16 @@ fn main() -> eframe::Result {
             }
             return Ok(());
         }
+        if args[0] == "--device-report" {
+            match device_report(&args[1..]) {
+                Ok(path) => println!("Report saved to {}", path.display()),
+                Err(e) => {
+                    eprintln!("Device report stopped. {e:#}");
+                    std::process::exit(1);
+                }
+            }
+            return Ok(());
+        }
         if args[0] == "--probe" {
             for r in model::ROUTES {
                 if let Ok(mut link) = link::Link::connect(r.id) {
@@ -345,7 +358,7 @@ fn main() -> eframe::Result {
             return Ok(());
         }
         eprintln!(
-            "{APP_NAME} [--inventory | --status | --probe | --check-device PID | --check-lighting PID | --catalog [FILTER] | --check-catalog [FILE] | --audit-catalog | --read-controls PID [--via RECEIVER] | --test-polling PID (Windows) | --check-buttons PID [DB] | --import-buttons PID [DB] | --check-profiles [DB] | --import-profiles [DB] | --check-drafts FILE | --check-macros [PATH...] | --import-macros [PATH...]]"
+            "{APP_NAME} [--inventory | --status | --probe | --check-device PID | --check-lighting PID | --device-report [PID] | --catalog [FILTER] | --check-catalog [FILE] | --audit-catalog | --read-controls PID [--via RECEIVER] | --test-polling PID (Windows) | --check-buttons PID [DB] | --import-buttons PID [DB] | --check-profiles [DB] | --import-profiles [DB] | --check-drafts FILE | --check-macros [PATH...] | --import-macros [PATH...]]"
         );
         return Ok(());
     }
@@ -380,6 +393,42 @@ fn main() -> eframe::Result {
         update.restart().map_err(app_error)?;
     }
     Ok(())
+}
+
+/// Read-only. Without an ID it covers every connected Razer device.
+fn device_report(args: &[String]) -> anyhow::Result<std::path::PathBuf> {
+    let pid = match args {
+        [] => None,
+        [id] => Some(u16::from_str_radix(id.trim_start_matches("0x"), 16)?),
+        _ => anyhow::bail!("Provide one hexadecimal connection ID or none"),
+    };
+    let (manage_lighting, game_lighting) = ui::saved_lighting().unzip();
+    let facts = report::Facts {
+        app: app_version(),
+        pid,
+        routes: report::routes(),
+        manage_lighting,
+        game_lighting,
+        ..Default::default()
+    };
+    let text = report::run(&facts, &mut |_| {});
+    let path = report::save(&text, pid)?;
+    // A closed pipe must not lose the file.
+    use std::io::Write as _;
+    let _ = writeln!(std::io::stdout(), "{text}");
+    Ok(path)
+}
+/// Builds from a checkout can set UNSYNAPSED_COMMIT to name their commit.
+fn app_version() -> String {
+    let mut text = format!("{APP_NAME} {}", env!("CARGO_PKG_VERSION"));
+    if let Some(commit) = option_env!("UNSYNAPSED_COMMIT")
+        && (7..=40).contains(&commit.len())
+        && commit.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        text.push_str(" · commit ");
+        text.push_str(commit);
+    }
+    text
 }
 
 fn control_target(args: &[String]) -> anyhow::Result<(u16, Option<u16>)> {

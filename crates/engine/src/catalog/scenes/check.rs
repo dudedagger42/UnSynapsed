@@ -54,7 +54,7 @@ pub fn run(pid: u16) -> Result<String> {
 }
 
 /// One line per step. A failed step never hides the later ones.
-pub(super) fn steps(l: &mut Link) -> String {
+pub(crate) fn steps(l: &mut Link) -> String {
     let mut out = String::new();
     let mut line = |name: &str, text: String| {
         let _ = writeln!(out, "{name:<12}{text}");

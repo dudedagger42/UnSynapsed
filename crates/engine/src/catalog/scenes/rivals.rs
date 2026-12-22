@@ -50,6 +50,29 @@ fn scan() -> Found {
     }
     found
 }
+/// Other lighting programs worth naming in a device report.
+const OTHERS: [(&str, &str); 4] = [
+    ("OpenRGB.exe", "OpenRGB"),
+    ("SignalRgb.exe", "SignalRGB"),
+    ("iCUE.exe", "iCUE"),
+    ("LightingService.exe", "ASUS Lighting Service"),
+];
+/// Known lighting programs that run now. Never names any other program.
+pub fn running() -> Found {
+    let mut found = Found::new();
+    if !crate::TEST_SUPPORT {
+        let _ = crate::games::list(|name, _, _| found.extend(known(name)));
+    }
+    found
+}
+fn known(name: &str) -> Option<&'static str> {
+    matches(name).or_else(|| {
+        OTHERS
+            .iter()
+            .find(|(program, _)| program.eq_ignore_ascii_case(name))
+            .map(|p| p.1)
+    })
+}
 /// Look once and wait for the answer.
 pub(super) fn check() -> Option<String> {
     describe(&scan())
@@ -95,6 +118,8 @@ mod tests {
         for own in ["UnSynapsed.exe", "unsynapsed.exe", "UnSynapsed"] {
             assert_eq!(matches(own), None);
         }
+        assert_eq!(known("openrgb.exe"), Some("OpenRGB"));
+        assert_eq!(known("SecretGame.exe"), None);
         assert_eq!(describe(&Found::new()), None);
         let text = describe(&[SYNAPSE, CHROMA].into()).unwrap();
         assert!(text.starts_with("Razer Chroma and Razer Synapse are running"));
