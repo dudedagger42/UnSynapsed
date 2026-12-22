@@ -18,7 +18,41 @@ pub(super) fn panel(pid: u16, title: &str) -> bool {
     title == "Performance Modes" && !cooling::modes(pid).is_empty()
         || title == "Fan Control" && profile::graph(pid)
 }
-fn presets(ui: &mut Ui, pid: u16, battery: bool, bank: &mut profile::Bank) {
+/// The two levels are saved as a pair. Fill a pair that was never saved from
+/// the laptop, so an edit to one side cannot save a made-up value for the
+/// other. Boost cannot be saved, and High is the closest level that can.
+fn starting_levels(saved: Option<[u8; 2]>, live: Option<[u8; 2]>) -> [u8; 2] {
+    saved.unwrap_or_else(|| {
+        live.map_or([1, 1], |pair| {
+            pair.map(|n| match n {
+                0..=2 => n,
+                3 => 2,
+                _ => 1,
+            })
+        })
+    })
+}
+fn names(modes: &[&str]) -> String {
+    match modes {
+        [first @ .., last] if !first.is_empty() => format!("{} and {last}", first.join(", ")),
+        _ => modes.concat(),
+    }
+}
+/// Why this mode or power source has no manual fan speed.
+fn automatic_only(pid: u16, m: &Mode, battery: bool) -> Option<String> {
+    if battery {
+        return Some("Fans are automatic on battery.".into());
+    }
+    (!m.fixed).then(|| {
+        let manual = cooling::modes(pid)
+            .iter()
+            .filter(|mode| mode.fixed && !mode.pad && mode.shown(false))
+            .map(|mode| mode.name)
+            .collect::<Vec<_>>();
+        format!("Fixed fan speed works in {}.", names(&manual))
+    })
+}
+fn presets(ui: &mut Ui, pid: u16, battery: bool, live: Option<[u8; 2]>, bank: &mut profile::Bank) {
     let choices = cooling::modes(pid)
         .iter()
         .filter(|m| m.shown(battery) && !m.pad)
@@ -38,7 +72,7 @@ fn presets(ui: &mut Ui, pid: u16, battery: bool, bank: &mut profile::Bank) {
     };
     if m.levels {
         let mut tune = bank.tuning();
-        let mut pair = tune.levels.unwrap_or([1, 1]);
+        let mut pair = starting_levels(tune.levels, live);
         for (idx, kind) in ["CPU", "GPU"].into_iter().enumerate() {
             ui.push_id(kind, |ui| {
                 ui.label(kind);
@@ -54,20 +88,9 @@ fn presets(ui: &mut Ui, pid: u16, battery: bool, bank: &mut profile::Bank) {
     }
 }
 fn fans(ui: &mut Ui, pid: u16, m: &Mode, battery: bool, limits: Option<Limits>, tune: &mut Tuning) {
-    if battery || !m.fixed {
+    if let Some(reason) = automatic_only(pid, m, battery) {
         ui.label("Auto (Default)");
-        let manual = cooling::modes(pid)
-            .iter()
-            .filter(|mode| mode.fixed && !mode.pad && mode.shown(false))
-            .map(|mode| mode.name)
-            .collect::<Vec<_>>();
-        caption(
-            ui,
-            format!(
-                "Select Plugged In for manual fan speed. Available modes are {}.",
-                manual.join(", ")
-            ),
-        );
+        caption(ui, reason);
         return;
     }
     let bounds = limits.unwrap_or(m.reference);
@@ -173,10 +196,11 @@ fn one(pid: u16, previous: Setting, battery: bool, before: &Plan, after: &Plan) 
         return None;
     } else if old.levels != t.levels {
         let mut pair = previous.levels?;
-        for (a, (was, edit)) in pair
-            .iter_mut()
-            .zip(old.levels.unwrap_or([1, 1]).into_iter().zip(t.levels?))
-        {
+        for (a, (was, edit)) in pair.iter_mut().zip(
+            starting_levels(old.levels, previous.levels)
+                .into_iter()
+                .zip(t.levels?),
+        ) {
             if was != edit {
                 *a = edit;
             }
@@ -311,7 +335,15 @@ impl App {
         let bank = plan.at(battery);
         if full {
             ui.add_space(6.);
-            presets(ui, pid, battery, bank);
+            let levels = value
+                .filter(|v| {
+                    v.battery == battery
+                        && bank
+                            .definition(pid, battery)
+                            .is_ok_and(|m| m.code(battery) == v.code)
+                })
+                .and_then(|v| v.levels);
+            presets(ui, pid, battery, levels, bank);
         }
         if !full || !profile::graph(pid) {
             if full {
@@ -621,4 +653,54 @@ fn blade_cooling_cards_explain_blocked_edits_and_review_each_live_change() {
             assert!(!app.hardware.pending_read(PID));
         }
     }
+}
+
+#[cfg(test)]
+fn blade_16(levels: [u8; 2], max_fan: Option<bool>) -> Setting {
+    serde_json::from_value(serde_json::json!({
+        "pid": 0x29f, "battery": false, "adapter": [18, 14], "code": 4,
+        "fans": [{"id":1,"target":0},{"id":2,"target":0},{"id":0,"target":0},{"id":0,"target":0}],
+        "limits": null, "levels": levels, "max_fan": max_fan
+    }))
+    .unwrap()
+}
+
+#[test]
+fn manual_speed_hint_names_the_reason_that_applies() {
+    for pid in [0x29f, 0x2c5] {
+        for m in cooling::modes(pid).iter().filter(|m| !m.pad) {
+            let plugged = automatic_only(pid, m, false);
+            assert_eq!(plugged.is_none(), m.fixed, "{pid:04X} {}", m.name);
+            if let Some(text) = plugged.filter(|_| m.shown(false)) {
+                assert_eq!(text, "Fixed fan speed works in Balanced and Silent.");
+            }
+            assert_eq!(
+                automatic_only(pid, m, true).unwrap(),
+                "Fans are automatic on battery."
+            );
+        }
+    }
+}
+
+#[test]
+fn editing_one_level_keeps_the_level_the_laptop_reports_for_the_other() {
+    assert_eq!(starting_levels(Some([0, 1]), Some([2, 2])), [0, 1]);
+    assert_eq!(starting_levels(None, Some([0, 2])), [0, 2]);
+    assert_eq!(starting_levels(None, Some([3, 2])), [2, 2]);
+    assert_eq!(starting_levels(None, None), [1, 1]);
+    // The saved plan has no pair for Custom, but the laptop reports Low / High.
+    const PID: u16 = 0x29f;
+    let live = blade_16([0, 2], Some(false));
+    let mut before = Plan::default();
+    before.plugged.mode = 4;
+    let mut after = before.clone();
+    let mut pair = starting_levels(None, live.levels);
+    pair[0] = 1;
+    after.plugged.settings.entry(4).or_default().levels = Some(pair);
+    let edit = one(PID, live, false, &before, &after).unwrap();
+    let Value::PerformanceMode(next) = edit.next else {
+        panic!("Not a performance change")
+    };
+    assert_eq!(next.levels, Some([1, 2]));
+    assert_eq!(after.next_change(next).unwrap(), None);
 }
