@@ -959,6 +959,10 @@ impl App {
             self.gaming_card(ui, p, g, form);
             return;
         }
+        if section == "Performance" && performance::panel(p.pid, g.name) {
+            self.cooling_card(ui, p, g, form);
+            return;
+        }
         heading(ui, title);
         if section == "OLED" && g.name == "OLED Language" && crate::catalog::oled::supported(p.pid)
         {
@@ -1039,10 +1043,6 @@ impl App {
         }
         if g.name == "Fan Control" && !crate::catalog::vent::ports(p.pid).is_empty() {
             self.fan_card(ui, p, form);
-            return;
-        }
-        if section == "Performance" && performance::panel(p.pid, g.name) {
-            self.cooling_card(ui, p, g, form);
             return;
         }
         if section == "Lighting" && power_sources::panel(p.pid, g.name) {

@@ -171,6 +171,11 @@ impl Setting {
     pub fn name(self) -> &'static str {
         mode_name(self.pid, self.code)
     }
+    /// Whether the firmware confirmed that Max fan is on. See `fan_warning`
+    /// for a laptop that has the override but did not report it.
+    pub fn max_fan_on(self) -> bool {
+        self.max_fan == Some(true)
+    }
     pub fn stop_max_fan(self) -> Option<Self> {
         (supports_max_fan(self.pid)
             && self.max_fan == Some(true)
