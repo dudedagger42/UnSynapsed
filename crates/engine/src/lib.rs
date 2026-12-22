@@ -31,8 +31,6 @@ pub mod panels;
 pub mod product;
 pub mod routes;
 #[cfg(any(test, feature = "test-support"))]
-// Some helpers only serve the tests inside this module.
-#[cfg_attr(not(test), allow(dead_code, unused_imports))]
 pub mod simulation;
 pub mod studio;
 pub mod tracking;

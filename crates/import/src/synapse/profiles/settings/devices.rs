@@ -2,7 +2,7 @@
 //! model's panel definition. A catalog entry alone never authorizes a write.
 use super::*;
 
-pub fn supported(p: &Product) -> bool {
+pub(crate) fn supported(p: &Product) -> bool {
     let Some(main) = PRODUCTS
         .get(&p.model)
         .filter(|m| m.variant == "Main" && !m.dedicated())

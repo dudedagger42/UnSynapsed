@@ -1,9 +1,9 @@
 //! USB Nommo V2 family. The Synapse 1370, 1372 and 1374 middleware gives
 //! the ten frequencies and editor range, but its generic 2.5 EQ helper
 //! has only eight bands. Use the model-specific USB observations instead.
-//! Pro: https://github.com/aderiz/nommo-mac/blob/main/docs/PROTOCOL.md
-//! V2: https://github.com/feroxes/razer-nommo-v2-macos/blob/main/docs/PROTOCOL.md
-//! X: https://github.com/openrazer/openrazer/issues/2758 and the 11-byte
+//! Pro: <https://github.com/aderiz/nommo-mac/blob/main/docs/PROTOCOL.md>
+//! V2: <https://github.com/feroxes/razer-nommo-v2-macos/blob/main/docs/PROTOCOL.md>
+//! X: <https://github.com/openrazer/openrazer/issues/2758> and the 11-byte
 //! reports in pablopunk/nommac, Sources/Nommac/NommoDevice.swift.
 use super::{Control, Link, Value, presets::Bank};
 use anyhow::{Context, Result, bail, ensure};

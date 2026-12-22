@@ -163,7 +163,7 @@ fn explicit_live_edits_stay_local_to_the_editor_and_failed_saves_keep_the_drawer
     a.library.profiles.push(game.clone());
     a.load_profile(Target::Mouse, None);
     assert_eq!(a.assignment_profile(), None);
-    a.save_assignment(&Context::default(), 65, Some(Binding::default()));
+    a.save_assignment(65, Some(Binding::default()));
     assert!(a.p.maps.contains_key(&65));
     assert_eq!(a.library.profiles[0], game);
     assert!(a.library.selected.is_empty());
@@ -174,7 +174,7 @@ fn explicit_live_edits_stay_local_to_the_editor_and_failed_saves_keep_the_drawer
     assert!(a.edited_assignment(1, Some(Binding::default())).is_err());
     a.desk.assignment = true;
     a.load_error = Some("Read error".into());
-    a.save_assignment(&Context::default(), 321, Some(Binding::default()));
+    a.save_assignment(321, Some(Binding::default()));
     assert!(a.desk.assignment && a.desk.message.is_some());
     assert_eq!(a.library.profiles[0], game);
     assert_eq!(a.p, game);

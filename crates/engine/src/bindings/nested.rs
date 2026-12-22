@@ -88,7 +88,7 @@ impl Sequence {
 
     /// Local playback can keep random delays and horizontal scroll events.
     /// Check every child independently before merging its held controls.
-    pub fn local_steps(&self, library: &[Self], validate: StepCheck) -> Result<Vec<Step>> {
+    pub(crate) fn local_steps(&self, library: &[Self], validate: StepCheck) -> Result<Vec<Step>> {
         let events = match self.resolve_for(library, Some(validate))? {
             Cow::Borrowed(seq) => seq.expand_with(&Default::default(), true)?,
             Cow::Owned(seq) => seq.steps,

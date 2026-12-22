@@ -62,7 +62,7 @@ impl Route {
         self
     }
 
-    pub fn receiver_polling(&self) -> bool {
+    pub(crate) fn receiver_polling(&self) -> bool {
         matches!(
             self.connection,
             Connection::Dock { .. } | Connection::HyperPolling { .. }

@@ -50,7 +50,7 @@ impl Timeline {
 
     /// A whole-zone, single-color layer can use the device's own key
     /// detection. Never substitute a firmware preset for a layer stack.
-    pub fn native_reactive(&self) -> Option<Light> {
+    pub(crate) fn native_reactive(&self) -> Option<Light> {
         let mut layers = self.layers.iter().filter(|l| l.enabled());
         let l = layers.next()?;
         if l.kind != Kind::Reactive

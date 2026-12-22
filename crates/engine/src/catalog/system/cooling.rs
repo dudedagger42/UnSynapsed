@@ -464,7 +464,7 @@ pub fn read(link: &mut Link) -> Result<Setting> {
     // Generic catalog fixtures simulate AC power. The EC tests supply both sources.
     read_with(
         link,
-        if cfg!(any(test, feature = "test-support")) {
+        if crate::TEST_SUPPORT {
             || Ok(false)
         } else {
             source
@@ -544,7 +544,7 @@ fn read_with(link: &mut Link, power: Power) -> Result<Setting> {
 }
 
 fn settle(ms: u64) {
-    if !cfg!(any(test, feature = "test-support")) {
+    if !crate::TEST_SUPPORT {
         std::thread::sleep(std::time::Duration::from_millis(ms));
     }
 }

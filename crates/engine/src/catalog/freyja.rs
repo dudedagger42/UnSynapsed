@@ -14,7 +14,7 @@ const PRO: u16 = 0x0f66;
 pub fn supported(pid: u16) -> bool {
     matches!(pid, PID | SOMA | PRO)
 }
-pub fn transaction(pid: u16) -> Result<u8> {
+pub(crate) fn transaction(pid: u16) -> Result<u8> {
     ensure!(supported(pid), "Unsupported seat haptics connection");
     Ok(if pid == PRO { 31 } else { 0 })
 }

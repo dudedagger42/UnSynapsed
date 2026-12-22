@@ -171,11 +171,6 @@ ksni = { version = "=0.3.9", features = ["blocking"] }
 pulseaudio = "=0.3.2"
 zbus = { version = "=5.19.0", default-features = false, features = ["blocking-api", "tokio"] }
 
-[workspace.lints.clippy]
-# These rules are for published libraries. The crates here only serve this app.
-len_without_is_empty = "allow"
-result_unit_err = "allow"
-
 [package]
 name = "unsynapsed"
 version = "0.2.0"
@@ -187,9 +182,6 @@ repository = "https://github.com/remesis/UnSynapsed"
 [[bin]]
 name = "UnSynapsed"
 path = "src/main.rs"
-
-[lints]
-workspace = true
 
 [build-dependencies]
 snap.workspace = true
@@ -205,7 +197,6 @@ arboard.workspace = true
 directories.workspace = true
 eframe.workspace = true
 image.workspace = true
-raw-window-handle.workspace = true
 ring.workspace = true
 semver.workspace = true
 serde.workspace = true
@@ -224,8 +215,10 @@ objc2-foundation.workspace = true
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows.workspace = true
-windows-core.workspace = true
 windows-sys.workspace = true
+
+[target.'cfg(any(windows, target_os = "linux"))'.dependencies]
+raw-window-handle.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
@@ -239,7 +232,6 @@ zbus.workspace = true
 [dev-dependencies]
 unsynapsed-engine = { workspace = true, features = ["test-support"] }
 unsynapsed-import = { workspace = true, features = ["test-support"] }
-unsynapsed-runtime = { workspace = true, features = ["test-support"] }
 
 [profile.dev.package.pulseaudio]
 # Keep the audio server protocol loop responsive during debug playback.
@@ -248,3 +240,10 @@ opt-level = 2
 [profile.release]
 strip = true
 lto = "thin"
+
+# Leave the device and playback crates at their normal optimization level.
+# Optimizing the app for size keeps the Linux binary within the 0.1.0 updater limit.
+[profile.release.package.unsynapsed]
+opt-level = "s"
+# Cargo otherwise keeps the symbol table for this package override.
+strip = true

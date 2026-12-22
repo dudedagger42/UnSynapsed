@@ -171,11 +171,11 @@ impl Link {
         Ok((effect.known()?, raw))
     }
 
-    pub fn read_light(&mut self, id: u8, slot: u8) -> Result<Light> {
+    pub(crate) fn read_light(&mut self, id: u8, slot: u8) -> Result<Light> {
         Ok(self.read_light_raw(id, slot)?.0)
     }
 
-    pub fn confirm_live_color(&mut self, id: u8, expected: Light) -> Result<()> {
+    pub(crate) fn confirm_live_color(&mut self, id: u8, expected: Light) -> Result<()> {
         let actual = self.read_effect(id, 0, expected.level)?.known()?;
         ensure!(
             expected.matches_effect(&actual),

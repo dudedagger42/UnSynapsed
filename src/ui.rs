@@ -59,11 +59,6 @@ mod wireless;
 pub use art::icon;
 use style::*;
 
-fn wake(ctx: &Context) -> crate::wake::Wake {
-    let ctx = ctx.clone();
-    crate::wake::Wake::new(move || ctx.request_repaint())
-}
-
 /// Run a frame without a renderer. egui requires texture uploads to be
 /// consumed or explicitly discarded, even when only inspecting geometry.
 pub(crate) fn offscreen_frame(
@@ -143,6 +138,7 @@ pub struct App {
     >,
     playback: std::collections::BTreeMap<u16, crate::catalog::onboard::local::Session>,
     playback_errors: std::collections::BTreeMap<u16, (String, String)>,
+    wake: crate::wake::Wake,
     worker: Worker,
     writes: automatic::Writes,
     switching: switching::State,
@@ -231,6 +227,9 @@ impl App {
         Self::with_art(ctx, art::Artwork::load(ctx))
     }
     fn with_art(ctx: &Context, artwork: art::Artwork) -> Self {
+        // Polling games and shortcuts shares one repaint callback per app.
+        let repaint = ctx.clone();
+        let wake = crate::wake::Wake::new(move || repaint.request_repaint());
         Self {
             devices: Default::default(),
             mixer: Default::default(),
@@ -247,7 +246,8 @@ impl App {
             startup: window::Startup::Normal,
             updates: Default::default(),
             firmware: Default::default(),
-            worker: Worker::start(wake(ctx)),
+            worker: Worker::start(wake.clone()),
+            wake,
             writes: Default::default(),
             switching: Default::default(),
             studio: Default::default(),
@@ -1556,7 +1556,7 @@ impl App {
                 valid,
                 !self.shift && self.action.kind == ActionKind::HyperShift,
             ) {
-                self.save_assignment(ui.ctx(), key, Some(self.action.clone()));
+                self.save_assignment(key, Some(self.action.clone()));
             }
         });
         match self.button_target(key) {
@@ -1581,7 +1581,7 @@ impl App {
                 .on_hover_text("Remove the profile override for this button.")
                 .clicked()
         {
-            self.save_assignment(ui.ctx(), key, None);
+            self.save_assignment(key, None);
         }
         if self.selected == naga_v3_pro::RING_FINGER {
             caption(

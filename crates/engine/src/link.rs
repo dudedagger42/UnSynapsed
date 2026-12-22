@@ -97,7 +97,7 @@ pub use crate::mac::open_interface;
 fn crc(b: &[u8; 90]) -> u8 {
     b[2..88].iter().fold(0, |v, x| v ^ x)
 }
-pub fn valid_checksum(b: &[u8; 90]) -> bool {
+pub(crate) fn valid_checksum(b: &[u8; 90]) -> bool {
     // Some dock firmware leaves old bytes after the declared payload.
     b[5] <= 80 && (b[88] == crc(b) || b[88] == b[2..8 + b[5] as usize].iter().fold(0, |a, v| a ^ v))
 }
@@ -143,7 +143,7 @@ impl Link {
     }
     /// A single, fixed seat haptics preview. Like Chroma rows, stream
     /// frames are sent without polling for an acknowledgement or retrying.
-    pub fn freyja_pulse(&mut self, zone: crate::catalog::freyja::Zone) -> Result<()> {
+    pub(crate) fn freyja_pulse(&mut self, zone: crate::catalog::freyja::Zone) -> Result<()> {
         let tx = crate::catalog::freyja::transaction(self.pid)?;
         let frame = zone.frame(self.pid)?;
         self.io
@@ -154,7 +154,7 @@ impl Link {
 
     /// One complete RGB row, volatile profile and all regions only. Razer
     /// does not read an acknowledgement between these reports.
-    pub fn lighting_row(&mut self, tx: u8, row: u8, rgb: &[u8]) -> Result<()> {
+    pub(crate) fn lighting_row(&mut self, tx: u8, row: u8, rgb: &[u8]) -> Result<()> {
         ensure!(
             row < 16 && (3..=75).contains(&rgb.len()) && rgb.len().is_multiple_of(3),
             "Invalid RGB row"
@@ -170,7 +170,7 @@ impl Link {
     }
     /// Each 16-LED display row spans two adjacent 8-pixel scanlines.
     /// Activate the custom effect only after all four transfers succeed.
-    pub fn emote_pixels(&mut self, pixels: &crate::catalog::emote::Picture) -> Result<()> {
+    pub(crate) fn emote_pixels(&mut self, pixels: &crate::catalog::emote::Picture) -> Result<()> {
         ensure!(self.pid == crate::catalog::emote::PID, "Unexpected display");
         for (row, pair) in pixels.chunks_exact(2).enumerate() {
             self.lighting_row(0x3f, row as u8, pair.as_flattened().as_flattened())?;
@@ -342,7 +342,7 @@ impl Link {
             "No matching reply to {tx:02X} {class:02X}/{op:02X}. Wake the device and close other controllers"
         )
     }
-    pub fn check_polling_link(&mut self, hz: u16) -> Result<()> {
+    pub(crate) fn check_polling_link(&mut self, hz: u16) -> Result<()> {
         if self.pid == DOCK && hz > 1000 {
             let list = commands::PAIRED_DEVICES.read_on(self, BASE, 80, &[])?;
             ensure!(
@@ -435,7 +435,7 @@ pub fn connected() -> Result<Vec<u16>> {
 }
 /// Only for unclassified products and ambiguous receiver IDs. Descriptors
 /// can help identify a device but cannot select a child or grant a route.
-pub fn needs_usb_identity(pid: u16) -> bool {
+pub(crate) fn needs_usb_identity(pid: u16) -> bool {
     crate::catalog::PRODUCTS
         .get(&pid)
         .is_some_and(|p| p.family == "Other" || p.variant == "Shared")
@@ -444,7 +444,7 @@ pub fn needs_usb_identity(pid: u16) -> bool {
 /// USB strings are untrusted. Keep ordinary factory product labels and
 /// omit paths, control characters, long numbers and serial-like tokens.
 /// Never read serials or use Bluetooth's user-editable name here.
-pub fn usb_identity(name: Option<&str>, revision: Option<u16>) -> String {
+pub(crate) fn usb_identity(name: Option<&str>, revision: Option<u16>) -> String {
     let name = name
         .map(str::trim)
         .filter(|s| {

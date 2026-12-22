@@ -863,7 +863,7 @@ impl Session {
     }
 }
 
-pub fn valid_time(seconds: u16) -> bool {
+pub(crate) fn valid_time(seconds: u16) -> bool {
     (900..=3600).contains(&seconds) && seconds.is_multiple_of(60)
 }
 

@@ -16,9 +16,11 @@ mod platform;
 mod platform;
 
 #[cfg(target_os = "linux")]
-pub use platform::{Ports, Target, active_monitor, selected_stand};
+pub use platform::{Ports, Target};
+#[cfg(target_os = "linux")]
+pub(crate) use platform::{active_monitor, selected_stand};
 #[cfg(windows)]
-pub use platform::{active_paths, monitor_pid, target_name};
+pub(crate) use platform::{active_paths, monitor_pid, target_name};
 mod session;
 pub(super) use session::{Session, open};
 

@@ -79,7 +79,7 @@ unsafe extern "C" fn callback(_: Handle, event: Handle, data: Handle) -> i32 {
     }
     0
 }
-pub struct Owner {
+pub(crate) struct Owner {
     registrations: Vec<Handle>,
     handler: Handle,
     _listener: Box<Listener>,

@@ -10,12 +10,9 @@ publish = false
 doctest = false
 
 [features]
-# Lets tests of the crates above use the device simulator and keeps them off
-# this computer's hardware. Never enable it outside dev-dependencies.
+# Exposes simulator fixtures and selects test hardware guards for consumers.
+# Only enable in dev-dependencies. Tests must still supply a mock transport.
 test-support = []
-
-[lints]
-workspace = true
 
 [build-dependencies]
 snap.workspace = true

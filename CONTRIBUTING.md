@@ -16,11 +16,12 @@ Follow the [build instructions](docs/guide.md#building). Keep changes focused, p
 cargo fmt --all -- --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
+cargo check --locked --config profile.dev.package.unsynapsed.debug-assertions=false
 ```
 
-To test only the part you are changing, name its crate, such as `cargo test -p unsynapsed-engine`. The [crate list](docs/guide.md#building) shows what is where.
+For a faster edit cycle, name the [crate](docs/guide.md#building) you are changing, for example `cargo test --locked -p unsynapsed-engine`.
 
-The engine skips some hardware access and delays in tests. Check `any(test, feature = "test-support")` rather than `test` alone, because tests in other crates use the engine too. Only enable that feature under `[dev-dependencies]`.
+The final check exercises the release guard against shipping test-only hardware behavior. Only enable `test-support` under `[dev-dependencies]`. Dependencies do not inherit the caller's `cfg(test)`, so use `unsynapsed_engine::TEST_SUPPORT` for hardware guards (`crate::TEST_SUPPORT` inside the engine).
 
 For hardware support, start with the [catalog audit](docs/catalog-audit.md) and [device implementation guide](docs/adding-a-mouse.md). Test with simulated replies first. Before a live write, back up your settings and check how to restore them. Read the original value, verify the change, restore the original and read it again.
 

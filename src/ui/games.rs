@@ -231,7 +231,7 @@ impl App {
             return;
         }
         let games = self.desk.game_links();
-        self.games.monitor.poll(&wake(ctx), games);
+        self.games.monitor.poll(&self.wake, games);
         if let Some(delay) = self.games.monitor.interval() {
             ctx.request_repaint_after(delay);
         }

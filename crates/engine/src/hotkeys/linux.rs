@@ -6,7 +6,7 @@ use x11rb::{
     protocol::{Event, xproto::*},
 };
 
-pub struct Owner {
+pub(crate) struct Owner {
     shutdown: mpsc::Sender<()>,
     join: Option<thread::JoinHandle<()>>,
 }

@@ -15,7 +15,7 @@ struct Entry {
 }
 thread_local! {static DEVICES:RefCell<BTreeMap<Unit,Entry>>=const{RefCell::new(BTreeMap::new())};}
 
-pub fn known_units() -> Vec<Unit> {
+pub(crate) fn known_units() -> Vec<Unit> {
     DEVICES.with_borrow_mut(|all| {
         all.retain(|_, d| d.target.active());
         all.keys().copied().collect()

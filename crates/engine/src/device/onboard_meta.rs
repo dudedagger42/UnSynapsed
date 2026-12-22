@@ -31,7 +31,7 @@ fn profile_ids(max: u8, count: u8, data: &[u8]) -> Result<Vec<u8>> {
     Ok(ids)
 }
 
-pub fn new_header(name: &str) -> Result<[u8; HEADER_LEN]> {
+pub(crate) fn new_header(name: &str) -> Result<[u8; HEADER_LEN]> {
     ensure!(
         !name.trim().is_empty()
             && !name.chars().any(char::is_control)
@@ -50,7 +50,7 @@ pub fn new_header(name: &str) -> Result<[u8; HEADER_LEN]> {
     Ok(data)
 }
 
-pub fn profile_name(header: &[u8; HEADER_LEN]) -> Result<String> {
+pub(crate) fn profile_name(header: &[u8; HEADER_LEN]) -> Result<String> {
     let bytes = &header[NAME_START..NAME_END];
     let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
     let name = std::str::from_utf8(&bytes[..end]).context("Invalid onboard profile name")?;
@@ -84,12 +84,12 @@ impl Link {
         profile_ids(max, count, &self.get(5, 1, 80, &[])?)
     }
 
-    pub fn onboard_header(&mut self, slot: u8) -> Result<[u8; HEADER_LEN]> {
+    pub(crate) fn onboard_header(&mut self, slot: u8) -> Result<[u8; HEADER_LEN]> {
         ensure!((2..=5).contains(&slot), "Invalid named profile slot");
         self.read_profile_header(MOUSE, slot)
     }
 
-    pub fn read_profile_header(&mut self, tx: u8, slot: u8) -> Result<[u8; HEADER_LEN]> {
+    pub(crate) fn read_profile_header(&mut self, tx: u8, slot: u8) -> Result<[u8; HEADER_LEN]> {
         let mut header = [0; HEADER_LEN];
         for (i, bytes) in header.chunks_mut(CHUNK).enumerate() {
             let [hi, lo] = ((i * CHUNK) as u16).to_be_bytes();
@@ -106,7 +106,7 @@ impl Link {
         Ok(header)
     }
 
-    pub fn onboard_name(&mut self, slot: u8) -> Result<String> {
+    pub(crate) fn onboard_name(&mut self, slot: u8) -> Result<String> {
         if slot == 1 {
             return Ok("Default".to_owned());
         }
@@ -119,7 +119,7 @@ impl Link {
         Ok(())
     }
 
-    pub fn create_onboard(&mut self, slot: u8, name: &str, active: u8) -> Result<()> {
+    pub(crate) fn create_onboard(&mut self, slot: u8, name: &str, active: u8) -> Result<()> {
         ensure!((2..=5).contains(&slot), "Choose an empty slot from 2 to 5");
         let header = new_header(name)?;
         self.check_profile_target(active)?;
@@ -176,7 +176,7 @@ impl Link {
         Ok(mode)
     }
 
-    pub fn set_onboard_mode(&mut self, mode: u8) -> Result<()> {
+    pub(crate) fn set_onboard_mode(&mut self, mode: u8) -> Result<()> {
         ensure!(matches!(mode, 0 | 3), "Unsupported mouse mode");
         self.verify()?;
         let active = self.slot()?;

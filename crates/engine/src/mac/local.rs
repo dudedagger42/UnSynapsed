@@ -90,7 +90,7 @@ pub(super) fn descriptor(d: &Owned, key: &Owned) -> Result<Option<Vec<u8>>> {
 impl LocalInput {
     /// Acquire only the requested interfaces of one physical gaming keypad.
     /// This path cannot be used for a typing keyboard or a paired device.
-    pub fn seize_keypad(
+    pub(crate) fn seize_keypad(
         pid: u16,
         keys: bool,
         wheel: bool,
@@ -167,7 +167,7 @@ impl LocalInput {
         Self::listen(pad.context("Missing controller")?, pid, 1, 0)
     }
 
-    pub fn pod_identity(&self) -> Result<crate::catalog::ble::pod::InputId> {
+    pub(crate) fn pod_identity(&self) -> Result<crate::catalog::ble::pod::InputId> {
         let serial = string_property(&self.device.0, c"SerialNumber")?
             .context("The Pod does not report a HID serial number")?;
         crate::catalog::ble::pod::InputId::serial(&serial)
@@ -268,7 +268,7 @@ impl LocalInput {
             .collect()
     }
 
-    pub fn seize_wheel(self, pid: u16) -> Result<Self> {
+    pub(crate) fn seize_wheel(self, pid: u16) -> Result<Self> {
         const SEIZE: u32 = 1; // kIOHIDOptionsTypeSeizeDevice
         let d = &self.device.0;
         ensure!(

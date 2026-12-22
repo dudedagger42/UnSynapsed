@@ -68,7 +68,7 @@ fn model(path: &str) -> Option<u16> {
     series(pid).map(|_| pid)
 }
 
-pub fn active_paths() -> Result<Vec<DISPLAYCONFIG_PATH_INFO>> {
+pub(crate) fn active_paths() -> Result<Vec<DISPLAYCONFIG_PATH_INFO>> {
     let flags = QDC_ONLY_ACTIVE_PATHS;
     let (mut count, mut num) = (0, 0);
     // SAFETY: both output counts are valid. Query uses arrays of the exact
@@ -99,7 +99,7 @@ pub fn active_paths() -> Result<Vec<DISPLAYCONFIG_PATH_INFO>> {
     paths.truncate(count as usize);
     Ok(paths)
 }
-pub fn target_name(p: &DISPLAYCONFIG_PATH_INFO) -> Result<DISPLAYCONFIG_TARGET_DEVICE_NAME> {
+pub(crate) fn target_name(p: &DISPLAYCONFIG_PATH_INFO) -> Result<DISPLAYCONFIG_TARGET_DEVICE_NAME> {
     let t = p.targetInfo;
     let mut target = DISPLAYCONFIG_TARGET_DEVICE_NAME {
         header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
@@ -118,7 +118,7 @@ pub fn target_name(p: &DISPLAYCONFIG_PATH_INFO) -> Result<DISPLAYCONFIG_TARGET_D
     Ok(target)
 }
 
-pub fn monitor_pid(target: &DISPLAYCONFIG_TARGET_DEVICE_NAME) -> Option<u16> {
+pub(crate) fn monitor_pid(target: &DISPLAYCONFIG_TARGET_DEVICE_NAME) -> Option<u16> {
     let path = String::from_utf16_lossy(&target.monitorDevicePath);
     series(model(path.trim_end_matches('\0'))?)
 }

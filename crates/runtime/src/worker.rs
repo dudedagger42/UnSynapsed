@@ -360,7 +360,12 @@ pub struct Worker {
 }
 impl Drop for Worker {
     fn drop(&mut self) {
-        let _ = self.submit(Job::Quit);
+        // Like input-mode commands, shutdown never owns a UI completion.
+        // It must still reach the thread if the request counter is exhausted.
+        let _ = self.tx.send(Request {
+            id: RequestId(0),
+            job: Job::Quit,
+        });
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
@@ -382,10 +387,12 @@ impl Worker {
         self.monitor_dpi
             .store(enabled, std::sync::atomic::Ordering::Relaxed);
     }
-    pub fn submit(&mut self, job: Job) -> Result<RequestId, ()> {
-        self.last_id = self.last_id.checked_add(1).ok_or(())?;
+    pub fn submit(&mut self, job: Job) -> Result<RequestId> {
+        self.last_id = self.last_id.checked_add(1).context("No more request IDs")?;
         let id = RequestId(self.last_id);
-        self.tx.send(Request { id, job }).map_err(|_| ())?;
+        self.tx
+            .send(Request { id, job })
+            .map_err(|_| anyhow::anyhow!("Device worker stopped"))?;
         Ok(id)
     }
     /// Lets a listener thread change the device mode on this thread.
@@ -419,7 +426,7 @@ impl Worker {
             let mut state = Session::default();
             let mut input_modes = input_mode::Modes::default();
             #[cfg(target_os = "windows")]
-            if !cfg!(any(test, feature = "test-support"))
+            if !unsynapsed_engine::TEST_SUPPORT
                 && crate::catalog::units::selected().is_none()
                 && let Err(e) = crate::wheel::lines::recover()
             {
@@ -2202,6 +2209,41 @@ impl Session {
 mod delivery_tests {
     use super::*;
     #[test]
+    fn listener_commands_and_shutdown_never_consume_a_ui_request_id() -> Result<()> {
+        // Inspect the queue without starting a thread or opening a device.
+        let (tx, commands) = channel();
+        let mut worker = Worker {
+            tx,
+            rx: channel().1,
+            chroma: Default::default(),
+            monitor_dpi: Default::default(),
+            lighting_disabled: Default::default(),
+            last_id: u64::MAX,
+            handle: None,
+        };
+        assert!(worker.submit(Job::StopBrowser).is_err());
+        let host = worker.input_mode();
+        let target = foreground::Target {
+            app: "example".into(),
+            window: 0,
+        };
+        drop(host.legacy_keys(0x011a, &target)?);
+        drop(worker);
+        for _ in 0..2 {
+            let request = commands.try_recv()?;
+            assert_eq!(request.id, RequestId(0));
+            assert!(matches!(
+                request.job,
+                Job::InputMode(input_mode::Command::Legacy(_))
+            ));
+        }
+        assert!(matches!(commands.try_recv()?.job, Job::Quit));
+        drop(commands);
+        assert!(host.legacy_keys(0x011a, &target).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn dock_transitions_update_at_full_charge_without_waiting_for_the_next_sample() {
         use std::{cell::Cell, rc::Rc};
         let power = Rc::new(Cell::new((255, 0, 0)));
@@ -2327,13 +2369,17 @@ mod delivery_tests {
         }
     }
     #[test]
-    fn stop_commands_always_acknowledge_even_when_idle() {
-        let mut worker = Worker::start(Default::default());
+    fn idle_worker_queues_each_acknowledgment_before_waking_the_ui() {
+        let (tx, wakes) = channel();
+        let mut worker = Worker::start(Wake::new(move || {
+            let _ = tx.send(());
+        }));
         let a = worker.submit(Job::StopBrowser).unwrap();
         let b = worker.submit(Job::StopPairing).unwrap();
         assert_ne!(a, b);
         for expected in [a, b] {
-            let event = worker.rx.recv_timeout(Duration::from_secs(3)).unwrap();
+            wakes.recv_timeout(Duration::from_secs(3)).unwrap();
+            let event = worker.rx.try_recv().unwrap();
             assert_eq!(event.completed, Some(expected));
             assert!(matches!(event.reply, Reply::Acknowledged));
         }
