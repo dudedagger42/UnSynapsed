@@ -103,7 +103,7 @@ impl App {
                 method: Playback::Once,
             },
             &self.shortcuts.writer,
-            ctx,
+            &wake(ctx),
         )?);
         Ok(())
     }

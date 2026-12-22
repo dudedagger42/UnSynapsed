@@ -1,9 +1,12 @@
 //! Drag a controller action to a key, or select the action and then the
 //! key. The regular assignment rail owns the draft and the final Save.
 use super::*;
-use crate::game_keys::{
-    depth::{self, Mappings},
-    pad::{self, Control, Destination, Port, Quick},
+use crate::{
+    game_input::quick::{Keyboard, Quick, can_toggle_input},
+    game_keys::{
+        depth::{self, Mappings},
+        pad::{self, Control, Destination, Port},
+    },
 };
 use std::{collections::BTreeMap, sync::LazyLock};
 
@@ -363,7 +366,7 @@ impl App {
         let w = if pair { (width - 12.) * 0.5 } else { width };
         let mut edit = None;
         let set = self.library.products.get(&p.model);
-        let mut keys = set.map(pad::Keyboard::get).unwrap_or_default();
+        let mut keys = set.map(Keyboard::get).unwrap_or_default();
         let was = keys;
         let options = Quick::ALL.map(|q| (q, q.available(p), set.is_some_and(|s| q.assigned(s))));
         let mut cards = |ui: &mut Ui| {
@@ -391,9 +394,9 @@ impl App {
                 }
                 card(ui, |ui| {
                     heading(ui, "GAMEPAD INPUT CUSTOMIZATION");
-                    if pad::can_toggle_input(p) {
+                    if can_toggle_input(p) {
                         ui.horizontal_wrapped(|ui| {
-                            ui.label(pad::Keyboard::PASS);
+                            ui.label(Keyboard::PASS);
                             let (area, _) = ui.allocate_exact_size(vec2(32., 18.), Sense::hover());
                             toggle(ui, area.min, "pad passthrough", &mut keys.passthrough);
                         });
@@ -407,9 +410,9 @@ impl App {
                         );
                         ui.add_space(7.);
                     }
-                    ui.add_enabled_ui(keys.passthrough || !pad::can_toggle_input(p), |ui| {
+                    ui.add_enabled_ui(keys.passthrough || !can_toggle_input(p), |ui| {
                         ui.horizontal_wrapped(|ui| {
-                            ui.label(pad::Keyboard::OVERRIDE);
+                            ui.label(Keyboard::OVERRIDE);
                             let (area, _) = ui.allocate_exact_size(vec2(32., 18.), Sense::hover());
                             toggle(ui, area.min, "pad override", &mut keys.override_mapped);
                         });

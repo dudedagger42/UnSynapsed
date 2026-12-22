@@ -30,7 +30,7 @@ impl App {
                 },
                 &self.shortcuts.writer,
                 0,
-                ctx,
+                &wake(ctx),
             )?;
             session.combined = Some(c);
             Ok(session)

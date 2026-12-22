@@ -64,9 +64,4 @@ fn one_local_output_per_target_and_legacy_rows_read_unchanged() {
         serde_json::from_slice::<depth::Mappings>(&serde_json::to_vec(&map).unwrap()).unwrap(),
         map
     );
-    let plan = stream::Plan::new(p, &map, &[]).unwrap();
-    assert!(plan.triggers(4));
-    assert!(plan.triggers(9));
-    assert!(!plan.triggers(10));
-    assert_eq!(plan.ports().len(), 1);
 }

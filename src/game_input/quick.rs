@@ -1,7 +1,14 @@
 //! Bulk assign the same two control groups offered by the analogue keyboards.
 //! Build a complete candidate in memory so a conflict never leaves half a stick.
 use super::*;
-use crate::game_keys::depth::{Action, Mappings, original};
+use crate::{
+    game_keys::{
+        depth::{Action, Mappings, original},
+        pad::{Control, Destination, Mapping, Port, digital, supported},
+    },
+    product::defaults,
+};
+use anyhow::bail;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Quick {
@@ -172,7 +179,7 @@ impl Keyboard {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::catalog::PRODUCTS;
+    use crate::{catalog::PRODUCTS, game_keys::pad::Curve};
 
     #[test]
     fn groups_are_atomic_and_never_reset_an_individual_curve() {

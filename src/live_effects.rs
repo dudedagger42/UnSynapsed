@@ -10,6 +10,13 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub(crate) const FRAME: Duration = Duration::from_millis(100);
+/// Keep both the maximum frame rate and the quiet period after transfers.
+/// A slow frame never causes a burst of catch-up requests.
+pub(crate) fn next_frame(start: Instant, end: Instant, quiet: Duration) -> Instant {
+    (start + FRAME).max(end + quiet)
+}
+
 fn tx(id: u8) -> u8 {
     if id == DOCK_ZONE { BASE } else { MOUSE }
 }

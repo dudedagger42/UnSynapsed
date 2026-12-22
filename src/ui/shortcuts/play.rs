@@ -97,7 +97,7 @@ impl App {
             },
             &self.shortcuts.writer,
             next,
-            ctx,
+            &wake(ctx),
         ) {
             Ok(session) => {
                 self.shortcuts

@@ -1,6 +1,6 @@
 //! The player never owns a USB device. Send one command to the UI and
 //! wait for that particular worker job before advancing the timeline.
-use crate::bindings::switch::Action;
+use crate::{bindings::switch::Action, wake::Wake};
 use anyhow::{Context, Result, bail, ensure};
 use std::{
     sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError},
@@ -23,14 +23,14 @@ impl Request {
 }
 pub(super) struct Sender {
     tx: SyncSender<Request>,
-    ctx: eframe::egui::Context,
+    wake: Wake,
 }
-pub(super) fn channel(ctx: &eframe::egui::Context) -> (Sender, Receiver<Request>) {
+pub(super) fn channel(wake: &Wake) -> (Sender, Receiver<Request>) {
     let (tx, rx) = mpsc::sync_channel(1);
     (
         Sender {
             tx,
-            ctx: ctx.clone(),
+            wake: wake.clone(),
         },
         rx,
     )
@@ -69,7 +69,7 @@ impl Sender {
                 done,
             })
             .map_err(|_| anyhow::anyhow!("Macro device controller unavailable"))?;
-        self.ctx.request_repaint();
+        self.wake.now();
         loop {
             ensure!(
                 matches!(cancel.try_recv(), Err(TryRecvError::Empty)) && focused(),
@@ -98,7 +98,7 @@ mod tests {
             atomic::{AtomicBool, Ordering},
         };
         for mode in 0..4 {
-            let (sender, rx) = channel(&eframe::egui::Context::default());
+            let (sender, rx) = channel(&Wake::default());
             let (cancel, stop) = mpsc::channel();
             let light = Scene {
                 target: Output::Mouse,
@@ -142,7 +142,7 @@ mod tests {
     #[test]
     fn desktop_switch_waits_for_confirmation_and_breaks_on_cancel_or_failure() {
         for mode in 0..3 {
-            let (sender, rx) = channel(&eframe::egui::Context::default());
+            let (sender, rx) = channel(&Wake::default());
             let (cancel, stop) = mpsc::channel();
             let act = Action::Navigate {
                 model: 44,

@@ -2,7 +2,7 @@
 //! Linux drivers/hid/hid-razer.c documents the mode 2 feature report on
 //! interface 2. OpenRazer razerkbd_driver.c reads 00:84 on the keyboard's
 //! control interface. Some firmware also changes Fn while in this mode.
-use super::{Command, Health, Host, Job, Link, Modes, RequestId, TIMEOUT, Temporary};
+use super::{Command, Health, Host, Link, Modes, TIMEOUT, Temporary};
 use crate::foreground::Target;
 use anyhow::{Context, Result, bail, ensure};
 use std::{
@@ -25,7 +25,7 @@ impl Host {
             "No macro keys on this keyboard"
         );
         let guard = Guard {
-            host: Host(self.0.clone()),
+            host: self.clone(),
             pid,
             health: Arc::new(Mutex::new(Ok(Instant::now()))),
             active: Arc::new(()),
@@ -45,13 +45,7 @@ impl Guard {
             health: self.health.clone(),
             start,
         };
-        self.host
-            .0
-            .send(super::Request {
-                id: RequestId(0),
-                job: Job::InputMode(Command::Legacy(request)),
-            })
-            .map_err(|_| anyhow::anyhow!("Device worker stopped"))
+        self.host.send(Command::Legacy(request))
     }
     pub(crate) fn check(&self) -> Result<()> {
         super::check_health(&self.health)

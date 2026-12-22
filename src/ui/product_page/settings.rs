@@ -191,7 +191,9 @@ fn custom_panel(p: &Product, name: &str) -> bool {
         return true;
     }
     use crate::catalog::onboard::actuation::behavior;
-    if name == crate::game_keys::pad::INPUT_PANEL && crate::game_keys::pad::can_toggle_input(p) {
+    if name == crate::game_input::quick::INPUT_PANEL
+        && crate::game_input::quick::can_toggle_input(p)
+    {
         return true;
     }
     if (name == "Dual-Purpose Modifier Keys"
@@ -979,8 +981,9 @@ impl App {
             self.port_card(ui, p, form);
             return;
         }
-        if crate::game_keys::typing::supported(p.pid) && g.name == crate::game_keys::typing::TITLE {
-            use crate::game_keys::typing;
+        if crate::game_input::typing::supported(p.pid) && g.name == crate::game_input::typing::TITLE
+        {
+            use crate::game_input::typing;
             let field = typing::field();
             let old = typing::enabled(form.get(&field));
             let mut on = old;

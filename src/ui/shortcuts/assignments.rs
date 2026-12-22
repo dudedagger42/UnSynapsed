@@ -636,7 +636,7 @@ impl App {
                     if small(ui, "Retry Wayland access").clicked() {
                         self.shortcuts
                             .registry
-                            .prepare_portal(ui.ctx(), BTreeSet::new());
+                            .prepare_portal(&wake(ui.ctx()), BTreeSet::new());
                     }
                 }
             }
@@ -951,7 +951,7 @@ impl App {
         keys.extend(added.iter().map(|l| l.chord));
         self.shortcuts
             .registry
-            .set_with_mouse(ctx, keys, Link::mouse_triggers(&links));
+            .set_with_mouse(&wake(ctx), keys, Link::mouse_triggers(&links));
         if let Some((chord, e)) = added.iter().find_map(|l| {
             self.shortcuts
                 .registry
@@ -960,7 +960,9 @@ impl App {
                 .cloned()
                 .map(|e| (l.chord, e))
         }) {
-            self.shortcuts.registry.set_with_mouse(ctx, old, old_mouse);
+            self.shortcuts
+                .registry
+                .set_with_mouse(&wake(ctx), old, old_mouse);
             self.shortcuts.unavailable.insert(chord);
             self.shortcuts.inline.error =
                 Some("Choose the action again to try the next free shortcut.".into());
@@ -971,12 +973,16 @@ impl App {
             return false;
         }
         if !self.save_global_links(links) {
-            self.shortcuts.registry.set_with_mouse(ctx, old, old_mouse);
+            self.shortcuts
+                .registry
+                .set_with_mouse(&wake(ctx), old, old_mouse);
             return false;
         }
         if next.is_some_and(|lib| !self.update_library(lib)) {
             self.save_global_links(original);
-            self.shortcuts.registry.set_with_mouse(ctx, old, old_mouse);
+            self.shortcuts
+                .registry
+                .set_with_mouse(&wake(ctx), old, old_mouse);
             return false;
         }
         self.reset_assignment_link();

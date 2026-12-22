@@ -670,7 +670,7 @@ impl App {
             }
             MouseButton6 { model } => {
                 if self.button6_available(model) && self.shortcuts.button6.is_none() {
-                    match playback::Session::button6(key, ctx) {
+                    match playback::Session::button6(key, &wake(ctx)) {
                         Ok(s) => self.shortcuts.button6 = Some(s),
                         Err(e) => self.info(e.to_string()),
                     }
@@ -728,7 +728,9 @@ impl App {
         self.poll_shortcut_playback(ctx);
         if let Some(take) = &mut self.editor.game_take {
             self.shortcuts.waiting.clear();
-            self.shortcuts.registry.set(ctx, BTreeSet::from([take.key]));
+            self.shortcuts
+                .registry
+                .set(&wake(ctx), BTreeSet::from([take.key]));
             if self.shortcuts.registry.poll() == Some(take.key) {
                 take.trigger(crate::foreground::target());
                 ctx.request_repaint();
@@ -760,13 +762,15 @@ impl App {
                 routes.retain(|(key, _)| *key != l.chord);
                 routes.insert((l.chord, kind));
             }
-            self.shortcuts.registry.prepare_portal(ctx, routes);
+            self.shortcuts.registry.prepare_portal(&wake(ctx), routes);
             keys
         } else {
             keys
         };
         let mouse = Link::mouse_triggers(self.global_links());
-        self.shortcuts.registry.set_with_mouse(ctx, keys, mouse);
+        self.shortcuts
+            .registry
+            .set_with_mouse(&wake(ctx), keys, mouse);
         let blocked = self.recorder.is_some()
             || self.product.calibrating_switch()
             || self.macro_update_open()
@@ -954,7 +958,7 @@ impl App {
                 {
                     self.shortcuts
                         .registry
-                        .prepare_portal(ui.ctx(), BTreeSet::new());
+                        .prepare_portal(&wake(ui.ctx()), BTreeSet::new());
                 }
             }
             if !portal {

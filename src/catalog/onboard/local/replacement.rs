@@ -1,7 +1,7 @@
 //! The device mode and the optional wheel filter belong to the same test.
 //! The wheel filter is acquired first and released last, even on error.
 use super::{Control, Listener, Result, Rule, Sample, Signal, Trigger, ensure, keypad};
-use crate::worker::input_mode::{Guard, Host, Mode};
+use crate::input_mode::{Guard, Host, Mode};
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 mod diagonal;

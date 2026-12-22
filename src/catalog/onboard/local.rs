@@ -313,28 +313,28 @@ impl Session {
         pid: u16,
         lib: &Library,
         eight: bool,
-        worker: &crate::worker::Worker,
+        mode: crate::input_mode::Host,
     ) -> Result<Self> {
-        Self::open(pid, lib, eight, worker, None)?
+        Self::open(pid, lib, eight, mode, None)?
             .context("Save a supported Standard assignment first")
     }
     pub fn resume(
         pid: u16,
         lib: &Library,
         eight: bool,
-        worker: &crate::worker::Worker,
+        mode: crate::input_mode::Host,
         approved: &Automatic,
     ) -> Result<Option<Self>> {
         if approved.paused {
             return Ok(None);
         }
-        Self::open(pid, lib, eight, worker, Some(approved))
+        Self::open(pid, lib, eight, mode, Some(approved))
     }
     fn open(
         pid: u16,
         lib: &Library,
         eight: bool,
-        worker: &crate::worker::Worker,
+        mode: crate::input_mode::Host,
         auto: Option<&Automatic>,
     ) -> Result<Option<Self>> {
         let p = PRODUCTS.get(&pid).context("Unknown input device")?;
@@ -378,7 +378,6 @@ impl Session {
         let state = Arc::new(Control::automatic(automatic));
         let ctl = state.clone();
         let input = rules.clone();
-        let mode = worker.input_mode();
         let worker = thread::Builder::new().name("local controls".into()).spawn(
             crate::catalog::units::scoped(move || run(pid, &input, eight, &ctl, mode)),
         )?;
@@ -655,7 +654,7 @@ fn run(
     rules: &[Rule],
     eight: bool,
     ctl: &Control,
-    mode: crate::worker::input_mode::Host,
+    mode: crate::input_mode::Host,
 ) -> Result<()> {
     let mut device = Listener::open(pid, rules.iter().map(|r| r.trigger))?;
     let mut capture = None;
@@ -701,7 +700,7 @@ fn listen(
     rules: &[Rule],
     eight: bool,
     ctl: &Control,
-    mode: &crate::worker::input_mode::Host,
+    mode: &crate::input_mode::Host,
     device: &mut Listener,
     capture: &mut Option<Capture>,
 ) -> Result<()> {

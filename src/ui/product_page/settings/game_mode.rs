@@ -6,7 +6,7 @@ use crate::catalog::{
     Value,
     gaming::{self, CHOICES, ONLY},
 };
-use crate::game_keys::blocking::{Keys, Session};
+use crate::game_input::blocking::{Keys, Session};
 
 pub(in crate::ui) fn picker(ui: &mut Ui, value: &mut Value) {
     let mut on = *value != CHOICES[0];

@@ -1453,7 +1453,7 @@ mod tests {
     fn automatic_links_restore_only_reviewed_actions_after_restart() -> Result<()> {
         use crate::{
             bindings::{ActionKind, Binding, Sequence, Step},
-            game_keys::Config,
+            game_input::Config,
             games::{Game, LocalKeys},
             product::{Assignment, Profiles},
         };

@@ -4,7 +4,7 @@ mod linked;
 use super::*;
 use crate::{
     catalog::{PRODUCTS, Product},
-    game_keys::{Config, Session},
+    game_input::{Config, Session},
 };
 use std::time::{Duration, Instant};
 
@@ -21,7 +21,7 @@ pub(super) struct State {
     failed_link: Option<String>,
     tester: Option<PadTest>,
     check: Option<Instant>,
-    pub(super) blocks: Option<crate::game_keys::blocking::Session>,
+    pub(super) blocks: Option<crate::game_input::blocking::Session>,
 }
 impl App {
     pub(in crate::ui) fn foreground_inputs(&self, pid: u16) -> bool {
@@ -87,7 +87,7 @@ impl App {
             return;
         }
         let (pid, name) = (s.pid, s.profile.clone());
-        if crate::game_keys::typing::supported(pid) {
+        if crate::game_input::typing::supported(pid) {
             let flip = s.typing_requested();
             let mut typing = self
                 .library
@@ -95,7 +95,9 @@ impl App {
                 .get(&pid)
                 .and_then(|set| set.preferences.get(&name))
                 .is_some_and(|prefs| {
-                    crate::game_keys::typing::enabled(prefs.get(&crate::game_keys::typing::field()))
+                    crate::game_input::typing::enabled(
+                        prefs.get(&crate::game_input::typing::field()),
+                    )
                 });
             if flip {
                 typing = !typing;
@@ -107,9 +109,9 @@ impl App {
                     .preferences
                     .entry(name)
                     .or_default();
-                let label = crate::game_keys::typing::mode(typing);
+                let label = crate::game_input::typing::mode(typing);
                 prefs.insert(
-                    crate::game_keys::typing::field(),
+                    crate::game_input::typing::field(),
                     crate::product::Preference::Choice(label.into()),
                 );
                 if !self.update_library(next) {
@@ -433,7 +435,7 @@ impl App {
 struct PadTest {
     pid: u16,
     profile: String,
-    sensor: crate::game_keys::Tester,
+    sensor: crate::game_input::Tester,
     frame: crate::game_keys::pad::Frame,
 }
 impl App {
@@ -552,7 +554,7 @@ impl App {
             )
             .clicked()
         {
-            match crate::game_keys::Tester::start(&plan, &self.worker) {
+            match crate::game_input::Tester::start(&plan, &self.worker) {
                 Ok(sensor) => {
                     self.game_keys.tester = Some(PadTest {
                         pid: p.pid,

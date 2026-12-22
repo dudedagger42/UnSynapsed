@@ -191,7 +191,7 @@ fn a_cancelled_macro_key_request_cannot_release_a_newer_session() -> Result<()> 
         app: "example".into(),
         window: 0,
     };
-    let host = Host(tx);
+    let host = Host::new(move |cmd| tx.send(cmd).is_ok());
     assert!(host.legacy_keys(0x011c, &target).is_err());
     drop(host.legacy_keys(0x011a, &target)?);
     let (device, state) = link(0x011a, 0);
@@ -201,10 +201,7 @@ fn a_cancelled_macro_key_request_cannot_release_a_newer_session() -> Result<()> 
         .0
         .insert(0x011a, (lease, Arc::new(Mutex::new(Ok(Instant::now())))));
     for _ in 0..2 {
-        let Job::InputMode(command) = rx.try_recv()?.job else {
-            panic!("Unexpected input request")
-        };
-        assert!(modes.process(command, false).is_none());
+        assert!(modes.process(rx.try_recv()?, false).is_none());
     }
     assert_eq!(state.borrow().writes, [2]);
     drop(modes);
