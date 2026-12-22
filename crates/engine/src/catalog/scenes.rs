@@ -583,6 +583,16 @@ impl Player {
         }
     }
 }
+/// Devices that did not start, each with its own reason.
+pub type Failures = BTreeMap<Output, String>;
+const INTERRUPTED: &str = "Scene interrupted. Check device lighting";
+pub fn describe(failed: &Failures) -> String {
+    failed
+        .iter()
+        .map(|(t, reason)| format!("{}: {reason}", t.name()))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
 #[derive(Default)]
 pub struct Bank(BTreeMap<Output, Player>, Option<Box<cooler::Cooler>>);
 impl Bank {
@@ -642,43 +652,59 @@ impl Bank {
             }
         }
     }
-    pub fn start(&mut self, group: &Group, routes: &radio::Routes) -> Result<()> {
+    /// Start every device that can start. Returns the others with a reason.
+    pub fn start(&mut self, group: &Group, routes: &radio::Routes) -> Result<Failures> {
+        self.start_with(group, routes, |pid| open(pid, routes))
+    }
+    fn start_with(
+        &mut self,
+        group: &Group,
+        routes: &radio::Routes,
+        open: impl Fn(u16) -> Result<Link>,
+    ) -> Result<Failures> {
         ensure!(
             group.token != 0 && !group.targets.is_empty(),
             "No lighting destination"
         );
+        let mut failed = Failures::new();
         let mut next = BTreeMap::new();
         let mut lights = None;
         for (&target, program) in &group.targets {
             let Output::Product(model) = target else {
                 continue;
             };
-            let panel = group.panels.get(&model).context("Inspect lighting first")?;
-            if target == cooler::TARGET {
-                lights = Some(Box::new(cooler::Cooler::prepare(
-                    self.1.as_deref(),
+            let prepared = (|| -> Result<()> {
+                let panel = group.panels.get(&model).context("Inspect lighting first")?;
+                if target == cooler::TARGET {
+                    lights = Some(Box::new(cooler::Cooler::prepare(
+                        self.1.as_deref(),
+                        panel,
+                        group,
+                        program,
+                    )?));
+                    return Ok(());
+                }
+                let prior = self.0.get(&target);
+                ensure!(
+                    PRODUCTS.get(&panel.pid).is_some_and(|p| p.model == model)
+                        && prior.map(|p| p.token) == group.replacing.get(&target).copied()
+                        && prior.is_none_or(|p| p.token != group.token),
+                    "The lighting target changed."
+                );
+                let p = Player::prepare(
+                    open(panel.pid)?,
+                    routes,
                     panel,
                     group,
-                    program,
-                )?));
-                continue;
+                    program.clone(),
+                    prior,
+                )?;
+                next.insert(target, p);
+                Ok(())
+            })();
+            if let Err(e) = prepared {
+                failed.insert(target, format!("{e:#}"));
             }
-            let prior = self.0.get(&target);
-            ensure!(
-                PRODUCTS.get(&panel.pid).is_some_and(|p| p.model == model)
-                    && prior.map(|p| p.token) == group.replacing.get(&target).copied()
-                    && prior.is_none_or(|p| p.token != group.token),
-                "The lighting target changed."
-            );
-            let p = Player::prepare(
-                open(panel.pid, routes)?,
-                routes,
-                panel,
-                group,
-                program.clone(),
-                prior,
-            )?;
-            next.insert(target, p);
         }
         for (t, mut player) in next {
             let attempt = (|| {
@@ -688,29 +714,35 @@ impl Bank {
                 }
                 player.frame()
             })();
-            if let Err(e) = attempt {
-                let own = player.restore();
-                let others = self.stop(Some(group.token), None, None);
-                if own.is_err() || others.is_err() {
-                    return Err(e).context("Scene interrupted. Check device lighting");
+            match attempt {
+                Ok(()) => {
+                    self.0.insert(t, player);
                 }
-                return Err(e);
+                Err(e) => {
+                    let e = if player.restore().is_err() {
+                        e.context(INTERRUPTED)
+                    } else {
+                        e
+                    };
+                    failed.insert(t, format!("{e:#}"));
+                }
             }
-            self.0.insert(t, player);
         }
         if let Some(mut scene) = lights {
-            if let Err(err) = scene.activate(self.1.as_deref_mut()) {
-                let before = self.1.take().map(|mut v| v.stop()).transpose();
-                let failed = scene.stop();
-                let rest = self.stop(Some(group.token), None, None);
-                if failed.is_err() || before.is_err() || rest.is_err() {
-                    return Err(err).context("Scene interrupted. Check device lighting");
+            match scene.activate(self.1.as_deref_mut()) {
+                Ok(()) => self.1 = Some(scene),
+                Err(e) => {
+                    let before = self.1.take().map(|mut v| v.stop()).transpose();
+                    let e = if scene.stop().is_err() || before.is_err() {
+                        e.context(INTERRUPTED)
+                    } else {
+                        e
+                    };
+                    failed.insert(cooler::TARGET, format!("{e:#}"));
                 }
-                return Err(err);
             }
-            self.1 = Some(scene);
         }
-        Ok(())
+        Ok(failed)
     }
     pub fn stop(
         &mut self,
@@ -736,28 +768,36 @@ impl Bank {
         }
         error.map_or(Ok(()), Err)
     }
+    /// One failed device stops alone. Every failure is reported.
     pub fn tick(&mut self) -> Result<()> {
-        let mut error = None;
-        let mut restore_failure = None;
+        let mut errors = Vec::new();
+        let mut unrestored = Vec::new();
+        let check = "Check device lighting before playing again";
         if let Some(l) = self.1.as_mut()
             && let Err(e) = l.frame()
         {
-            error = Some(e.context("Stopped cooler lighting"));
-            restore_failure = l.stop().err();
+            errors.push(format!("{:#}", e.context("Stopped cooler lighting")));
+            if let Err(e) = l.stop() {
+                unrestored.push(format!("{:#}", e.context(check)));
+            }
             self.1 = None;
         }
-        for (_, p) in self.0.extract_if(.., |t, p| match p.frame() {
+        for (t, p) in self.0.extract_if(.., |t, p| match p.frame() {
             Ok(()) => false,
             Err(e) => {
-                error = Some(e.context(format!("Stopped lighting for {}", t.name())));
+                let e = e.context(format!("Stopped lighting for {}", t.name()));
+                errors.push(format!("{e:#}"));
                 true
             }
         }) {
             if let Err(e) = p.restore() {
-                restore_failure = Some(e.context("Check device lighting before playing again"));
+                let e = e.context(format!("{}. {check}", t.name()));
+                unrestored.push(format!("{e:#}"));
             }
         }
-        restore_failure.or(error).map_or(Ok(()), Err)
+        errors.append(&mut unrestored);
+        ensure!(errors.is_empty(), "{}", errors.join("\n"));
+        Ok(())
     }
 }
 

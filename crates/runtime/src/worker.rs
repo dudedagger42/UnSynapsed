@@ -222,7 +222,8 @@ pub enum Reply {
     Actuation(u16, Result<Box<actuation::Snapshot>, String>),
     GlobalBrightness(crate::brightness::Report),
     Backlight(u16, Result<u8, String>),
-    Scene(Result<(), String>),
+    /// Devices that did not start or an error when none did.
+    Scene(Result<scenes::Failures, String>),
     ObservedDpi(sensitivity::Change),
     #[cfg(windows)]
     LightingOwner(u16, Result<crate::catalog::dynamic_lighting::Owner, String>),
@@ -293,11 +294,7 @@ pub enum Reply {
         Result<crate::catalog::calibration::surfaces::Mat, String>,
     ),
     /// The text describes a success. It never claims more than was read back.
-    QuickLighting(
-        u16,
-        &'static str,
-        Result<crate::catalog::Readings, String>,
-    ),
+    QuickLighting(u16, &'static str, Result<crate::catalog::Readings, String>),
     Wheel(
         u16,
         Result<Box<crate::wheel::Snapshot>, String>,
@@ -1034,9 +1031,7 @@ fn aborted(job: Job, reason: String) -> Reply {
         Job::Fans(r) => Reply::Controls(r.pid, Err(reason)),
         Job::Cooling(r) => Reply::Controls(r.pid, Err(reason)),
         Job::Screen(r) => Reply::ScreenStatus(r.before.pid, Err(reason)),
-        Job::QuickLighting(plan) => {
-            Reply::QuickLighting(plan.pid, plan.outcome(), Err(reason))
-        },
+        Job::QuickLighting(plan) => Reply::QuickLighting(plan.pid, plan.outcome(), Err(reason)),
         _ => Reply::Error(reason),
     }
 }
@@ -1388,7 +1383,9 @@ impl Session {
             }
             Job::StopScene(token, only) => {
                 return Ok(Reply::Scene(
-                    self.stop_group(token, only).map_err(|e| format!("{e:#}")),
+                    self.stop_group(token, only)
+                        .map(|()| Default::default())
+                        .map_err(|e| format!("{e:#}")),
                 ));
             }
             Job::Switch(ticket) => {

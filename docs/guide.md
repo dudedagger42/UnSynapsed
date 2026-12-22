@@ -391,6 +391,10 @@ Automatic polling requires UnSynapsed to keep running. On Windows it continues i
 
 On a 2024 Blade 16 (USB ID `02B7`), link the keyboard zones, select **Static** under **Quick Effect** and confirm the color. The app sends a temporary color to the whole keyboard. The keyboard acknowledges the commands but cannot report that color back. Sleep or reconnect can reset it.
 
+The 2023 Blade 16 (`029F`) works the same way and also plays Gamer Room scenes, with one color at a time on the whole keyboard. It ignores the other built-in effects even though it accepts them. Gamer Room asks before replacing its color because the keyboard cannot report it.
+
+Close Razer Synapse and other lighting apps before you play a scene. The Razer Chroma services can keep running after Synapse closes and replace the colors. UnSynapsed shows a warning while they run and never stops them.
+
 To adjust **lift-off distance (LOD)** on the wired Cobra or original Viper Mini, choose **Read controls** and open **Calibration**. These experimental settings use relative levels from 1 to 10. Lower levels stop tracking sooner when you lift the mouse. The actual distance depends on the surface. Neither model offers a separate landing adjustment.
 
 - On the **wired Cobra** (`00A3`), release the **Lift-off range** slider to apply a new level directly. Click **Use this level** to apply the displayed value without moving the slider. You can also save different levels for named mats.

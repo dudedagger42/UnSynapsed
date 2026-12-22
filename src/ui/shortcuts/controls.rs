@@ -11,7 +11,7 @@ impl State {
         };
         let result = match r {
             Reply::Switched(Ok(_)) if !request.action.lighting() => Ok(()),
-            Reply::Scene(Ok(())) if request.action.lighting() => Ok(()),
+            Reply::Scene(Ok(_)) if request.action.lighting() => Ok(()),
             Reply::Switched(Err(e)) | Reply::Scene(Err(e)) | Reply::Error(e) => {
                 Err(anyhow::anyhow!("{e}"))
             }

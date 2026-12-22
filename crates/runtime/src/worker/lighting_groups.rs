@@ -1,6 +1,6 @@
 //! Route one synchronized play or stop across dedicated and discovered zones.
 use super::*;
-use crate::catalog::{Control, onboard::Request as Memory};
+use crate::catalog::{Control, onboard::Request as Memory, scenes::Failures};
 impl Job {
     pub fn writes_lighting(&self) -> bool {
         match self {
@@ -55,29 +55,34 @@ impl Session {
             .chain(self.panels.tokens())
             .collect()
     }
-    pub(super) fn play_group(&mut self, mut group: Group) -> Result<()> {
+    /// Play on every device that can start and name the others. It is an
+    /// error only when nothing plays.
+    pub(super) fn play_group(&mut self, mut group: Group) -> Result<Failures> {
         group.route()?;
-        let request = group.dedicated();
-        if let Some(r) = &request {
-            anyhow::ensure!(
-                self.link.as_ref().is_some_and(|l| l.pid == r.pid)
-                    && self.observed_slot == Some(r.slot),
-                "Refresh the device before starting a scene."
-            );
-            anyhow::ensure!(
-                !r.targets.keys().any(|&t| self.lighting.overriding(t)),
-                "A lighting rule is dimming the device. Wake it first."
-            );
+        let mut failed = Failures::new();
+        let dedicated: Vec<_> = group
+            .targets
+            .keys()
+            .copied()
+            .filter(|t| t.dedicated().is_some())
+            .collect();
+        let mut request = group.dedicated();
+        if let Some(r) = &request
+            && let Err(e) = self.check_dedicated(r)
+        {
+            failed.extend(dedicated.iter().map(|&t| (t, format!("{e:#}"))));
+            request = None;
         }
-        #[cfg(windows)]
-        for panel in group.panels.values() {
-            self.require_app_lighting(panel.pid)?;
+        for (&model, panel) in &group.panels {
+            if let Err(e) = self.free_lighting(panel.pid) {
+                failed.insert(Output::Product(model), format!("{e:#}"));
+            }
         }
-        for panel in group.panels.values() {
-            self.extra.stop_power(panel.pid)?;
-            self.adaptive.release(panel.pid, &mut self.panels)?;
+        let count = group.targets.len();
+        group.targets.retain(|t, _| !failed.contains_key(t));
+        if !group.targets.is_empty() {
+            failed.extend(self.panels.start(&group, &self.radios)?);
         }
-        self.panels.start(&group, &self.radios)?;
         if let Some(r) = request {
             let result = self
                 .link
@@ -85,13 +90,29 @@ impl Session {
                 .context("Connect the device first.")
                 .and_then(|l| self.live.preview(l, r, self.power.0));
             if let Err(e) = result {
-                if let Err(failure) = self.panels.stop(Some(group.token), None, None) {
-                    return Err(e).context(format!("Could not restore all lights. {failure:#}"));
-                }
-                return Err(e);
+                failed.extend(dedicated.iter().map(|&t| (t, format!("{e:#}"))));
             }
         }
+        anyhow::ensure!(failed.len() < count, "{}", scenes::describe(&failed));
+        Ok(failed)
+    }
+    fn check_dedicated(&self, r: &crate::studio::Request) -> Result<()> {
+        anyhow::ensure!(
+            self.link.as_ref().is_some_and(|l| l.pid == r.pid)
+                && self.observed_slot == Some(r.slot),
+            "Refresh the device before starting a scene."
+        );
+        anyhow::ensure!(
+            !r.targets.keys().any(|&t| self.lighting.overriding(t)),
+            "A lighting rule is dimming the device. Wake it first."
+        );
         Ok(())
+    }
+    fn free_lighting(&mut self, pid: u16) -> Result<()> {
+        #[cfg(windows)]
+        self.require_app_lighting(pid)?;
+        self.extra.stop_power(pid)?;
+        self.adaptive.release(pid, &mut self.panels)
     }
     pub(super) fn stop_group(&mut self, token: u64, only: Option<Output>) -> Result<()> {
         self.adaptive
@@ -334,6 +355,26 @@ mod tests {
                 "{control:?}"
             );
         }
+    }
+    #[test]
+    fn a_group_that_cannot_start_names_every_device() {
+        use crate::studio::Program;
+        let program = Program::Preset(Light::default());
+        let targets = [Output::Mouse, Output::Dock, Output::Product(0x2d7)];
+        let group = Group {
+            pid: 0,
+            slot: 1,
+            token: 1,
+            targets: targets.into_iter().map(|t| (t, program.clone())).collect(),
+            replacing: Default::default(),
+            panels: Default::default(),
+            start: Instant::now(),
+            takeover: false,
+        };
+        let error = Session::default().play_group(group).unwrap_err();
+        let text = error.to_string();
+        assert_eq!(text.lines().count(), 3, "{text}");
+        assert!(text.contains("Refresh the device") && text.contains("Inspect lighting first"));
     }
     #[test]
     fn global_dial_checks_the_link_and_slot_and_leaves_stored_profiles_alone() -> Result<()> {

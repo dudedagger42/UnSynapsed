@@ -196,7 +196,14 @@ fn an_unchanged_picture_sends_nothing() -> Result<()> {
 
 #[test]
 fn a_refused_row_stops_and_a_missing_reply_does_not() -> Result<()> {
-    for (status, works) in [(0, true), (1, true), (2, true), (4, true), (3, false), (5, false)] {
+    for (status, works) in [
+        (0, true),
+        (1, true),
+        (2, true),
+        (4, true),
+        (3, false),
+        (5, false),
+    ] {
         let state = device(&HUNTSMAN);
         state.borrow_mut().row_status = status;
         let mut p = player(0x0226, &state, program(Kind::Wave, [0; 3]))?;
@@ -277,5 +284,65 @@ fn a_blade_row_or_activation_that_is_refused_stops_the_scene() -> Result<()> {
         let s = state.borrow();
         assert_eq!(s.writes.iter().filter(|b| b[6] == 3).count(), sent);
     }
+    Ok(())
+}
+
+#[test]
+fn one_device_that_cannot_start_does_not_stop_the_others() -> Result<()> {
+    let routes = radio::Routes::new();
+    let program = program(Kind::Wave, [0; 3]);
+    let outputs = [0x00aa, 0x0226, 0x029f].map(Output::Product);
+    let devices = BTreeMap::from([
+        (0x00ab, device(&BASILISK)),
+        (0x0226, device(&HUNTSMAN)),
+        (0x029f, device(&BLADE)),
+    ]);
+    let mut group = Group {
+        targets: outputs.map(|t| (t, program.clone())).into(),
+        ..group(
+            0x0226,
+            &Panel::capture(&mut link(0x0226, &devices[&0x0226]), &routes)?.0,
+            &program,
+            9,
+            true,
+        )
+    };
+    for (&pid, state) in &devices {
+        let panel = Panel::capture(&mut link(pid, state), &routes)?.0;
+        group.panels.insert(PRODUCTS[&pid].model, panel);
+    }
+    let open = |missing: u16| {
+        let devices = &devices;
+        move |pid: u16| {
+            ensure!(pid != missing, "Device is asleep");
+            Ok(link(pid, &devices[&pid]))
+        }
+    };
+    // The mouse does not open and the keyboard refuses its first row.
+    devices[&0x0226].borrow_mut().row_status = 3;
+    let mut bank = Bank::default();
+    let failed = bank.start_with(&group, &routes, open(0x00ab))?;
+    assert_eq!(failed.keys().copied().collect::<Vec<_>>(), outputs[..2]);
+    assert_eq!(failed[&outputs[0]], "Device is asleep");
+    assert!(failed[&outputs[1]].contains("refused lighting"));
+    assert_eq!(bank.tokens().collect::<Vec<_>>(), [(outputs[2], 9)]);
+    let text = describe(&failed);
+    assert_eq!(text.lines().count(), 2, "{text}");
+    // The keyboard is back on its original effect.
+    assert_eq!(devices[&0x0226].borrow().live[&5][2], 1);
+
+    // A device that fails later also stops alone and is named.
+    devices[&0x0226].borrow_mut().row_status = 2;
+    let mut bank = Bank::default();
+    for state in devices.values() {
+        assert_eq!(state.borrow().commit_status, 2);
+    }
+    group.replacing.clear();
+    assert!(bank.start_with(&group, &routes, open(0))?.is_empty());
+    devices[&0x0226].borrow_mut().row_status = 3;
+    std::thread::sleep(Duration::from_millis(30));
+    let error = bank.tick().unwrap_err().to_string();
+    assert!(error.contains(PRODUCTS[&0x0226].name), "{error}");
+    assert_eq!(bank.tokens().count(), 2);
     Ok(())
 }

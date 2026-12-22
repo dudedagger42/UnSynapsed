@@ -23,11 +23,14 @@ struct Run {
     targets: BTreeMap<Output, Program>,
     game: bool,
     start: Instant,
+    /// Requested devices that were left out before starting.
+    skipped: scenes::Failures,
 }
 impl Run {
     fn single(&self, t: Output) -> Self {
         Self {
             targets: BTreeMap::from([(t, self.targets[&t].clone())]),
+            skipped: Default::default(),
             ..self.clone()
         }
     }
@@ -288,21 +291,23 @@ impl App {
             targets,
             game,
             start: Instant::now(),
+            skipped: Default::default(),
         });
     }
     /// Start from a visible Play button. If another app's custom lighting
     /// would be replaced, ask first. Everything else uses `start_scene`,
     /// which never replaces it.
     pub(super) fn request_scene(&mut self, title: String, targets: BTreeMap<Output, Program>) {
-        let run = Run {
+        let mut run = Run {
             title,
             targets,
             game: false,
             start: Instant::now(),
+            skipped: Default::default(),
         };
         if self.takeovers(&run).is_empty() {
             self.play_scene(run);
-        } else if let Some(group) = self.group(&run, true) {
+        } else if let Some(group) = self.group(&mut run, true) {
             self.studio.review = Some(run);
             self.confirmation = Some(Job::Scene(group));
         }
@@ -313,7 +318,7 @@ impl App {
             && accepted
         {
             run.start = Instant::now();
-            if let Some(group) = self.group(&run, true) {
+            if let Some(group) = self.group(&mut run, true) {
                 self.launch(run, group);
             } else {
                 self.msg = "The lighting device changed. Try again.".into();
@@ -375,26 +380,44 @@ impl App {
                 .map(|why| format!("Only whole zones are available: {why}.")),
         }
     }
-    fn play_scene(&mut self, run: Run) {
-        if !self.takeovers(&run).is_empty() {
+    fn play_scene(&mut self, mut run: Run) {
+        for t in self.takeovers(&run) {
+            run.targets.remove(&t);
+            run.skipped.insert(
+                t,
+                "Press Play in Gamer Room to replace its current lighting.".into(),
+            );
+        }
+        if run.targets.is_empty() && !run.skipped.is_empty() {
             self.msg =
                 "The current lighting cannot be restored. Press Play in Gamer Room to replace it."
                     .into();
             return;
         }
-        if let Some(group) = self.group(&run, false) {
+        if let Some(group) = self.group(&mut run, false) {
             self.launch(run, group);
         }
     }
-    fn group(&mut self, run: &Run, takeover: bool) -> Option<Group> {
-        if !self.scene_ready() || run.targets.is_empty() {
+    /// Leaves out devices that cannot play, so they never stop the others.
+    fn group(&mut self, run: &mut Run, takeover: bool) -> Option<Group> {
+        if !self.scene_ready() {
+            return None;
+        }
+        run.targets.retain(|&target, p| {
+            let playable = self.can_play_target(target) && self.scene_supported(p, target);
+            if !playable {
+                let reason = self
+                    .lighting_problem(target)
+                    .unwrap_or_else(|| "This device cannot play this effect.".into());
+                run.skipped.insert(target, reason);
+            }
+            playable
+        });
+        if run.targets.is_empty() {
             return None;
         }
         let mut panels = BTreeMap::new();
-        for (&target, p) in &run.targets {
-            if !self.can_play_target(target) || !self.scene_supported(p, target) {
-                return None;
-            }
+        for &target in run.targets.keys() {
             if let Output::Product(model) = target
                 && let Some(panel) = self.prepared_panel(model)
             {
@@ -435,26 +458,32 @@ impl App {
             self.studio.pending = Some(Pending::Stop(id, only));
         }
     }
-    pub(super) fn scene_result(&mut self, result: Result<(), String>) {
+    pub(super) fn scene_result(&mut self, result: Result<scenes::Failures, String>) {
         let Some(op) = self.studio.pending.take() else {
             return;
         };
         match op {
-            Pending::Start(token, run) if result.is_ok() => {
+            Pending::Start(token, mut run) if result.is_ok() => {
+                let mut failed = result.clone().unwrap_or_default();
+                run.targets.retain(|t, _| !failed.contains_key(t));
+                self.inspect_again(failed.keys().copied());
+                failed.append(&mut run.skipped);
                 self.notify_scene(&run.title);
                 self.msg = format!("Playing “{}”", run.title);
-                self.studio.started(token, run);
-            }
-            Pending::Start(_, run) => {
-                // Read the device again so a retry starts from its real state.
-                for t in run.targets.into_keys() {
-                    if let Output::Product(model) = t
-                        && let Some(pid) = self.hardware.profile_connection(model)
-                    {
-                        self.studio.panels.remove(&pid);
+                if !failed.is_empty() {
+                    let missing = scenes::describe(&failed);
+                    if run.game {
+                        self.msg.push_str(&format!(". Not playing on {missing}"));
+                    } else {
+                        self.info(format!(
+                            "Playing “{}”, but not on every device.\n{missing}",
+                            run.title
+                        ));
                     }
                 }
+                self.studio.started(token, run);
             }
+            Pending::Start(_, run) => self.inspect_again(run.targets.into_keys()),
             Pending::Stop(token, only) => {
                 self.studio.stopped(token, only);
                 // The next check sees what the device shows now.
@@ -466,6 +495,16 @@ impl App {
         }
         if let Err(e) = result {
             self.info(e);
+        }
+    }
+    /// Read these devices again so a retry starts from their real state.
+    fn inspect_again(&mut self, targets: impl Iterator<Item = Output>) {
+        for t in targets {
+            if let Output::Product(model) = t
+                && let Some(pid) = self.hardware.profile_connection(model)
+            {
+                self.studio.panels.remove(&pid);
+            }
         }
     }
     /// Reasons that connected devices cannot play or only play whole zones.
@@ -692,6 +731,7 @@ mod tests {
                 .collect(),
             game,
             start: Instant::now(),
+            skipped: Default::default(),
         }
     }
     #[test]
