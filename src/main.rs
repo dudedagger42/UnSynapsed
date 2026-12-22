@@ -28,6 +28,7 @@ mod panels;
 mod pointer;
 mod product;
 mod profile_file;
+mod programs;
 mod recorder;
 mod routes;
 mod storage;

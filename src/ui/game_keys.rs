@@ -35,7 +35,7 @@ impl App {
                             .games
                             .focus
                             .as_deref()
-                            .is_some_and(|p| crate::games::same_path(p, &s.path)))
+                            .is_some_and(|p| crate::programs::same_path(p, &s.path)))
             }))
             .any(|s| s.pid == pid || s.config.includes(pid))
             || self.game_keys.tester.as_ref().is_some_and(|t| t.pid == pid)

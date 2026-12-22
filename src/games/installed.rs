@@ -402,7 +402,7 @@ mod tests {
                 .replace('\\', "/")
                 .to_ascii_lowercase();
             same.folder = path.into();
-            assert!(super::super::same_path(&r.games[0].folder, &same.folder));
+            assert!(crate::programs::same_path(&r.games[0].folder, &same.folder));
             r.games.push(same);
         }
         r.finish();

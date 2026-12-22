@@ -60,7 +60,7 @@ impl App {
             return None;
         };
         let g = self.game_links().get(id)?;
-        (!g.removed && crate::games::same_path(file, g.program.as_deref()?)).then_some(g)
+        (!g.removed && crate::programs::same_path(file, g.program.as_deref()?)).then_some(g)
     }
     fn stand_macro(
         &mut self,

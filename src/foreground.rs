@@ -224,7 +224,7 @@ pub(crate) mod x11 {
                 .and_then(|mut a| a.next())
                 .filter(|id| *id != 0 && *id != std::process::id()))
         })?;
-        crate::games::process_path(pid)
+        crate::programs::process_path(pid)
     }
 
     #[test]
@@ -266,17 +266,17 @@ impl Target {
                     &mut pid,
                 );
             }
-            crate::games::process_path(pid)
+            crate::programs::process_path(pid)
         };
         #[cfg(target_os = "linux")]
         let file = x11::executable(self.window as u32);
         #[cfg(target_os = "macos")]
-        let file = crate::games::process_path((self.window >> 32) as i32);
+        let file = crate::programs::process_path((self.window >> 32) as i32);
         file.filter(|_| self.focused())
     }
     pub fn matches_program(&self, expected: &std::path::Path) -> bool {
         self.executable()
-            .is_some_and(|p| crate::games::same_path(expected, &p))
+            .is_some_and(|p| crate::programs::same_path(expected, &p))
     }
 }
 pub(crate) fn target() -> Option<Target> {
@@ -289,7 +289,7 @@ pub(crate) fn target() -> Option<Target> {
         .to_str()?
         .to_owned();
     #[cfg(target_os = "macos")]
-    let app = crate::games::process_path((window >> 32) as i32)?
+    let app = crate::programs::process_path((window >> 32) as i32)?
         .file_name()?
         .to_str()?
         .to_owned();

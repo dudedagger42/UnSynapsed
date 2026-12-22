@@ -1,6 +1,9 @@
 //! Process and foreground links. Keep only configured names or paths and never run an
 //! executable. A failed scan is unknown rather than a game exit.
-use crate::model::Slot;
+use crate::{
+    model::Slot,
+    programs::{basename, process_path, same_path},
+};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::mpsc,
@@ -9,8 +12,6 @@ use std::{
 pub(crate) mod installed;
 #[cfg(target_os = "linux")]
 mod linux;
-#[cfg(target_os = "linux")]
-pub(crate) use linux::process_path;
 /// A named, local input profile is separate from an onboard slot.
 /// Only an explicit review of an exact program and input plan grants playback.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -177,16 +178,6 @@ impl Game {
             }
     }
 }
-pub(crate) fn same_path(expected: &Path, actual: &Path) -> bool {
-    if cfg!(windows) {
-        expected
-            .to_string_lossy()
-            .replace('/', "\\")
-            .eq_ignore_ascii_case(&actual.to_string_lossy().replace('/', "\\"))
-    } else {
-        expected == actual
-    }
-}
 pub(crate) type Games = BTreeMap<String, Game>;
 
 /// The focused application takes precedence over background launch rules.
@@ -212,43 +203,6 @@ pub(crate) fn effective(games: &Games, running: &[String], focus: Option<&Path>)
     result
 }
 
-pub(crate) fn basename(s: &str) -> Option<String> {
-    let n = s
-        .trim()
-        .trim_matches('"')
-        .rsplit(['\\', '/'])
-        .next()?
-        .trim();
-    if n.is_empty()
-        || n == "."
-        || n == ".."
-        || n.len() > 255
-        || n.chars()
-            .any(|c| c.is_control() || matches!(c, '*' | '?' | ','))
-    {
-        return None;
-    }
-    Some(n.to_owned())
-}
-
-#[cfg(windows)]
-pub(crate) fn process_path(pid: u32) -> Option<PathBuf> {
-    use std::os::windows::ffi::OsStringExt;
-    use windows_sys::Win32::{Foundation::CloseHandle, System::Threading::*};
-    // SAFETY: Query only the image path for a matching process. Release
-    // our limited-query handle before returning on either result.
-    unsafe {
-        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-        if h.is_null() {
-            return None;
-        }
-        let mut data = vec![0u16; 32768];
-        let mut n = data.len() as u32;
-        let ok = QueryFullProcessImageNameW(h, 0, data.as_mut_ptr(), &mut n);
-        CloseHandle(h);
-        (ok != 0).then(|| std::ffi::OsString::from_wide(&data[..n as usize]).into())
-    }
-}
 #[cfg(windows)]
 fn list(mut visit: impl FnMut(&str, u32, Option<&Path>)) -> Option<()> {
     use windows_sys::Win32::{
@@ -294,20 +248,6 @@ fn list(mut visit: impl FnMut(&str, u32, Option<&Path>)) -> Option<()> {
         }
     }
     Some(())
-}
-#[cfg(target_os = "macos")]
-pub(crate) fn process_path(pid: i32) -> Option<PathBuf> {
-    unsafe extern "C" {
-        fn proc_pidpath(pid: i32, buf: *mut std::ffi::c_void, size: u32) -> i32;
-    }
-    let mut buf = [0u8; 4096];
-    // SAFETY: proc_pidpath writes at most the buffer length supplied.
-    let size = unsafe { proc_pidpath(pid, buf.as_mut_ptr().cast(), buf.len() as u32) };
-    Some(PathBuf::from(
-        std::str::from_utf8(buf.get(..usize::try_from(size).ok()?)?)
-            .ok()?
-            .trim_end_matches('\0'),
-    ))
 }
 #[cfg(target_os = "macos")]
 fn list(mut visit: impl FnMut(&str, u32, Option<&Path>)) -> Option<()> {
@@ -599,8 +539,5 @@ mod tests {
         assert_eq!(m.running.len(), 2);
         m.observe(BTreeSet::from([b.clone()]));
         assert_eq!(m.running, [b]);
-        assert_eq!(basename(r"C:\A Dir\one.exe").as_deref(), Some("one.exe"));
-        assert_eq!(basename("/opt/games/my game").as_deref(), Some("my game"));
-        assert_eq!(basename("*"), None);
     }
 }
