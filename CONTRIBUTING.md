@@ -18,6 +18,10 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 ```
 
+To test only the part you are changing, name its crate, such as `cargo test -p unsynapsed-engine`. The [crate list](docs/guide.md#building) shows what is where.
+
+The engine skips some hardware access and delays in tests. Check `any(test, feature = "test-support")` rather than `test` alone, because tests in other crates use the engine too. Only enable that feature under `[dev-dependencies]`.
+
 For hardware support, start with the [catalog audit](docs/catalog-audit.md) and [device implementation guide](docs/adding-a-mouse.md). Test with simulated replies first. Before a live write, back up your settings and check how to restore them. Read the original value, verify the change, restore the original and read it again.
 
 For changes to the optional Windows accessory driver, follow `drivers/windows/README.md` in the source tree. The desktop build and its tests do not require the Windows Driver Kit.

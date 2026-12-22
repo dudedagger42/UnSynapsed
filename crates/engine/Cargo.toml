@@ -1,0 +1,63 @@
+[package]
+name = "unsynapsed-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Razer device protocols, profiles and lighting for UnSynapsed"
+publish = false
+
+[lib]
+doctest = false
+
+[features]
+# Lets tests of the crates above use the device simulator and keeps them off
+# this computer's hardware. Never enable it outside dev-dependencies.
+test-support = []
+
+[dependencies]
+unsynapsed-base.workspace = true
+anyhow.workspace = true
+arboard.workspace = true
+csv.workspace = true
+flate2.workspace = true
+image.workspace = true
+ring.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+ureq.workspace = true
+tokio.workspace = true
+
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+hidapi.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+dispatch2.workspace = true
+mach2.workspace = true
+objc2.workspace = true
+objc2-app-kit.workspace = true
+objc2-core-bluetooth.workspace = true
+objc2-core-foundation.workspace = true
+objc2-core-graphics.workspace = true
+objc2-foundation.workspace = true
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows.workspace = true
+windows-core.workspace = true
+windows-future.workspace = true
+windows-sys.workspace = true
+vigem-client.workspace = true
+
+[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
+cpal.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+futures-lite.workspace = true
+pulseaudio.workspace = true
+wayland-client.workspace = true
+x11rb.workspace = true
+xkbcommon-dl.workspace = true
+zbus.workspace = true

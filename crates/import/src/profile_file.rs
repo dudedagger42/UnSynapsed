@@ -1,0 +1,192 @@
+//! Profile sharing stays separate from hardware, local app permissions
+//! and slot ownership. Every file is staged against a library snapshot.
+mod portable;
+#[cfg(test)]
+mod tests;
+use crate::{
+    catalog::PRODUCTS,
+    model::{Library, Model},
+    synapse::profiles::package::Package,
+};
+use anyhow::{Context, Result, ensure};
+use portable::Portable;
+use std::{
+    collections::BTreeSet,
+    fs,
+    io::Read,
+    path::{Path, PathBuf},
+};
+
+const LIMIT: u64 = 32 * 1024 * 1024;
+
+pub struct Assignment {
+    id: String,
+    pub name: String,
+    pub enabled: bool,
+}
+pub struct Choice {
+    pub name: String,
+    pub enabled: bool,
+    pub assignments: Vec<Assignment>,
+    pub missing: BTreeSet<String>,
+}
+impl Choice {
+    pub fn new(name: &str) -> Self {
+        Self {
+            name: name.into(),
+            enabled: true,
+            assignments: vec![],
+            missing: BTreeSet::new(),
+        }
+    }
+    pub fn add(&mut self, id: &str, name: &str) {
+        self.assignments.push(Assignment {
+            id: id.into(),
+            name: name.into(),
+            enabled: true,
+        });
+    }
+    pub fn omissions(&self) -> BTreeSet<&str> {
+        self.missing
+            .iter()
+            .map(String::as_str)
+            .chain(
+                self.assignments
+                    .iter()
+                    .filter(|a| !a.enabled)
+                    .map(|a| a.id.as_str()),
+            )
+            .collect()
+    }
+    pub fn select(&mut self, value: bool) {
+        self.enabled = value;
+        if value {
+            for row in &mut self.assignments {
+                row.enabled = true;
+            }
+        }
+    }
+}
+#[derive(Default)]
+pub struct Options {
+    pub model: u16,
+    pub rows: Vec<Choice>,
+    pub warnings: Vec<String>,
+    pub wheel: bool,
+    pub legacy: bool,
+    pub movement: bool,
+    pub assume_screen: bool,
+    pub screen: [i32; 2],
+    pub scale: f64,
+    pub timing: bool,
+}
+enum Data {
+    Local(Portable),
+    Vendor(Package),
+}
+pub struct File {
+    data: Data,
+    pub options: Options,
+}
+pub fn accepts(path: &Path) -> bool {
+    path.extension()
+        .and_then(|s| s.to_str())
+        .is_some_and(|ext| {
+            ext.eq_ignore_ascii_case("synapse4") || ext.eq_ignore_ascii_case("unsynapsed")
+        })
+}
+impl File {
+    pub fn open(path: &Path, expected: Option<u16>) -> Result<Self> {
+        ensure!(
+            accepts(path),
+            "Choose a .synapse4 or .unsynapsed profile file"
+        );
+        ensure!(
+            fs::symlink_metadata(path)?.is_file(),
+            "Select a regular local file"
+        );
+        let file = fs::File::open(path)?;
+        ensure!(
+            file.metadata()?.len() <= LIMIT,
+            "Profile files must be 32 MiB or smaller"
+        );
+        let mut bytes = Vec::new();
+        file.take(LIMIT + 1).read_to_end(&mut bytes)?;
+        ensure!((bytes.len() as u64) <= LIMIT, "Profile file is too large");
+        let bytes = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&bytes);
+        let mut options = Options::default();
+        let data = if path.extension().unwrap().eq_ignore_ascii_case("synapse4") {
+            Data::Vendor(Package::open(bytes, &mut options)?)
+        } else {
+            Data::Local(Portable::open(bytes, &mut options)?)
+        };
+        let p = PRODUCTS
+            .get(&options.model)
+            .context("Unknown device in profile file")?;
+        if let Some(pid) = expected {
+            ensure!(
+                PRODUCTS.get(&pid).is_some_and(|d| d.model == p.model),
+                "These profiles belong to {}. Import the file in Settings → Profiles instead.",
+                p.name
+            );
+        }
+        Ok(Self { data, options })
+    }
+    pub fn library(lib: &Library, model: u16) -> Result<Self> {
+        let mut options = Options::default();
+        let data = Portable::library(lib, model, &mut options)?;
+        Ok(Self {
+            data: Data::Local(data),
+            options,
+        })
+    }
+    pub fn vendor(&self) -> bool {
+        matches!(self.data, Data::Vendor(_))
+    }
+    pub fn merge(self, before: &Library, model: &Model) -> Result<(Library, String)> {
+        let options = self.options;
+        let (mut after, details) = match self.data {
+            Data::Local(file) => file.select(&options)?.merge(before)?,
+            Data::Vendor(package) => package.merge(&options, before)?,
+        };
+        // A file import can't change a previous profile selection or connect
+        // a new local profile to a hardware slot.
+        after.selected.clone_from(&before.selected);
+        after.validate(model)?;
+        let mut added = Vec::new();
+        for p in &after.profiles {
+            if !before.profiles.contains(p) {
+                added.push(format!("Profile · {}", p.name));
+            }
+        }
+        if let Some(set) = after.products.get(&options.model) {
+            for name in set.entries.keys() {
+                if before.products.get(&options.model).is_none_or(|s| {
+                    s.entries.get(name) != set.entries.get(name)
+                        || s.settings.get(name) != set.settings.get(name)
+                        || s.preferences.get(name) != set.preferences.get(name)
+                        || s.stage_options.get(name) != set.stage_options.get(name)
+                }) {
+                    added.push(format!("Profile · {name}"));
+                }
+            }
+        }
+        for item in &after.macros[before.macros.len()..] {
+            added.push(format!("Macro · {}", item.name));
+        }
+        if added.is_empty() {
+            added.push("No new profiles or macros.".into());
+        }
+        added.extend(options.warnings);
+        if !details.is_empty() {
+            added.push(details);
+        }
+        Ok((after, added.join("\n")))
+    }
+    pub fn export(self, dir: &Path) -> Result<PathBuf> {
+        let Data::Local(bundle) = self.data else {
+            anyhow::bail!("Only library profiles can be exported")
+        };
+        bundle.select(&self.options)?.write(dir)
+    }
+}

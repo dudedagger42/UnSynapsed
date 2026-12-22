@@ -1,0 +1,283 @@
+//! Global Chroma gestures operate on each endpoint's *own* live level.
+//! Keep raw values for toggles, including levels between percentage stops.
+//! This state is volatile, scoped by connection, slot and playing scene.
+use crate::{catalog::backlight::Action, studio::Program};
+use anyhow::{Result, bail, ensure};
+use std::collections::BTreeMap;
+
+#[derive(Clone, Default, Debug)]
+pub struct Turns(Vec<Action>);
+impl Turns {
+    pub fn push(&mut self, action: Action) -> bool {
+        if self.0.len() == 128 {
+            return false;
+        }
+        self.0.push(action);
+        true
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    fn step(&self, mut raw: u8, mut last: Option<u8>) -> (u8, Option<u8>) {
+        for &action in &self.0 {
+            if action == Action::Toggle {
+                if raw == 0 {
+                    raw = last.take().unwrap_or(255);
+                } else {
+                    last = Some(raw);
+                    raw = 0;
+                }
+                continue;
+            }
+            let n = percent(raw);
+            let next = if action == Action::Up {
+                n.saturating_add(1).min(100)
+            } else {
+                n.saturating_sub(1)
+            };
+            if next != n {
+                if next == 0 {
+                    last = Some(raw)
+                } else {
+                    last = None
+                }
+                raw = level(next);
+            }
+        }
+        (raw, last)
+    }
+}
+
+pub fn level(n: u8) -> u8 {
+    ((u16::from(n.min(100)) * 255 + 50) / 100) as u8
+}
+pub fn percent(raw: u8) -> u8 {
+    ((u16::from(raw) * 100 + 127) / 255) as u8
+}
+
+type Channel = (u16, Option<u8>, u8);
+type Remembered = (Option<u64>, u8);
+#[derive(Default)]
+pub struct Memory(BTreeMap<Channel, Remembered>);
+#[derive(Clone, Copy)]
+pub struct Scope<'a> {
+    pub pid: u16,
+    pub slot: Option<u8>,
+    pub turns: &'a Turns,
+}
+impl Memory {
+    pub fn retain(&mut self, ids: &[u16]) {
+        self.0.retain(|&(id, _, _), _| ids.contains(&id));
+    }
+    pub fn forget(&mut self, pid: u16) {
+        self.0.retain(|&(id, _, _), _| id != pid);
+    }
+    // Stage all values before the first write. On failure, try to restore
+    // only the values this operation can still prove it owns.
+    pub fn adjust(
+        &mut self,
+        scope: Scope<'_>,
+        scene: Option<u64>,
+        levels: &[(u8, u8)],
+        mut update: impl FnMut(u8, u8, u8) -> Result<()>,
+    ) -> Result<Vec<(u8, u8)>> {
+        ensure!(
+            !levels.is_empty() && !scope.turns.is_empty(),
+            "No lighting targets"
+        );
+        let mut changes = Vec::new();
+        let mut cache = Vec::new();
+        for &(id, before) in levels {
+            let key = (scope.pid, scope.slot, id);
+            ensure!(
+                !cache.iter().any(|(k, _)| *k == key),
+                "Duplicate brightness channel"
+            );
+            let old = self
+                .0
+                .get(&key)
+                .filter(|(token, _)| *token == scene)
+                .map(|t| t.1);
+            let (next, remember) = scope.turns.step(before, old);
+            changes.push((id, before, next));
+            cache.push((key, remember));
+        }
+        for (i, &(id, old, next)) in changes.iter().enumerate() {
+            if old != next
+                && let Err(error) = update(id, old, next)
+            {
+                let mut failed = 0;
+                for &(id, old, next) in changes[..=i].iter().rev() {
+                    if old != next && update(id, next, old).is_err() {
+                        failed += 1;
+                    }
+                }
+                if failed != 0 {
+                    bail!("{error:#}. Could not verify {failed} previous brightness levels.")
+                }
+                return Err(error);
+            }
+        }
+        for (key, value) in cache {
+            if let Some(v) = value {
+                self.0.insert(key, (scene, v));
+            } else {
+                self.0.remove(&key);
+            }
+        }
+        Ok(changes.into_iter().map(|(id, _, raw)| (id, raw)).collect())
+    }
+
+    pub fn program(
+        &mut self,
+        scope: Scope<'_>,
+        token: u64,
+        channel: u8,
+        before: u8,
+        mut show: impl FnMut(u8) -> Result<()>,
+    ) -> Result<u8> {
+        // Program changes are for this playback only. Stop still restores
+        // the original colors and the exact raw level read before playback.
+        let values = self.adjust(
+            scope,
+            Some(token),
+            &[(channel, level(before))],
+            |_, _, raw| show(percent(raw)),
+        )?;
+        Ok(percent(values[0].1))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use Action::*;
+    #[test]
+    fn dial_events_move_one_point_and_restore_exact_levels() {
+        let mut turns = Turns::default();
+        turns.push(Up);
+        assert_eq!(percent(turns.step(level(10), None).0), 11);
+        turns.push(Down);
+        assert_eq!(percent(turns.step(level(10), None).0), 10);
+        let mut t = Turns::default();
+        t.push(Toggle);
+        let mut m = Memory::default();
+        let s = Scope {
+            pid: 809,
+            slot: Some(2),
+            turns: &t,
+        };
+        let set = |_: u8, _: u8, _: u8| Ok(());
+        let before = [(6, 25), (4, 139)];
+        let off = m.adjust(s, None, &before, set).unwrap();
+        assert_eq!(off, [(6, 0), (4, 0)]);
+        assert_eq!(
+            m.adjust(Scope { slot: Some(1), ..s }, None, &off, set)
+                .unwrap(),
+            [(6, 255), (4, 255)]
+        );
+        assert_eq!(m.adjust(s, None, &off, set).unwrap(), before);
+        m.adjust(s, None, &before, set).unwrap();
+        m.retain(&[]);
+        assert_eq!(m.adjust(s, None, &off, set).unwrap(), [(6, 255), (4, 255)]);
+        for _ in 1..128 {
+            assert!(t.push(Up));
+        }
+        assert!(!t.push(Down));
+        assert_eq!(t.step(0, None).0, 255)
+    }
+    #[test]
+    fn failed_zone_restores_first_and_does_not_commit_toggle() {
+        let mut m = Memory::default();
+        let mut t = Turns::default();
+        t.push(Toggle);
+        let s = Scope {
+            pid: 2,
+            slot: None,
+            turns: &t,
+        };
+        let mut raw = [7, 13];
+        let r = m.adjust(s, None, &[(0, 7), (1, 13)], |id, old, next| {
+            if id == 1 && next == 0 {
+                bail!("external change")
+            }
+            let n = &mut raw[usize::from(id)];
+            ensure!(*n == old || *n == next, "lost");
+            *n = next;
+            Ok(())
+        });
+        assert!(r.is_err());
+        assert_eq!(raw, [7, 13]);
+        assert!(m.0.is_empty());
+    }
+}
+
+impl Program {
+    pub fn brightness(&self) -> u8 {
+        match self {
+            Self::Preset(l) => l.brightness(),
+            Self::Layers(t) => t.level,
+        }
+    }
+    pub fn set_brightness(&mut self, n: u8) {
+        match self {
+            Self::Preset(l) => {
+                l.level = n;
+                l.disabled = false;
+            }
+            Self::Layers(t) => t.level = n,
+        }
+    }
+}
+
+/// A burst captures its original endpoints. Redetection may remove a target,
+/// never add a newly connected device to an already accepted gesture.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Targets {
+    pub dedicated: Option<(u16, u8)>,
+    pub products: BTreeMap<u16, Option<u8>>,
+}
+impl Targets {
+    pub fn is_empty(&self) -> bool {
+        self.dedicated.is_none() && self.products.is_empty()
+    }
+}
+
+pub struct Request {
+    pub targets: Targets,
+    pub turns: Turns,
+}
+#[derive(Default)]
+pub struct Report {
+    pub applied: Vec<(String, u8)>,
+    pub errors: Vec<String>,
+    pub refresh: Vec<u16>,
+}
+
+impl Report {
+    pub fn record(&mut self, name: &str, result: Result<u8>) {
+        match result {
+            Ok(n) => self.applied.push((name.to_owned(), n)),
+            Err(e) => self.errors.push(format!("{name} · {e:#}")),
+        }
+    }
+    pub fn message(&self) -> String {
+        let done = self
+            .applied
+            .iter()
+            .map(|(name, n)| format!("{name} {n}%"))
+            .collect::<Vec<_>>()
+            .join(" · ");
+        if self.errors.is_empty() {
+            format!("Global brightness · {done}")
+        } else {
+            format!(
+                "Brightness changed on {} outputs. {}",
+                self.applied.len(),
+                self.errors.join(" · ")
+            )
+        }
+    }
+}

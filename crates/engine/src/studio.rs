@@ -1,0 +1,666 @@
+//! Layered lighting. The editor, game links and live effects all sample the
+//! same timeline. No HID requests or configuration I/O occur in this module.
+mod layers;
+mod motion;
+pub mod quick;
+use motion::Motion;
+pub mod exchange;
+pub mod layout;
+use crate::model::{Light, Target};
+use anyhow::{Result, ensure};
+pub use layers::Folder;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+
+pub type Rgb = [u8; 3];
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Blend {
+    #[default]
+    Normal,
+    Add,
+    Multiply,
+    Screen,
+    Lighten,
+    Darken,
+}
+impl Blend {
+    pub const ALL: [Self; 6] = [
+        Self::Normal,
+        Self::Add,
+        Self::Multiply,
+        Self::Screen,
+        Self::Lighten,
+        Self::Darken,
+    ];
+    fn composite(self, a: Rgb, b: Rgb, opacity: u8) -> Rgb {
+        let c = std::array::from_fn(|i| {
+            let (x, y) = (a[i] as u16, b[i] as u16);
+            (match self {
+                Self::Normal => y,
+                Self::Add => (x + y).min(255),
+                Self::Multiply => (x * y + 127) / 255,
+                Self::Screen => 255 - ((255 - x) * (255 - y) + 127) / 255,
+                Self::Lighten => x.max(y),
+                Self::Darken => x.min(y),
+            }) as u8
+        });
+        lerp(a, c, opacity as f32 / 100.)
+    }
+}
+fn lerp(a: Rgb, b: Rgb, t: f32) -> Rgb {
+    std::array::from_fn(|i| {
+        (a[i] as f32 + (b[i] as f32 - a[i] as f32) * t.clamp(0., 1.)).round() as u8
+    })
+}
+pub fn rainbow(phase: f32) -> Rgb {
+    const HUES: [Rgb; 7] = [
+        [255, 0, 0],
+        [255, 255, 0],
+        [0, 255, 0],
+        [0, 255, 255],
+        [0, 0, 255],
+        [255, 0, 255],
+        [255, 0, 0],
+    ];
+    let t = phase.rem_euclid(1.) * 6.;
+    let i = (t as usize).min(5);
+    lerp(HUES[i], HUES[i + 1], t.fract())
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Kind {
+    #[default]
+    Gradient,
+    Static,
+    Breathing,
+    Spectrum,
+    Wave,
+    Wheel,
+    Ripple,
+    Starlight,
+    Fire,
+    Tidal,
+    Battery,
+    Audio,
+}
+impl Kind {
+    pub const ALL: [Self; 12] = [
+        Self::Gradient,
+        Self::Static,
+        Self::Breathing,
+        Self::Spectrum,
+        Self::Wave,
+        Self::Wheel,
+        Self::Ripple,
+        Self::Starlight,
+        Self::Fire,
+        Self::Tidal,
+        Self::Battery,
+        Self::Audio,
+    ];
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Gradient => "Gradient",
+            Self::Static => "Static",
+            Self::Breathing => "Breathing",
+            Self::Spectrum => "Spectrum",
+            Self::Wave => "Wave",
+            Self::Wheel => "Wheel",
+            Self::Ripple => "Ripple",
+            Self::Starlight => "Starlight",
+            Self::Fire => "Fire",
+            Self::Tidal => "Tidal",
+            Self::Battery => "Battery Level",
+            Self::Audio => "Audio Meter",
+        }
+    }
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Layer {
+    pub name: String,
+    pub kind: Kind,
+    /// Temporary device effects are constructed by an explicit gesture, never deserialized.
+    #[serde(skip)]
+    pub quick: Option<quick::Live>,
+    pub visible: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<Folder>,
+    pub opacity: u8,
+    pub blend: Blend,
+    /// Empty applies to all zones of the selected device(s).
+    pub mask: BTreeSet<u8>,
+    // Two products can have the same numeric zone with different meanings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<Output>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pixels: Option<layout::Selection>,
+    #[serde(default)]
+    pub angle: u16,
+    #[serde(default, skip_serializing_if = "Motion::plain")]
+    pub motion: Motion,
+    pub start: u32,
+    pub end: u32,
+    pub reverse: bool,
+    /// Locally normalized to 0..1000, so trimming a layer keeps its stops.
+    pub stops: BTreeMap<u16, Rgb>,
+}
+impl Layer {
+    pub fn new(kind: Kind, end: u32) -> Self {
+        Self {
+            name: kind.label().into(),
+            kind,
+            quick: None,
+            visible: true,
+            folder: None,
+            target: None,
+            pixels: None,
+            angle: 0,
+            motion: Default::default(),
+            opacity: 100,
+            blend: Blend::Normal,
+            mask: Default::default(),
+            start: 0,
+            end,
+            reverse: false,
+            stops: if kind == Kind::Fire {
+                BTreeMap::from([
+                    (0, [215, 32, 0]),
+                    (500, [255, 170, 8]),
+                    (1000, [215, 32, 0]),
+                ])
+            } else {
+                BTreeMap::from([
+                    (0, [68, 240, 30]),
+                    (500, [0, 150, 255]),
+                    (1000, [68, 240, 30]),
+                ])
+            },
+        }
+    }
+    pub fn enabled(&self) -> bool {
+        self.visible && self.folder.as_ref().is_none_or(|f| f.visible)
+    }
+    fn contains(&self, zone: u8) -> bool {
+        self.enabled() && (self.mask.is_empty() || self.mask.contains(&zone))
+    }
+    pub fn gradient(&self, t: u16) -> Rgb {
+        let (&x, &a) = self.stops.range(..=t).next_back().unwrap_or((&0, &[0; 3]));
+        let Some((&y, &b)) = self.stops.range(t..).next() else {
+            return a;
+        };
+        if x == y {
+            return a;
+        }
+        lerp(a, b, (t - x) as f32 / (y - x) as f32)
+    }
+    pub fn sample(&self, phase: f32, index: usize, battery: Option<u8>, peak: f32) -> Result<Rgb> {
+        let p = if self.reverse { 1. - phase } else { phase };
+        let t = (p * 1000.).round() as u16;
+        let wave = p * std::f32::consts::TAU;
+        let g = if self.quick.is_some_and(|q| q.random) {
+            rainbow(phase + index as f32 * 0.011)
+        } else {
+            self.gradient(t)
+        };
+        let mut light = Light {
+            rgb: self.gradient(0),
+            alt: self.gradient(500),
+            ..Default::default()
+        };
+        let result = match self.kind {
+            Kind::Static => self.gradient(0),
+            Kind::Gradient => g,
+            Kind::Breathing => lerp([0; 3], g, 0.5 - 0.5 * wave.cos()),
+            Kind::Spectrum => self.spectrum(p),
+            Kind::Wheel | Kind::Wave => self.spectrum(p - self.spread(index as f32 / 4.)),
+            Kind::Fire => {
+                let t = p * std::f32::consts::TAU / 1.35;
+                let flicker =
+                    0.5 + 0.26 * (t * 11.).sin() + 0.18 * (t * 19.).sin() + 0.13 * (t * 7.).cos();
+                lerp(self.gradient(0), self.gradient(500), flicker.clamp(0., 1.))
+            }
+            Kind::Audio if self.motion.palette => {
+                self.gradient((self.audio_level(peak) * 1000.).round() as u16)
+            }
+            Kind::Ripple => lerp(
+                [0; 3],
+                g,
+                (wave - index as f32 * 1.15).cos().max(0.).powi(3),
+            ),
+            Kind::Starlight => {
+                let seed = index as f32 * 3.35;
+                let pulse = ((wave * 3. + seed).sin() * (wave * 7. + seed * 2.).cos())
+                    .abs()
+                    .powi(6);
+                let pulse = (pulse * f32::from(self.motion.density)).min(1.);
+                lerp([0; 3], g, pulse)
+            }
+            k => {
+                light.effect = match k {
+                    Kind::Battery => 7,
+                    Kind::Tidal => 9,
+                    Kind::Audio => 10,
+                    _ => unreachable!(),
+                };
+                crate::live_effects::color(
+                    light,
+                    p * std::f32::consts::TAU / 1.35,
+                    battery,
+                    self.audio_level(peak),
+                )?
+            }
+        };
+        Ok(result)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Timeline {
+    pub length: u32,
+    pub level: u8,
+    /// Visually topmost layer first. Compositing starts at the bottom.
+    pub layers: Vec<Layer>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub positions: BTreeMap<Output, [i16; 2]>,
+}
+impl Default for Timeline {
+    fn default() -> Self {
+        Self {
+            length: 4000,
+            level: 35,
+            layers: vec![Layer::new(Kind::Gradient, 4000)],
+            positions: BTreeMap::new(),
+        }
+    }
+}
+impl Timeline {
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            (100..=300000).contains(&self.length)
+                && self.level <= 100
+                && (1..=32).contains(&self.layers.len()),
+            "Choose a duration of 0.1 to 300 seconds and 1 to 32 layers."
+        );
+        ensure!(
+            self.layers.iter().any(Layer::enabled),
+            "Enable at least one layer."
+        );
+        ensure!(
+            self.positions.len() <= 512
+                && self
+                    .positions
+                    .values()
+                    .flatten()
+                    .all(|x| (-1000..=1000).contains(x)),
+            "Invalid Studio device position"
+        );
+        layers::check(&self.layers)?;
+        layout::validate(&self.layers)?;
+        for l in &self.layers {
+            l.motion.validate(l.kind)?;
+            ensure!(l.angle < 360, "Choose a lighting angle below 360 degrees.");
+            ensure!(
+                l.start < l.end && l.end <= self.length && l.opacity <= 100 && l.name.len() <= 256,
+                "Check the timing, opacity and name of each layer."
+            );
+            ensure!(
+                (2..=64).contains(&l.stops.len())
+                    && l.stops.contains_key(&0)
+                    && l.stops.last_key_value().map(|p| *p.0) == Some(1000),
+                "Invalid color stops"
+            );
+        }
+        Ok(())
+    }
+    fn select_output(&mut self, target: Output) {
+        self.layers.retain(|l| l.target.is_none_or(|t| t == target));
+        self.positions.retain(|&t, _| t == target);
+    }
+    pub fn selected(&self, target: Output) -> std::borrow::Cow<'_, Self> {
+        if self
+            .layers
+            .iter()
+            .all(|l| l.target.is_none_or(|t| t == target))
+            && self.positions.keys().all(|&t| t == target)
+        {
+            return std::borrow::Cow::Borrowed(self);
+        }
+        let mut selected = self.clone();
+        selected.select_output(target);
+        std::borrow::Cow::Owned(selected)
+    }
+    fn phase(&self, l: &Layer, phase: f32) -> f32 {
+        let Some(&[x, y]) = self.positions.values().next() else {
+            return phase;
+        };
+        if !matches!(l.kind, Kind::Wave | Kind::Tidal | Kind::Ripple | Kind::Fire) {
+            return phase;
+        }
+        let (s, c) = (l.angle as f32).to_radians().sin_cos();
+        let offset = if l.kind == Kind::Ripple {
+            (x as f32).hypot(y as f32)
+        } else {
+            x as f32 * c + y as f32 * s
+        };
+        (phase - offset / 1250.).rem_euclid(1.)
+    }
+    /// Use only on a timeline filtered to one output.
+    pub fn matrix_layout(&self) -> Option<u8> {
+        self.layers
+            .iter()
+            .filter(|l| l.enabled())
+            .find_map(|l| l.pixels.as_ref().map(|p| p.layout))
+    }
+    /// Identical compositing for the editor and device. The normal zone
+    /// layers form the backdrop for layers painted onto individual keys.
+    pub fn pixel(
+        &self,
+        ms: u32,
+        zone: u8,
+        layout: &layout::Layout,
+        cell: &layout::Cell,
+        peak: f32,
+    ) -> Result<Rgb> {
+        let now = ms % self.length.max(1);
+        let [x, y, _, _] = cell.bounds;
+
+        let mut rgb = [0; 3];
+        for l in self.layers.iter().rev() {
+            if !l.contains(zone)
+                || !(l.start..l.end).contains(&now)
+                || l.pixels
+                    .as_ref()
+                    .is_some_and(|s| !s.cells.contains(&cell.id))
+            {
+                continue;
+            }
+            let Some(elapsed) = l.progress(now) else {
+                continue;
+            };
+            let phase = self.phase(l, elapsed);
+            let p = if l.reverse { 1. - phase } else { phase };
+            let [cx, cy] = l.motion.center;
+            let x = (x as f32 - layout.size[0] as f32 * cx as f32 / 1000.) / 4096.;
+            let y = (y as f32 - layout.size[1] as f32 * cy as f32 / 1000.) / 4096.;
+            let next = match l.kind {
+                Kind::Wheel => l.spectrum(p - y.atan2(x) / std::f32::consts::TAU),
+                Kind::Wave | Kind::Tidal => {
+                    let (s, c) = (l.angle as f32).to_radians().sin_cos();
+                    let offset = (p - l.spread(x * c + y * s)).rem_euclid(1.);
+                    if l.kind == Kind::Wave {
+                        l.spectrum(offset)
+                    } else {
+                        lerp(
+                            l.gradient(0),
+                            l.gradient(500),
+                            0.5 - 0.5 * (offset * std::f32::consts::TAU).cos(),
+                        )
+                    }
+                }
+                Kind::Ripple => lerp(
+                    [0; 3],
+                    l.gradient((p * 1000.).round() as u16),
+                    ((p - 1.7 * l.spread(x.hypot(y))) * std::f32::consts::TAU)
+                        .cos()
+                        .max(0.)
+                        .powi(3),
+                ),
+                Kind::Audio => {
+                    if l.audio_level(peak)
+                        < 1. - cell.bounds[1] as f32 / layout.size[1].max(1) as f32
+                    {
+                        [0; 3]
+                    } else {
+                        l.sample(phase, 0, None, peak)?
+                    }
+                }
+                Kind::Fire => {
+                    let (s, c) = (l.angle as f32).to_radians().sin_cos();
+                    l.sample(
+                        (phase + (x * c + y * s) * 1.7 + (y * c - x * s) * 0.4).rem_euclid(1.),
+                        0,
+                        None,
+                        peak,
+                    )?
+                }
+                _ => l.sample(phase, cell.id as usize, None, peak)?,
+            };
+            rgb = l.blend.composite(rgb, next, l.opacity);
+        }
+        Ok(rgb)
+    }
+    pub fn uses(&self, id: u8) -> bool {
+        self.layers.iter().any(|l| l.contains(id))
+    }
+    pub fn sample(
+        &self,
+        ms: u32,
+        id: u8,
+        index: usize,
+        battery: Option<u8>,
+        peak: f32,
+    ) -> Result<Rgb> {
+        let now = ms % self.length.max(1);
+        let mut rgb = [0; 3];
+        for l in self.layers.iter().rev() {
+            if l.pixels.is_some() || !l.contains(id) || !(l.start..l.end).contains(&now) {
+                continue;
+            }
+            let Some(elapsed) = l.progress(now) else {
+                continue;
+            };
+            let phase = self.phase(l, elapsed);
+            rgb = l
+                .blend
+                .composite(rgb, l.sample(phase, index, battery, peak)?, l.opacity);
+        }
+        Ok(rgb)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Program {
+    Preset(Light),
+    Layers(Timeline),
+}
+impl Program {
+    pub fn for_output(&self, target: Output) -> std::borrow::Cow<'_, Self> {
+        if let Self::Layers(t) = self
+            && let std::borrow::Cow::Owned(selected) = t.selected(target)
+        {
+            return std::borrow::Cow::Owned(Self::Layers(selected));
+        }
+        std::borrow::Cow::Borrowed(self)
+    }
+    pub fn audio(&self) -> bool {
+        match self {
+            Self::Preset(l) => l.effect == 10,
+            Self::Layers(t) => t
+                .layers
+                .iter()
+                .any(|l| l.enabled() && l.kind == Kind::Audio),
+        }
+    }
+    pub fn supports(&self, dock: bool) -> bool {
+        match self {
+            Self::Preset(l) => {
+                Light::available(l.effect, dock) && l.level <= 100 && (1..=3).contains(&l.speed)
+            }
+            Self::Layers(t) => t.validate().is_ok() && (!self.audio() || crate::meter::AVAILABLE),
+        }
+    }
+}
+// Stable model keys survive a change of cable or receiver. A playback
+// request also carries the exact current connection for revalidation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(into = "String", try_from = "String")]
+pub enum Output {
+    Mouse,
+    Dock,
+    Product(u16),
+}
+impl From<Output> for String {
+    fn from(t: Output) -> Self {
+        match t {
+            Output::Mouse => "Mouse".into(),
+            Output::Dock => "Dock".into(),
+            Output::Product(id) => format!("Product-{id:04X}"),
+        }
+    }
+}
+impl TryFrom<String> for Output {
+    type Error = &'static str;
+    fn try_from(name: String) -> Result<Self, Self::Error> {
+        match name.as_str() {
+            "Mouse" => Ok(Self::Mouse),
+            "Dock" => Ok(Self::Dock),
+            s => s
+                .strip_prefix("Product-")
+                .filter(|s| s.len() == 4)
+                .and_then(|s| u16::from_str_radix(s, 16).ok())
+                .filter(|id| *id > 0)
+                .map(Self::Product)
+                .ok_or("Unknown lighting destination"),
+        }
+    }
+}
+impl Output {
+    pub fn model(id: u16) -> Self {
+        match id {
+            crate::model::WIRED => Self::Mouse,
+            crate::model::DOCK => Self::Dock,
+            id => Self::Product(id),
+        }
+    }
+    pub fn dedicated(self) -> Option<Target> {
+        match self {
+            Self::Mouse => Some(Target::Mouse),
+            Self::Dock => Some(Target::Dock),
+            Self::Product(_) => None,
+        }
+    }
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Mouse => "Mouse",
+            Self::Dock => "Dock",
+            Self::Product(model) => crate::catalog::PRODUCTS
+                .get(&model)
+                .filter(|p| p.model == model)
+                .map_or("Disconnected device", |p| p.name),
+        }
+    }
+}
+#[derive(Clone, Debug)]
+pub struct Group {
+    pub pid: u16,
+    pub slot: u8,
+    pub token: u64,
+    pub targets: BTreeMap<Output, Program>,
+    pub replacing: BTreeMap<Output, u64>,
+    pub panels: BTreeMap<u16, crate::catalog::scenes::Panel>,
+    pub start: std::time::Instant,
+}
+impl Group {
+    pub fn route(&mut self) -> Result<()> {
+        for (&target, p) in &mut self.targets {
+            if let Program::Layers(t) = p {
+                t.select_output(target);
+                t.validate()?;
+            }
+        }
+        Ok(())
+    }
+    pub fn dedicated(&self) -> Option<Request> {
+        let targets: BTreeMap<_, _> = self
+            .targets
+            .iter()
+            .filter_map(|(o, program)| Some((o.dedicated()?, program.clone())))
+            .collect();
+        (!targets.is_empty()).then(|| Request {
+            pid: self.pid,
+            slot: self.slot,
+            token: self.token,
+            start: self.start,
+            targets,
+            replacing: self
+                .replacing
+                .iter()
+                .filter_map(|(o, id)| Some((o.dedicated()?, *id)))
+                .collect(),
+        })
+    }
+}
+#[derive(Clone, Debug)]
+pub struct Request {
+    pub pid: u16,
+    pub slot: u8,
+    pub token: u64,
+    pub targets: BTreeMap<Target, Program>,
+    pub replacing: BTreeMap<Target, u64>,
+    // Shared start for synchronized mouse and receiver effects.
+    pub start: std::time::Instant,
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn layer_routes_distinguish_equal_zone_ids_without_mutating_the_source() {
+        let mut t = Timeline::default();
+        let outputs = [Output::Product(1), Output::Product(2)];
+        t.layers.clear();
+        for (output, color) in outputs.into_iter().zip([[5, 6, 7], [1, 2, 3]]) {
+            let mut l = Layer::new(Kind::Static, t.length);
+            l.target = Some(output);
+            l.mask.insert(4);
+            l.stops.insert(0, color);
+            t.layers.push(l);
+        }
+        let round: Timeline = serde_json::from_slice(&serde_json::to_vec(&t).unwrap()).unwrap();
+        assert_eq!(round, t);
+        assert_eq!(
+            round
+                .selected(outputs[0])
+                .sample(0, 4, 0, None, 0.)
+                .unwrap(),
+            [5, 6, 7]
+        );
+        assert_eq!(
+            round
+                .selected(outputs[1])
+                .sample(0, 4, 0, None, 0.)
+                .unwrap(),
+            [1, 2, 3]
+        );
+        assert!(round.selected(Output::Mouse).validate().is_err());
+        assert_eq!(round.layers.len(), 2);
+    }
+    #[test]
+    fn top_layer_mask_blend_window_and_wrap_agree() {
+        let mut t = Timeline::default();
+        let mut layer = Layer::new(Kind::Static, 3000);
+        layer.mask.insert(4);
+        layer.start = 1000;
+        layer.stops.insert(0, [255, 0, 0]);
+        layer.opacity = 50;
+        t.layers.insert(0, layer);
+        t.validate().unwrap();
+        let at = |ms, id| t.sample(ms, id, 0, None, 0.).unwrap();
+        assert_eq!(at(2000, 4), [128, 75, 128]);
+        assert_eq!(at(2000, 1), [0, 150, 255]);
+        assert_eq!(at(0, 1), at(4000, 1));
+        assert_eq!(at(3000, 4), at(3000, 1));
+        assert_eq!(at(1000, 4), at(5000, 4));
+        assert_ne!(at(1000, 4), at(1000, 1));
+    }
+    #[test]
+    fn malformed_timelines_fail_before_playback() {
+        let mut t = Timeline {
+            length: 0,
+            ..Timeline::default()
+        };
+        assert!(t.validate().is_err());
+        t.length = 5000;
+        t.layers[0].stops.insert(1001, [0; 3]);
+        assert!(t.validate().is_err());
+    }
+}

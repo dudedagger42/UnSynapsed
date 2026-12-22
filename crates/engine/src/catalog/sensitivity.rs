@@ -1,0 +1,481 @@
+//! Live inter-device sensitivity. Class 04/05 with selector zero changes
+//! only the active sensor. A shortcut never writes the stage table.
+use super::{Control, Link, PRODUCTS, Value, onboard, stages};
+use crate::{
+    model::{MOUSE, ROUTES, WIRED},
+    pairing::radio,
+    panels,
+};
+use anyhow::{Context, Result, bail, ensure};
+use serde::{Deserialize, Serialize};
+use std::time::{Duration, Instant};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Action {
+    Next,
+    Previous,
+    CycleUp,
+    CycleDown,
+    Increase,
+    Decrease,
+    Clutch([u16; 2]),
+}
+impl Action {
+    pub fn label(self) -> String {
+        match self {
+            Self::Next => "Next sensitivity stage".into(),
+            Self::Previous => "Previous sensitivity stage".into(),
+            Self::CycleUp => "Cycle sensitivity up".into(),
+            Self::CycleDown => "Cycle sensitivity down".into(),
+            Self::Increase => "DPI up".into(),
+            Self::Decrease => "DPI down".into(),
+            Self::Clutch([x, y]) => format!("Sensitivity clutch · {x} × {y}"),
+        }
+    }
+    fn stage(self) -> bool {
+        matches!(
+            self,
+            Self::Next | Self::Previous | Self::CycleUp | Self::CycleDown
+        )
+    }
+    fn select(self, current: [u16; 2], stages: &[[u16; 2]], active: usize) -> Result<[u16; 2]> {
+        ensure!(active < stages.len(), "No active sensitivity stage");
+        let i = if stages[active] == current {
+            active
+        } else {
+            stages.iter().position(|v| v == &current).unwrap_or(active)
+        };
+        let last = stages.len() - 1;
+        Ok(stages[match self {
+            Self::Next => (i + 1).min(last),
+            Self::Previous => i.saturating_sub(1),
+            Self::CycleUp => (i + 1) % stages.len(),
+            Self::CycleDown => {
+                if i == 0 {
+                    last
+                } else {
+                    i - 1
+                }
+            }
+            _ => bail!("Not a stage action"),
+        }])
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Sensor {
+    pub pid: u16,
+    pub model: u16,
+    pub stages: bool,
+    dpi: Control,
+    table: Option<Control>,
+    local: Option<(usize, usize, [[u16; 2]; 5])>,
+    dedicated: bool,
+}
+impl Sensor {
+    pub fn new(pid: u16) -> Option<Self> {
+        if let Some(r) = ROUTES.iter().find(|r| r.id == pid) {
+            let max = r.model.max_dpi;
+            return Some(Self {
+                pid,
+                model: WIRED,
+                stages: true,
+                dpi: Control::Dpi { tx: MOUSE, max },
+                table: Some(Control::Stages { tx: MOUSE, max }),
+                local: None,
+                dedicated: true,
+            });
+        }
+        let p = PRODUCTS
+            .get(&pid)
+            .filter(|p| !p.dedicated() && p.family == "Mouse")?;
+        let dpi = *p
+            .controls
+            .iter()
+            .find(|c| matches!(c, Control::Dpi { .. }))?;
+        let table = p
+            .controls
+            .iter()
+            .copied()
+            .find(|c| matches!(c, Control::Stages { .. }));
+        Some(Self {
+            pid,
+            model: p.model,
+            stages: table.is_some() || super::local_stages(pid),
+            local: None,
+            dpi,
+            table,
+            dedicated: false,
+        })
+    }
+    pub fn with_local_table(mut self, stages: &crate::product::StageOptions) -> Self {
+        if let Some((active, rows)) = stages.local_table(self.pid) {
+            let mut dpi = [[0; 2]; 5];
+            dpi[..rows.len()].copy_from_slice(rows);
+            self.local = Some((active, rows.len(), dpi));
+        }
+        self
+    }
+    pub fn accepts(self, action: Action) -> bool {
+        if action.stage() {
+            return self.stages;
+        }
+        let Some(field) = panels::sensitivity(self.model) else {
+            return false;
+        };
+        if let Action::Clutch(xy) = action {
+            return xy
+                .iter()
+                .all(|&v| (field.min..=field.max).contains(&i32::from(v)))
+                && stages::check_pair(if self.dedicated { WIRED } else { self.pid }, xy).is_ok();
+        }
+        field.step > 0
+    }
+    fn slot(self, l: &mut Link) -> Result<u8> {
+        ensure!(l.pid == self.pid, "Device changed");
+        if self.dedicated {
+            l.verify()?;
+            l.slot()
+        } else {
+            Ok(onboard::baseline(l)?.unwrap_or(1))
+        }
+    }
+    fn read(self, l: &mut Link) -> Result<[u16; 2]> {
+        let Value::Dpi(x, y) = self.dpi.read_at(l, 0)? else {
+            bail!("DPI unavailable")
+        };
+        Ok([x, y])
+    }
+    fn target(self, l: &mut Link, slot: u8, current: [u16; 2], action: Action) -> Result<[u16; 2]> {
+        ensure!(
+            self.accepts(action),
+            "This mouse does not support that sensitivity action."
+        );
+        match action {
+            Action::Clutch(pair) => Ok(pair),
+            Action::Increase | Action::Decrease => {
+                let f = panels::sensitivity(self.model).context("Missing DPI range")?;
+                let step = if action == Action::Increase {
+                    f.step
+                } else {
+                    -f.step
+                };
+                let pair = current.map(|v| (i32::from(v) + step).clamp(f.min, f.max) as u16);
+                stages::check_pair(if self.dedicated { WIRED } else { self.pid }, pair)?;
+                Ok(pair)
+            }
+            _ if super::local_stages(self.pid) => {
+                let (active, count, dpi) = self
+                    .local
+                    .context("Add sensitivity stages to this profile before cycling.")?;
+                action.select(current, &dpi[..count], active)
+            }
+            _ => {
+                let Value::Stages { active, count, dpi } =
+                    self.table.context("No DPI stages")?.read_at(l, slot)?
+                else {
+                    bail!("No sensitivity stages")
+                };
+                action.select(current, &dpi[..usize::from(count)], usize::from(active) - 1)
+            }
+        }
+    }
+    fn set(self, l: &mut Link, slot: u8, old: [u16; 2], new: [u16; 2]) -> Result<()> {
+        let Control::Dpi { tx, max } = self.dpi else {
+            bail!("Sensor unavailable")
+        };
+        ensure!(
+            new.iter().all(|v| (100..=max).contains(v)),
+            "DPI outside sensor range"
+        );
+        ensure!(
+            self.slot(l)? == slot && self.read(l)? == old,
+            "Profile or DPI changed outside the shortcut"
+        );
+        if old == new {
+            return Ok(());
+        }
+        let [a, b] = new[0].to_be_bytes();
+        let [c, d] = new[1].to_be_bytes();
+        let ack = l.request(tx, 4, 5, 7, &[0, a, b, c, d, 0, 0]);
+        if self.slot(l)? != slot || self.read(l)? != new {
+            ack?;
+            bail!("The device did not confirm the live DPI change.");
+        }
+        Ok(())
+    }
+}
+
+/// A program may temporarily hold the live DPI just like a clutch key.
+/// Dropping the session invalidates even a request still in the worker queue.
+pub enum Trigger {
+    Key(u8),
+    Focus(crate::foreground::Target, std::sync::Weak<()>),
+}
+impl Trigger {
+    fn pressed(&self) -> Result<bool> {
+        match self {
+            Self::Key(key) => crate::controls::pressed(*key),
+            Self::Focus(target, lease) => Ok(lease.upgrade().is_some() && target.focused()),
+        }
+    }
+}
+pub struct Request {
+    pub sensor: Sensor,
+    pub action: Action,
+    pub trigger: Trigger,
+    pub expected: Option<u8>,
+}
+#[derive(Clone, Copy, Debug)]
+pub struct Change {
+    pub pid: u16,
+    pub slot: u8,
+    pub dpi: [u16; 2],
+}
+// Reuse the verified editor handle and a live-selector read. Never wake
+// uninspected devices or change their stored stage selection to show a tip.
+pub fn sample(l: &mut Link, expected: Option<u8>) -> Option<Change> {
+    let sensor = Sensor::new(l.pid)?;
+    let dpi = sensor.read(l).ok()?;
+    let slot = if sensor.dedicated {
+        Some(l.slot().ok()?)
+    } else {
+        onboard::baseline(l).ok()?
+    };
+    if slot != expected {
+        return None;
+    }
+    Some(Change {
+        pid: l.pid,
+        slot: slot.unwrap_or(1),
+        dpi,
+    })
+}
+impl super::Session {
+    pub fn sample_dpi(&mut self) -> Option<Change> {
+        let (l, read) = self.0.as_mut()?;
+        if !read.iter().any(|(c, _)| matches!(c, Control::Dpi { .. })) {
+            return None;
+        }
+        sample(l, self.2)
+    }
+}
+pub struct Clutch {
+    sensor: Sensor,
+    link: Link,
+    slot: u8,
+    before: [u16; 2],
+    held: [u16; 2],
+    trigger: Trigger,
+    start: Instant,
+}
+impl Clutch {
+    pub fn pressed(&self) -> bool {
+        (matches!(self.trigger, Trigger::Focus(..))
+            || self.start.elapsed() < Duration::from_secs(120))
+            && self.trigger.pressed().unwrap_or(false)
+    }
+    pub fn release(mut self) -> Result<Change> {
+        self.sensor
+            .set(&mut self.link, self.slot, self.held, self.before)?;
+        Ok(Change {
+            pid: self.sensor.pid,
+            slot: self.slot,
+            dpi: self.before,
+        })
+    }
+}
+impl Request {
+    pub fn apply(self, routes: &radio::Routes) -> Result<(Change, Option<Clutch>)> {
+        let Self {
+            sensor,
+            action,
+            trigger,
+            expected,
+        } = self;
+        let mut link = if sensor.dedicated {
+            radio::dedicated(sensor.pid, routes)?
+        } else {
+            radio::controls(sensor.pid, routes)?
+        };
+        let slot = sensor.slot(&mut link)?;
+        ensure!(
+            expected.is_none_or(|id| slot == id),
+            "The active profile changed. Try again."
+        );
+        let before = sensor.read(&mut link)?;
+        let target = sensor.target(&mut link, slot, before, action)?;
+        let clutch = matches!(action, Action::Clutch(_)) && target != before;
+        if clutch && !trigger.pressed()? {
+            return Ok((
+                Change {
+                    pid: sensor.pid,
+                    slot,
+                    dpi: before,
+                },
+                None,
+            ));
+        }
+        if let Err(e) = sensor.set(&mut link, slot, before, target) {
+            // A lost acknowledgement can follow a successful change. Only
+            // attempt a restore if the slot and exact requested value agree.
+            if clutch {
+                let _ = sensor.set(&mut link, slot, target, before);
+            }
+            return Err(e);
+        }
+        let applied = Change {
+            pid: sensor.pid,
+            slot,
+            dpi: target,
+        };
+        Ok((
+            applied,
+            clutch.then(|| Clutch {
+                sensor,
+                link,
+                slot,
+                before,
+                held: target,
+                trigger,
+                start: Instant::now(),
+            }),
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{cell::RefCell, rc::Rc};
+    #[derive(Default)]
+    struct Mouse {
+        value: [u16; 2],
+        slot: u8,
+        writes: Vec<Vec<u8>>,
+    }
+    struct Mock(Rc<RefCell<Mouse>>, [u8; 90]);
+    impl crate::link::Transport for Mock {
+        fn send(&mut self, b: &[u8; 90]) -> Result<()> {
+            let mut m = self.0.borrow_mut();
+            self.1 = *b;
+            let r = &mut self.1;
+            r[0] = 2;
+            match (b[6], b[7]) {
+                (5, 0x84) => r[8] = m.slot,
+                (4, 0x85) => {
+                    r[9..11].copy_from_slice(&m.value[0].to_be_bytes());
+                    r[11..13].copy_from_slice(&m.value[1].to_be_bytes());
+                }
+                (4, 5) => {
+                    m.writes.push(b[8..15].to_vec());
+                    m.value = [
+                        u16::from_be_bytes([b[9], b[10]]),
+                        u16::from_be_bytes([b[11], b[12]]),
+                    ];
+                }
+                cmd => panic!("unexpected {cmd:?}"),
+            }
+            r[88] = r[2..88].iter().fold(0, |s, b| s ^ b);
+            Ok(())
+        }
+        fn recv(&mut self) -> Result<[u8; 90]> {
+            Ok(self.1)
+        }
+    }
+    #[test]
+    fn ending_a_local_session_cancels_even_queued_dpi_requests() -> Result<()> {
+        let owner = std::sync::Arc::new(());
+        let trigger = Trigger::Focus(
+            crate::foreground::Target {
+                app: "test".into(),
+                window: 0,
+            },
+            std::sync::Arc::downgrade(&owner),
+        );
+        drop(owner);
+        assert!(!trigger.pressed()?);
+        Ok(())
+    }
+    #[test]
+    fn cycling_wraps_but_stepping_stops_at_the_ends() -> Result<()> {
+        let s = [[800, 900], [1200, 2000], [1600, 1600]];
+        for (op, at, want) in [
+            (Action::Previous, 0, 0),
+            (Action::CycleDown, 0, 2),
+            (Action::Next, 2, 2),
+            (Action::CycleUp, 2, 0),
+            (Action::Next, 1, 2),
+        ] {
+            assert_eq!(op.select(s[at], &s, 0)?, s[want]);
+        }
+        assert!(
+            !Sensor::new(0xa8)
+                .unwrap()
+                .accepts(Action::Clutch([30500; 2]))
+        );
+        Ok(())
+    }
+    #[test]
+    fn software_stage_shortcuts_use_only_valid_rows_and_send_a_single_dpi() -> Result<()> {
+        let local = crate::product::StageOptions {
+            local: vec![[800; 2], [1600; 2]],
+            active: 1,
+            ..Default::default()
+        };
+        let mut count = 0;
+        for pid in PRODUCTS
+            .keys()
+            .copied()
+            .filter(|p| super::super::local_stages(*p))
+        {
+            let m = Rc::new(RefCell::new(Mouse {
+                slot: 1,
+                value: [800; 2],
+                ..Default::default()
+            }));
+            let mut l = Link {
+                pid,
+                io: Box::new(Mock(m.clone(), [0; 90])),
+            };
+            let sensor = Sensor::new(pid).unwrap();
+            assert!(sensor.target(&mut l, 1, [800; 2], Action::Next).is_err());
+            let s = sensor.with_local_table(&local);
+            let selected = s.target(&mut l, 1, [800; 2], Action::Next)?;
+            assert_eq!(selected, [1600; 2]);
+            s.set(&mut l, 1, [800; 2], selected)?;
+            assert_eq!(m.borrow().writes, [[0, 6, 64, 6, 64, 0, 0]]);
+            count += 1;
+        }
+        assert_eq!(count, 10);
+        Ok(())
+    }
+
+    #[test]
+    fn clutch_restores_only_the_same_slot_and_live_value() -> Result<()> {
+        let pid = 0xa8;
+        let m = Rc::new(RefCell::new(Mouse {
+            slot: 2,
+            value: [2600, 1600],
+            ..Default::default()
+        }));
+        let mut l = Link {
+            pid,
+            io: Box::new(Mock(m.clone(), [0; 90])),
+        };
+        let sensor = Sensor::new(pid).unwrap();
+        sensor.set(&mut l, 2, [2600, 1600], [800; 2])?;
+        m.borrow_mut().slot = 3;
+        assert!(sensor.set(&mut l, 2, [800; 2], [2600, 1600]).is_err());
+        m.borrow_mut().slot = 2;
+        m.borrow_mut().value = [1400; 2];
+        assert!(sensor.set(&mut l, 2, [800; 2], [2600, 1600]).is_err());
+        m.borrow_mut().value = [800; 2];
+        sensor.set(&mut l, 2, [800; 2], [2600, 1600])?;
+        assert_eq!(
+            m.borrow().writes,
+            [[0, 3, 32, 3, 32, 0, 0], [0, 10, 40, 6, 64, 0, 0]]
+        );
+        Ok(())
+    }
+}

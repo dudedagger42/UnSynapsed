@@ -42,10 +42,10 @@ fn decode(id: u8) -> Option<Frames> {
 }
 
 fn asset(id: u8) -> Option<&'static [u8]> {
-    let bytes = match id {
-        1 => unsynapsed_art::SAVER_1,
-        2 => unsynapsed_art::SAVER_2,
-        3 => unsynapsed_art::SAVER_3,
+    let bytes: &[u8] = match id {
+        1 => include_bytes!("../../../assets/devices/oled/saver-1.gif"),
+        2 => include_bytes!("../../../assets/devices/oled/saver-2.gif"),
+        3 => include_bytes!("../../../assets/devices/oled/saver-3.gif"),
         _ => return None,
     };
 

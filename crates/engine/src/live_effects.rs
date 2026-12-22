@@ -1,0 +1,446 @@
+//! Local lighting effects. Only the live selector (0) is ever written.
+//! Store the initial scene in memory and yield to a new controller or slot.
+use crate::link::commands as cmd;
+use crate::studio::{Program, Request};
+mod playback;
+use crate::{device::effect_data, link::Link, meter, model::*};
+use anyhow::{Context, Result, ensure};
+use std::{
+    collections::BTreeMap,
+    time::{Duration, Instant},
+};
+
+pub const FRAME: Duration = Duration::from_millis(100);
+/// Keep both the maximum frame rate and the quiet period after transfers.
+/// A slow frame never causes a burst of catch-up requests.
+pub fn next_frame(start: Instant, end: Instant, quiet: Duration) -> Instant {
+    (start + FRAME).max(end + quiet)
+}
+
+fn tx(id: u8) -> u8 {
+    if id == DOCK_ZONE { BASE } else { MOUSE }
+}
+pub fn color(l: Light, time: f32, battery: Option<u8>, peak: f32) -> Result<[u8; 3]> {
+    let blend = |a: [u8; 3], b: [u8; 3], f: f32| {
+        std::array::from_fn(|i| {
+            (a[i] as f32 + (b[i] as f32 - a[i] as f32) * f.clamp(0., 1.)).round() as u8
+        })
+    };
+    Ok(match l.effect {
+        7 => match battery.context("No battery level available")? {
+            0..=5 => [255, 0, 0],
+            6..=25 => [255, 65, 0],
+            26..=50 => [255, 180, 0],
+            51..=75 => [160, 255, 0],
+            _ => [0, 255, 0],
+        },
+        8 => blend(
+            [215, 32, 0],
+            [255, 170, 8],
+            0.5 + 0.26 * (time * 11.).sin() + 0.18 * (time * 19.).sin() + 0.13 * (time * 7.).cos(),
+        ),
+        9 => blend(l.rgb, l.alt, 0.5 - 0.5 * (time * 1.35).cos()),
+        10 => blend(l.rgb, l.alt, peak.sqrt()).map(|v| (v as f32 * peak.sqrt()).round() as u8),
+        _ => anyhow::bail!("Unknown live lighting mode"),
+    })
+}
+
+struct Zone {
+    effect: Light,
+    original: Light,
+    raw_level: u8,
+    last: Light,
+    last_raw: u8,
+}
+struct Scene {
+    program: Option<Program>,
+    slot: u8,
+    start: Instant,
+    meter: Option<meter::Meter>,
+    zones: BTreeMap<u8, Zone>,
+}
+
+impl Zone {
+    fn put(&mut self, l: &mut Link, id: u8, next: Light, raw: u8) -> Result<bool> {
+        let change_color = !next.matches_effect(&self.last);
+        let change_level = raw != self.last_raw;
+        if !change_color && !change_level {
+            return Ok(false);
+        }
+        let (old, old_raw) = l.read_light_raw(id, 0)?;
+        ensure!(
+            self.last.matches_device(&old) && self.last_raw == old_raw,
+            "Zone {id} changed in another controller"
+        );
+        if change_color {
+            let data = effect_data(0, id, next);
+            cmd::EFFECT.write_on(l, tx(id), data.len() as u8, &data)?;
+            self.last = Light {
+                level: old.level,
+                disabled: false,
+                ..next
+            };
+        }
+        if change_level {
+            cmd::BRIGHTNESS.write_on(l, tx(id), 3, &[0, id, raw])?;
+            self.last_raw = raw;
+        }
+        self.last = next;
+        if change_level {
+            let (actual, level) = l.read_light_raw(id, 0)?;
+            ensure!(
+                level == raw && next.matches_device(&actual),
+                "Zone {id} did not confirm live brightness"
+            );
+        } else {
+            // Only the effect register changed. The next write still checks
+            // both registers for an intervening controller, including on exit.
+            l.confirm_live_color(id, next)?;
+        }
+        Ok(true)
+    }
+}
+
+impl Scene {
+    fn frame(&mut self, l: &mut Link, battery: Option<u8>, slot: u8) -> Result<usize> {
+        ensure!(slot == self.slot, "Lighting slot changed");
+        let time = self.start.elapsed().as_secs_f32();
+        let peak = self
+            .meter
+            .as_mut()
+            .map(meter::Meter::peak)
+            .transpose()?
+            .unwrap_or(0.);
+        let mut changed = 0;
+        for (&id, z) in &mut self.zones {
+            let frame = match &self.program {
+                Some(Program::Preset(light)) if !light.live() => *light,
+                Some(Program::Layers(t)) => {
+                    let rank = route(l.pid)
+                        .model
+                        .zones
+                        .iter()
+                        .position(|&(zone, _)| zone == id)
+                        .unwrap_or(route(l.pid).model.zones.len());
+                    let ms = (self.start.elapsed().as_millis() % u128::from(t.length)) as u32;
+                    Light {
+                        effect: 1,
+                        rgb: t.sample(ms, id, rank, battery, peak)?,
+                        level: t.level,
+                        ..Light::default()
+                    }
+                }
+                _ => Light {
+                    effect: 1,
+                    random: false,
+                    rgb: color(z.effect, time, battery, peak)?,
+                    ..z.effect
+                },
+            };
+            // Avoid rounding an unchanged level through percent and back.
+            let raw = if frame.brightness() == z.last.brightness() {
+                z.last_raw
+            } else {
+                ((u16::from(frame.brightness()) * 255 + 50) / 100) as u8
+            };
+            changed += usize::from(z.put(l, id, frame, raw)?);
+        }
+        Ok(changed)
+    }
+    fn restore(mut self, l: &mut Link) -> Result<()> {
+        l.verify()?;
+        ensure!(l.slot()? == self.slot, "Lighting slot changed");
+        let mut result = Ok(());
+        for (id, z) in &mut self.zones {
+            if let Err(e) = z.put(l, *id, z.original, z.raw_level) {
+                result = Err(e)
+            }
+        }
+        result
+    }
+}
+
+// The original loop left 100 ms idle after each frame. Keep at least the
+// same fraction of that pause as the fraction of HID exchanges still used.
+// For n changing colors a cached frame uses 1 + 4n requests, formerly at
+// least 2 + 5n. For one color this is 5/7, for several it stays below 80%.
+// A fresh identity check raises the worst case to 7/8 on a receiver.
+fn quiet_after_frame(changed: usize, verified_now: bool) -> Duration {
+    Duration::from_millis(match (changed, verified_now) {
+        (0, _) => 100,
+        (_, true) => 90,
+        (1, false) => 75,
+        _ => 80,
+    })
+}
+
+#[derive(Default)]
+pub struct LiveEffects {
+    scenes: BTreeMap<Target, Scene>,
+    previews: BTreeMap<Target, (u64, Scene)>,
+    // Never used to authorize a stored setting. Only shared within one live session.
+    checked: Option<(u16, Instant)>,
+}
+impl LiveEffects {
+    pub fn brightness(
+        &mut self,
+        l: &mut Link,
+        target: Target,
+        battery: Option<u8>,
+        scope: crate::brightness::Scope<'_>,
+        memory: &mut crate::brightness::Memory,
+    ) -> Result<Option<u8>> {
+        use crate::brightness::{level, percent};
+        let active = scope.slot.context("Check the lighting profile")?;
+        if let Some((token, s)) = self.previews.get_mut(&target) {
+            ensure!(s.slot == active, "Scene profile changed");
+            let old = s.program.as_ref().context("No playing scene")?.brightness();
+            let channel = if target == Target::Dock { 254 } else { 255 };
+            return memory
+                .program(scope, *token, channel, old, |n| {
+                    ensure!(l.slot()? == active, "Scene profile changed");
+                    s.program
+                        .as_mut()
+                        .context("Missing scene")?
+                        .set_brightness(n);
+                    s.frame(l, battery, active)?;
+                    Ok(())
+                })
+                .map(Some);
+        }
+        let Some(s) = self.scenes.get_mut(&target) else {
+            return Ok(None);
+        };
+        ensure!(s.slot == active, "Live effect profile changed");
+        let levels = s
+            .zones
+            .iter()
+            .map(|(&id, z)| (id, level(z.effect.brightness())))
+            .collect::<Vec<_>>();
+        let result = memory.adjust(scope, Some(0), &levels, |id, _, raw| {
+            ensure!(l.slot()? == active, "Live effect profile changed");
+            let light = &mut s.zones.get_mut(&id).context("Missing live effect")?.effect;
+            light.level = percent(raw);
+            light.disabled = false;
+            s.frame(l, battery, active)?;
+            Ok(())
+        })?;
+        Ok(Some(percent(result[0].1)))
+    }
+
+    pub fn invalidate(&mut self) {
+        self.checked = None;
+    }
+    fn verified(&self, pid: u16, now: Instant) -> bool {
+        self.checked.is_some_and(|(device, at)| {
+            device == pid && now.duration_since(at) < Duration::from_secs(1)
+        })
+    }
+    fn live_slot(&mut self, l: &mut Link) -> Result<(u8, bool)> {
+        let now = Instant::now();
+        let verify = !self.verified(l.pid, now);
+        if verify {
+            self.invalidate();
+            l.verify()?;
+            self.checked = Some((l.pid, now));
+        }
+        // A physical profile switch need not generate a host event. Keep this
+        // inexpensive check every frame, once across both lighting targets.
+        Ok((l.slot()?, verify))
+    }
+    pub fn animated(&self) -> bool {
+        self.previews.values().any(|(_, s)| match &s.program {
+            Some(Program::Preset(l)) => l.live() && l.effect != 7,
+            _ => true,
+        }) || self.scenes.iter().any(|(target, s)| {
+            !self.previews.contains_key(target) && s.zones.values().any(|z| z.effect.effect != 7)
+        })
+    }
+    pub fn overlay(&self, profile: &mut Profile) {
+        for s in self.scenes.values() {
+            for (&id, z) in &s.zones {
+                profile.lights.insert(id, z.effect);
+            }
+        }
+    }
+    pub fn stop(&mut self, l: &mut Link, target: Target) -> Result<()> {
+        self.invalidate();
+        if let Some((_, scene)) = self.previews.remove(&target) {
+            scene.restore(l)?;
+        }
+        if let Some(scene) = self.scenes.remove(&target) {
+            scene.restore(l)?;
+        }
+        Ok(())
+    }
+    pub fn start(&mut self, l: &mut Link, p: &Profile, battery: Option<u8>) -> Result<()> {
+        if !p.lights.values().any(|light| light.live()) {
+            return Ok(());
+        }
+        self.invalidate();
+        let (slot, _) = self.live_slot(l)?;
+        let mut zones = BTreeMap::new();
+        for (&id, &effect) in &p.lights {
+            if !effect.live() {
+                continue;
+            }
+            ensure!(
+                (id == DOCK_ZONE) == (p.target == Target::Dock)
+                    && (id != DOCK_ZONE || route(l.pid).paired().is_some()),
+                "Wrong lighting target"
+            );
+            let (original, raw_level) = l
+                .read_light_raw(id, 0)
+                .context("Unable to back up live lighting")?;
+            zones.insert(
+                id,
+                Zone {
+                    effect,
+                    original,
+                    raw_level,
+                    last: original,
+                    last_raw: raw_level,
+                },
+            );
+        }
+        let meter = zones
+            .values()
+            .any(|z| z.effect.effect == 10)
+            .then(meter::open)
+            .transpose()?;
+        let mut s = Scene {
+            program: None,
+            slot,
+            start: Instant::now(),
+            meter,
+            zones,
+        };
+        let active = l.slot()?;
+        if let Err(e) = s.frame(l, battery, active) {
+            let _ = s.restore(l);
+            return Err(e);
+        }
+        self.scenes.insert(p.target, s);
+        Ok(())
+    }
+    /// Return the minimum idle time before generating another animation frame.
+    /// The worker remains available for foreground requests during this time.
+    pub fn tick(
+        &mut self,
+        l: &mut Link,
+        battery: Option<u8>,
+        rules: &crate::lighting::Lighting,
+    ) -> Result<Duration> {
+        if self
+            .scenes
+            .keys()
+            .chain(self.previews.keys())
+            .all(|&target| rules.overriding(target))
+        {
+            return Ok(quiet_after_frame(0, false));
+        }
+        let (slot, verified_now) = match self.live_slot(l) {
+            Ok(slot) => slot,
+            Err(e) => {
+                self.invalidate();
+                // A disconnected transport may now point to a different device.
+                // Never replay the old lighting scene on a new connection.
+                self.scenes.clear();
+                self.previews.clear();
+                return Err(e).context("Lost live lighting connection. Refresh the device");
+            }
+        };
+        let mut changed = 0;
+        for target in [Target::Dock, Target::Mouse] {
+            if rules.overriding(target) {
+                continue;
+            }
+            if let Some(s) = self
+                .previews
+                .get_mut(&target)
+                .map(|(_, s)| s)
+                .or_else(|| self.scenes.get_mut(&target))
+            {
+                match s.frame(l, battery, slot) {
+                    Ok(count) => changed += count,
+                    Err(e) => {
+                        if let Some((token, _)) = self.previews.get(&target) {
+                            let _ = self.stop_preview(l, Some(*token));
+                        } else {
+                            let _ = self.stop(l, target);
+                        }
+                        return Err(e)
+                            .context("Live effect stopped. Check the lighting before reapplying");
+                    }
+                }
+            }
+        }
+        Ok(quiet_after_frame(changed, verified_now))
+    }
+}
+
+#[cfg(test)]
+mod traffic;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn battery_effect_yields_and_never_updates_flash() {
+        let mut l = crate::simulation::mock(false);
+        let saved = l.read_light(15, 1).unwrap();
+        let original = l.read_light(15, 0).unwrap();
+        let mut scene = LiveEffects::default();
+        let mut p = Profile {
+            target: Target::Dock,
+            ..Default::default()
+        };
+        p.lights.insert(
+            15,
+            Light {
+                effect: 7,
+                ..Light::for_zone(15)
+            },
+        );
+        scene.start(&mut l, &p, Some(2)).unwrap();
+        assert_eq!(l.read_light(15, 0).unwrap().rgb, [255, 0, 0]);
+        scene.tick(&mut l, Some(95), &Default::default()).unwrap();
+        assert_eq!(l.read_light(15, 0).unwrap().rgb, [0, 255, 0]);
+        scene.stop(&mut l, Target::Dock).unwrap();
+        assert_eq!(l.read_light(15, 1).unwrap(), saved);
+        assert_eq!(l.read_light(15, 0).unwrap(), original);
+        assert_eq!(l.read_light_raw(15, 0).unwrap().1, 100);
+        scene.start(&mut l, &p, Some(3)).unwrap();
+        cmd::BRIGHTNESS
+            .write_on(&mut l, BASE, 3, &[0, 15, 0])
+            .unwrap();
+        assert!(scene.tick(&mut l, Some(88), &Default::default()).is_err());
+        assert_eq!(l.read_light(15, 0).unwrap().level, 0);
+    }
+    #[test]
+    fn live_identity_is_short_lived_and_scoped_to_one_route() {
+        let at = Instant::now();
+        let mut effects = LiveEffects {
+            checked: Some((DOCK, at)),
+            ..Default::default()
+        };
+        assert!(effects.verified(DOCK, at));
+        assert!(!effects.verified(WIRED, at));
+        assert!(!effects.verified(DOCK, at + std::time::Duration::from_secs(1)));
+        effects.invalidate();
+        assert!(!effects.verified(DOCK, at));
+    }
+    #[test]
+    fn render_effects_are_distinct() {
+        for effect in 8..=10 {
+            let l = Light {
+                effect,
+                ..Light::default()
+            };
+            assert_ne!(
+                color(l, 0., None, 0.).unwrap(),
+                color(l, 1., None, 0.8).unwrap()
+            );
+        }
+    }
+}

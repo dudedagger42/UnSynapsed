@@ -1,0 +1,348 @@
+//! Local analogue switch actions. Switch addresses, keyboard usages and
+//! distances are different namespaces. Never encode this as an onboard mapping.
+use super::*;
+use crate::{
+    bindings::{ActionKind, Binding, key_name},
+    catalog::onboard::actuation,
+    product::{Input, Preferences, defaults},
+};
+use anyhow::Context;
+
+pub const TITLE: &str = "Dynamic Keystroke";
+/// A keypad switch position in the live stream is independent of the
+/// addresses used for writing onboard keyboard assignments.
+pub fn sensor(p: &Product, b: &Input) -> Option<u8> {
+    if p.pid == 0x244 {
+        return crate::catalog::onboard::keypad::switches(p.pid)
+            .iter()
+            .take(20)
+            .position(|&(id, usage, _)| id == b.input && usage != 57 && usage < 224 && b.enabled)
+            .map(|i| i as u8 + 1);
+    }
+    actuation::address(p, b)
+}
+pub fn available(p: &Product, b: &Input) -> bool {
+    b.layer_editable(p, false)
+        && sensor(p, b).is_some()
+        && defaults::menu(p.model, &b.id).is_some_and(|menu| menu.has("DYNAMIC_KEY_STROKE"))
+}
+pub fn original(p: &Product, b: &Input) -> Result<u8> {
+    ensure!(
+        available(p, b)
+            || pad::Port::Controller.available(p, b)
+            || pad::Port::Joystick.available(p, b),
+        "No analogue action on this input"
+    );
+    let binding = defaults::binding(p.model, &b.id, false).context("No standard action")?;
+    let usage = u8::try_from(binding.value)?;
+    ensure!(
+        binding.kind == ActionKind::Shortcut
+            && binding.mods == 0
+            && matches!(usage,4..=40|42..=56|58..=69|73..=82|84..=99|104..=115),
+        "Use an ordinary keyboard key for live depth actions"
+    );
+    Ok(usage)
+}
+fn field() -> String {
+    preference_key("Customize", TITLE, "Mappings")
+}
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Mappings(pub BTreeMap<String, Action>);
+
+// The original plain four-row object remains a valid file without migration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Action {
+    Keys(Stroke),
+    Pad(pad::Mapping),
+}
+impl Action {
+    pub fn keys(&self) -> Option<&Stroke> {
+        if let Self::Keys(s) = self {
+            Some(s)
+        } else {
+            None
+        }
+    }
+    pub fn mapping(&self) -> Option<pad::Mapping> {
+        if let Self::Pad(m) = self {
+            Some(*m)
+        } else {
+            None
+        }
+    }
+    pub fn title(&self) -> &'static str {
+        match self {
+            Self::Keys(_) => TITLE,
+            Self::Pad(m) => m.target.port().title(),
+        }
+    }
+    pub fn summary(&self) -> String {
+        match self {
+            Self::Keys(s) => s.summary(),
+            Self::Pad(m) => m.summary(),
+        }
+    }
+    pub fn available(&self, p: &Product, b: &Input) -> bool {
+        match self {
+            Self::Keys(_) => available(p, b),
+            Self::Pad(m) => m.target.port().available(p, b),
+        }
+    }
+    fn validate(&self, model: u16) -> Result<()> {
+        match self {
+            Self::Keys(s) => s.validate(model),
+            Self::Pad(m) => m.validate(model),
+        }
+    }
+}
+impl Mappings {
+    pub fn get(prefs: &Preferences) -> Option<&Self> {
+        match prefs.get(&field()) {
+            Some(Preference::Strokes(map)) => Some(map),
+            _ => None,
+        }
+    }
+    pub fn save(self, prefs: &mut Preferences) {
+        if self.0.is_empty() {
+            prefs.remove(&field());
+        } else {
+            prefs.insert(field(), Preference::Strokes(self));
+        }
+    }
+    pub fn from_set(set: &Profiles) -> Option<&Self> {
+        Self::get(set.preferences.get(&set.selected)?)
+    }
+    pub fn sensor_rules(&self, p: &Product) -> Self {
+        let mut result = self.clone();
+        for b in &p.layout().buttons {
+            if pad::digital(p, b)
+                || self
+                    .0
+                    .get(&b.id)
+                    .and_then(Action::mapping)
+                    .is_some_and(|m| m.uses_legacy_button_curve(p.model))
+            {
+                result.0.remove(&b.id);
+            }
+        }
+        result
+    }
+    pub fn validate(&self, p: &Product) -> Result<()> {
+        ensure!(
+            self.0.len() <= p.layout().buttons.len(),
+            "Too many switch assignments"
+        );
+        let mut addresses = BTreeSet::new();
+        let mut outputs = BTreeSet::new();
+        for (id, rule) in &self.0 {
+            let input = p
+                .layout()
+                .buttons
+                .iter()
+                .find(|b| b.id == *id && rule.available(p, b))
+                .context("This key doesn’t support dynamic actions")?;
+            if !pad::digital(p, input) {
+                ensure!(
+                    addresses.insert(sensor(p, input).context("Unknown switch")?),
+                    "Duplicate dynamic switch"
+                );
+            }
+            rule.validate(p.model)?;
+            if let Some(m) = rule.mapping() {
+                ensure!(
+                    outputs.insert(m.target),
+                    "{} is already assigned to a different key",
+                    m.target.name()
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Trigger {
+    #[default]
+    None,
+    Tap,
+    /// Hold from this point until the next one. Adjacent spans join.
+    Hold,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Row {
+    pub key: u8,
+    pub mods: u8,
+    pub points: [Trigger; 4],
+}
+impl Row {
+    pub fn binding(&self) -> Binding {
+        Binding {
+            kind: ActionKind::Shortcut,
+            value: self.key.into(),
+            mods: self.mods,
+            ..Default::default()
+        }
+    }
+    pub fn keys(self) -> impl Iterator<Item = u8> {
+        (0..8)
+            .filter(move |&i| self.mods & (1 << i) != 0)
+            .map(|i| 224 + i)
+            .chain([self.key])
+    }
+    pub fn label(&self) -> String {
+        if self.key == 0 {
+            return "Choose key".into();
+        }
+        self.keys().map(key_name).collect::<Vec<_>>().join(" + ")
+    }
+    pub fn span(&mut self, a: usize, b: usize) {
+        let (lo, hi) = (a.min(b), a.max(b));
+        if hi >= 4 {
+            return;
+        }
+        if lo == hi {
+            self.points[lo] = if self.points[lo] == Trigger::Tap {
+                Trigger::None
+            } else {
+                Trigger::Tap
+            };
+        } else {
+            let remove = self.points[lo..hi].iter().all(|&t| t == Trigger::Hold);
+            self.points[lo..hi].fill(if remove { Trigger::None } else { Trigger::Hold });
+        }
+    }
+    fn validate(&self) -> Result<()> {
+        if *self == Self::default() {
+            return Ok(());
+        }
+        ensure!(
+            self.key != 0 && key_name(self.key) != "?",
+            "Choose a keyboard action"
+        );
+        self.binding().encode()?;
+        ensure!(
+            self.key < 224 || self.mods & (1 << (self.key - 224)) == 0,
+            "Duplicate modifier"
+        );
+        ensure!(self.points[3] != Trigger::Hold, "A hold needs an end point");
+        ensure!(
+            self.points != [Trigger::None; 4],
+            "Add at least one tap or hold to {}",
+            self.label()
+        );
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Stroke {
+    /// In tenths of a millimetre, ordered by a full press and return.
+    pub levels: [u8; 4],
+    pub rows: [Row; 4],
+}
+impl Stroke {
+    pub fn new(model: u16) -> Self {
+        Self {
+            levels: if actuation::maximum(model) == 28 {
+                [10, 25, 25, 10]
+            } else {
+                [12, 35, 35, 12]
+            },
+            rows: Default::default(),
+        }
+    }
+    pub fn validate(&self, model: u16) -> Result<()> {
+        let [a, b, c, d] = self.levels;
+        ensure!(
+            a < b
+                && d < c
+                && self
+                    .levels
+                    .iter()
+                    .all(|n| (1..=actuation::maximum(model)).contains(n)),
+            "Depths must be in order on each side"
+        );
+        ensure!(
+            self.rows.iter().any(|row| row.key != 0),
+            "Choose an output key first"
+        );
+        for r in &self.rows {
+            r.validate()?
+        }
+        Ok(())
+    }
+    pub fn summary(&self) -> String {
+        self.rows
+            .iter()
+            .filter(|r| r.key != 0)
+            .map(Row::label)
+            .collect::<Vec<_>>()
+            .join(" · ")
+    }
+}
+
+/// Transitions are pure. The preview cannot emit OS events. A live session
+/// can only translate these transitions for a reviewed set of physical keys.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Edge {
+    Press,
+    Release,
+    Tap,
+}
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Travel {
+    pub position: u16,
+    pub held: [bool; 4],
+}
+impl Travel {
+    pub fn update(&mut self, rule: &Stroke, value: u16, mut edge: impl FnMut(usize, Edge)) {
+        let old = std::mem::replace(&mut self.position, value);
+        for (i, level) in rule.levels.iter().enumerate() {
+            let threshold = u16::from(*level) * actuation::TENTH;
+            let crossed = if i < 2 {
+                old < threshold && value >= threshold
+            } else {
+                old >= threshold && value < threshold
+            };
+            if !crossed {
+                continue;
+            }
+            // Finish the previous chord before starting a new one. If
+            // a partial stroke skipped the down-side end of a hold, end
+            // it on the first later crossing instead of leaving it down.
+            for (row, r) in rule.rows.iter().enumerate() {
+                if self.held[row] && r.points[i] != Trigger::Hold {
+                    edge(row, Edge::Release);
+                    self.held[row] = false;
+                }
+            }
+            for (row, r) in rule.rows.iter().enumerate() {
+                if !self.held[row]
+                    && r.points[i] == Trigger::Hold
+                    && (i == 0 || r.points[i - 1] != Trigger::Hold)
+                {
+                    self.held[row] = true;
+                    edge(row, Edge::Press);
+                }
+            }
+            for (row, r) in rule.rows.iter().enumerate() {
+                if r.points[i] == Trigger::Tap {
+                    edge(row, Edge::Tap)
+                }
+            }
+        }
+        if value == 0 {
+            for (row, held) in self.held.iter_mut().enumerate() {
+                if std::mem::take(held) {
+                    edge(row, Edge::Release)
+                }
+            }
+        }
+    }
+}
+#[cfg(test)]
+mod tests;

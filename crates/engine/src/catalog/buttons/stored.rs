@@ -1,0 +1,505 @@
+//! Stored mappings use ten-byte reports. Each edit names a physical input,
+//! a nonzero slot and a layer. Read the other layer too, even for a single edit.
+use super::{ActionKind, Control, Link, PRODUCTS, Product, mouse_id, mouse_inventory};
+use crate::{
+    catalog::onboard::{Spec, spec},
+    product::{Assignment, Input, Layers},
+};
+use anyhow::{Context, Result, bail, ensure};
+use std::collections::{BTreeMap, BTreeSet};
+
+pub(super) mod keyboard;
+mod snapshot;
+pub use snapshot::snapshot_keys;
+#[cfg(test)]
+mod tests;
+
+const MOUSE: u8 = 0x0c;
+const KEY: u8 = 0x0d;
+const ANALOG: u8 = 0x12;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Route {
+    pid: u16,
+    tx: u8,
+    op: u8,
+    controller: bool,
+}
+
+impl Route {
+    fn new(p: &Product, s: Spec) -> Result<Self> {
+        let controller = matches!(s.protocol, "sage" | "sagepc");
+        let op = match (s.protocol, p.family) {
+            ("rz25", "Mouse") | ("sage" | "sagepc", "Gamepad") => MOUSE,
+            // Generation 3 analog models use regular digital assignments.
+            ("rz25", "Keyboard")
+                if s.feature("analogKeyboard") && !s.feature("analogKeyboardV3") =>
+            {
+                ANALOG
+            }
+            ("rz25" | "oled", "Keyboard" | "Keypad") => KEY,
+            _ => bail!("Unsupported key layout"),
+        };
+        Ok(Self {
+            pid: p.pid,
+            tx: s.tx,
+            op,
+            controller,
+        })
+    }
+
+    fn check(self, link: &Link, tx: u8) -> Result<()> {
+        ensure!(
+            link.pid == self.pid && tx == self.tx,
+            "Device route changed"
+        );
+        Ok(())
+    }
+
+    // Sage encodes media usages little-endian. Use the same conversion
+    // when serializing a binding and when reading it into a portable file.
+    fn media_order(self, action: &mut [u8; 7]) {
+        if self.controller && action[0] == 10 {
+            action.swap(2, 3);
+        }
+    }
+
+    fn inventory(self, link: &mut Link) -> Result<BTreeSet<u8>> {
+        if self.op == MOUSE && !self.controller {
+            return Ok(mouse_inventory(link, self.tx)?.into_iter().collect());
+        }
+        // The keyboard engine builds its firmware list from normal-mode
+        // input IDs. Include read-only keys when scanning for references.
+        let p = &PRODUCTS[&self.pid];
+        let s = *spec(self.pid).context("Unknown device route")?;
+        let ids = p
+            .layout()
+            .buttons
+            .iter()
+            .filter_map(|b| physical(p, s, b))
+            .collect::<BTreeSet<_>>();
+        ensure!(!ids.is_empty(), "No firmware key inventory");
+        Ok(ids)
+    }
+
+    fn read(self, link: &mut Link, address: [u8; 3]) -> Result<Record> {
+        let once = |link: &mut Link| -> Result<Record> {
+            let reply = link.request(self.tx, 2, self.op | 0x80, 10, &address)?;
+            ensure!(
+                reply.starts_with(&address),
+                "Incorrect profile, input or layer echo"
+            );
+            let body = reply.get(3..10).context("Short assignment reply")?;
+            let mut thresholds = [0; 2];
+            let data = if self.op == ANALOG {
+                thresholds.copy_from_slice(&body[..2]);
+                &body[2..]
+            } else {
+                body
+            };
+            ensure!(
+                data[1] as usize <= data.len() - 2,
+                "Invalid assignment length"
+            );
+            let mut action = [0; 7];
+            action[..data.len()].copy_from_slice(data);
+            Ok(Record { thresholds, action })
+        };
+        let first = once(link)?;
+        ensure!(once(link)? == first, "Inconsistent assignment reads");
+        Ok(first)
+    }
+
+    fn has_shift(self, id: u8) -> bool {
+        // Sage/SagePC has only a normal layer. Some keyboards reserve the
+        // shifted navigation block for built-in profile shortcuts and omit
+        // those addresses from both the read and write lists.
+        !(self.controller
+            || (matches!(PRODUCTS[&self.pid].model, 678 | 679 | 719 | 720)
+                && matches!(id, 75 | 76 | 80 | 81 | 85 | 86)))
+    }
+
+    fn layers(self, link: &mut Link, slot: u8, id: u8) -> Result<Vec<Record>> {
+        (0..=u8::from(self.has_shift(id)))
+            .map(|layer| self.read(link, [slot, id, layer]))
+            .collect()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Record {
+    thresholds: [u8; 2],
+    action: [u8; 7],
+}
+
+impl Record {
+    // Firmware can echo a different length for the same function and data.
+    fn matches(self, other: Self) -> bool {
+        self.thresholds == other.thresholds
+            && self.action[0] == other.action[0]
+            && self.action[2..] == other.action[2..]
+    }
+
+    fn packet(self, op: u8, address: [u8; 3]) -> [u8; 10] {
+        let mut args = [0; 10];
+        args[..3].copy_from_slice(&address);
+        if op == ANALOG {
+            args[3..5].copy_from_slice(&self.thresholds);
+            args[5..].copy_from_slice(&self.action[..5]);
+        } else {
+            args[3..].copy_from_slice(&self.action);
+        }
+        args
+    }
+}
+
+pub(super) fn physical(p: &Product, s: Spec, b: &Input) -> Option<u8> {
+    if s.feature(&format!("omit_{}", b.input)) {
+        return None;
+    }
+    match p.family {
+        "Mouse" => mouse_id(p, &b.input, &b.view),
+        "Keyboard" | "Keypad" => keyboard::id(p.model, &b.input),
+        "Gamepad" => match b.input.as_str() {
+            "BUTTON_M1" => Some(16),
+            "BUTTON_M2" => Some(17),
+            "BUTTON_M3" => Some(18),
+            "BUTTON_M4" => Some(19),
+            "BUTTON_M5" => Some(20),
+            "BUTTON_M6" => Some(21),
+            "SHARE_BUTTON" => Some(61),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn supported(p: &Product, s: Spec, a: &Assignment) -> bool {
+    use ActionKind::*;
+    let v = a.binding.value;
+    match a.binding.kind {
+        Disabled => s.feature("disableGroup"),
+        Shortcut | TurboKey => s.feature("keyboardGroup"),
+        Mouse | TurboMouse | DoubleClick => s.feature("mouseGroup"),
+        HyperShift => s.feature("hyperShiftGroup"),
+        MacroHeld | MacroToggle | MacroRepeat => s.allows_macro_bindings(),
+        Media => {
+            s.feature("multimediaGroup")
+                && (!s.feature("MuteVolume")
+                    || matches!(v, 0xe2 | 0xe9 | 0xea | 0xcd | 0xb5 | 0xb6))
+        }
+        Dpi => match v {
+            1 => s.feature("DPI_Up"),
+            2 => s.feature("DPI_Down"),
+            6 => s.feature("DPI_CycleUp"),
+            7 => s.feature("DPI_CycleDown"),
+            _ => false,
+        },
+        DpiClutch => {
+            s.feature("DPI_Clutch")
+                && p.controls
+                    .iter()
+                    .any(|c| matches!(c, Control::Dpi { max,.. } if v<=*max))
+        }
+        Profile => s.permits(v),
+        ProfileSlot => s.navigation.contains('S') && (1..=u16::from(s.slots)).contains(&v),
+        WheelMode | Controller | ScrollStage => {
+            crate::product::defaults::allows_extra(p, "", false, &a.binding)
+        }
+        Perfect180 | NativeDefault | LocalKeymap | MacroQueue | DpiStage | SavedSetting => false,
+    }
+}
+
+type Changes = BTreeMap<u8, [Option<Assignment>; 2]>;
+fn plan(pid: u16, layers: &Layers) -> Result<(Route, Changes)> {
+    let p = PRODUCTS.get(&pid).context("Unknown device")?;
+    let s = *spec(pid).context("No onboard mapping capability")?;
+    let route = Route::new(p, s)?;
+    let mut edits = Changes::new();
+    for (layer, entries) in layers.iter().enumerate() {
+        for (key, a) in entries {
+            let b = p
+                .layout()
+                .buttons
+                .iter()
+                .find(|b| b.id == *key)
+                .with_context(|| format!("Unknown device input {key}"))?;
+            ensure!(b.editable(p), "{} is protected", b.label);
+            let id = physical(p, s, b)
+                .with_context(|| format!("{} has no stored mapping address", b.label))?;
+            if layer == 1 {
+                ensure!(
+                    route.has_shift(id)
+                        && s.feature("hyperShiftGroup")
+                        && (b.layer_editable(p, true)
+                            || crate::product::function_row::alternate(p, b)
+                                && p.controls.iter().any(|c| matches!(
+                                    c,
+                                    super::Control::FunctionRow { selector: None, .. }
+                                ))),
+                    "{} has no editable onboard HyperShift layer",
+                    b.label
+                );
+            }
+            ensure!(
+                if matches!(
+                    a.binding.kind,
+                    ActionKind::NativeDefault | ActionKind::Perfect180
+                ) {
+                    crate::product::defaults::allows_extra(p, &b.id, layer == 1, &a.binding)
+                } else {
+                    supported(p, s, a)
+                },
+                "{} cannot store {} on {}",
+                p.name,
+                a.binding.kind.label(),
+                b.label
+            );
+            let mut binding = a.binding.clone();
+            if binding.kind.is_macro() {
+                ensure!(
+                    binding.value == 0
+                        && binding.count > 0
+                        && a.name.as_deref().is_some_and(|v| !v.trim().is_empty()),
+                    "Choose a named local macro for {}",
+                    b.label
+                );
+                // Validate the packet width without trusting a saved device ID.
+                binding.value = 1;
+            } else {
+                ensure!(a.name.is_none(), "Unexpected macro on {}", b.label);
+            }
+            let action = binding.encode()?;
+            ensure!(
+                route.op != ANALOG || action[1] <= 3,
+                "{} exceeds the analog assignment payload",
+                b.label
+            );
+            ensure!(
+                edits.entry(id).or_default()[layer]
+                    .replace(a.clone())
+                    .is_none(),
+                "Duplicate firmware input {id}"
+            );
+        }
+    }
+    Ok((route, edits))
+}
+
+impl super::Target {
+    pub(in crate::catalog) fn stored_action(self, link: &mut Link) -> Result<[u8; 7]> {
+        let p = PRODUCTS.get(&self.pid).context("Unknown product")?;
+        let route = Route::new(p, *spec(self.pid).context("No onboard profile route")?)?;
+        route.check(link, crate::model::MOUSE)?;
+        ensure!(
+            route.op == MOUSE && !route.controller && (!self.shift || route.has_shift(self.id)),
+            "Unsupported button layer"
+        );
+        Ok(route.read(link, [1, self.id, u8::from(self.shift)])?.action)
+    }
+}
+pub fn validate_stored(pid: u16, layers: &Layers) -> Result<()> {
+    plan(pid, layers).map(|_| ())
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoredKeys {
+    route: Route,
+    slot: u8,
+    edits: Changes,
+    original: BTreeMap<u8, Vec<Record>>,
+}
+
+pub fn review_stored(link: &mut Link, tx: u8, slot: u8, layers: &Layers) -> Result<StoredKeys> {
+    let (route, edits) = plan(link.pid, layers)?;
+    route.check(link, tx)?;
+    let s = spec(link.pid).context("No profile storage")?;
+    ensure!(
+        (1..=s.slots).contains(&slot),
+        "Invalid stored profile number"
+    );
+    let mut original = BTreeMap::new();
+    if !edits.is_empty() {
+        let ids = route.inventory(link)?;
+        for &id in edits.keys() {
+            ensure!(
+                ids.contains(&id),
+                "Input {id} is unavailable on this device"
+            );
+            original.insert(
+                id,
+                route
+                    .layers(link, slot, id)
+                    .with_context(|| format!("Cannot read input {id} in slot {slot}"))?,
+            );
+        }
+    }
+    Ok(StoredKeys {
+        route,
+        slot,
+        edits,
+        original,
+    })
+}
+
+impl StoredKeys {
+    pub fn expect_thresholds(&mut self, prior: [u8; 5], after: [u8; 2]) -> Result<()> {
+        let [slot, id, layer, press, release] = prior;
+        ensure!(
+            self.route.op == ANALOG && self.slot == slot && layer < 2,
+            "Invalid switch assignment route"
+        );
+        if let Some(keys) = self.original.get_mut(&id) {
+            let key = keys
+                .get_mut(usize::from(layer))
+                .context("Missing analog layer")?;
+            ensure!(
+                key.thresholds == [press, release],
+                "Switch changed while reviewing assignments"
+            );
+            key.thresholds = after;
+        }
+        Ok(())
+    }
+    pub fn len(&self) -> usize {
+        self.edits.values().flatten().flatten().count()
+    }
+
+    pub fn macro_names(&self) -> Vec<String> {
+        self.edits
+            .values()
+            .flatten()
+            .flatten()
+            .filter_map(|a| a.name.clone())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect()
+    }
+
+    pub fn commit(
+        &self,
+        link: &mut Link,
+        resolved: &BTreeMap<String, u16>,
+        mut guard: impl FnMut(&mut Link) -> Result<()>,
+    ) -> Result<()> {
+        let route = self.route;
+        route.check(link, route.tx)?;
+        for name in self.macro_names() {
+            ensure!(
+                resolved.get(&name).is_some_and(|n| *n != 0),
+                "Missing verified macro “{name}”"
+            );
+        }
+        for (&id, layers) in &self.edits {
+            let mut expected = self.original[&id].clone();
+            for (layer, a) in layers.iter().enumerate() {
+                let Some(a) = a else { continue };
+                let mut binding = a.binding.clone();
+                if let Some(name) = &a.name {
+                    binding.value = resolved[name];
+                }
+                let mut next = Record {
+                    action: binding.encode()?,
+                    ..expected[layer]
+                };
+                route.media_order(&mut next.action);
+                ensure!(
+                    route.inventory(link)?.contains(&id),
+                    "Input {id} disappeared"
+                );
+                ensure!(
+                    route.layers(link, self.slot, id)? == expected,
+                    "Input {id} changed after review"
+                );
+                if next.matches(expected[layer]) {
+                    continue;
+                }
+                guard(link)?;
+                let args = next.packet(route.op, [self.slot, id, layer as u8]);
+                // Do not retry a write after a timeout. The next review reads
+                // both layers before deciding which writes are still needed.
+                link.request(route.tx, 2, route.op, 10, &args)
+                    .with_context(|| {
+                        format!("Input {id} write unconfirmed. Read the profile again")
+                    })?;
+                let mut observed = Vec::new();
+                link.confirm(
+                    |l| {
+                        observed = route.layers(l, self.slot, id)?;
+                        Ok(next.matches(observed[layer])
+                            && observed.get(1 - layer) == expected.get(1 - layer))
+                    },
+                    &format!("Input {id} in slot {}", self.slot),
+                )?;
+                expected = observed;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Reserve even dangling macro IDs before allocating new macros. An unknown
+/// function may reference storage that looks free in the macro directory.
+pub fn reserved(link: &mut Link, tx: u8, slots: &[u8]) -> Result<BTreeSet<u16>> {
+    let p = PRODUCTS.get(&link.pid).context("Unknown device")?;
+    let s = *spec(link.pid).context("No profile storage")?;
+    let route = Route::new(p, s)?;
+    route.check(link, tx)?;
+    ensure!(s.feature("macroGroup"), "No stored macros on this device");
+    let ids = route.inventory(link)?;
+    let mut reserved = BTreeSet::new();
+    for slot in std::iter::once(0).chain(slots.iter().copied().filter(|&slot| slot != 0)) {
+        ensure!(slot <= s.slots, "Invalid profile number");
+        for &id in &ids {
+            for Record { action, .. } in route.layers(link, slot, id)? {
+                match action[0] {
+                    // Macro IV is a sequence. It still stores its ID in
+                    // the same first two bytes as the three editable modes.
+                    3..=5 | 15 => {
+                        let n = u16::from_be_bytes([action[2], action[3]]);
+                        ensure!(
+                            n != 0,
+                            "Invalid macro reference on input {id} in slot {slot}"
+                        );
+                        reserved.insert(n);
+                    }
+                    // Known non-macro functions include keyboard-only media,
+                    // lighting, controller, and system keys.
+                    0..=2 | 6..=14 | 16..=18 | 21..=22 => (),
+                    other => bail!(
+                        "Cannot rule out a macro reference for function {other} on input {id} in slot {slot}"
+                    ),
+                }
+            }
+        }
+    }
+    ensure!(
+        route.inventory(link)? == ids,
+        "Input inventory changed during macro review"
+    );
+    Ok(reserved)
+}
+
+pub fn verify_key(link: &mut Link, slot: u8, id: u8, usage: u8) -> Result<()> {
+    let p = PRODUCTS.get(&link.pid).context("Unknown keyboard")?;
+    let s = *spec(link.pid).context("Unknown keyboard route")?;
+    let route = Route::new(p, s)?;
+    ensure!(
+        matches!(route.op, KEY | ANALOG) && (1..=s.slots).contains(&slot),
+        "No stored keyboard assignment"
+    );
+    let data = route.read(link, [slot, id, 0])?.action;
+    let expected = crate::bindings::Binding {
+        kind: ActionKind::Shortcut,
+        value: usage.into(),
+        mods: 0,
+        ..Default::default()
+    }
+    .encode()?;
+    ensure!(
+        data[..4] == expected[..4],
+        "The stored key for {} is different. Restore its standard keyboard action first.",
+        crate::bindings::key_name(usage)
+    );
+    Ok(())
+}

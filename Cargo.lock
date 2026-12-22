@@ -4199,25 +4199,72 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "arboard",
- "base64 0.23.1",
- "cpal",
- "crc32c",
- "csv",
  "directories",
- "dispatch2",
- "dtls",
  "eframe",
- "flate2",
- "futures-lite",
- "hidapi",
- "httparse",
- "if-addrs",
  "image",
  "ksni",
  "libc",
+ "objc2 0.6.5",
+ "objc2-app-kit 0.3.2",
+ "objc2-core-graphics",
+ "objc2-foundation 0.3.2",
+ "raw-window-handle",
+ "rfd",
+ "ring",
+ "semver",
+ "serde",
+ "serde_json",
+ "skrifa",
+ "snap",
+ "tempfile",
+ "unsynapsed-base",
+ "unsynapsed-engine",
+ "unsynapsed-import",
+ "unsynapsed-runtime",
+ "unsynapsed-wifi",
+ "ureq",
+ "windows",
+ "windows-core",
+ "windows-sys 0.61.2",
+ "x11rb",
+ "zbus",
+ "zeroize",
+]
+
+[[package]]
+name = "unsynapsed-base"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "directories",
+ "libc",
+ "objc2-app-kit 0.3.2",
+ "objc2-core-graphics",
+ "objc2-foundation 0.3.2",
+ "ring",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "windows",
+ "windows-sys 0.61.2",
+ "x11rb",
+]
+
+[[package]]
+name = "unsynapsed-engine"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "arboard",
+ "cpal",
+ "csv",
+ "dispatch2",
+ "flate2",
+ "futures-lite",
+ "hidapi",
+ "image",
+ "libc",
  "mach2",
- "md5",
- "mdns-sd",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
  "objc2-core-bluetooth",
@@ -4225,22 +4272,12 @@ dependencies = [
  "objc2-core-graphics",
  "objc2-foundation 0.3.2",
  "pulseaudio",
- "raw-window-handle",
- "rfd",
  "ring",
- "roxmltree",
- "rustls",
- "rustls-webpki",
- "semver",
  "serde",
  "serde_json",
- "serde_json_canonicalizer",
- "skrifa",
- "snap",
- "socket2",
  "tempfile",
  "tokio",
- "unsynapsed-art",
+ "unsynapsed-base",
  "ureq",
  "vigem-client",
  "wayland-client",
@@ -4251,12 +4288,69 @@ dependencies = [
  "x11rb",
  "xkbcommon-dl",
  "zbus",
- "zeroize",
 ]
 
 [[package]]
-name = "unsynapsed-art"
-version = "0.1.0"
+name = "unsynapsed-import"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "base64 0.23.1",
+ "crc32c",
+ "md5",
+ "ring",
+ "roxmltree",
+ "serde",
+ "serde_json",
+ "serde_json_canonicalizer",
+ "snap",
+ "tempfile",
+ "unsynapsed-base",
+ "unsynapsed-engine",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "unsynapsed-runtime"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "libc",
+ "objc2-core-foundation",
+ "objc2-core-graphics",
+ "ring",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "unsynapsed-base",
+ "unsynapsed-engine",
+ "windows",
+ "windows-sys 0.61.2",
+ "x11rb",
+]
+
+[[package]]
+name = "unsynapsed-wifi"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "dtls",
+ "httparse",
+ "if-addrs",
+ "mdns-sd",
+ "ring",
+ "rustls",
+ "rustls-webpki",
+ "serde",
+ "serde_json",
+ "socket2",
+ "tempfile",
+ "tokio",
+ "unsynapsed-base",
+ "unsynapsed-engine",
+ "windows-sys 0.61.2",
+ "zeroize",
+]
 
 [[package]]
 name = "untrusted"

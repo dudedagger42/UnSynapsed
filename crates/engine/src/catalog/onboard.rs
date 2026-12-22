@@ -1,0 +1,846 @@
+//! Persistent memory for catalog products. Capability data is compiled in.
+//! Never infer storage from a device family, an artwork ID or a response to
+//! an unrelated live control.
+pub use super::onboard_settings::project;
+use super::{PRODUCTS, Product, Value, buttons, onboard_settings};
+use crate::{bindings::Sequence, device::onboard_meta, link::Link, product::Layers};
+use anyhow::{Context, Result, bail, ensure};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::LazyLock,
+};
+
+pub mod actuation;
+pub mod analog;
+pub mod cooling;
+mod export;
+pub mod inputs;
+pub mod joystick;
+pub mod keymap;
+pub mod keypad;
+pub mod knob;
+pub mod local;
+mod macros;
+pub use macros::ButtonUpload;
+pub mod output;
+pub mod pod;
+pub mod reports;
+mod stick;
+#[cfg(test)]
+mod tests;
+mod wheel;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Spec {
+    pub protocol: &'static str,
+    pub slots: u8,
+    pub tx: u8,
+    pub navigation: &'static str,
+    features: &'static str,
+    pub source: &'static str,
+}
+
+impl Spec {
+    // Capability of the mapping format. Slot and transport checks are
+    // separate, so a local-only keyboard keeps its existing editor.
+    pub fn allows_macro_bindings(self) -> bool {
+        !self.controller() && self.feature("macroGroup") && !self.feature("noMacros")
+    }
+
+    pub fn feature(&self, name: &str) -> bool {
+        self.features.split(',').any(|k| k == name)
+    }
+    pub fn controller(self) -> bool {
+        matches!(self.protocol, "sage" | "sagepc")
+    }
+    pub fn permits(self, value: u16) -> bool {
+        let action = match value {
+            1 => 'N',
+            2 => 'P',
+            4 => 'U',
+            5 => 'D',
+            _ => return false,
+        };
+        self.slots > 1 && self.navigation.contains(action)
+    }
+}
+
+pub static MODELS: LazyLock<BTreeMap<u16, Spec>> = LazyLock::new(|| {
+    let mut models = BTreeMap::new();
+    for line in include_str!("../../../../devices/onboard.tsv")
+        .lines()
+        .filter(|s| !s.is_empty() && !s.starts_with('#'))
+    {
+        let [model, protocol, slots, tx, navigation, features, source]: [&str; 7] = line
+            .split('\t')
+            .collect::<Vec<_>>()
+            .try_into()
+            .expect("Invalid onboard model row");
+        let model = u16::from_str_radix(model, 16).expect("Invalid model");
+        let tx = if tx == "-" {
+            0
+        } else {
+            u8::from_str_radix(tx, 16).expect("Invalid transaction")
+        };
+        let slots = slots.parse().expect("Invalid capacity");
+        assert!(
+            models
+                .insert(
+                    model,
+                    Spec {
+                        protocol,
+                        slots,
+                        tx,
+                        navigation,
+                        features,
+                        source
+                    }
+                )
+                .is_none()
+        );
+    }
+    models
+});
+
+static ROUTES: LazyLock<BTreeMap<u16, Spec>> =
+    LazyLock::new(|| PRODUCTS.values().filter_map(route_spec).collect());
+fn route_spec(p: &Product) -> Option<(u16, Spec)> {
+    if p.dedicated()
+        || p.bluetooth
+        || p.interface.is_none()
+        || !matches!(p.variant, "Main" | "USB" | "Receiver")
+    {
+        return None;
+    }
+    let mut s = *MODELS.get(&p.model)?;
+    if s.slots == 0 || s.slots > 8 {
+        return None;
+    }
+    match (s.protocol, p.family) {
+        ("rz25" | "oled", "Keyboard" | "Mouse" | "Keypad") => {
+            if p.variant == "Receiver" && p.family == "Keyboard" && s.protocol != "oled" {
+                s.tx |= 0x80;
+            }
+        }
+        ("sage" | "sagepc", "Gamepad") if super::gamepad::layout(p.pid).is_some() => {}
+        _ => return None,
+    }
+    Some((p.pid, s))
+}
+pub fn spec(pid: u16) -> Option<&'static Spec> {
+    ROUTES.get(&pid)
+}
+fn supported(l: &Link) -> Result<Spec> {
+    spec(l.pid)
+        .copied()
+        .context("This connection has no confirmed onboard profile protocol")
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Inventory {
+    pub pid: u16,
+    pub capacity: u8,
+    pub active: u8,
+    pub slots: BTreeMap<u8, String>,
+    // Opaque profile IDs or, for controllers without profile UUIDs, the
+    // controller fingerprint. Slot keys keep these across app restarts.
+    identities: BTreeMap<u8, [u8; 16]>,
+    // A different controller can connect to the same receiver between
+    // review and confirmation without a USB disconnect.
+    receiver: Option<super::gamepad::Peer>,
+    pub driver: bool,
+}
+fn read_slot(l: &mut Link, s: Spec) -> Result<u8> {
+    let [id] = l.request(s.tx, 5, 0x84, 1, &[])?[..] else {
+        bail!("Missing active profile")
+    };
+    ensure!((1..=s.slots).contains(&id), "Invalid active profile ID");
+    Ok(id)
+}
+pub fn active(l: &mut Link) -> Result<u8> {
+    let s = supported(l)?;
+    if s.slots == 1 {
+        return Ok(1);
+    }
+    read_slot(l, s)
+}
+pub(super) fn baseline(l: &mut Link) -> Result<Option<u8>> {
+    if spec(l.pid).is_some_and(|s| s.slots > 1) {
+        Ok(Some(active(l)?))
+    } else {
+        Ok(None)
+    }
+}
+pub(super) fn guard(l: &mut Link, before: Option<u8>) -> Result<()> {
+    ensure!(
+        before == baseline(l)?,
+        "The active profile changed. Read controls again."
+    );
+    Ok(())
+}
+
+fn ids(data: &[u8], count: u8, limit: u8) -> Result<Vec<u8>> {
+    let (&n, rest) = data.split_first().context("Empty profile inventory")?;
+    ensure!(
+        (1..=limit).contains(&count) && (n == limit || n == count),
+        "Unexpected profile count"
+    );
+    let (items, tail) = rest
+        .split_at_checked(count as usize)
+        .context("Short profile list")?;
+    let mut items = items.to_vec();
+    items.sort_unstable();
+    ensure!(
+        tail.iter().all(|&v| v == 0)
+            && items[0] == 1
+            && items.iter().all(|id| (1..=limit).contains(id))
+            && items.windows(2).all(|a| a[0] != a[1]),
+        "Unrecognized profile inventory"
+    );
+    Ok(items)
+}
+fn occupied(l: &mut Link, s: Spec) -> Result<Vec<u8>> {
+    if s.slots == 1 {
+        return Ok(vec![1]);
+    }
+    if !s.controller() {
+        ensure!(
+            l.request(s.tx, 5, 0x8a, 1, &[])? == [s.slots],
+            "Device capacity differs from the model's profile layout"
+        );
+    }
+    let [count] = l.request(s.tx, 5, 0x80, 1, &[])?[..] else {
+        bail!("Unknown profile count")
+    };
+    let list = l.request(s.tx, 5, 0x81, 80, &[])?;
+    if s.controller() {
+        // The Sage directory contains the number of actual presets. A
+        // count mismatch is not a partially populated keyboard directory.
+        ensure!(
+            list.first() == Some(&count),
+            "Controller preset list changed"
+        );
+    }
+    ids(&list, count, s.slots)
+}
+
+pub(super) fn controller_slots(l: &mut Link) -> Result<Vec<u8>> {
+    let s = supported(l)?;
+    ensure!(s.controller(), "Expected a gamepad");
+    occupied(l, s)
+}
+
+pub fn mode(l: &mut Link, s: Spec) -> Result<bool> {
+    if s.controller() {
+        return Ok(false);
+    }
+    driver_mode(l, s.tx)
+}
+
+pub fn driver_mode(l: &mut Link, tx: u8) -> Result<bool> {
+    match l.request(tx, 0, 0x84, 2, &[])?[..] {
+        [0, 0] => Ok(false),
+        [3, 0] => Ok(true),
+        _ => bail!("Unknown device mode. Exit other device software and refresh."),
+    }
+}
+
+fn controller_name(l: &mut Link, slot: u8) -> Result<String> {
+    let mut bytes = Vec::new();
+    let mut total = None;
+    for (offset, len) in [(0, 64), (64, 16)] {
+        let v = l.request(0, 5, 0x88, len + 5, &[slot, 0, offset])?;
+        ensure!(
+            v.len() >= 5 && v.starts_with(&[slot, 0, offset]),
+            "Incorrect controller profile or name offset"
+        );
+        let size = u16::from_be_bytes([v[3], v[4]]) as usize;
+        ensure!(
+            *total.get_or_insert(size) == size,
+            "Profile name changed during read"
+        );
+        ensure!(
+            size <= 80 && size.is_multiple_of(2) && size >= bytes.len(),
+            "Invalid controller profile name length"
+        );
+        let wanted = (size - bytes.len()).min(len as usize);
+        bytes.extend_from_slice(v.get(5..5 + wanted).context("Incomplete profile name")?);
+        if bytes.len() == size {
+            break;
+        }
+    }
+    let words = bytes
+        .chunks_exact(2)
+        .map(|a| u16::from_le_bytes([a[0], a[1]]))
+        .take_while(|c| *c != 0)
+        .collect::<Vec<_>>();
+    let name = String::from_utf16(&words)?;
+    ensure!(!name.chars().any(char::is_control), "Invalid slot label");
+    Ok(name)
+}
+
+fn read_key(
+    l: &mut Link,
+    s: Spec,
+    id: u8,
+    peer: Option<super::gamepad::Peer>,
+) -> Result<crate::model::Slot> {
+    use crate::model::Slot;
+    if s.controller() && s.slots > 1 {
+        return Ok(Slot {
+            id,
+            label: controller_name(l, id)?,
+            identity: peer,
+        });
+    }
+    if id == 1 && (s.slots == 1 || PRODUCTS[&l.pid].family == "Mouse") {
+        return Ok(Slot::named(id, "Default"));
+    }
+    let head = l.read_profile_header(s.tx, id)?;
+    let label = if id == 1 && head[16] == 0 {
+        "Default".to_owned()
+    } else {
+        onboard_meta::profile_name(&head)?
+    };
+    Ok(Slot {
+        id,
+        label,
+        identity: Some(head[..16].try_into()?),
+    })
+}
+/// Only fetch the current profile when resuming a local rule. Unrelated
+/// profile names must not make the active profile unusable.
+pub(super) fn active_key(l: &mut Link, id: u8) -> Result<(crate::model::Slot, bool)> {
+    let spec = supported(l)?;
+    let peer = super::gamepad::peer(l)?;
+    ensure!(active(l)? == id, "The active profile changed");
+    let driver = mode(l, spec)?;
+    let key = read_key(l, spec, id, peer)?;
+    ensure!(
+        active(l)? == id && peer == super::gamepad::peer(l)?,
+        "The device or active profile changed"
+    );
+    Ok((key, driver))
+}
+pub fn inspect(l: &mut Link) -> Result<Inventory> {
+    let s = supported(l)?;
+    let receiver = super::gamepad::peer(l)?;
+    let current = active(l)?;
+    let driver = mode(l, s)?;
+    let mut slots = BTreeMap::new();
+    let mut identities = BTreeMap::new();
+    for id in occupied(l, s)? {
+        let key = read_key(l, s, id, receiver)?;
+        if let Some(identity) = key.identity {
+            identities.insert(id, identity);
+        }
+        slots.insert(id, key.label);
+    }
+    ensure!(
+        slots.contains_key(&current)
+            && current == active(l)?
+            && receiver == super::gamepad::peer(l)?,
+        "Active profile changed. Refresh the device"
+    );
+    // Synapse uses the same four-position UI for controllers that return
+    // only one preset. Only the directory can authorize a destination.
+    let capacity = if s.controller() {
+        *slots
+            .keys()
+            .next_back()
+            .context("Missing controller presets")?
+    } else {
+        s.slots
+    };
+    Ok(Inventory {
+        pid: l.pid,
+        capacity,
+        active: current,
+        driver,
+        slots,
+        identities,
+        receiver,
+    })
+}
+
+impl Inventory {
+    pub fn key(&self, id: u8) -> Result<crate::model::Slot> {
+        let label = self
+            .slots
+            .get(&id)
+            .ok_or_else(|| anyhow::anyhow!("Slot {id} is empty"))?;
+        Ok(crate::model::Slot {
+            id,
+            label: label.clone(),
+            identity: self.identities.get(&id).copied(),
+        })
+    }
+    fn check(&self, l: &mut Link) -> Result<()> {
+        ensure!(
+            self.pid == l.pid
+                && self.active == active(l)?
+                && self.receiver == super::gamepad::peer(l)?,
+            "Active profile changed. Review again"
+        );
+        Ok(())
+    }
+    fn recheck(&self, l: &mut Link) -> Result<()> {
+        ensure!(
+            self.pid == l.pid && *self == inspect(l)?,
+            "Device profiles changed. Review again"
+        );
+        Ok(())
+    }
+    pub fn activate(&self, l: &mut Link, id: u8) -> Result<Inventory> {
+        let s = supported(l)?;
+        ensure!(
+            self.slots.contains_key(&id) && self.capacity > 1,
+            "Choose an occupied slot"
+        );
+        self.recheck(l)?;
+        if self.driver {
+            standalone(l, s)?;
+            self.check(l)?;
+        }
+        if id != self.active {
+            l.request(s.tx, 5, 4, 1, &[id])?;
+            l.confirm(|l| Ok(active(l)? == id), "Active profile")?;
+        }
+        let now = inspect(l)?;
+        ensure!(
+            !now.driver
+                && now.active == id
+                && now.receiver == self.receiver
+                && now.slots == self.slots
+                && now.identities == self.identities,
+            "Unexpected slot after switching"
+        );
+        Ok(now)
+    }
+
+    fn create(&self, l: &mut Link, id: u8, name: &str) -> Result<Inventory> {
+        let s = supported(l)?;
+        ensure!(
+            !s.controller() && (2..=s.slots).contains(&id) && !self.slots.contains_key(&id),
+            "Choose an empty device slot"
+        );
+        let data = onboard_meta::new_header(name)?;
+        let mut expected = self.slots.keys().copied().collect::<Vec<_>>();
+        expected.push(id);
+        expected.sort_unstable();
+        self.recheck(l)?;
+        l.request(s.tx, 5, 2, 1, &[id])?;
+        l.confirm(|l| Ok(occupied(l, s)? == expected), "Onboard slot creation")?;
+        for (i, part) in data.chunks(64).enumerate() {
+            self.check(l)?;
+            let mut packet = vec![id, 0, (i * 64) as u8, 0, 250];
+            packet.extend_from_slice(part);
+            l.request(s.tx, 5, 8, packet.len() as u8, &packet)?;
+        }
+        ensure!(
+            l.read_profile_header(s.tx, id)? == data,
+            "Could not verify profile metadata"
+        );
+        let now = inspect(l)?;
+        ensure!(
+            now.active == self.active
+                && now.driver == self.driver
+                && now.slots.get(&id).is_some_and(|v| v == name)
+                && self
+                    .slots
+                    .iter()
+                    .all(|(i, label)| now.slots.get(i) == Some(label)
+                        && self.identities.get(i) == now.identities.get(i)),
+            "Unexpected profile after creation"
+        );
+        Ok(now)
+    }
+}
+
+fn standalone(l: &mut Link, s: Spec) -> Result<()> {
+    ensure!(
+        !s.controller() && mode(l, s)?,
+        "Device mode changed during review"
+    );
+    l.request(s.tx, 0, 4, 2, &[0, 0])?;
+    l.confirm(|l| Ok(!mode(l, s)?), "Standalone mode")
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Source {
+    pub pid: u16,
+    pub dial: Option<u8>,
+    pub tuning: analog::Options,
+    pub name: String,
+    pub layers: Layers,
+    pub settings: BTreeMap<String, Value>,
+    pub macros: Vec<Sequence>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Review {
+    pub source: Source,
+    pub slot: u8,
+    pub inventory: Inventory,
+    pub settings: onboard_settings::Plan,
+    pub dial: Option<knob::Plan>,
+    pub tuning: analog::Plan,
+    address: Option<keymap::Address>,
+    pub skipped: Vec<String>,
+    bank: Option<inputs::FunctionBank>,
+    keys: buttons::StoredKeys,
+    uploads: macros::Plan,
+}
+
+impl Review {
+    pub fn keymap(&self) -> Option<u8> {
+        self.address.map(|a| a.active)
+    }
+    pub fn includes_key(&self, input: &crate::product::Input, shift: bool) -> bool {
+        let p = &PRODUCTS[&self.source.pid];
+        inputs::route(p, input).is_none() && !self.bank.is_some_and(|f| f.hidden(p, input, shift))
+    }
+    pub fn key_count(&self) -> usize {
+        self.keys.len()
+    }
+    pub fn earlier_copies(&self, name: &str) -> &[u16] {
+        self.uploads.retained.get(name).map_or(&[], Vec::as_slice)
+    }
+    pub fn missing(&self) -> impl Iterator<Item = &String> {
+        self.uploads.missing()
+    }
+    fn read(l: &mut Link, source: Source, slot: u8) -> Result<Self> {
+        Self::read_target(l, source, slot, false)
+    }
+
+    fn read_target(l: &mut Link, source: Source, slot: u8, temporary: bool) -> Result<Self> {
+        let s = supported(l)?;
+        ensure!(
+            source.pid == l.pid && (1..=s.slots).contains(&slot),
+            "Invalid destination for this profile"
+        );
+        ensure!(
+            !source.name.trim().is_empty(),
+            "Name the local profile first"
+        );
+        let bank = inputs::FunctionBank::read(l, &source)?;
+        let (stored, skipped) = inputs::partition(&PRODUCTS[&source.pid], &source.layers, bank);
+        buttons::validate_stored(source.pid, &stored)?;
+        let inventory = inspect(l)?;
+        for a in stored
+            .iter()
+            .flat_map(|l| l.values())
+            .filter(|a| a.binding.kind == crate::bindings::ActionKind::ProfileSlot)
+        {
+            ensure!(
+                inventory
+                    .slots
+                    .contains_key(&u8::try_from(a.binding.value)?),
+                "The button targets an empty profile slot"
+            );
+        }
+        // Some keyboards ship with all slots occupied. Patch only fields
+        // approved in the review and keep the existing slot name and UUID.
+        let target = if inventory.slots.contains_key(&slot) {
+            slot
+        } else {
+            ensure!(!s.controller(), "Controller preset unavailable");
+            onboard_meta::new_header(&source.name)?;
+            // A blank slot has no address until created. Test the request
+            // against the current one without writing to it.
+            inventory.active
+        };
+        let address = keymap::Address::read(l, target)?;
+        let (keys, tuning) = keymap::with_target(l, address, temporary, |l| {
+            let mut keys = buttons::review_stored(l, s.tx, target, &stored)?;
+            let tuning = source.tuning.review(l, target)?;
+            tuning.expect_press(&mut keys)?;
+            Ok((keys, tuning))
+        })?;
+        let dial = knob::review(l, target, source.dial)?;
+        let settings = onboard_settings::review(l, target, &source.settings)?;
+        let empty = settings.len() + keys.len() + tuning.included().len() == 0 && dial.is_none();
+        if empty && !skipped.is_empty() {
+            bail!("Nothing to store. Kept locally:\n{}", skipped.join("\n"));
+        }
+        ensure!(
+            !empty,
+            "Save a supported assignment or profile setting locally first. Live effects and device-wide options are separate."
+        );
+        let uploads = macros::Plan::review(l, keys.macro_names(), &source.macros)?;
+        inventory.check(l)?;
+        Ok(Self {
+            source,
+            slot,
+            inventory,
+            settings,
+            dial,
+            tuning,
+            address,
+            bank,
+            skipped,
+            keys,
+            uploads,
+        })
+    }
+
+    fn store(&self, l: &mut Link) -> Result<Inventory> {
+        let temporary = self.address.is_some_and(|a| a.temporary());
+        if let Some(map) = self.address {
+            self.inventory.recheck(l)?;
+            let target = if self.inventory.slots.contains_key(&self.slot) {
+                self.slot
+            } else {
+                self.inventory.active
+            };
+            ensure!(
+                keymap::Address::read(l, target)? == Some(map),
+                "Keymap changed since review"
+            );
+        }
+        let current = Self::read_target(l, self.source.clone(), self.slot, temporary)?;
+        ensure!(
+            *self == current,
+            "The device changed after review. Read the profiles again."
+        );
+        let plan = if self.inventory.slots.contains_key(&self.slot) {
+            current
+        } else {
+            let created = self.inventory.create(l, self.slot, &self.source.name)?;
+            let fresh = Self::read_target(l, self.source.clone(), self.slot, temporary)?;
+            ensure!(
+                created == fresh.inventory
+                    && self.settings.same_scope(&fresh.settings)
+                    && self.tuning.same_scope(&fresh.tuning)
+                    && self.keymap() == fresh.keymap()
+                    && match (&self.dial, &fresh.dial) {
+                        (None, None) => true,
+                        (Some(a), Some(b)) => a.same_scope(b),
+                        _ => false,
+                    }
+                    && self.bank == fresh.bank
+                    && self.key_count() == fresh.key_count()
+                    && self.uploads == fresh.uploads,
+                "New slot does not match the review. Read it again."
+            );
+            fresh
+        };
+        let inv = &plan.inventory;
+        inv.recheck(l)?;
+        let ids = plan.uploads.resolve(l, inv)?;
+        if !ids.is_empty() {
+            let verified = macros::Plan::review(l, plan.keys.macro_names(), &plan.source.macros)?;
+            ensure!(
+                verified.matches(&ids),
+                "Could not verify all onboard macros"
+            );
+        }
+        inv.recheck(l)?;
+        onboard_settings::store(l, &plan.settings, |l| inv.check(l))?;
+        if let Some(dial) = &plan.dial {
+            dial.commit(l, |l| inv.check(l))?;
+        }
+        keymap::with_target(l, plan.address, temporary, |l| {
+            let guard = |l: &mut Link| {
+                inv.check(l)?;
+                if let Some(bank) = plan.bank {
+                    bank.check(l)?;
+                }
+                keymap::check(l, plan.address)
+            };
+            plan.tuning.commit(l, guard)?;
+            plan.keys.commit(l, &ids, guard)
+        })?;
+        inv.recheck(l)?;
+        let s = supported(l)?;
+        if inv.driver {
+            standalone(l, s)?;
+        }
+        let now = inspect(l)?;
+        ensure!(
+            !now.driver
+                && now.slots == inv.slots
+                && now.identities == inv.identities
+                && now.receiver == inv.receiver,
+            "Profile inventory changed during storage"
+        );
+        Ok(now)
+    }
+}
+
+pub enum Request {
+    Inspect(u16),
+    Export(Inventory, u8),
+    Keymaps(Inventory, Option<(keymap::Maps, u8)>),
+    Thumbstick(u16, Option<(joystick::State, u8)>),
+    Review(Box<Source>, u8, bool),
+    Store(Box<Review>),
+    Activate(Inventory, u8),
+}
+impl Request {
+    pub fn pid(&self) -> u16 {
+        match self {
+            Self::Inspect(pid) | Self::Thumbstick(pid, _) => *pid,
+            Self::Review(source, ..) => source.pid,
+            Self::Store(plan) => plan.source.pid,
+            Self::Activate(inv, _) | Self::Export(inv, _) | Self::Keymaps(inv, _) => inv.pid,
+        }
+    }
+}
+pub enum Response {
+    Inventory(Inventory),
+    Exported(Inventory, Box<crate::model::Library>, Vec<String>),
+    Keymaps(Inventory, keymap::Maps, bool),
+    Thumbstick(joystick::State),
+    Preview(Box<Review>),
+    Stored(Inventory, String, u8, Option<u8>),
+    Switched(Inventory),
+}
+
+pub fn bluetooth(pid: u16) -> bool {
+    super::ble::supports_profiles(pid)
+}
+fn wireless(pid: u16, request: Request) -> Result<Response> {
+    let read = || -> Result<Inventory> {
+        let (capacity, active, ids) = super::ble::profiles(pid)?;
+        let slots = ids
+            .iter()
+            .map(|&id| (id, format!("Profile {id}")))
+            .collect::<BTreeMap<_, _>>();
+        ensure!(
+            capacity == MODELS[&PRODUCTS[&pid].model].slots
+                && slots.contains_key(&active)
+                && slots.len() == ids.len()
+                && ids.iter().all(|id| (1..=capacity).contains(id)),
+            "Invalid Bluetooth profile list"
+        );
+        Ok(Inventory {
+            pid,
+            capacity,
+            active,
+            slots,
+            driver: false,
+            identities: BTreeMap::new(),
+            receiver: None,
+        })
+    };
+    match request {
+        Request::Inspect(_) => Ok(Response::Inventory(read()?)),
+        Request::Activate(inv, id) => {
+            ensure!(
+                inv.capacity > 1 && inv.slots.contains_key(&id) && inv == read()?,
+                "Bluetooth profiles changed. Refresh and retry."
+            );
+            super::ble::activate_profile(pid, id)?;
+            let now = read()?;
+            ensure!(
+                now.active == id && now.slots == inv.slots,
+                "Bluetooth profile switch not confirmed"
+            );
+            Ok(Response::Switched(now))
+        }
+        _ => bail!("Use USB or the receiver to store a profile."),
+    }
+}
+
+impl super::Session {
+    pub fn observed(&self) -> Option<(u16, u8)> {
+        Some((self.0.as_ref()?.0.pid, self.2?))
+    }
+    pub fn observed_key(&mut self) -> Option<crate::model::Slot> {
+        let (_, slot) = self.observed()?;
+        active_key(&mut self.0.as_mut()?.0, slot)
+            .ok()
+            .map(|(key, _)| key)
+    }
+    pub fn physical_switch(&mut self) -> Option<(u16, u8)> {
+        let (pid, slot) = self.observed()?;
+        let (link, allowed) = self.0.as_mut()?;
+        let current = active(link).ok()?;
+        if slot == current {
+            return None;
+        }
+        // Discard old read authorizations before notifying the editor.
+        allowed.clear();
+        self.2 = Some(current);
+        Some((pid, current))
+    }
+    pub fn memory(
+        &mut self,
+        routes: &crate::pairing::radio::Routes,
+        request: Request,
+    ) -> Result<Response> {
+        let pid = request.pid();
+        if bluetooth(pid) {
+            *self = Self::default();
+            return wireless(pid, request);
+        }
+        ensure!(spec(pid).is_some(), "Unsupported profile route");
+        // A preview never shares a write handle with a previous review.
+        *self = Self::default();
+        let mut link = crate::pairing::radio::controls(pid, routes)?;
+        let l = &mut link;
+        let response = match request {
+            Request::Thumbstick(_, change) => {
+                let state = match change {
+                    Some((state, mode)) => state.apply(l, mode)?,
+                    None => joystick::read(l)?,
+                };
+                Response::Thumbstick(state)
+            }
+            Request::Inspect(_) => Response::Inventory(inspect(l)?),
+            Request::Export(inv, slot) => {
+                let (library, warnings) = inv.export(l, slot)?;
+                Response::Exported(inv, Box::new(library), warnings)
+            }
+            Request::Keymaps(inv, change) => {
+                ensure!(pid == joystick::PID, "Unsupported keypad");
+                inv.recheck(l)?;
+                let maps = match &change {
+                    Some((before, id)) => {
+                        ensure!(
+                            !inv.driver && inv.active == before.slot,
+                            "Select the active standalone profile"
+                        );
+                        before.switch(l, *id)?
+                    }
+                    None => keymap::Maps::read(l, inv.active)?,
+                };
+                inv.recheck(l)?;
+                Response::Keymaps(inv, maps, change.is_some())
+            }
+            Request::Review(source, id, temporary) => {
+                let review = if temporary {
+                    Review::read_target(l, *source, id, true)?
+                } else {
+                    Review::read(l, *source, id)?
+                };
+                Response::Preview(Box::new(review))
+            }
+            Request::Store(plan) => {
+                let now = plan
+                    .store(l)
+                    .context("Profile storage could not be verified. Partial changes may remain. Refresh before retrying")?;
+                let keymap = plan.keymap();
+                Response::Stored(now, plan.source.name, plan.slot, keymap)
+            }
+            Request::Activate(inv, id) => Response::Switched(inv.activate(l, id)?),
+        };
+        let inventory = match &response {
+            Response::Inventory(inv)
+            | Response::Exported(inv, ..)
+            | Response::Switched(inv)
+            | Response::Stored(inv, ..)
+            | Response::Keymaps(inv, ..) => inv,
+            Response::Preview(plan) => &plan.inventory,
+            Response::Thumbstick(_) => {
+                self.2 = baseline(l)?;
+                self.0 = Some((link, Vec::new()));
+                return Ok(response);
+            }
+        };
+        self.2 = (inventory.capacity > 1).then_some(inventory.active);
+        self.0 = Some((link, Vec::new()));
+        Ok(response)
+    }
+}

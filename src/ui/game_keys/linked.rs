@@ -740,7 +740,7 @@ mod tests {
         app.connect_editor(
             route.id,
             Snapshot::default(),
-            crate::synapse::profiles::imported_mouse(),
+            crate::synapse::profiles::fixtures::imported_mouse(),
         );
         let choices = app.linkable_keys(true);
         assert_eq!(choices.len(), 1);

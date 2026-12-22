@@ -108,7 +108,7 @@ fn nested_backup_checks_and_reimports_preserve_the_child_even_after_a_collision(
         std::fs::File::create(&path)?,
         &[caller.clone(), child.clone()],
     )?;
-    let incoming = synapse::read(std::slice::from_ref(&path))?;
+    let incoming = synapse::read_group(std::slice::from_ref(&path))?.drafts;
     assert_eq!(Library::drafts(&path)?, incoming);
     assert_eq!(library.merge(incoming.clone())?, 2);
     assert_eq!(library.merge(incoming)?, 0);
@@ -128,7 +128,7 @@ fn nested_backup_checks_and_reimports_preserve_the_child_even_after_a_collision(
             .to_string()
             .contains("Reselect")
     );
-    assert!(synapse::read(&[path]).is_ok());
+    assert!(synapse::read_group(&[path]).is_ok());
     Ok(())
 }
 
@@ -146,7 +146,7 @@ fn single_export_round_trips_unicode_and_unfinished_edits() {
         std::slice::from_ref(&seq),
     )
     .unwrap();
-    let decoded = synapse::read(&[backup]).unwrap();
+    let decoded = synapse::read_group(&[backup]).unwrap().drafts;
     assert_eq!(decoded, vec![seq.clone()]);
     let mut library = Library::default();
     library.macros.push(Sequence {

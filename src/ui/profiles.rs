@@ -37,27 +37,6 @@ impl Group {
     }
 }
 
-impl Library {
-    pub(super) fn named_editor_mut(
-        &mut self,
-        target: Target,
-        name: &str,
-    ) -> anyhow::Result<&mut Profile> {
-        let mut profiles = self
-            .profiles
-            .iter_mut()
-            .filter(|p| p.target == target && p.name == name);
-        let saved = profiles
-            .next()
-            .ok_or_else(|| anyhow::anyhow!("Reload the profile before saving."))?;
-        anyhow::ensure!(
-            profiles.next().is_none(),
-            "More than one profile for this device has the same name."
-        );
-        Ok(saved)
-    }
-}
-
 impl App {
     pub(super) fn profile_device_name(&self, target: Target) -> &'static str {
         match target {
