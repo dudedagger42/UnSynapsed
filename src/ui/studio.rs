@@ -412,6 +412,8 @@ impl App {
             skipped: Default::default(),
             edit: false,
         };
+        // Forget a question that closed without an answer.
+        self.takeover_answer(false);
         if self.takeovers(&run).is_empty() {
             self.play_scene(run);
         } else if let Some(group) = self.group(&mut run, true) {
@@ -436,7 +438,7 @@ impl App {
     }
     /// Waiting for the user to allow a takeover.
     pub(super) fn asking(&self) -> bool {
-        self.studio.review.is_some()
+        self.studio.review.is_some() && matches!(self.confirmation, Some(Job::Scene(_)))
     }
     pub(super) fn takeover_message(&self, group: &Group) -> String {
         let mut text = String::from("Replace the live lighting?");
@@ -577,7 +579,8 @@ impl App {
     }
     /// Lighting that was started by hand, not by a game.
     pub(super) fn studio_live(&self) -> bool {
-        self.studio.current.values().any(|r| !r.game)
+        let starting = matches!(&self.studio.pending, Some(Pending::Start(_, r)) if !r.game);
+        starting || self.studio.current.values().any(|r| !r.game)
     }
     pub(super) fn stop_studio(&mut self) {
         self.studio_released();

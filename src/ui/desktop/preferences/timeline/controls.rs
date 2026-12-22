@@ -218,7 +218,7 @@ impl App {
             .keys()
             .filter_map(|&t| self.studio_map(t).map(|layout| (t, layout)))
             .collect();
-        let devices = self.room_devices();
+        let devices = self.studio_devices();
         let live = self.studio_live();
         let blocked = self.studio_blocked(&devices);
         let battery = self.snap.battery;
@@ -245,11 +245,22 @@ impl App {
                 }
                 Ask::Switch(action) => self.studio_request(action),
                 Ask::Play if self.scene_ready() => self.send_studio(false),
-                // Still busy with the last edit. The next one follows by itself.
-                Ask::Play => {}
-                Ask::Stop => self.stop_studio(),
+                // Still busy with the last edit. Play as soon as it is done.
+                Ask::Play => self.desk.prefs.studio.wanted = true,
+                Ask::Stop => {
+                    self.desk.prefs.studio.wanted = false;
+                    self.stop_studio();
+                }
                 Ask::Check => self.recheck_lighting(),
                 Ask::Desk(desk, hold) => self.desk.places.set(desk, hold),
+            }
+        }
+        if self.desk.prefs.studio.wanted {
+            if self.scene_ready() {
+                self.desk.prefs.studio.wanted = false;
+                self.send_studio(false);
+            } else {
+                ui.ctx().request_repaint_after(Duration::from_millis(60));
             }
         }
         // While live, an edit reaches the devices once it settles.
@@ -271,6 +282,25 @@ impl App {
                 ui.ctx().request_repaint_after(Duration::from_millis(60));
             }
         }
+    }
+    /// The device list for this draft. Say which device can't play it.
+    fn studio_devices(&self) -> Vec<RoomDevice> {
+        let mut devices = self.room_devices();
+        let draft = &self.desk.prefs.studio.draft;
+        if draft.validate().is_err() {
+            return devices;
+        }
+        let program = Program::Layers(draft.clone());
+        for d in &mut devices {
+            // Effects can belong to other devices only. That is no problem.
+            if d.state == RoomState::Ready
+                && draft.selected(d.output).layers.iter().any(|l| l.enabled())
+                && !self.scene_supported(&program, d.output)
+            {
+                d.state = RoomState::Unavailable("This device cannot play this effect.".into());
+            }
+        }
+        devices
     }
     /// Why the draft can't be sent to the devices.
     fn studio_blocked(&self, devices: &[RoomDevice]) -> Option<String> {
@@ -429,21 +459,35 @@ mod tests {
 
         // The button asks. Nothing is sent before the answer.
         app.send_studio(false);
+        assert!(app.asking());
         let Some(crate::worker::Job::Scene(group)) = app.confirmation.take() else {
             panic!("no question");
         };
         assert!(group.takeover && group.targets.contains_key(&out));
-        assert!(app.starting().is_none() && app.asking());
+        assert!(app.starting().is_none());
         assert!(app.desk.prefs.studio.asked.is_some());
         assert!(app.desk.prefs.studio.sent.is_none());
-        app.takeover_answer(false);
+        // Unplugging a device closes the question and forgets it.
+        app.confirmation = Some(crate::worker::Job::Scene(group));
+        app.disconnect_catalog(PID);
+        assert!(app.confirmation.is_none());
         assert!(!app.asking() && app.starting().is_none());
         assert!(app.desk.prefs.studio.asked.is_none());
+
+        // An effect that this keyboard can't play is named as the reason.
+        app.hardware.connected = vec![PID];
+        let panel = crate::catalog::scenes::Panel::foreign_sample(PID);
+        app.studio.panel_sample(PID, panel);
+        app.desk.prefs.studio.draft.layers[0].change(crate::studio::Kind::Battery);
+        let why = app.studio_blocked(&app.studio_devices()).unwrap();
+        assert!(why.contains("BlackWidow") && why.contains("cannot play"));
+        app.desk.prefs.studio.draft.layers[0].change(crate::studio::Kind::Wave);
 
         // After a yes, edits follow the new scene.
         let draft = app.desk.prefs.studio.draft.clone();
         app.desk.prefs.studio.asked = Some(draft);
         app.studio.start_sample(4, app.studio_program());
+        assert!(app.studio_live(), "Stop is available while it starts");
         app.studio_answered(true);
         assert_eq!(app.desk.prefs.studio.sent.as_ref().unwrap().token, 4);
     }

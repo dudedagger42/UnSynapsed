@@ -97,6 +97,8 @@ pub(super) struct Editor {
     sent: Option<Sent>,
     /// The draft that waits for the user to allow a takeover.
     asked: Option<Timeline>,
+    /// The button was pressed while the last edit was still on its way.
+    wanted: bool,
 }
 
 /// Undo covers the lighting and the place of each device together.
@@ -289,6 +291,7 @@ impl Default for Editor {
             tracks: false,
             sent: None,
             asked: None,
+            wanted: false,
         }
     }
 }

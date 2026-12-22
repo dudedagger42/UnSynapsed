@@ -640,6 +640,7 @@ impl App {
             )
         ) {
             self.confirmation = None;
+            self.takeover_answer(false);
         }
         self.msg = "Disconnected. Reconnect and refresh to read the mouse.".into();
     }
@@ -684,6 +685,7 @@ impl App {
         };
         if confirmed == Some(pid) {
             self.confirmation = None;
+            self.takeover_answer(false);
             self.info("The device connection changed. Review the setting again.");
         }
     }
