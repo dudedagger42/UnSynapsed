@@ -119,6 +119,9 @@ impl App {
             || self.import_modal()
             || self.confirmation.is_some()
             || self.pending.is_some()
+            || self.writes.in_progress()
+            || self.studio_writing()
+            || self.pair.busy()
             || self.wifi.busy()
             || self.closing
         {
@@ -214,6 +217,25 @@ impl App {
 mod tests {
     use super::*;
     use eframe::egui;
+
+    #[test]
+    fn restart_waits_for_pairing_and_queued_device_edits() {
+        let mut app = App::workspace(&Context::default());
+        assert!(app.restart_blocker().is_none());
+        app.pair.open_for_connected(&[]);
+        assert!(app.restart_blocker().is_some());
+        app.pair = Default::default();
+        assert!(app.restart_blocker().is_none());
+
+        app.online = true;
+        app.snap.slot = 1;
+        app.show_device_settings();
+        let before = app.p.clone();
+        app.p.options.dim = !before.options.dim;
+        app.queue_edit(Section::Lights, before);
+        assert!(app.pending.is_none() && app.writes.in_progress());
+        assert!(app.restart_blocker().is_some());
+    }
 
     #[test]
     fn repository_click_targets_the_project_even_while_checking_for_updates() {

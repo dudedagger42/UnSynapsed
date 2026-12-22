@@ -2,6 +2,8 @@
 //! application listening to mouse events or reapplying profiles on a timer.
 use super::*;
 mod export;
+#[cfg(any(test, feature = "test-support"))]
+pub use export::mouse as simulated_mouse;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OnboardRequest {

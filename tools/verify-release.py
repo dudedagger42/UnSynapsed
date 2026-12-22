@@ -15,7 +15,7 @@ except ImportError:
 
 DEFAULT_KEY = Path(__file__).resolve().parents[1] / "release" / "public-key.hex"
 MANIFEST = "UnSynapsed-release.json"
-MAX_SIZE = 128 * 1024 * 1024
+MAX_SIZE = 256 * 1024 * 1024
 HEX32 = re.compile(r"[0-9a-fA-F]{64}")
 VERSION = re.compile(r"(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}"
                      r"(?:\+[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*)?")
@@ -86,7 +86,7 @@ def verify(path, key, expected):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--key", type=Path, default=DEFAULT_KEY, help="Trusted Ed25519 public key in hex")
-    parser.add_argument("--version", help="Expected stable version, e.g. 0.1.0")
+    parser.add_argument("--version", help="Expected stable version, e.g. 0.2.0")
     parser.add_argument("artifacts", type=Path, nargs="+", help="Original files with adjacent signatures and manifest")
     args = parser.parse_args()
     try:

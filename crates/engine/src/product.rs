@@ -101,9 +101,19 @@ pub struct Layout {
     pub buttons: Vec<Input>,
 }
 
+/// Decode a build-time table once, then discard the temporary JSON buffer.
+pub fn embedded_json<T: serde::de::DeserializeOwned>(packed: &'static [u8]) -> T {
+    let raw = snap::raw::Decoder::new()
+        .decompress_vec(packed)
+        .expect("Invalid compressed product table");
+    serde_json::from_slice(&raw).expect("Invalid product table")
+}
+
 pub static LAYOUTS: LazyLock<BTreeMap<u16, Layout>> = LazyLock::new(|| {
-    serde_json::from_str(include_str!("../../../devices/layouts.json"))
-        .expect("Invalid product layouts")
+    embedded_json(include_bytes!(concat!(
+        env!("OUT_DIR"),
+        "/layouts.json.snap"
+    )))
 });
 static EMPTY: LazyLock<Layout> = LazyLock::new(Layout::default);
 

@@ -11,7 +11,9 @@ use ureq::{Agent, Body, http::Response};
 
 pub const CURRENT: &str = env!("CARGO_PKG_VERSION");
 const REPOSITORY: &str = env!("CARGO_PKG_REPOSITORY");
-const LIMIT: u64 = 128 * 1024 * 1024;
+// Per signed asset, including archives in the manifest. Keep in sync with
+// the offline release tools. Downloads stream to disk in 64 KiB chunks.
+const LIMIT: u64 = 256 * 1024 * 1024;
 const MANIFEST: &str = "UnSynapsed-release.json";
 const SIGNATURE: &str = "UnSynapsed-release.json.sig";
 const MANIFEST_LIMIT: u64 = 16 * 1024;
@@ -228,7 +230,10 @@ impl Offer {
     // Only called after the user accepts this particular version.
     pub fn download(&self, mut progress: impl FnMut(u64) -> Result<()>) -> Result<Staged> {
         let file = install::destination()?;
-        let mut response = request(Some(self.id), 120)?;
+        // Retain the existing two-minute budget for smaller downloads and
+        // allow the same transfer rate for builds over 128 MiB.
+        let seconds = (self.size * 120).div_ceil(128 * 1024 * 1024).max(120);
+        let mut response = request(Some(self.id), seconds)?;
         let mut reader = response.body_mut().as_reader().take(self.size + 1);
         self.stage(&file, &mut reader, &mut progress)
     }

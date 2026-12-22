@@ -26,8 +26,11 @@ pub mod output;
 pub mod pod;
 pub mod reports;
 mod stick;
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
+#[cfg_attr(not(test), allow(dead_code, unused_imports))]
 mod tests;
+#[cfg(any(test, feature = "test-support"))]
+pub use tests::exported_sample;
 mod wheel;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

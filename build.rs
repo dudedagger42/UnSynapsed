@@ -14,8 +14,23 @@ fn resource(out: &mut Vec<u8>, kind: u16, id: u16, data: &[u8]) {
 }
 
 fn main() {
+    let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    // Keep the portable executable small enough for older updaters. The
+    // original JSON remains available to catalog tools and contributors.
+    // The engine packs its own tables in crates/engine/build.rs.
+    let source = "assets/devices/keys.json";
+    println!("cargo:rerun-if-changed={source}");
+    let packed = snap::raw::Encoder::new()
+        .compress_vec(&fs::read(source).unwrap())
+        .unwrap();
+    fs::write(out.join("keys.json.snap"), packed).unwrap();
     if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
-        let plist = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("capture.plist");
+        // rfd links this macOS 11 framework for save dialogs. Our open and
+        // folder panels don't use it. Keep it optional on older Intel Macs.
+        if env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("x86_64") {
+            println!("cargo:rustc-link-arg=-Wl,-weak_framework,UniformTypeIdentifiers");
+        }
+        let plist = out.join("capture.plist");
         fs::write(&plist,r#"<?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0"><dict>
 <key>NSBluetoothAlwaysUsageDescription</key>
@@ -57,7 +72,7 @@ fn main() {
         group.extend(id.to_le_bytes());
     }
     resource(&mut res, 14, 1, &group);
-    let path = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("sidewinder.res");
+    let path = out.join("sidewinder.res");
     fs::write(&path, res).unwrap();
     println!("cargo:rustc-link-arg-bins={}", path.display());
 }

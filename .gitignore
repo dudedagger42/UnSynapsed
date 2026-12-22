@@ -6,7 +6,7 @@
 *.dpapi
 *.pem
 # Public Signify certificate authorities embedded in the Hue client.
-!/src/wifi/hue/roots.pem
+!/crates/wifi/src/wifi/hue/roots.pem
 *.key
 *.pfx
 *.p12

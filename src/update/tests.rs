@@ -172,6 +172,28 @@ fn wrong_missing_ambiguous_or_unverifiable_assets_are_rejected() {
 }
 
 #[test]
+fn large_signed_binaries_and_archives_obey_the_same_limit() {
+    const MIB: u64 = 1024 * 1024;
+    let mut fixture = sample("v1.2.3", b"binary");
+    let mut doc: Value = serde_json::from_slice(&fixture.manifest).unwrap();
+    let mut archive = doc["assets"][0].clone();
+    archive["name"] = json!("UnSynapsed-Linux-x64.tar.gz");
+    doc["assets"].as_array_mut().unwrap().push(archive);
+
+    // Only the signed sizes matter during discovery. No large test files.
+    for size in [128 * MIB + 1, 256 * MIB] {
+        fixture.release["assets"][0]["size"] = json!(size);
+        doc["assets"][0]["size"] = json!(size);
+        doc["assets"][1]["size"] = json!(size);
+        fixture.sign(doc.clone());
+        assert_eq!(offer(&fixture).unwrap().unwrap().size, size);
+    }
+    doc["assets"][1]["size"] = json!(256 * MIB + 1);
+    fixture.sign(doc);
+    assert!(offer(&fixture).is_err());
+}
+
+#[test]
 fn build_key_is_raw_ed25519_in_hex_and_rejects_placeholders() {
     let sample = sample("1.2.3", b"data");
     assert_eq!(signature::public_key(&hex(&sample.key)), Some(sample.key));

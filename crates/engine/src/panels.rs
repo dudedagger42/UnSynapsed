@@ -57,8 +57,10 @@ fn one() -> i32 {
 
 type Registry = BTreeMap<u16, BTreeMap<String, Vec<Panel>>>;
 static PANELS: LazyLock<Registry> = LazyLock::new(|| {
-    serde_json::from_str(include_str!("../../../devices/panels.json"))
-        .expect("Invalid settings registry")
+    crate::product::embedded_json(include_bytes!(concat!(
+        env!("OUT_DIR"),
+        "/panels.json.snap"
+    )))
 });
 
 pub fn for_tab(model: u16, tab: &str) -> &'static [Panel] {
