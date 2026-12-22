@@ -12,8 +12,7 @@ use std::{collections::BTreeMap, sync::LazyLock};
 
 type Outline = Vec<[f32; 2]>;
 static SHAPES: LazyLock<BTreeMap<String, Outline>> = LazyLock::new(|| {
-    serde_json::from_slice(include_bytes!("../../../assets/devices/controller.json"))
-        .expect("controller contours")
+    serde_json::from_slice(unsynapsed_art::CONTROLLER).expect("controller contours")
 });
 const SIZE: Vec2 = vec2(320., 220.);
 

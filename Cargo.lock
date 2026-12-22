@@ -4240,6 +4240,7 @@ dependencies = [
  "socket2",
  "tempfile",
  "tokio",
+ "unsynapsed-art",
  "ureq",
  "vigem-client",
  "wayland-client",
@@ -4252,6 +4253,10 @@ dependencies = [
  "zbus",
  "zeroize",
 ]
+
+[[package]]
+name = "unsynapsed-art"
+version = "0.1.0"
 
 [[package]]
 name = "untrusted"

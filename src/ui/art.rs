@@ -73,8 +73,7 @@ fn texture(bytes: &[u8]) -> ColorImage {
 pub(super) struct Artwork(HashMap<String, TextureHandle>);
 impl Artwork {
     pub fn load(ctx: &Context) -> Self {
-        let mut art = Self::parse(ctx, include_bytes!("../../assets/devices/UnSynapsed.skin"))
-            .expect("bundled device artwork");
+        let mut art = Self::parse(ctx, unsynapsed_art::SKIN).expect("bundled device artwork");
         art.install_interface(ctx);
         art
     }
