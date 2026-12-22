@@ -181,12 +181,69 @@ enum Action {
     Value(usize, Step, u8),
     Toggle(usize, bool),
     Edit(usize),
+    Selection(SelectionCommand),
     Button(usize, RowAction),
     Drop(Drag, usize),
     Clear,
 }
 
 impl App {
+    fn row_menu(&mut self, response: &Response, row: Option<usize>) -> Option<Action> {
+        use SelectionCommand::*;
+        if response.secondary_clicked() {
+            // Right-click inside a selection operates on the whole selection.
+            // Elsewhere, target just that row or the empty insertion area.
+            if let Some(i) = row {
+                if !self.editor.selected(i) {
+                    self.editor.show_phase(&self.seq.steps, i);
+                    self.editor.focus_event(i);
+                }
+            } else {
+                self.editor.clear_selection();
+            }
+        }
+        let mut action = None;
+        response.context_menu(|ui| {
+            let (n, total) = self.editor.action_counts(&self.seq.steps);
+            if let Some(i) = row
+                && n == 1
+                && ui.button("Edit").clicked()
+            {
+                action = Some(Action::Edit(i));
+                ui.close();
+            }
+            for (label, command, key) in [
+                ("Cut", Cut, Key::X),
+                ("Copy", Copy, Key::C),
+                ("Paste", Paste, Key::V),
+                ("Duplicate", Duplicate, Key::D),
+                ("Delete", Delete, Key::Delete),
+                ("Select all", SelectAll, Key::A),
+            ] {
+                let enabled = match command {
+                    Paste => !self.editor.clipboard.is_empty(),
+                    SelectAll => total > 0,
+                    _ if n == 0 => continue,
+                    _ => true,
+                };
+                let mods = if command == Delete {
+                    Modifiers::NONE
+                } else {
+                    Modifiers::COMMAND
+                };
+                let hint = ui.ctx().format_shortcut(&KeyboardShortcut::new(mods, key));
+                if ui
+                    .add_enabled(enabled, Button::new(label).shortcut_text(hint))
+                    .clicked()
+                {
+                    action = Some(Action::Selection(command));
+                    ui.close();
+                }
+            }
+        });
+        action
+    }
+
     pub(super) fn event_symbol(&self, ui: &Ui, icon: &str, c: Pos2) {
         if icon == "scene" {
             for i in 0..6 {
@@ -335,6 +392,8 @@ impl App {
             self.editor.drag = None;
         }
         let rows = phases::Rows::new(&self.seq.steps, self.editor.phase);
+        let menus = self.can_edit_rows(ui) && self.editor.drag.is_none();
+        let open = Popup::is_any_open(ui.ctx());
         let mut scroll = ScrollArea::vertical()
             .id_salt("timeline-rows")
             .auto_shrink([false, false]);
@@ -398,6 +457,12 @@ impl App {
                         index: i,
                         from_grip,
                     });
+                }
+                if menus
+                    && (open || response.secondary_clicked() || handle.secondary_clicked())
+                    && let Some(op) = self.row_menu(&response.union(handle.clone()), Some(i))
+                {
+                    action = Some(op);
                 }
                 if hot || active || origin {
                     let check = rect(c, 10., -10., 20., 20.);
@@ -490,6 +555,20 @@ impl App {
                     action = Some(Action::Value(i, step, mods));
                 }
             }
+            let bottom = top + rows.size();
+            if bottom < b.bottom() && (count > 0 || !self.editor.clipboard.is_empty()) {
+                let empty = ui.interact(
+                    b.with_min_y(bottom).with_max_x(left + width),
+                    ui.id().with("timeline-empty"),
+                    Sense::click(),
+                );
+                if menus
+                    && (open || empty.secondary_clicked())
+                    && let Some(op) = self.row_menu(&empty, None)
+                {
+                    action = Some(op);
+                }
+            }
             if self.editor.drag.is_none()
                 && rows.commands.is_none()
                 && let Some(i) = hovered
@@ -572,6 +651,7 @@ impl App {
                     self.drag_preview(ui, point, drag, allowed, &pairs);
                 }
             } else if up
+                && action.is_none()
                 && hovered.is_none()
                 && ui.rect_contains_pointer(b)
                 && pos.is_some_and(|p| p.y > top + rows.size())
@@ -591,6 +671,7 @@ impl App {
                     }
                 }
                 Action::Clear => self.editor.clear_selection(),
+                Action::Selection(command) => self.selection_command(command),
                 Action::Toggle(i, extend) => {
                     if self.editor.all {
                         self.editor.set_range(0..count);

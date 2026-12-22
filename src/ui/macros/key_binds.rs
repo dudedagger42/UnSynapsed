@@ -758,7 +758,14 @@ impl App {
                                 let mode = if layer == 1 { "Hypershift" } else { "Standard" };
                                 let label = input.map_or_else(
                                     || format!("{mode} · {key}"),
-                                    |(_, b)| format!("{mode} · {} · {}", b.view, b.label),
+                                    |(_, b)| {
+                                        let prefix = if action.binding.kind.is_macro() && b.requires_macro_shortcut(product) {
+                                            "Draft · "
+                                        } else {
+                                            ""
+                                        };
+                                        format!("{prefix}{mode} · {} · {}", b.view, b.label)
+                                    },
                                 );
                                 let tile = assignment_tile(ui, product.name, profile, &label, &action.binding, |ui, rect| {
                                     if !self.photos.draw(ui, product.model, rect) {

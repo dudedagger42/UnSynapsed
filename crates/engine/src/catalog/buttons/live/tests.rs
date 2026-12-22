@@ -43,13 +43,10 @@ impl Transport for Mouse {
             (6, 0x89) => vec![0, 7, 0, 0, 0, 0, 4, 1, state.macro_key, 2, state.macro_key],
             (2, 0x84) => vec![2, state.switches[0].0, state.switches[1].0],
             (2, 0x8c | 0x0c) => {
-                assert_eq!((b[5], b[8]), (80, 0));
-                let i = state
-                    .switches
-                    .iter()
-                    .position(|&s| s == (b[9], b[10]))
-                    .unwrap();
+                assert_eq!((b[5], b[8]), (10, 0));
+                let i = state.switches.iter().position(|&s| s == (b[9], b[10]));
                 if b[7] == 12 {
+                    let i = i.unwrap();
                     state.values[i] = b[11..18].try_into()?;
                     state.writes.push(b[9]);
                     if state.lose_ack && i == 1 {
@@ -58,7 +55,11 @@ impl Transport for Mouse {
                     }
                     vec![]
                 } else {
-                    [b[8..11].to_vec(), state.values[i].to_vec()].concat()
+                    let action = i.map(|i| state.values[i]).unwrap_or_else(|| {
+                        assert!(b[1] < 31 && state.switches.contains(&(b[9], b[10] ^ 1)));
+                        [0; 7]
+                    });
+                    [b[8..11].to_vec(), action.to_vec()].concat()
                 }
             }
             _ => panic!("unexpected request"),
@@ -66,7 +67,7 @@ impl Transport for Mouse {
         let r = &mut self.1;
         *r = [0; 90];
         r[0] = 2;
-        r[1] = MOUSE;
+        r[1] = b[1];
         r[5] = data.len() as u8;
         r[6..8].copy_from_slice(&b[6..8]);
         r[8..8 + data.len()].copy_from_slice(&data);
@@ -327,6 +328,33 @@ fn lost_ack_restores_the_observed_changes_in_reverse_order() -> Result<()> {
     assert_eq!(state.writes[1], state.writes[2]);
     Ok(())
 }
+#[test]
+fn changed_sibling_prevents_a_second_write_when_undoing_a_paired_edit() -> Result<()> {
+    let (mut link, state) = mouse();
+    link.pid = 0x90;
+    state.borrow_mut().switches = [(9, 0), (9, 1)];
+    let target = Target {
+        pid: link.pid,
+        id: 9,
+        shift: false,
+    };
+    let mut change = Change::capture(&mut link, target, TWO, FOUR)?;
+    change.sibling = target.read_layers(&mut link)?.other;
+    state.borrow_mut().values = [FOUR, TWO];
+    let active = Active {
+        link,
+        slot: Some(1),
+        key: None,
+        plate: None,
+        driver: false,
+        focus: None,
+        changed: vec![change],
+    };
+    assert!(active.restore().is_err());
+    assert!(state.borrow().writes.is_empty());
+    Ok(())
+}
+
 #[test]
 fn restore_leaves_an_external_edit_intact() -> Result<()> {
     let (link, device) = mouse();

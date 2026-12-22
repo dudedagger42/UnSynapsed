@@ -49,13 +49,16 @@ pub fn code(model: u16, id: &str) -> Option<u8> {
             "DKM_M_01" | "DKM_M_02" | "DKM_M_03" | "DKM_M_04" | "DKM_M_05",
         ) => Some(0x20 + id.as_bytes()[7] - b'1'),
         (0x0287 | 0x0293, "DKM_M_06") => Some(0x25),
-        (0x025d | 0x025e, "DKM_KBMK_01") => Some(0x54),
-        (0x025d | 0x025e, "DKM_KBMK_02") => Some(0x55),
-        (0x025d | 0x025e, "DKM_KBMK_03") => Some(0x53),
+        // BlackWidow Elite excludes all four media switches from firmware
+        // mappings. Other BlackWidows can store them as keyboard switches.
+        (0x0228 | 0x025d | 0x025e, "DKM_KBMK_01") => Some(0x54),
+        (0x0228 | 0x025d | 0x025e, "DKM_KBMK_02") => Some(0x55),
+        (0x0228 | 0x025d | 0x025e, "DKM_KBMK_03") => Some(0x53),
         (0x025e, "DKM_52")
-        | (0x025d | 0x028f | 0x0292 | 0x0295 | 0x0298 | 0x02a1 | 0x02a5 | 0x02f0, "DKM_KBMK_04") => {
-            Some(0x52)
-        }
+        | (
+            0x0228 | 0x025d | 0x028f | 0x0292 | 0x0295 | 0x0298 | 0x02a1 | 0x02a5 | 0x02f0,
+            "DKM_KBMK_04",
+        ) => Some(0x52),
         (0x025e | 0x028f | 0x02a1 | 0x02a3, "DKM_KBMK_05") => Some(0x50),
         (0x025e | 0x028f | 0x02a1 | 0x02a3, "DKM_KBMK_06") => Some(0x51),
         (0x02cc | 0x02d4, "DKM_D2") => Some(0xf6),
@@ -86,6 +89,43 @@ pub(crate) fn accepts_descriptor(desc: &[u8]) -> bool {
     accepts_snapshot(desc, DKM, snapshot_len)
 }
 
+/// Both legacy mouse bundles consume the array after report ID 4. Its
+/// width belongs to the mouse's HID descriptor, not to a keyboard layout.
+/// Only the explicitly mapped Razer buttons on these two models use it.
+pub(super) struct MouseKeys(usize);
+
+fn legacy_mouse(pid: u16) -> bool {
+    matches!(pid, 0x0046 | 0x005c)
+}
+
+pub(super) fn special_width(pid: u16, desc: &[u8]) -> Option<usize> {
+    let mut count = 0;
+    private_report(
+        desc,
+        DKM,
+        |n| {
+            count = n;
+            snapshot_len(n) || (legacy_mouse(pid) && (1..=63).contains(&n))
+        },
+        false,
+    )
+    .then_some(count as usize)
+}
+
+impl MouseKeys {
+    pub(super) fn layout(pid: u16, desc: &[u8]) -> Option<Self> {
+        if !legacy_mouse(pid) {
+            return None;
+        }
+        special_width(pid, desc).map(Self)
+    }
+
+    pub(super) fn decode<'a>(&self, report: &'a [u8]) -> Option<&'a [u8]> {
+        let (&id, keys) = report.split_first()?;
+        (u32::from(id) == DKM && keys.len() == self.0).then_some(keys)
+    }
+}
+
 // Windows exposes the Generic Desktop / Undefined collection separately.
 // Linux can return the entire interface, including unrelated collections.
 // Check the owner and layout of the report, not just its ID somewhere in it.
@@ -96,7 +136,7 @@ pub(super) fn accepts_snapshot(desc: &[u8], report_id: u32, valid_len: fn(u32) -
 pub(super) fn private_report(
     mut desc: &[u8],
     report_id: u32,
-    valid_len: fn(u32) -> bool,
+    mut valid_len: impl FnMut(u32) -> bool,
     allow_vendor_page: bool,
 ) -> bool {
     let (mut page, mut usage) = (0, None);
@@ -180,6 +220,42 @@ mod tests {
     const KEYS: [u8; 22] = [
         5, 1, 9, 0, 0xa1, 1, 0x85, 4, 9, 3, 0x15, 0, 0x26, 255, 0, 0x75, 8, 0x95, 21, 0x81, 0, 0xc0,
     ];
+
+    #[test]
+    fn legacy_mouse_snapshots_use_only_their_declared_private_array() {
+        for pid in [0x005c, 0x0046] {
+            for n in [1, 3, 7, 15, 21, 47, 63] {
+                let mut desc = KEYS;
+                desc[18] = n;
+                let layout = MouseKeys::layout(pid, &desc).unwrap();
+                let mut report = vec![0; n as usize + 1];
+                report[0] = 4;
+                report[1] = 0x21;
+                assert_eq!(layout.decode(&report), Some(&report[1..]));
+                assert_eq!(layout.decode(&report[1..]), None);
+                assert_eq!(layout.decode(&report[..n as usize]), None);
+                report.push(0);
+                assert_eq!(layout.decode(&report), None);
+            }
+            for (index, byte) in [
+                (3, 6),
+                (3, 2),
+                (7, 1),
+                (7, 5),
+                (9, 4),
+                (18, 0),
+                (18, 64),
+                (20, 2),
+            ] {
+                let mut invalid = KEYS;
+                invalid[index] = byte;
+                assert!(MouseKeys::layout(pid, &invalid).is_none());
+            }
+            assert!(MouseKeys::layout(pid, &[KEYS, KEYS].concat()).is_none());
+        }
+        assert!(MouseKeys::layout(0x0228, &KEYS).is_none());
+        assert!(MouseKeys::layout(0x0099, &KEYS).is_none());
+    }
 
     #[test]
     fn only_the_expected_input_array_can_supply_keys() {

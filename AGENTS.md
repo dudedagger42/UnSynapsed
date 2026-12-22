@@ -23,6 +23,7 @@ Use the hexadecimal **connection PID** for device commands. In PowerShell, pipe 
 | What does this build support? | `--catalog [FILTER]`, `--audit-catalog` | Offline list or JSON. No device or profile access. |
 | What is connected? | `--inventory` | Enumerates IDs, interfaces and usages. |
 | Which controls respond? | `--read-controls PID` | Reads a catalog connection. |
+| How often does Windows receive mouse reports? | `--test-polling PID` | Foreground measurement using the connected USB mouse, receiver or dock ID. Requires motion. Leaves settings alone. |
 | Does a dedicated route work? | `--check-device PID` | Checks settings, bindings and macro references with writes blocked. |
 | Will a draft encode? | `--check-drafts FILE` | Checks local data without opening a mouse. |
 | What would an import change? | `--check-buttons PID [DB]`, `--check-profiles [DB]`, `--check-macros [PATH...]` | Previews without saving. |

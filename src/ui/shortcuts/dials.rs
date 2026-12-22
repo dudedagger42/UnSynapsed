@@ -541,6 +541,7 @@ mod tests {
         let mut missing = vec![];
         let mut invalid = BTreeSet::new();
         let mut total = [0; 2];
+        let mut blackwidow = [0; 2];
         for p in PRODUCTS.values().filter(|p| p.pid == p.model) {
             for b in &p.layout().buttons {
                 let Some(m) = defaults::menu(p.model, &b.id) else {
@@ -554,6 +555,10 @@ mod tests {
                     continue;
                 };
                 total[usize::from(w.roller)] += 1;
+                if let Some(index) = [0x0228, 0x025a].iter().position(|&pid| pid == p.model) {
+                    assert!(!w.roller && w.click.is_some());
+                    blackwidow[index] += 1;
+                }
                 if w.roller {
                     assert!(w.modes(p).contains(&Mode::Volume));
                     assert_eq!(app.wheel_mode(p, w), Mode::Volume);
@@ -579,6 +584,8 @@ mod tests {
             missing.is_empty() && invalid.is_empty(),
             "{total:?}, missing {missing:?} invalid {invalid:?}"
         );
-        assert_eq!(total, [59, 12]);
+        // BlackWidow Elite and V3 Pro each have two directions and a click.
+        assert_eq!(blackwidow, [3, 3]);
+        assert_eq!(total, [65, 12]);
     }
 }

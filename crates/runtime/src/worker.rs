@@ -33,6 +33,8 @@ pub enum Job {
     SelectRaptor(crate::catalog::display::Target),
     #[cfg(windows)]
     LightingOwner(u16, crate::catalog::dynamic_lighting::Owner),
+    #[cfg(windows)]
+    InputSupport(u16),
     Sensitivity(sensitivity::Request),
     LiveButtons(side_buttons::Request),
     CalibrateKeys(Box<actuation::magnetic::Request>),
@@ -83,6 +85,7 @@ pub enum Job {
         crate::catalog::buttons::Target,
         Option<crate::catalog::buttons::Edit>,
     ),
+    StoreButton(Box<crate::catalog::buttons::SlotEdit>),
     Oled(Box<crate::catalog::oled::Request>),
     StopOled(u16),
     Emote(Option<crate::catalog::emote::Animation>),
@@ -94,6 +97,7 @@ pub enum Job {
     Controller(u16, crate::catalog::gamepad::calibration::Action),
     SampleSurface(crate::catalog::calibration::surfaces::Request),
     Change(crate::catalog::Change),
+    ReviewStaticColor(crate::catalog::quick_lighting::StaticColor),
     QuickLighting(crate::catalog::quick_lighting::Plan),
     Wheel(u16, Option<Box<crate::wheel::Change>>),
     Open(u16),
@@ -235,6 +239,8 @@ pub enum Reply {
     ObservedDpi(sensitivity::Change),
     #[cfg(windows)]
     LightingOwner(u16, Result<crate::catalog::dynamic_lighting::Owner, String>),
+    #[cfg(windows)]
+    InputSupport(u16, String),
     Panel(u16, Result<scenes::Panel, String>),
     SceneTokens(BTreeMap<Output, u64>),
     LightingRules(scenes::adaptive::Status),
@@ -267,7 +273,9 @@ pub enum Reply {
         crate::catalog::buttons::Target,
         Result<[u8; 7], String>,
         bool,
+        Option<Box<crate::catalog::buttons::SlotEdit>>,
     ),
+    ButtonStored(crate::catalog::buttons::Target, Result<u8, String>),
     Controls(u16, Result<crate::catalog::Readings, String>),
     Mic(Result<String, String>),
     Pod(Result<&'static str, String>),
@@ -309,7 +317,13 @@ pub enum Reply {
         Result<crate::catalog::Readings, String>,
     ),
     /// The text describes a success. It never claims more than was read back.
-    QuickLighting(u16, &'static str, Result<crate::catalog::Readings, String>),
+    QuickLighting(
+        u16,
+        Option<u8>,
+        &'static str,
+        Result<crate::catalog::Readings, String>,
+    ),
+    StaticColorReview(u16, Result<crate::catalog::quick_lighting::Plan, String>),
     Wheel(
         u16,
         Result<Box<crate::wheel::Snapshot>, String>,
@@ -1100,7 +1114,8 @@ fn aborted(job: Job, reason: String) -> Reply {
         Job::Memory(req) => Reply::Memory(req.pid(), Err(reason)),
         Job::SelectMap(pid, ..) => Reply::Memory(pid, Err(reason)),
         Job::Boss(_) => Reply::Boss(Err(reason)),
-        Job::Button(t, write) => Reply::Button(t, Err(reason), write.is_some()),
+        Job::Button(t, write) => Reply::Button(t, Err(reason), write.is_some(), None),
+        Job::StoreButton(review) => Reply::ButtonStored(review.target(), Err(reason)),
         Job::Inspect(pid) => Reply::Controls(pid, Err(reason)),
         Job::Mic(_) => Reply::Mic(Err(reason)),
         Job::SpeakerPreset(a) => Reply::SpeakerPreset(a.target.pid, Err(reason)),
@@ -1121,7 +1136,10 @@ fn aborted(job: Job, reason: String) -> Reply {
         Job::Fans(r) => Reply::Controls(r.pid, Err(reason)),
         Job::Cooling(r) => Reply::Controls(r.pid, Err(reason)),
         Job::Screen(r) => Reply::ScreenStatus(r.before.pid, Err(reason)),
-        Job::QuickLighting(plan) => Reply::QuickLighting(plan.pid, plan.outcome(), Err(reason)),
+        Job::ReviewStaticColor(r) => Reply::StaticColorReview(r.pid, Err(reason)),
+        Job::QuickLighting(plan) => {
+            Reply::QuickLighting(plan.pid, None, plan.outcome(), Err(reason))
+        }
         _ => Reply::Error(reason),
     }
 }
@@ -1632,6 +1650,13 @@ impl Session {
                 *self.extra.get(pid) = Default::default();
                 return Ok(Reply::Raptor(Ok(target)));
             }
+            #[cfg(windows)]
+            Job::InputSupport(pid) => {
+                return Ok(Reply::InputSupport(
+                    pid,
+                    crate::catalog::onboard::local::windows_support(pid),
+                ));
+            }
             Job::Inspect(pid) => {
                 return Ok(Reply::Controls(
                     pid,
@@ -1656,10 +1681,16 @@ impl Session {
                             ));
                         }
                         Ok(false) => {}
-                        Err(e) => return Ok(Reply::Button(target, Err(format!("{e:#}")), true)),
+                        Err(e) => {
+                            return Ok(Reply::Button(target, Err(format!("{e:#}")), true, None));
+                        }
                     }
                 }
                 let write = edit.is_some();
+                let saved = edit
+                    .as_ref()
+                    .filter(|e| !e.binding.kind.is_macro() && e.old[0] != 22)
+                    .map(|e| (e.profile.clone(), e.binding.clone()));
                 let result = match edit {
                     Some(edit) if let Some(mut local) = self.extra.local.remove(&target.pid) => {
                         let result = local.edit(self.extra.get(target.pid), target, edit);
@@ -1668,10 +1699,34 @@ impl Session {
                     }
                     edit => self.extra.get(target.pid).button(target, edit),
                 };
+                // Only an explicit live save can offer this follow-up. Missing
+                // or uncertain stored state never turns into a write.
+                let review = saved.and_then(|(profile, binding)| {
+                    let report = *result.as_ref().ok()?;
+                    self.extra
+                        .get(target.pid)
+                        .review_button_slot(target, report, profile, binding)
+                        .ok()
+                        .map(Box::new)
+                });
                 return Ok(Reply::Button(
                     target,
                     result.map_err(|e| format!("{e:#}")),
                     write,
+                    review,
+                ));
+            }
+            Job::StoreButton(review) => {
+                let target = review.target();
+                let result = self.extra.get(target.pid).store_button(*review);
+                if result.is_ok()
+                    && let Some(local) = self.extra.local.get_mut(&target.pid)
+                {
+                    local.stored_button(target);
+                }
+                return Ok(Reply::ButtonStored(
+                    target,
+                    result.map_err(|e| format!("{e:#}")),
                 ));
             }
             Job::Screen(r) => {
@@ -1786,8 +1841,18 @@ impl Session {
                     r.measure(self.extra.get(pid)).map_err(|e| format!("{e:#}")),
                 ));
             }
+            Job::ReviewStaticColor(request) => {
+                let pid = request.pid;
+                let result = self
+                    .extra
+                    .get(pid)
+                    .review_static_color(request)
+                    .map_err(|e| format!("{e:#}"));
+                return Ok(Reply::StaticColorReview(pid, result));
+            }
             Job::QuickLighting(plan) => {
                 let (pid, outcome) = (plan.pid, plan.outcome());
+                let stored = plan.storage().map(|p| p.slot.id);
                 let result = self
                     .extra
                     .get(pid)
@@ -1795,7 +1860,7 @@ impl Session {
                     .context("Lighting could not be verified. Partial changes may remain. Read controls again")
                     .and_then(|()| self.extra.get(pid).read_via(pid, &self.radios))
                     .map_err(|e| format!("{e:#}"));
-                return Ok(Reply::QuickLighting(pid, outcome, result));
+                return Ok(Reply::QuickLighting(pid, stored, outcome, result));
             }
             Job::Change(change) => {
                 if let crate::catalog::Value::UsbMode(mode) = change.next {
@@ -2428,6 +2493,7 @@ impl Job {
             Self::Switch(s) => s.pid == pid,
             Self::Memory(r @ (Memory::Store(_) | Memory::Activate(..))) => r.pid() == pid,
             Self::Button(t, Some(_)) => t.pid == pid,
+            Self::StoreButton(review) => review.target().pid == pid,
             _ => false,
         }
     }

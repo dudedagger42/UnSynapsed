@@ -110,6 +110,15 @@ pub struct Plan {
 }
 
 impl Plan {
+    fn include(&mut self, entry: Entry) {
+        self.included.push(format!(
+            "{} · {}",
+            entry.control.label(),
+            entry.target.display()
+        ));
+        self.entries.push(entry);
+    }
+
     pub fn has_lighting(&self) -> bool {
         self.entries.iter().any(|e| e.control.device_lighting())
     }
@@ -130,6 +139,20 @@ impl Plan {
                 .map(scope)
                 .eq(other.entries.iter().map(scope))
     }
+}
+
+fn effect_report(l: &mut Link, tx: u8, slot: u8, zone: u8) -> Result<Vec<u8>> {
+    let mut b = l.request(tx, 15, 0x82, 80, &[slot, zone])?;
+    // The Thunderbolt 5 Dock Chroma reports spectrum cycling at
+    // startup with speed 4 and a single red palette entry.
+    if (l.pid, tx, slot, zone) == (0xf52, 0x1f, 0, 5) && b == [0, 5, 3, 0, 4, 1, 255, 0, 0] {
+        b = vec![0, 5, 3, 0, 0, 0];
+    }
+    // The 165 Hz stand omits the empty palette for spectrum cycling.
+    if (l.pid, tx, slot, zone) == (super::display::FAST, 0x1f, 0, 5) && b == [0, 5, 3] {
+        b.resize(6, 0);
+    }
+    Ok(b)
 }
 
 impl Control {
@@ -262,19 +285,7 @@ impl Control {
                 Ok(Value::Brightness(b[2]))
             }
             Self::Effect { tx, zone, mask } => {
-                let mut b = l.request(tx, 15, 0x82, 80, &[slot, zone])?;
-                // The Thunderbolt 5 Dock Chroma reports spectrum cycling at
-                // startup with speed 4 and a single red palette entry.
-                if (l.pid, tx, slot, zone) == (0xf52, 0x1f, 0, 5)
-                    && b == [0, 5, 3, 0, 4, 1, 255, 0, 0]
-                {
-                    b = vec![0, 5, 3, 0, 0, 0];
-                }
-                // The 165 Hz stand omits the empty palette for spectrum cycling.
-                if (l.pid, tx, slot, zone) == (super::display::FAST, 0x1f, 0, 5) && b == [0, 5, 3] {
-                    b.resize(6, 0);
-                }
-                super::presets::decode(&b, mask, slot, zone)
+                super::presets::decode(&effect_report(l, tx, slot, zone)?, mask, slot, zone)
             }
             Self::Scroll(s) => s.read(l, slot),
             Self::FreeSpin | Self::Acceleration | Self::SmartReel => {
@@ -538,10 +549,10 @@ fn destinations(
     Ok(found)
 }
 
-pub(crate) fn review(l: &mut Link, slot: u8, settings: &BTreeMap<String, Value>) -> Result<Plan> {
+pub(crate) fn review(l: &mut Link, slot: u8, requested: &BTreeMap<String, Value>) -> Result<Plan> {
     let spec = onboard::spec(l.pid).context("Unsupported profile route")?;
     ensure!((1..=spec.slots).contains(&slot), "Invalid profile slot");
-    let mut settings = settings.clone();
+    let mut settings = requested.clone();
     let controls = destinations(l, &mut settings)?;
     let mut plan = Plan {
         pid: l.pid,
@@ -551,7 +562,39 @@ pub(crate) fn review(l: &mut Link, slot: u8, settings: &BTreeMap<String, Value>)
         skipped: vec![],
     };
     let mut lights = BTreeMap::new();
+    // Synapse's mouse storage modules save brightness independently of quick
+    // effects. Live effect support doesn't prove that a firmware slot holds
+    // that effect (Trinity 1.2, #17). Keep a projected effect together or
+    // leave it local. An explicit per-zone selection still requires an exact
+    // read, and a transport failure always stops review.
+    let mut quick = Ok(Vec::new());
     for (key, &target) in &settings {
+        if key.starts_with("effect-") && !requested.contains_key(key) {
+            let Ok(entries) = &mut quick else { continue };
+            let Some(&control @ Control::Effect { tx, zone, mask }) = controls.get(key) else {
+                quick = Err(format!("{key} is unavailable"));
+                continue;
+            };
+            control.validate_target(l.pid, target)?;
+            let bytes = effect_report(l, tx, slot, zone)
+                .with_context(|| format!("Cannot read {key} in slot {slot}"))?;
+            ensure!(
+                bytes.len() >= 6 && bytes.len() >= 6 + usize::from(bytes[5]) * 3,
+                "Incomplete {key} response in slot {slot}"
+            );
+            match super::presets::decode(&bytes, mask, slot, zone) {
+                Ok(before) if super::presets::supported_on(l.pid, mask, target, Some(before)) => {
+                    entries.push(Entry {
+                        control,
+                        before,
+                        target,
+                    });
+                }
+                Ok(_) => quick = Err(format!("Zone {zone} does not support the saved effect")),
+                Err(e) => quick = Err(e.to_string()),
+            }
+            continue;
+        }
         let Some(&control) = controls.get(key) else {
             plan.skipped.push(key.clone());
             continue;
@@ -593,13 +636,21 @@ pub(crate) fn review(l: &mut Link, slot: u8, settings: &BTreeMap<String, Value>)
             plan.skipped.push(key.clone());
             continue;
         }
-        plan.entries.push(Entry {
+        plan.include(Entry {
             control,
             before,
             target,
         });
-        plan.included
-            .push(format!("{} · {}", control.label(), target.display()));
+    }
+    match quick {
+        Ok(entries) => {
+            for entry in entries {
+                plan.include(entry);
+            }
+        }
+        Err(reason) => plan
+            .skipped
+            .push(format!("Quick effect · slot {slot} · {reason}")),
     }
     if l.pid == 0x67
         && let Some(master) = lights.get(&0)

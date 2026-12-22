@@ -107,9 +107,11 @@ See [daily controls and sessions](controls.md) for audio, lighting, display and 
 ### Editing a catalog device
 
 1. On **Customize**, select a view, Standard or Hypershift, and an input. Open the assignment editor or use **… → Import Razer profiles**. The importer matches the panel, layer and model, resolves named macros and reports skipped values. The selected product determines which settings can be migrated.
-2. Use the profile menu to create, duplicate, rename, select or remove local profiles. Selecting a profile linked to a slot on a connected device can activate that slot. Button assignments follow the model. Settings such as brightness, polling and sleep are saved separately for each connection. Offline starting values are examples. **Save local edits** stores the model’s preferences, including settings like EQ and color. **Save to profile** stores a connection-specific value. Neither operation writes to hardware or starts local playback.
+2. Use the profile menu to create, duplicate, rename, select or remove local profiles. Selecting a profile linked to a slot on a connected device can activate that slot. Button assignments follow the model. Polling and brightness can differ by connection. Offline starting values are examples. **Save local edits** stores preferences such as EQ and color. **Save to profile** stores a setting in the selected profile. Neither operation writes to hardware or starts local playback.
 3. To edit live settings, exit other controllers and choose **Read controls**. Click a control or release a slider to send the change. **Load saved value** previews a stored setting. Use **Write preview to device** to send it. Expand **Saved model preferences** to inspect imported fields that share a panel with hardware controls. A saved value for this connection takes precedence over the model preference. Calibration, write-only controls and replacement of custom lighting can require confirmation. Writing DPI stages or dynamic Chroma zones requires a valid device read. Each connection exposes its own subset of polling, sensor, power, scrolling, gaming mode, lighting and receiver options.
 4. On a compatible mouse, opening a button requests its current assignment. **Save** updates the local profile and writes the button after checking it again. With no verified reading, **Save locally** changes only the profile. Use **Read button** to retry. A live mouse assignment requires a matching onboard macro. To upload missing macros or store keyboard assignments, use the memory chip.
+
+When both the cable and receiver support a mouse’s low battery threshold or sleep timer, changing that setting updates both entries in the local profile. Wired and wireless polling rates stay separate. If a power setting or polling rate differs after a refresh, use **Apply saved** to send just that value to the current connection.
 
 On supported high-speed connections, open **Performance**, read the current desktop rate, select a different full-screen rate and confirm **Start switching**. This rule covers all full-screen apps. Switching resumes after a temporary loss of focus. **Stop switching**, a device scan, another read, manual changes or closing the app end the rule. UnSynapsed tries to restore the desktop rate only if the current rate still matches the override. A rate change can persist after a disconnection or error. Read it again to verify. Saved preferences never start this rule automatically.
 
@@ -169,6 +171,10 @@ To write a profile to the device, follow these steps.
 3. Choose **Save to device** or **Upload macros and save to device**. The app reads the destination again, writes the reviewed changes and checks the replies. A disconnect can leave partial changes. Refresh before trying again. The app keeps existing macros.
 4. Choose **Activate** to switch now. **Activate standalone** also leaves driver mode. When you save another profile, choose a different slot. After closing both apps, use the device's own switch or an assigned profile button.
 
+**The mouse still plays the old action** · Some mice can accept a live assignment while the active onboard slot keeps a different one. When UnSynapsed can verify the slot, its link to your profile and both button layers, it can offer to save just the changed button. Cancel keeps your local edit and leaves the slot alone. If the slot is unlinked, use **Onboard profiles → Review save** to check the full set of changes first. Matching names alone do not link profiles.
+
+If a mouse cannot verify a profile’s automatic Quick Effect, the review lists it under **Excluded from storage**. Check that list before saving. A failed read of an explicit zone setting still stops the review.
+
 **Controllers** can keep more profiles on your computer than on the controller. Use a supported PC connection and the memory chip to choose which local profile to save to each slot. UnSynapsed shows only the slots the controller reports, up to four. Use **Activate** to switch now or the controller's own profile button to switch with UnSynapsed closed.
 
 Only the fields in the review are transferred. The review lists local wheel, special-key and thumbstick assignments separately. These stay in the local profile. An unknown input or an unsupported action on an ordinary key still stops the save. On supported Bluetooth connections, use **Scan paired Bluetooth** to find the device. Bluetooth can list slots and select an occupied one on multi-slot devices. Use USB or a supported receiver for storage.
@@ -218,7 +224,7 @@ On supported keyboards, look for **Snap Tap** in **Customize** or **Actuation**.
 
 Synapse can stay closed. Import and back up anything you want to keep before uninstalling it. Onboard profiles, stored macros and ordinary device settings work independently of the optional input filter.
 
-On affected devices, connect by USB or receiver and open **Customize → Local playback → Check Windows support** to check compatibility. This shows which filter Windows reports without opening the controls or changing the device. You can check before creating assignments.
+On affected devices, connect by USB or receiver and open **Customize → Local playback → Check Windows support**. This checks the device’s driver information without opening the controls or changing the device. A keypad can have separate results for its keys and wheel. Use **Test replacement** to confirm that the selected controls suppress their original actions.
 
 Keyboard wheels, Tartarus V2 and Pro controls, and the side numbers on Naga Hex V2 and Naga Chroma need a filter to suppress their original Windows actions. UnSynapsed looks for **UnSynapsed Controls** on the selected interfaces first. This independent x64 driver is in development. Its package still needs Microsoft signing and physical testing. The app does not install drivers.
 
@@ -345,7 +351,7 @@ Sequence and Phased use **Play in UnSynapsed**. Keep the app running for these a
 **Edit the timeline**
 
 - Click an **Add** item to insert it after the selection. Drag to the green insertion line to place it elsewhere. Click a value to edit it. Hover a press or release to see its partner. Changing a paired input updates both ends.
-- Drag the eight-dot handle to reorder. Use checkboxes for separate rows or Shift-click a range. Use Ctrl+C/X/V to copy, cut and paste within the timeline, Ctrl+D to duplicate, Ctrl+Z to undo and Ctrl+Y to redo. Use Command on macOS.
+- Drag the eight-dot handle to reorder. Use checkboxes for separate rows or Shift-click a range. Right-click a row or selection to cut, copy, paste, duplicate, delete or select all. You can also use Ctrl+C/X/V to copy, cut and paste, Ctrl+D to duplicate, Ctrl+Z to undo and Ctrl+Y to redo. Use Command on macOS.
 - **Loop** inserts Start Loop and End Loop. Add actions between them or choose **Wrap in loop** for a selection. Click either marker to set 1–99,999 total passes. Removing a marker removes its partner and keeps the enclosed actions.
 - **Macro** links a Standard or Sequence macro to another of the same type. **Insert copy instead** makes independent rows. Upload checks for missing or circular references and expands loops and links before checking the 8,192-event limit. Older unverified references need to be reselected or imported together.
 - **Media Key** includes microphone volume and mute. The combined mute option mutes both the default microphone and output if either is live. Using it again unmutes both.
@@ -369,7 +375,8 @@ Keep UnSynapsed running, including in the tray. The device sends a function key 
 Linux works without OpenRazer. Check [device permissions](#linux-device-permissions) if the app cannot read the button.
 
 - **X11** uses a local key grab and XTest. Playback stops when the active window changes.
-- **Wayland** needs the desktop’s Global Shortcuts and Remote Desktop portals. Approve the suggested key and keyboard and pointer control. No screen sharing is requested. Some layouts display F13 as Tools. If access was denied, use **App Shortcuts → Retry Wayland access**.
+- **Wayland** needs the desktop’s Global Shortcuts and Remote Desktop portals. Approve the suggested key and keyboard and pointer control. No screen sharing is requested. Some layouts display F13 as Tools. If access was denied, use **Retry Wayland access**.
+- For buttons that require a desktop shortcut, **Save Draft** is available while Wayland approval is pending. It keeps the macro name and playback method in the local profile. The button stays unchanged. Reopen it, select **Use macro**, approve the shortcut and save to activate it.
 - Wayland playback supports keys, mouse clicks, scrolling, media controls and delays. It follows keyboard focus across windows. Stay in the intended window until playback ends. Clipboard text, cursor positioning and device switches are unavailable through this path.
 
 ### Onboard macro slots
@@ -404,6 +411,8 @@ The app reads settings before editing and checks device replies after writes. On
 Automatic polling requires UnSynapsed to keep running. On Windows it continues in the tray. Enabling Smart Polling or the low-battery cap activates the corresponding rule. Low battery takes priority. On normal exit the app attempts to restore the base rate only if the connection, polling selector and last rate still match. Cable and stock receiver rates belong to individual onboard slots. The dock has a shared selector. If you switch onboard slots during an override, check the original slot's rate before resuming.
 
 ### Lighting and calibration
+
+If your mouse returns to Spectrum Cycling, refresh **Lighting**. Where available, **Restore saved static color** reapplies just the saved color. **Review static color for onboard slot** checks whether you can save it to the active slot. Confirm only after checking the slot and color. Refreshing alone never changes the lights.
 
 Under **Lighting → Open Studio**, add **Reactive** and hover over a key on the canvas to preview its fade. Fast, Medium and Slow last 0.5, 1.5 and 2 seconds. For the device’s own Reactive effect, use one visible layer at full opacity for the entire timeline, a fixed color and all the lights in a supported zone.
 
@@ -634,7 +643,8 @@ On Windows, the portable executable opens as a desktop application. PowerShell c
 | `UnSynapsed --catalog [FILTER]` | Lists the offline product catalog, transport IDs and available controls. |
 | `UnSynapsed --check-catalog [FILE]` | Compares the local Synapse dashboard cache or an exported AvailableDevices.json with the compiled table. |
 | `UnSynapsed --audit-catalog` | Emits the compiled model and connection inventory as JSON. No device access or profile reads. |
-| `UnSynapsed --read-controls PID` | Reads experimental controls by hexadecimal connection ID. A supported Bluetooth control ID requests a scan of the paired device family. Use the desktop app for network lights. |
+| `UnSynapsed --read-controls PID` | Reads controls by hexadecimal connection ID. On supported models it also checks button layers, the active slot or the special-key report format without recording input. A supported Bluetooth ID requests a scan of the paired device family. Use the desktop app for network lights. |
+| `UnSynapsed --test-polling PID` | Windows only. Use the USB ID of the connected mouse, receiver or dock from `--inventory`. Keep the test window active and move in wide, fast circles until it closes. The first second is excluded. The next ten measure reports delivered to Windows. Motion, foreground focus and Smart Polling can affect the result. |
 | `UnSynapsed --read-controls 00B7 --via 00B3` | Checks a paired DeathAdder V3 Pro through its HyperPolling Wireless Dongle. Substitute the mouse and receiver IDs for another supported pair. Reports the polling source and available rates when the receiver answers. |
 | `UnSynapsed --read-controls 0116` | Checks Switchblade key and display access separately, without sending images or reading keystrokes. Use `0114` for the DeathStalker Ultimate. |
 | `UnSynapsed --read-controls 0067` | Checks both layers of the Naga Trinity’s wheel tilts and sensitivity buttons in slot 1 and the active slot. “Verified pair (fixed mode)” means both requests gave consistent results in both orders, with the same mode byte. The report omits assignments. |

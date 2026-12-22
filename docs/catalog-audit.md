@@ -41,17 +41,17 @@ Of the 81 multi-slot models, 56 expose programmable navigation and 79 advertise 
 
 The remaining 220 models have no enabled general profile route. The [Reclusa X Mini 65%](https://dl.razer.com/master-guides/RazerSynapse4/RECLUSAXMINI65-00000739-en.pdf#page=13) (`02E3`) uses fixed device settings and local profiles. Its device page explicitly disables onboard profile storage. The dashboard lists `02A8` without enough information to select a hardware protocol. Equalizer presets alone do not qualify as device profiles.
 
-Across 115 models in the shared editor, `stored_input_ids` lists 4,256 individually addressed inputs. A mapped input can still reject a particular function, layer or macro. The audit classifies another 84 controls on 25 models in `special_inputs`.
+Across 115 models in the shared editor, `stored_input_ids` lists 4,262 individually addressed inputs. A mapped input can still reject a particular function, layer or macro. The audit classifies another 92 controls on 27 models in `special_inputs`.
 
 | Controls | Count | Behavior |
 | --- | ---: | --- |
 | Command dial directions | 4 | Models 028D and 02C4 store a paired preset per profile. See `paired_dial` for available modes. |
-| Wheel directions | 46 | Local playback on 23 keyboards. If both scroll and volume reports are available, the first turn identifies the source. Five models reverse the volume mapping. |
-| Special keys | 13 | Local playback uses device-specific key reports. Media controls also check for the original consumer action. |
+| Wheel directions | 50 | Local playback on 25 keyboards. If both scroll and volume reports are available, the first turn identifies the source. Five models reverse the volume mapping. |
+| Special keys | 17 | Local playback uses device-specific key reports. Media controls also check for the original consumer action. |
 | Thumbstick directions | 12 | Model 02EB can temporarily switch from analog input to 4-way or 8-way digital reporting for replacement. |
 | Reserved controls | 9 | Battery, connection, Fn and Xbox controls retain their device behavior. |
 
-The last four groups remain in `excluded_inputs` because they cannot store separate onboard assignments. The four dial directions use paired presets. Of the remaining 80, 71 have local playback and nine are reserved.
+The last four groups remain in `excluded_inputs` because they cannot store separate onboard assignments. The four dial directions use paired presets. Of the remaining 88, 79 have local playback and nine are reserved.
 
 ## Local controls
 
@@ -59,17 +59,17 @@ The compiled audit groups `local_playback` by connection for dashboard products.
 
 | Inputs | Count |
 | --- | ---: |
-| Special keys and buttons on 27 models | 98 |
-| Keyboard wheel directions | 50 |
+| Special keys and buttons on 28 models | 102 |
+| Keyboard wheel directions | 54 |
 | Thumbstick directions on three keypads | 36 |
 | Older keypad buttons and wheel directions | 48 |
 | Number pad buttons on two older mice | 19 |
 | Cooling pad short presses | 2 |
 | Wireless Control Pod gestures | 6 |
 | Switchblade dynamic keys on two legacy devices | 20 |
-| **Total** | **279 on 50 models** |
+| **Total** | **287 on 52 models** |
 
-The connection field `windows_filter_inputs` lists the controls that require a per-device filter to suppress their original Windows action. It covers 141 controls on 29 models. The other 138 Windows controls use a separate signal or device mode. These counts describe code paths. They do not indicate that a filter is installed. See [Windows input support](guide.md#windows-input-support) for availability and testing.
+The connection field `windows_filter_inputs` lists the controls that require a per-device filter to suppress their original Windows action. It covers 145 controls on 31 models. The other 142 Windows controls use a separate signal or device mode. These counts describe code paths. They do not indicate that a filter is installed. See [Windows input support](guide.md#windows-input-support) for availability and testing.
 
 [Local playback](guide.md#local-playback) starts on Save for the selected control. Automatic playback checks the saved action and device access before starting. Some inputs require temporary device modes or a compatible filter. Thumbstick and pod defaults are handled as a group. The manual test remains available to check for unwanted native actions. Coverage uses simulated inputs and still needs physical validation.
 

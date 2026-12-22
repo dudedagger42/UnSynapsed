@@ -44,7 +44,7 @@ fn package_and_rust_policy_match_every_exact_hid_collection() {
         .lines()
         .filter_map(|line| line.strip_prefix("%Controls%=Controls,"))
         .collect::<Vec<_>>();
-    assert_eq!(ids.len(), 43);
+    assert_eq!(ids.len(), 46);
     let mut endpoints = BTreeSet::new();
     for id in ids {
         let target = ident(id).expect("INF entry rejected by the driver");

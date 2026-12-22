@@ -1,8 +1,9 @@
-//! Unified brightness and presets write only the live decorative zones on
-//! this connection. A separate confirmed keyboard frame never edits a zone.
+//! Quick edits target the live decorative zones on this connection.
+//! Saving a verified static color to a slot needs its own review and
+//! confirmation. A separate confirmed keyboard frame never edits a zone.
 use super::{
     Change, Control, Link, PRODUCTS, Session, Value, effect_control, onboard, presets, regions,
-    scenes, system::static_frame,
+    scenes, system::static_frame, units,
 };
 use anyhow::{Context, Result, bail, ensure};
 
@@ -68,9 +69,44 @@ impl Zone {
         Ok(zones)
     }
 }
+/// A request to inspect a slot. An onboard brightness capability only
+/// permits the probe. The slot must confirm each effect independently.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StaticColor {
+    pub pid: u16,
+    pub slot: crate::model::Slot,
+    pub profile: String,
+    pub color: [u8; 3],
+}
+impl StaticColor {
+    pub fn capacity(pid: u16) -> Option<u8> {
+        let spec = onboard::spec(pid)?;
+        (matches!(spec.protocol, "rz25" | "oled")
+            && spec.feature("brightness")
+            && scenes::candidate(pid))
+        .then_some(spec.slots)
+    }
+    pub fn accepts_live(color: [u8; 3], live: Value) -> bool {
+        live == Value::Effect(1, color)
+            || matches!(
+                live,
+                Value::Effect(3, _) | Value::Preset(presets::Preset::Spectrum(_))
+            )
+    }
+}
+
+struct Stored {
+    request: StaticColor,
+    unit: Option<units::Unit>,
+    mode: onboard::LightingMode,
+    live: Value,
+    approved: bool,
+}
+
 pub struct Plan {
     edits: Vec<Change>,
     frame: Option<static_frame::Frame>,
+    stored: Option<Box<Stored>>,
     pub pid: u16,
     zones: Vec<Control>,
 }
@@ -92,6 +128,7 @@ impl Plan {
                 pid,
                 edits: Vec::new(),
                 zones: Vec::new(),
+                stored: None,
                 frame: Some(static_frame::Frame::prepare(pid, actual, color)?),
             });
         }
@@ -140,6 +177,7 @@ impl Plan {
             pid,
             edits,
             frame: None,
+            stored: None,
             zones: zones.into_iter().map(Zone::control).collect(),
         })
     }
@@ -155,6 +193,53 @@ impl Plan {
             .find_map(|c| static_frame::outcome(self.pid, c.control, c.next))
             .unwrap_or("Live lighting verified. Onboard profile settings unchanged.")
     }
+    pub fn storage(&self) -> Option<&StaticColor> {
+        self.stored.as_ref().map(|s| &s.request)
+    }
+    /// Only a positive response to the slot confirmation may call this.
+    pub fn approve_storage(&mut self) {
+        if let Some(stored) = &mut self.stored {
+            stored.approved = true;
+        }
+    }
+    fn guard(&self, l: &mut Link, baseline: Option<u8>) -> Result<()> {
+        if let Some(stored) = &self.stored {
+            let slot = &stored.request.slot;
+            ensure!(
+                l.pid == stored.request.pid && stored.unit == units::selected(),
+                "The lighting device changed. Review the color again."
+            );
+            ensure!(
+                baseline
+                    == (StaticColor::capacity(l.pid).is_some_and(|n| n > 1)).then_some(slot.id),
+                "The active slot changed. Read controls again."
+            );
+            let (current, mode) = onboard::lighting_key(l, slot.id)?;
+            ensure!(
+                current == *slot && mode == stored.mode,
+                "The active slot or device mode changed. Review the color again."
+            );
+        } else {
+            onboard::guard(l, baseline)?;
+        }
+        Ok(())
+    }
+    fn read(&self, l: &mut Link, control: Control) -> Result<Value> {
+        if let Some(request) = self.storage() {
+            control.read_at(l, request.slot.id)
+        } else {
+            control.read(l)
+        }
+    }
+    fn change(&self, l: &mut Link, control: Control, old: Value, new: Value) -> Result<()> {
+        if let Some(request) = self.storage() {
+            let slot = request.slot.id;
+            control.write_at(l, slot, old, new)?;
+            l.confirm(|l| Ok(control.read_at(l, slot)? == new), control.label())
+        } else {
+            control.change(l, old, new)
+        }
+    }
     pub fn external(&self) -> bool {
         self.frame.is_some()
             || self
@@ -163,10 +248,15 @@ impl Plan {
                 .any(|c| matches!(c.previous, Value::Effect(8, _)))
     }
     pub fn confirmation(&self) -> String {
-        let mut msg = format!(
-            "Apply lighting to {} (1532:{:04X})?\n",
-            PRODUCTS[&self.pid].name, self.pid
-        );
+        let device = format!("{} (1532:{:04X})", PRODUCTS[&self.pid].name, self.pid);
+        let mut msg = if let Some(request) = self.storage() {
+            format!(
+                "Save the static color from “{}” to {device}, onboard slot {} ({})?\n",
+                request.profile, request.slot.id, request.slot.label
+            )
+        } else {
+            format!("Apply lighting to {device}?\n")
+        };
         if let Some(frame) = &self.frame {
             msg.push_str(&frame.confirmation());
             return msg;
@@ -182,7 +272,11 @@ impl Plan {
         if self.external() {
             msg.push_str("\n\nThis replaces live custom lighting (mode 8). UnSynapsed cannot reconstruct that effect. Close other lighting controllers first.");
         }
-        msg.push_str("\n\nOnboard profile settings stay unchanged.");
+        if self.stored.is_some() {
+            msg.push_str("\n\nOnly the listed effects will change. Brightness, assignments and other slots stay unchanged.");
+        } else {
+            msg.push_str("\n\nOnboard profile settings stay unchanged.");
+        }
         msg
     }
     fn verify_zones(&self, l: &mut Link) -> Result<()> {
@@ -200,23 +294,108 @@ impl Plan {
     }
 }
 impl Session {
+    /// Only offer a write after reading a complete restorable preset from
+    /// every slot-addressed zone. A uniform fallback to Spectrum can be
+    /// reviewed without first changing the live effect or its brightness.
+    pub fn review_static_color(&mut self, request: StaticColor) -> Result<Plan> {
+        let (l, allowed) = self.0.as_mut().context("Read controls first")?;
+        let pid = request.pid;
+        let slot = request.slot.id;
+        ensure!(
+            l.pid == pid && StaticColor::capacity(pid).is_some_and(|n| (1..=n).contains(&slot)),
+            "No matching lighting slot on this connection"
+        );
+        onboard::guard(l, self.2)?;
+        let (current, mode) = onboard::lighting_key(l, slot)?;
+        ensure!(current == request.slot, "The active profile changed");
+        let next = Value::Effect(1, request.color);
+        let zones = Zone::read(pid, allowed)?;
+        let (_, active) = zones
+            .first()
+            .and_then(|z| z.effect)
+            .context("Read live effects first")?;
+        ensure!(
+            StaticColor::accepts_live(request.color, active),
+            "Check the live effect before saving a static color"
+        );
+        let mut plan = Plan {
+            pid,
+            zones: zones.iter().copied().map(Zone::control).collect(),
+            edits: Vec::new(),
+            frame: None,
+            stored: Some(Box::new(Stored {
+                request,
+                unit: units::selected(),
+                mode,
+                live: active,
+                approved: false,
+            })),
+        };
+        plan.verify_zones(l)?;
+        for z in zones {
+            let Some((control @ Control::Effect { mask, .. }, live)) = z.effect else {
+                bail!("Read all live effects first")
+            };
+            ensure!(
+                live == active
+                    && control.read(l)? == active
+                    && effect_control(l, z.tx, z.id)? == control,
+                "Live lighting changed. Refresh and review again."
+            );
+            let previous = control.read_at(l, slot).with_context(|| {
+                format!(
+                    "Cannot verify {} in slot {slot}. No color was stored",
+                    control.label()
+                )
+            })?;
+            ensure!(
+                presets::supported_on(pid, mask, next, Some(previous))
+                    && presets::supported_on(pid, mask, previous, Some(next)),
+                "The existing effect in slot {slot} cannot be restored safely"
+            );
+            plan.edits.push(Change {
+                pid,
+                control,
+                previous,
+                next,
+            });
+        }
+        plan.guard(l, self.2)?;
+        ensure!(
+            plan.edits.iter().any(|c| c.previous != c.next),
+            "Slot {slot} already stores this color."
+        );
+        Ok(plan)
+    }
+
     pub fn apply_quick_lighting(&mut self, plan: Plan) -> Result<()> {
+        ensure!(
+            plan.stored.as_ref().is_none_or(|s| s.approved),
+            "Review and confirm the onboard color before saving"
+        );
         let (mut l, allowed) = self.0.take().context("Read controls first")?;
         let slot = self.2.take();
         ensure!(
             l.pid == plan.pid && scenes::candidate(l.pid),
             "Wrong lighting connection"
         );
-        onboard::guard(&mut l, slot)?;
+        plan.guard(&mut l, slot)?;
         if let Some(frame) = &plan.frame {
             return frame.apply(&mut l, &allowed);
         }
         plan.verify_zones(&mut l)?;
         for c in &plan.edits {
+            let live = plan.stored.as_ref().map_or(c.previous, |s| s.live);
             ensure!(
-                allowed.contains(&(c.control, c.previous)) && c.control.read(&mut l)? == c.previous,
+                allowed.contains(&(c.control, live)) && c.control.read(&mut l)? == live,
                 "Lighting changed since the last read"
             );
+            if plan.stored.is_some() {
+                ensure!(
+                    plan.read(&mut l, c.control)? == c.previous,
+                    "Stored lighting changed since review"
+                );
+            }
             if let Control::Effect { tx, zone, .. } = c.control {
                 ensure!(
                     effect_control(&mut l, tx, zone)? == c.control,
@@ -227,24 +406,31 @@ impl Session {
         let mut attempted = Vec::new();
         let write = (|| -> Result<()> {
             for c in plan.edits.iter().filter(|c| c.previous != c.next) {
-                onboard::guard(&mut l, slot)?;
+                plan.guard(&mut l, slot)?;
+                if let Some(stored) = &plan.stored {
+                    ensure!(
+                        plan.read(&mut l, c.control)? == c.previous
+                            && c.control.read(&mut l)? == stored.live,
+                        "Stored or live color changed. Review again."
+                    );
+                }
                 attempted.push(*c);
-                c.control.change(&mut l, c.previous, c.next)?;
+                plan.change(&mut l, c.control, c.previous, c.next)?;
             }
             for c in &plan.edits {
                 ensure!(
-                    c.control.read(&mut l)? == c.next,
+                    plan.read(&mut l, c.control)? == c.next,
                     "Lighting changed during verification"
                 );
             }
-            onboard::guard(&mut l, slot)
+            plan.guard(&mut l, slot)
         })();
         if let Err(e) = write {
             let mut uncertain = 0;
             for c in attempted.iter().rev() {
                 let restore = (|| -> Result<()> {
-                    onboard::guard(&mut l, slot)?;
-                    let actual = c.control.read(&mut l)?;
+                    plan.guard(&mut l, slot)?;
+                    let actual = plan.read(&mut l, c.control)?;
                     if actual == c.previous {
                         return Ok(());
                     }
@@ -252,7 +438,7 @@ impl Session {
                         actual == c.next && !matches!(c.previous, Value::Effect(8, _)),
                         "Previous lighting cannot be restored"
                     );
-                    c.control.change(&mut l, c.next, c.previous)
+                    plan.change(&mut l, c.control, c.next, c.previous)
                 })();
                 uncertain += usize::from(restore.is_err());
             }

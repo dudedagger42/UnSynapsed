@@ -6,11 +6,11 @@ This optional x64 driver lets UnSynapsed suppress selected accessory actions wit
 
 ## Scope
 
-The extension INF names 43 individual HID collections. It leaves the Windows HID, keyboard and mouse drivers in place.
+The extension INF names 46 individual HID collections. It leaves the Windows HID, keyboard and mouse drivers in place.
 
 | Device | USB product IDs | Interfaces | Eligible controls |
 | --- | --- | --- | --- |
-| 25 keyboard models | 33 wired or receiver IDs in [protocol.rs](protocol.rs) | 02 | Vertical wheel steps |
+| 27 keyboard models | 36 wired or receiver IDs in [protocol.rs](protocol.rs) | 02 | Vertical wheel steps |
 | Tartarus V2 and Pro | 022B, 0244 | 00, 01 collection 01, 02 | Keypad buttons, thumbstick directions, wheel click and steps |
 | Naga Hex V2 and Chroma | 0050, 0053 | 01 collection 01, 02 | Seven or twelve side buttons |
 

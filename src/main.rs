@@ -159,11 +159,30 @@ fn main() -> eframe::Result {
             }
             return Ok(());
         }
+        if args[0] == "--test-polling" {
+            #[cfg(windows)]
+            if let [_, id] = args.as_slice()
+                && let Ok(pid) = u16::from_str_radix(id.strip_prefix("0x").unwrap_or(id), 16)
+            {
+                if let Err(e) = catalog::polling::delivery::run(pid) {
+                    eprintln!("Polling test stopped: {e:#}");
+                    std::process::exit(1);
+                }
+                return Ok(());
+            }
+            eprintln!("Use --test-polling PID on Windows with the hexadecimal USB connection ID");
+            std::process::exit(1);
+        }
         if args[0] == "--read-controls" {
             let result = (|| -> anyhow::Result<()> {
                 let (pid, receiver) = control_target(&args[1..])?;
                 if receiver.is_none() && catalog::switchblade::supported(pid) {
                     return catalog::switchblade::check(pid);
+                }
+                if receiver.is_none()
+                    && let Some(summary) = catalog::onboard::local::special_input_diagnostic(pid)
+                {
+                    println!("{summary}");
                 }
                 let mut session = catalog::Session::default();
                 let direct = catalog::polling::diagnostic::direct(pid);
@@ -191,7 +210,9 @@ fn main() -> eframe::Result {
                     }
                     if v.is_ok() {
                         read += 1;
-                        if (receiver.is_some() || direct.is_some())
+                        if catalog::PRODUCTS
+                            .get(&pid)
+                            .is_some_and(|p| p.family == "Mouse")
                             && let Some(info) = catalog::polling::paired_diagnostic(pid, ctrl)
                         {
                             println!("{info}");
@@ -324,7 +345,7 @@ fn main() -> eframe::Result {
             return Ok(());
         }
         eprintln!(
-            "{APP_NAME} [--inventory | --status | --probe | --check-device PID | --check-lighting PID | --catalog [FILTER] | --check-catalog [FILE] | --audit-catalog | --read-controls PID [--via RECEIVER] | --check-buttons PID [DB] | --import-buttons PID [DB] | --check-profiles [DB] | --import-profiles [DB] | --check-drafts FILE | --check-macros [PATH...] | --import-macros [PATH...]]"
+            "{APP_NAME} [--inventory | --status | --probe | --check-device PID | --check-lighting PID | --catalog [FILTER] | --check-catalog [FILE] | --audit-catalog | --read-controls PID [--via RECEIVER] | --test-polling PID (Windows) | --check-buttons PID [DB] | --import-buttons PID [DB] | --check-profiles [DB] | --import-profiles [DB] | --check-drafts FILE | --check-macros [PATH...] | --import-macros [PATH...]]"
         );
         return Ok(());
     }

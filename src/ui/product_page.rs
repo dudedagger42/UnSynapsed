@@ -161,6 +161,15 @@ pub(super) struct Page {
     pub(super) grouped: Option<shortcuts::dials::Mode>,
 }
 impl Page {
+    pub(super) fn editing_macro_shortcut(&self) -> bool {
+        self.pid
+            .and_then(|pid| PRODUCTS.get(&pid))
+            .is_some_and(|p| {
+                self.editing
+                    .and_then(|index| p.layout().buttons.get(index))
+                    .is_some_and(|input| input.requires_macro_shortcut(p))
+            })
+    }
     pub(super) fn current_button_binding(&self) -> Option<Binding> {
         self.live
             .and_then(|(_, report)| Binding::from_report(&report))
@@ -269,6 +278,11 @@ impl Page {
     pub fn opened(&self, pid: u16) -> bool {
         self.pid == Some(pid)
     }
+    pub(super) fn forget_button(&mut self, target: buttons::Target) {
+        if self.live.is_some_and(|(t, _)| t == target) {
+            self.live = None;
+        }
+    }
     pub fn received(
         &mut self,
         target: buttons::Target,
@@ -281,8 +295,10 @@ impl Page {
         match result {
             Ok(value) => {
                 self.live = Some((target, value));
-                if write {
-                    "Assignment verified on the mouse.".into()
+                if write && crate::catalog::onboard::spec(target.pid).is_some_and(|s| s.slots > 1) {
+                    "Live assignment verified. If the old action still plays, check the active slot in Onboard profiles.".into()
+                } else if write {
+                    "Live assignment verified.".into()
                 } else {
                     "Button read from the mouse.".into()
                 }
@@ -499,6 +515,32 @@ fn keycap_line(
     input_line(ui, compact, 10., width, ink)
 }
 impl App {
+    pub(super) fn receive_catalog_button(
+        &mut self,
+        target: buttons::Target,
+        result: Result<[u8; 7], String>,
+        write: bool,
+        review: Option<Box<buttons::SlotEdit>>,
+    ) {
+        let saved = write && result.is_ok();
+        self.hardware.message = self.product.received(target, result, write);
+        if saved
+            && let Some(plan) = review
+            && plan.target() == target
+        {
+            if self.confirmation.is_none() && self.current_button_store(&plan) {
+                self.confirmation = Some(Job::StoreButton(plan));
+            } else if self.product.opened(target.pid)
+                && self.hardware.connected.contains(&target.pid)
+            {
+                self.hardware.message = format!(
+                    "Live change verified. Onboard slot {} had a different assignment. Check the target in Onboard profiles → Review save before replacing it.",
+                    plan.slot()
+                );
+            }
+        }
+    }
+
     // Key Binds opens the normal assignment dialog. Only that dialog can
     // save the draft or start a hardware change.
     pub(super) fn open_product_assignment(
@@ -1152,6 +1194,15 @@ impl App {
             audio.is_none() && (inputs::route(p, key).is_some() || !row.original(p, key, shift, a))
         });
         let stroke = dynamic.and_then(|m| m.0.get(&key.id));
+        if let Some(a) = custom
+            && stroke.is_none()
+            && a.binding.kind.is_macro()
+            && key.requires_macro_shortcut(p)
+        {
+            // A local draft has no approved trigger. Keep its name visible
+            // without the green highlight used for an active assignment.
+            return (format!("Draft · {}", a.for_product(p)), false, "Macro");
+        }
         let changed = custom.is_some() || stroke.is_some();
         let value = if let Some(rule) = stroke {
             format!("{} · {}", rule.title(), rule.summary())
@@ -1287,7 +1338,13 @@ impl App {
         self.product.start_assignment(i);
         self.product.draft = draft;
         let b = &p.layout().buttons[i];
-        if inputs::route(p, b).is_none()
+        if self.product.draft.binding.kind.is_macro() && b.requires_macro_shortcut(p) {
+            self.product.initial_read = false;
+            self.reopen_macro_picker(
+                self.product.draft.name.clone(),
+                crate::bindings::playback::Playback::from_binding(&self.product.draft.binding),
+            );
+        } else if inputs::route(p, b).is_none()
             && !crate::game_keys::assignments::available(p, b)
             && self.reopen_desktop_macro(
                 &self.product.draft.binding.clone(),
@@ -2355,6 +2412,7 @@ impl App {
             .live
             .filter(|(t, _)| inspected && connected && Some(*t) == target);
         let mut save = None;
+        let mut save_draft = None;
         let mut write = None;
         let local_profile = self.live_catalog_profile(p.pid);
         let preview = self.catalog_preview(p.pid) && !local_profile;
@@ -2503,15 +2561,34 @@ impl App {
                 action.encode().is_ok() && defaults::allows_extra(p, &input.id, layer == 1, action)
             };
             let playback = sequence.map(|s| s.playable(&app.library.macros)).transpose();
+            let needs_trigger = input.requires_macro_shortcut(p);
+            let inactive = if needs_trigger && app.load_error.is_none() {
+                app.shortcuts.unapproved_macro(action)
+            } else {
+                None
+            };
             let live = baseline.filter(|(_, old)| !preview && playback.is_ok()
+                && inactive.is_none() && !(needs_trigger && action.kind.is_macro())
                 && (!local_profile || old[0] != 22 && action.kind != ActionKind::Perfect180));
             let busy = connected && target.is_some() && (app.pending.is_some() || read.is_some());
+            let blocked = app.load_error.as_deref()
+                .or_else(|| app.shortcuts.blocker())
+                .or_else(|| busy.then_some("Waiting for the device. Try again when the current operation finishes."))
+                .or_else(|| (!turn_valid).then_some("Finish setting up the game for this turn."))
+                .or_else(|| local.is_err().then_some("Check the local action above."))
+                .or_else(|| (!valid).then_some(if needs_trigger && action.kind.is_macro() {
+                    "Choose Play in UnSynapsed and then Use macro to create the shortcut."
+                } else if action.kind.is_macro() {
+                    "Choose a local macro first."
+                } else {
+                    "Choose a valid action for this input."
+                }));
             footer.horizontal(|ui| {
                 let label = if live.is_some() { "SAVE" } else { "SAVE LOCALLY" };
                 if ui.add_sized([84., 26.], Button::new("CANCEL")).clicked() {
                     cancel = true;
                 }
-                let enabled = valid && turn_valid && !busy && local.is_ok() && !app.shortcuts.unfinished();
+                let enabled = blocked.is_none();
                 let changed_game = action.kind == ActionKind::Perfect180
                     && app.product.turn.as_ref().is_some_and(|g| {
                         *g != app
@@ -2525,14 +2602,32 @@ impl App {
                 app.desk
                     .changes
                     .note(action, draft.name.as_deref(), app.shortcuts.proposed() || changed_game, enabled);
-                if app.desk.changes.requested(
+                if let Some(local_macro) = inactive.as_ref() {
+                    if ui.push_id("save-inactive", |ui| {
+                        ui.add_sized([121., 26.], Button::new("SAVE DRAFT"))
+                            .on_hover_text("Keep the macro in the local profile. Reopen the button to approve playback. The device stays unchanged.")
+                            .clicked()
+                    }).inner {
+                        save_draft = Some(local_macro.clone());
+                        save = Some(true);
+                    }
+                    return;
+                }
+                let save_button = ui.push_id(label, |ui| {
                     ui.add_enabled(
                         enabled,
                         Button::new(RichText::new(label).color(if enabled { BLACK } else { SOFT }))
                             .min_size(vec2(121., 26.))
                             .fill(if enabled { GREEN } else { TILE }),
                     )
-                    .clicked(),
+                }).inner;
+                let save_button = if let Some(reason) = blocked {
+                    save_button.on_disabled_hover_text(reason)
+                } else {
+                    save_button
+                };
+                if app.desk.changes.requested(
+                    save_button.clicked(),
                     enabled,
                     layer == 0 && action.kind == ActionKind::HyperShift,
                 ) {
@@ -2551,6 +2646,13 @@ impl App {
                     }
                 }
             });
+            if inactive.is_some() {
+                caption(ui, "Save Draft keeps this macro in your local profile. Reopen the button and approve playback to activate it.");
+            } else if let Some(reason) = blocked
+                && (app.load_error.is_some() || busy || !valid && local.is_ok() && !app.shortcuts.unfinished())
+            {
+                caption(ui, reason);
+            }
             if current && !busy && ui.link("Clear local assignment").clicked() {
                 save = Some(false);
             }
@@ -2563,7 +2665,9 @@ impl App {
                 if let Some((_, bytes)) = baseline {
                     ui.label(format!("Current  ·  {}", describe(&bytes, |n| format!("Onboard slot {n}"))));
                 }
-                if live.is_some() {
+                if inactive.is_some() {
+                    caption(ui, "The current mouse button will stay unchanged.");
+                } else if live.is_some() {
                     caption(ui, "Save updates this profile and assigns the button on the mouse.");
                 } else if preview {
                     caption(ui, "Save Locally keeps this edit on your computer. Select the active profile to update the mouse.");
@@ -2632,13 +2736,15 @@ impl App {
             }
         });
         if let Some(set) = save {
-            let set = set && !route.is_some_and(|r| r.native_volume(&self.product.draft.binding));
+            let inactive = save_draft.is_some();
+            let draft = save_draft.as_ref().unwrap_or(&self.product.draft);
+            let set = set && !route.is_some_and(|r| r.native_volume(&draft.binding));
             let mut next = self.library.clone();
             let profiles = next.products.entry(p.model).or_default();
             if dynamic || ports.iter().any(Option::is_some) {
                 strokes::replace(profiles, &input.id, None);
             }
-            let game = if set && self.product.draft.binding.kind == ActionKind::Perfect180 {
+            let game = if set && draft.binding.kind == ActionKind::Perfect180 {
                 self.product.turn.take().map(|mut g| {
                     g.approved_for = None;
                     g
@@ -2656,14 +2762,14 @@ impl App {
             crate::catalog::turn::Game::save(profiles, &input.id, layer == 1, game);
             let assignments = &mut profiles.entries.get_mut(&profiles.selected).unwrap()[layer];
             if set {
-                assignments.insert(input.id.clone(), self.product.draft.clone());
+                assignments.insert(input.id.clone(), draft.clone());
                 if let Some(inputs::Route::Stick(eight)) = route {
                     inputs::set_stick_preference(profiles, eight);
                 }
             } else {
                 assignments.remove(&input.id);
             }
-            let stored = set.then(|| self.product.draft.binding.clone());
+            let stored = set.then(|| draft.binding.clone());
             if self.commit_button_link(stored.as_ref(), Some(next)) {
                 self.desk.changes.saved = true;
                 self.product.editing = None;
@@ -2684,6 +2790,8 @@ impl App {
                     if idle && self.pending.is_some() {
                         self.pending_turn = pending;
                     }
+                } else if inactive {
+                    self.hardware.message = "Draft saved. Reopen the button and approve the shortcut to start playback.".into();
                 } else if route.is_some_and(inputs::Route::local) {
                     self.saved_local_inputs(p, &[&input.id]);
                 } else {
@@ -2705,6 +2813,62 @@ impl App {
 }
 
 impl App {
+    pub(super) fn current_button_store(&self, plan: &buttons::SlotEdit) -> bool {
+        let t = plan.target();
+        self.page == Screen::Product
+            && self.product.opened(t.pid)
+            && self.hardware.selected == Some(t.pid)
+            && self.hardware.connected.contains(&t.pid)
+            && !self.catalog_preview(t.pid)
+            && self.linked_catalog_slot(t.pid) == Some(plan.slot())
+            && self.pending.is_none()
+            && !self.closing
+            && !self.product.assigning()
+            && !self.product.memory_busy()
+            && !self.pair.busy()
+            && !self.switching_busy()
+            && !self.writes.in_progress()
+            && self.product.live.is_some_and(|(target, report)| {
+                target == t
+                    && plan.binding().encode().is_ok_and(|action| {
+                        crate::bindings::key_action(report) == crate::bindings::key_action(action)
+                    })
+            })
+            && plan.matches(&self.library)
+    }
+
+    pub(super) fn stored_button_message(&self, plan: &buttons::SlotEdit) -> String {
+        let t = plan.target();
+        let p = &PRODUCTS[&t.pid];
+        let input = p
+            .layout()
+            .buttons
+            .iter()
+            .find(|b| b.id == plan.input_id())
+            .map_or_else(
+                || format!("Button {}", t.id),
+                |b| {
+                    hand::physical(self.mouse_left_handed(p), &p.layout().buttons, b)
+                        .label
+                        .clone()
+                },
+            );
+        let layer = if t.shift { "Hypershift" } else { "Standard" };
+        let action = |bytes: [u8; 7]| describe(&bytes, |id| format!("Macro {id}"));
+        let from = action(plan.previous());
+        let to = plan
+            .binding()
+            .encode()
+            .map_or_else(|_| "Unknown".into(), action);
+        format!(
+            "{} accepted your live change, but its active onboard profile still has a different assignment. Save this button to the mouse too?\n\nProfile · {}\nSlot {} · {}\n{layer} · {input}\n{from} → {to}\n\nCancel leaves the stored slot unchanged and keeps your local edit.",
+            p.name,
+            plan.profile(),
+            plan.slot(),
+            plan.slot_name()
+        )
+    }
+
     pub(super) fn current_button_upload(&self, t: buttons::Target, edit: &buttons::Edit) -> bool {
         let Some(p) = PRODUCTS.get(&t.pid) else {
             return false;
@@ -2955,6 +3119,131 @@ mod tests {
             assert!(!app.catalog_preview(pid));
             assert!(app.library.products[&p.model].onboard.is_empty());
         }
+    }
+    #[test]
+    fn desktop_macro_drafts_reopen_for_approval_without_arming_a_trigger() {
+        let mut app = App::workspace(&Context::default());
+        for pid in [0xc0, 0xc1, 0xde, 0xdf] {
+            let p = &PRODUCTS[&pid];
+            let (i, input) = p
+                .layout()
+                .buttons
+                .iter()
+                .enumerate()
+                .find(|(_, b)| b.input == "Button4")
+                .unwrap();
+            assert!(input.requires_macro_shortcut(p));
+            app.product.select(p);
+            app.hardware.select(pid);
+            app.page = Screen::Product;
+            let binding = Binding {
+                kind: ActionKind::MacroRepeat,
+                count: 3,
+                value: 0,
+                ..Default::default()
+            };
+            let mut profiles = Profiles::default();
+            profiles.entries.get_mut(&profiles.selected).unwrap()[0].insert(
+                input.id.clone(),
+                Assignment {
+                    binding,
+                    name: Some("Example".into()),
+                },
+            );
+            assert!(profiles.validate());
+            let bytes = serde_json::to_vec(&profiles).unwrap();
+            app.library
+                .products
+                .insert(p.model, serde_json::from_slice(&bytes).unwrap());
+            let (label, active, _) = app.input_details(p, input);
+            assert!(label.starts_with("Draft") && label.contains("Example"));
+            assert!(!active);
+            app.edit_product_button(i);
+            assert_eq!(app.shortcuts.panel(), Some(assignment::Extra::DesktopMacro));
+            assert!(!app.assignment_pending());
+            assert!(!app.shortcuts.proposed());
+            assert!(app.global_links().is_empty() && app.pending.is_none());
+            app.product.close_assignment();
+            app.reset_assignment_link();
+        }
+    }
+    #[test]
+    fn stored_button_followup_needs_a_live_save_and_fresh_active_slot() {
+        let review = || {
+            let mut app = App::workspace(&Context::default());
+            let (library, plan) = crate::catalog::onboard::button_slot_sample().unwrap();
+            let t = plan.target();
+            let action = plan.binding().encode().unwrap();
+            let p = &PRODUCTS[&t.pid];
+            let key = library.products[&p.model].stored_slots[&plan.slot()].clone();
+            app.page = Screen::Product;
+            app.library = library;
+            app.hardware.connected.push(t.pid);
+            app.hardware.select(t.pid);
+            app.product.select(p);
+            app.catalog_slot(t.pid, key.id, Some(key.clone()));
+            (app, t, action, key, plan)
+        };
+        let (mut app, t, action, _, plan) = review();
+        app.receive_catalog_button(t, Ok(action), false, Some(plan));
+        assert!(
+            app.confirmation.is_none(),
+            "a read must never offer a write"
+        );
+        let (mut app, t, _, _, plan) = review();
+        app.receive_catalog_button(t, Err("timeout".into()), true, Some(plan));
+        assert!(app.confirmation.is_none());
+        let (mut app, t, action, _, plan) = review();
+        let p = &PRODUCTS[&t.pid];
+        app.receive_catalog_button(t, Ok(action), true, Some(plan));
+        let Some(Job::StoreButton(ticket)) = &app.confirmation else {
+            panic!("missing linked slot review");
+        };
+        assert!(!ticket.approved());
+        let prompt = app.stored_button_message(ticket);
+        for detail in [
+            p.name,
+            "Slot 2",
+            "Stored",
+            "Default",
+            "Standard",
+            "Wheel up → Scroll left",
+        ] {
+            assert!(prompt.contains(detail), "{detail} missing from {prompt}");
+        }
+        app.resolve_confirmation(false);
+        assert!(app.confirmation.is_none() && app.pending.is_none());
+        assert_eq!(app.product.live, Some((t, action)));
+        assert_eq!(
+            app.library.products[&p.model].entries["Default"][0]["ScrollUp"]
+                .binding
+                .encode()
+                .unwrap(),
+            action
+        );
+        let (mut app, t, action, _, plan) = review();
+        app.receive_catalog_button(t, Ok(action), true, Some(plan));
+        assert!(app.confirmation.is_some());
+        app.product.preview = true;
+        app.resolve_confirmation(true);
+        assert!(app.pending.is_none() && app.desk.message.is_some());
+        let (mut app, t, action, mut other, plan) = review();
+        app.receive_catalog_button(t, Ok(action), true, Some(plan));
+        assert!(app.confirmation.is_some());
+        other.identity = Some([19; 16]);
+        app.catalog_slot(t.pid, other.id, Some(other));
+        app.resolve_confirmation(true);
+        assert!(app.pending.is_none() && app.desk.message.is_some());
+        app.receive_catalog_button(
+            t,
+            Ok(action),
+            true,
+            Some(crate::catalog::onboard::button_slot_sample().unwrap().1),
+        );
+        assert!(app.confirmation.is_none());
+        assert!(
+            app.hardware.message.contains("slot 2") && app.hardware.message.contains("Review save")
+        );
     }
     #[test]
     fn same_name_in_a_different_onboard_profile_remains_a_preview() {

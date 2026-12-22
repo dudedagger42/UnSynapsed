@@ -287,6 +287,8 @@ mod tests {
         polling: u8,
         ignore: bool,
         lose_ack: bool,
+        delayed: bool,
+        pending: Option<u8>,
         last: Vec<u8>,
         packets: Rc<RefCell<Vec<[u8; 3]>>>,
     }
@@ -318,6 +320,11 @@ mod tests {
                             self.shared = false;
                         }
                         self.last[8] = self.raw;
+                        if let Some(raw) = self.pending.take() {
+                            self.raw = raw;
+                        }
+                    } else if self.delayed {
+                        self.pending = Some(b[8]);
                     } else if !self.ignore {
                         self.raw = b[8];
                     }
@@ -344,13 +351,20 @@ mod tests {
             (0xb00b, MOUSE, MOUSE),
             (0x75, 0, 0),
         ] {
-            for (ignore, lose_ack) in [(false, true), (true, true), (true, false)] {
+            for (ignore, lose_ack, delayed) in [
+                (false, true, false),
+                (true, true, false),
+                (true, false, false),
+                (false, true, true),
+                (false, false, true),
+            ] {
                 // A stale 14 and the requested 13 both display 5%.
                 let raw = if ignore && lose_ack { 14 } else { 77 };
                 let mouse = Mouse {
                     raw,
                     ignore,
                     lose_ack,
+                    delayed,
                     ..Default::default()
                 };
                 let packets = mouse.packets.clone();
@@ -362,10 +376,13 @@ mod tests {
                     Value::Threshold(13),
                 );
                 assert_eq!(result.is_ok(), !ignore, "{pid:04X} {result:?}");
-                assert_eq!(
-                    *packets.borrow(),
-                    [[get, 0x81, 0], [set, 1, 13], [get, 0x81, 0]]
-                );
+                let mut expected = vec![[get, 0x81, 0], [set, 1, 13], [get, 0x81, 0]];
+                if ignore {
+                    expected.extend([[get, 0x81, 0]; 2]);
+                } else if delayed {
+                    expected.push([get, 0x81, 0]);
+                }
+                assert_eq!(*packets.borrow(), expected);
             }
         }
         for (actual, target) in [(0, 13), (64, 13), (77, 12), (77, 14)] {

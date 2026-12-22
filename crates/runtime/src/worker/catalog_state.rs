@@ -271,6 +271,7 @@ impl Devices {
             Job::Memory(R::Activate(inv, ..)) => Some(inv.pid),
             Job::Memory(R::Store(plan)) => Some(plan.source.pid),
             Job::Button(t, Some(_)) => Some(t.pid),
+            Job::StoreButton(review) => Some(review.target().pid),
             _ => None,
         };
         if let Some(pid) = changed {

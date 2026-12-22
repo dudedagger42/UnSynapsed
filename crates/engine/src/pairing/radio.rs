@@ -470,7 +470,7 @@ mod tests {
             )?;
             assert!(trace.contains("Mouse firmware  1.2.3.4"));
             assert_eq!(trace.contains("Receiver firmware  5.6.7.8"), pid == 0xe3);
-            assert!(trace.contains("Stored polling profile 4  1000 Hz"));
+            assert!(trace.contains("Stored polling profile 4  1000 Hz (live 8000 Hz)"));
             assert!(rows.iter().any(|(c, value)| c.label() == "Polling"
                 && *value == Ok(crate::catalog::Value::Polling(8000))));
             let d = device.borrow();

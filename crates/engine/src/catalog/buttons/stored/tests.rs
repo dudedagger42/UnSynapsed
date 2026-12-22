@@ -29,16 +29,22 @@ impl Transport for Device {
         let mut state = self.state.borrow_mut();
         self.reply = *cmd;
         self.reply[0] = 2;
-        if self.pid == TRINITY && cmd[6] != 2 {
+        if matches!(self.pid, TRINITY | 0x8f | 0x90 | 0x99) && cmd[6] != 2 {
             match (cmd[1], cmd[5], cmd[6], cmd[7]) {
-                (0xff, 4, 0, 0x87) => self.reply[8..12].copy_from_slice(&[1, 2, 3, 4]),
-                (0, 2, 0, 0x84) => (),
-                (0, 1, 5, 0x84) => self.reply[8] = 1,
+                (tx, 4, 0, 0x87) => {
+                    assert_eq!(tx, if self.pid == TRINITY { 0xff } else { 0x1f });
+                    self.reply[8..12].copy_from_slice(&[1, 2, 3, 4]);
+                }
+                (tx, 2, 0, 0x84) => assert_eq!(tx, spec(self.pid).unwrap().tx),
+                (tx, 1, 5, 0x84) => {
+                    assert_eq!(tx, spec(self.pid).unwrap().tx);
+                    self.reply[8] = 1;
+                }
                 _ => panic!("Unexpected diagnostic command"),
             }
         } else {
             assert_eq!(cmd[6], 2);
-            if self.pid == TRINITY && cmd[7] == 0x8c {
+            if matches!(self.pid, TRINITY | 0x8f | 0x90) && cmd[7] == 0x8c {
                 assert!(cmd[1] < 31);
             } else {
                 assert_eq!(cmd[1], spec(self.pid).unwrap().tx);
@@ -48,12 +54,13 @@ impl Transport for Device {
             assert_eq!(cmd[5], 80);
             match self.pid {
                 TRINITY => self.reply[8..14].copy_from_slice(&[5, 1, 11, 12, 52, 53]),
+                0x8f | 0x90 | 0x99 => self.reply[8..13].copy_from_slice(&[4, 1, 3, 9, 10]),
                 MOUSE_PID => self.reply[8..11].copy_from_slice(&[2, 1, 65]),
                 _ => panic!("Unexpected button inventory"),
             }
         } else if cmd[6] == 2 {
             let expected = match self.pid {
-                TRINITY | MOUSE_PID | 0xa4c => 0x0c,
+                TRINITY | 0x8f | 0x90 | 0x99 | MOUSE_PID | 0xa4c => 0x0c,
                 0x266 => 0x12,
                 _ => 0x0d,
             };
@@ -175,6 +182,97 @@ fn fixed_mode(_: usize, reply: &mut [u8; 90]) {
         1 => reply[10] = 1,
         2 => reply[10] = 0,
         _ => (),
+    }
+}
+
+#[test]
+fn naga_pro_scroll_click_keeps_the_shifted_action_and_never_guesses_free_macro_ids() -> Result<()> {
+    for pid in [0x8f, 0x90] {
+        let (mut link, state) = device(pid);
+        let shifted = [1, 1, 105, 0, 0, 0, 0];
+        state.borrow_mut().actions.insert([1, 3, 1], shifted);
+        state.borrow_mut().alter_read = Some(fixed_mode);
+        let layers = edit("ScrollButton", ActionKind::Mouse, 104);
+        let review = review_stored(&mut link, 0x1f, 1, &layers)?;
+        assert!(state.borrow().writes.is_empty());
+        assert!(state.borrow().reads.windows(2).all(|r| r[0].0 != r[1].0));
+        review.commit(&mut link, &BTreeMap::new(), |_| Ok(()))?;
+        assert_eq!(state.borrow().writes, [[1, 3, 0, 1, 1, 104, 0, 0, 0, 0]]);
+        assert_eq!(state.borrow().actions[&[1, 3, 1]], shifted);
+        // Another input still has indistinguishable selector replies.
+        assert!(snapshot_keys(&mut link, 1, &mut vec![]).is_err());
+        for id in [1, 9, 10] {
+            state.borrow_mut().actions.insert([1, id, 1], shifted);
+        }
+        // Independently verified actions can be exported. New macro
+        // allocation must still require the exact layer selector.
+        let saved = snapshot_keys(&mut link, 1, &mut vec![])?;
+        assert_eq!(saved[0]["ScrollButton"].binding.value, 104);
+        assert_eq!(saved[1]["ScrollButton"].binding.value, 105);
+        assert!(reserved(&mut link, 0x1f, &[1]).is_err());
+        assert_eq!(state.borrow().writes.len(), 1);
+    }
+    Ok(())
+}
+
+#[test]
+fn naga_fixed_selector_refuses_equal_actions_and_unverifiable_edits() -> Result<()> {
+    for pid in [0x8f, 0x90] {
+        for slot in [1, 2] {
+            let (mut link, state) = device(pid);
+            state.borrow_mut().alter_read = Some(fixed_mode);
+            let layers = edit("ScrollButton", ActionKind::Mouse, 104);
+            assert!(review_stored(&mut link, 0x1f, slot, &layers).is_err());
+            state
+                .borrow_mut()
+                .actions
+                .insert([slot, 3, 0], [1, 1, 104, 0, 0, 0, 0]);
+            state
+                .borrow_mut()
+                .actions
+                .insert([slot, 3, 1], [1, 2, 104, 0, 0, 0, 0]);
+            assert!(review_stored(&mut link, 0x1f, slot, &layers).is_err());
+            state
+                .borrow_mut()
+                .actions
+                .insert([slot, 3, 0], [1, 1, 105, 0, 0, 0, 0]);
+            assert!(review_stored(&mut link, 0x1f, slot, &layers).is_err());
+            state
+                .borrow_mut()
+                .actions
+                .insert([slot, 3, 1], [1, 1, 9, 0, 0, 0, 0]);
+            let mut both = layers.clone();
+            both[1] = layers[0].clone();
+            assert!(review_stored(&mut link, 0x1f, slot, &both).is_err());
+            assert!(state.borrow().writes.is_empty());
+            // Equal actions remain valid on strictly echoed selectors.
+            state.borrow_mut().alter_read = None;
+            review_stored(&mut link, 0x1f, slot, &both)?.commit(
+                &mut link,
+                &BTreeMap::new(),
+                |_| Ok(()),
+            )?;
+            assert_eq!(state.borrow().writes.len(), 2);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn button_diagnostic_compares_live_and_saved_wheels_without_disclosing_actions() {
+    for pid in [0x8f, 0x90, 0x99] {
+        let (link, state) = device(pid);
+        state
+            .borrow_mut()
+            .actions
+            .insert([0, 9, 0], [3, 3, 212, 213, 214, 0, 0]);
+        let report = crate::catalog::Session(Some((link, vec![])), None, Some(1))
+            .button_layer_diagnostic()
+            .unwrap();
+        assert!(report.contains("Input 9 layer 0: live differs from slot 1"));
+        assert!(report.contains("Input 9 layer 1: live matches slot 1"));
+        assert!(!report.contains("212"));
+        assert!(state.borrow().writes.is_empty());
     }
 }
 
@@ -333,6 +431,15 @@ fn edit(key: &str, kind: ActionKind, value: u16) -> Layers {
         },
     );
     layers
+}
+
+#[test]
+fn a_desktop_macro_cannot_be_written_as_an_onboard_macro() {
+    for pid in [0xc0, 0xc1] {
+        let layers = edit("Button4", ActionKind::MacroRepeat, 0);
+        let error = validate_stored(pid, &layers).unwrap_err().to_string();
+        assert!(error.contains("save its shortcut"), "{error}");
+    }
 }
 
 #[test]

@@ -328,7 +328,7 @@ fn all_special_key_routes_share_one_temporary_switch_and_borrow_existing_mode() 
             );
         }
     }
-    assert_eq!(models.len(), 27);
+    assert_eq!(models.len(), 28);
     assert!(connections > models.len());
     let (dev, state) = link(0x292, 0);
     let selection = Mode::Buttons {

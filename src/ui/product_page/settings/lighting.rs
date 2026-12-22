@@ -3,7 +3,7 @@
 use super::*;
 use crate::catalog::{
     Control, Value, presets,
-    quick_lighting::{Plan, Zone},
+    quick_lighting::{Plan, StaticColor, Zone},
     system::static_frame,
 };
 use crate::ui::preset::Editor;
@@ -243,6 +243,61 @@ impl Form {
     }
 }
 impl App {
+    fn saved_static(&self, pid: u16) -> Option<[u8; 3]> {
+        let product = PRODUCTS.get(&pid)?;
+        let profiles = self.library.products.get(&product.model)?;
+        let name = &profiles.selected;
+        let prefs = profiles.preferences.get(name)?;
+        // Explicit per-zone settings take precedence over a model-wide preset.
+        if !presets::together(product.model, false, |k| prefs.get(k))
+            || profiles
+                .settings
+                .get(name)
+                .and_then(|m| m.get(&pid))
+                .is_some_and(|values| values.keys().any(|k| k.starts_with("effect-")))
+        {
+            return None;
+        }
+        match presets::from_preferences(|k| prefs.get(&effects(k))).ok()? {
+            Some(Value::Effect(1, color)) => Some(color),
+            _ => None,
+        }
+    }
+    pub(in crate::ui) fn static_color_request(&self, pid: u16) -> Option<StaticColor> {
+        if self.hardware.lighting_disabled || !self.product.opened(pid) || self.catalog_preview(pid)
+        {
+            return None;
+        }
+        let color = self.saved_static(pid)?;
+        let live = Live::read(pid, &self.live_rows(pid))?;
+        if !StaticColor::accepts_live(color, live.effect?)
+            || live.common_mask.is_none_or(|m| m & 2 == 0)
+        {
+            return None;
+        }
+        let slot = if StaticColor::capacity(pid)? == 1 {
+            crate::model::Slot::named(1, "Default")
+        } else {
+            let current = self.active_catalog_slot(pid)?;
+            self.switching
+                .identities
+                .get(&pid)
+                .filter(|key| key.id == current)?
+                .clone()
+        };
+        let profile = self
+            .library
+            .products
+            .get(&PRODUCTS[&pid].model)?
+            .selected
+            .clone();
+        Some(StaticColor {
+            pid,
+            slot,
+            profile,
+            color,
+        })
+    }
     fn live_rows(&self, pid: u16) -> Vec<(Control, Value)> {
         if self.hardware.selected != Some(pid) || !self.hardware.connected.contains(&pid) {
             return Vec::new();
@@ -429,7 +484,8 @@ impl App {
             return;
         };
         let levels = form.linked(product.model, true);
-        let effects = !crate::studio::quick::handles(pid) && form.linked(product.model, false);
+        let linked_effects =
+            !crate::studio::quick::handles(pid) && form.linked(product.model, false);
         if let Some(live) = &live {
             if self.catalog_preview(pid) {
                 return;
@@ -437,7 +493,7 @@ impl App {
             let mut available = SavedLighting::default();
             available.include(&form.saved);
             available.brightness &= levels;
-            available.effects &= effects;
+            available.effects &= linked_effects;
             let mut edited = SavedLighting::default();
             edited.include(&form.draft);
             let source = &mut self.product.saved_lighting;
@@ -461,7 +517,7 @@ impl App {
                 live,
                 SavedLighting {
                     brightness: source.brightness || !levels,
-                    effects: source.effects || !effects,
+                    effects: source.effects || !linked_effects,
                 },
             );
         }
@@ -469,13 +525,65 @@ impl App {
             .as_ref()
             .filter(|_| levels)
             .and_then(|v| v.changed_level(form.live_level()));
-        let effect = if effects { form.preset() } else { Ok(None) };
+        let effect = if linked_effects {
+            form.preset()
+        } else {
+            Ok(None)
+        };
         let frame = matches!(effect, Ok(Some(Value::Effect(1, _))))
             && static_frame::available(pid, &actual);
-        let effect =
+        let mut effect =
             effect.map(|e| e.filter(|&v| frame || live.as_ref().and_then(|l| l.effect) != Some(v)));
         let ready =
             !self.catalog_preview(pid) && self.pending.is_none() && self.confirmation.is_none();
+        if linked_effects
+            && !self.hardware.lighting_disabled
+            && !self.catalog_preview(pid)
+            && !presets::FIELDS
+                .iter()
+                .any(|name| form.draft.contains_key(&effects(name)))
+            && let Some(color @ [r, g, b]) = self.saved_static(pid)
+            && let Some(active) = live.as_ref().and_then(|l| l.effect)
+        {
+            if matches!(
+                active,
+                Value::Effect(3, _) | Value::Preset(presets::Preset::Spectrum(_))
+            ) {
+                caption(
+                    ui,
+                    format!(
+                        "On device · Spectrum Cycling. Saved in this profile · Static #{r:02X}{g:02X}{b:02X}"
+                    ),
+                );
+                // A read, wake, or profile selection never overwrites another
+                // controller's effect. Restore just the color on explicit click.
+                let saved = Value::Effect(1, color);
+                if let Ok(plan) = Plan::build(pid, &actual, None, Some(saved))
+                    && !plan.external()
+                {
+                    // Keep a brightness preview separate from this action.
+                    effect = effect.map(|value| value.filter(|v| *v != saved));
+                    if primary(ui, "Restore saved static color", ready) {
+                        self.send(Job::QuickLighting(plan));
+                        return;
+                    }
+                }
+            }
+            if let Some(request) = self.static_color_request(pid)
+                && ui
+                    .add_enabled(
+                        ready,
+                        Button::new(format!(
+                            "Review static color for onboard slot {}…",
+                            request.slot.id
+                        )),
+                    )
+                    .clicked()
+            {
+                self.send(Job::ReviewStaticColor(request));
+                return;
+            }
+        }
         let edit_effect = !matches!(effect, Ok(None));
         if ready
             && (live.is_some() || frame)
@@ -550,6 +658,74 @@ mod tests {
                 ]
             })
             .collect()
+    }
+
+    #[test]
+    fn returning_to_spectrum_shows_the_saved_static_color_without_applying_it() {
+        let ctx = Context::default();
+        let mut app = App::workspace(&ctx);
+        let pid = 0xaa;
+        app.open_product(pid);
+        app.hardware.connected = vec![pid];
+        app.switching.observed.insert(pid, 1);
+        app.switching
+            .identities
+            .insert(pid, crate::model::Slot::named(1, "Default"));
+        let profiles = app.library.products.entry(pid).or_default();
+        let color = [12, 34, 56];
+        let saved = Preferences::from([
+            (effects("Quick Effect"), Preference::Choice("Static".into())),
+            (effects("Color"), Preference::Color(color)),
+        ]);
+        profiles
+            .preferences
+            .insert(profiles.selected.clone(), saved.clone());
+        let before = app.library.clone();
+        for (effect, loaded, review, restore) in [
+            (Value::Effect(3, [0; 3]), false, true, true),
+            (Value::Effect(3, [0; 3]), true, true, true),
+            (Value::Effect(1, color), false, true, false),
+            (Value::Effect(1, [0, 0, 0]), false, false, false),
+            (Value::Effect(8, [0; 3]), false, false, false),
+        ] {
+            app.product.saved_lighting.effects = loaded;
+            let rows = zones([26, 26])
+                .into_iter()
+                .map(|(c, v)| {
+                    (
+                        c,
+                        Ok(if matches!(c, Control::Effect { .. }) {
+                            effect
+                        } else {
+                            v
+                        }),
+                    )
+                })
+                .collect();
+            app.hardware.received(pid, Ok(rows));
+            let mut form = Form {
+                saved: saved.clone(),
+                ..Default::default()
+            };
+            let frame = crate::ui::offscreen_frame(&ctx, RawInput::default(), |ui| {
+                app.quick_lighting_apply(ui, pid, &mut form);
+            });
+            let has = |text: &str| {
+                frame
+                    .shapes
+                    .iter()
+                    .any(|s| matches!(&s.shape, Shape::Text(t) if t.galley.text().contains(text)))
+            };
+            assert_eq!(has("Saved in this profile · Static #0C2238"), restore);
+            assert_eq!(has("Restore saved static color"), restore);
+            assert!(!has("Write lighting preview"));
+            assert_eq!(has("Review static color for onboard slot 1"), review);
+            assert_eq!(app.static_color_request(pid).is_some(), review);
+            assert!(app.pending.is_none() && app.confirmation.is_none());
+            assert_eq!(app.library, before);
+        }
+        app.hardware.lighting_disabled = true;
+        assert!(app.static_color_request(pid).is_none());
     }
 
     #[test]

@@ -61,15 +61,79 @@ pub fn persist_checked(
     temp.as_file().sync_all()?;
     let staged = fs::read(temp.path())?;
     if let Some(bytes) = original {
-        ensure!(
-            fs::read(path)? == bytes,
-            "Local data changed. Reopen the app before saving"
-        );
-        temp.persist(path)?;
+        replace_existing(temp, path, bytes, || {
+            std::thread::sleep(std::time::Duration::from_millis(12))
+        })?;
     } else {
         temp.persist_noclobber(path)?;
     }
     ensure!(fs::read(path)? == staged, "Could not verify the saved file");
+    Ok(())
+}
+
+fn replace_existing(
+    temp: tempfile::NamedTempFile,
+    path: &Path,
+    original: &[u8],
+    wait_for_reader: impl FnOnce(),
+) -> Result<()> {
+    let unchanged = || -> Result<()> {
+        ensure!(
+            fs::read(path)? == original,
+            "Local data changed. Reopen the app before saving"
+        );
+        Ok(())
+    };
+    unchanged()?;
+    if let Err(err) = temp.persist(path) {
+        // A Windows reader without FILE_SHARE_DELETE can briefly prevent
+        // replacement (access denied or sharing violation). Retry once while
+        // holding the sibling lock, and recheck for edits made during the wait.
+        if !cfg!(windows) || !matches!(err.error.raw_os_error(), Some(5 | 32)) {
+            return Err(err.into());
+        }
+        wait_for_reader();
+        unchanged()?;
+        err.file.persist(path)?;
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+#[test]
+fn a_busy_settings_file_is_rechecked_before_replacement() -> Result<()> {
+    use std::{io::Write, os::windows::fs::OpenOptionsExt};
+    use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+    let root = tempfile::tempdir()?;
+    let path = root.path().join("settings.json");
+    let _lock = lock(&path)?;
+    for edit in [false, true] {
+        fs::write(&path, "1")?;
+        let mut temp = tempfile::NamedTempFile::new_in(root.path())?;
+        temp.write_all(b"2")?;
+        let reader = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .open(&path)?;
+        let saved = replace_existing(temp, &path, b"1", || {
+            drop(reader);
+            if edit {
+                fs::write(&path, "3").unwrap();
+            }
+        });
+        if edit {
+            assert!(
+                saved
+                    .unwrap_err()
+                    .to_string()
+                    .contains("Local data changed")
+            );
+            assert_eq!(fs::read(&path)?, b"3");
+        } else {
+            saved?;
+            assert_eq!(fs::read(&path)?, b"2");
+        }
+    }
     Ok(())
 }
 

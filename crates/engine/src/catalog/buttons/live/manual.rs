@@ -34,6 +34,12 @@ fn change_dpi(
 }
 
 impl Applied {
+    /// A confirmed stored button is the user's new baseline. Keep ownership
+    /// of unrelated live edits and DPI until the next profile selection.
+    pub fn stored_button(&mut self, target: Target) {
+        self.buttons.retain(|c| c.target != target);
+    }
+
     // Save in Customize changes the active overlay. Advance its expected
     // value without losing the original, or adopt a later external edit.
     pub fn edit(

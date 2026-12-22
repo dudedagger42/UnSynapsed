@@ -3,13 +3,18 @@ use Step::*;
 struct Harness {
     ctx: Context,
     app: App,
+    show_product: bool,
 }
 impl Harness {
     fn new(steps: Vec<Step>) -> Self {
         let ctx = Context::default();
         let mut app = App::workspace(&ctx);
         app.seq.steps = steps;
-        let mut h = Self { ctx, app };
+        let mut h = Self {
+            ctx,
+            app,
+            show_product: false,
+        };
         h.frame(vec![]);
         h
     }
@@ -21,7 +26,13 @@ impl Harness {
                 events,
                 ..Default::default()
             },
-            |ui| self.app.macros(ui),
+            |ui| {
+                if self.show_product {
+                    self.app.product_page(ui);
+                } else {
+                    self.app.macros(ui);
+                }
+            },
         )
     }
     fn hover(&mut self, pos: Pos2) -> FullOutput {
@@ -284,7 +295,88 @@ impl Harness {
         let pos = self.text_center(label);
         self.click(pos.x, pos.y);
     }
+    fn right_click(&mut self, x: f32, y: f32) {
+        let pos = pos2(x, y);
+        self.hover(pos);
+        for pressed in [true, false] {
+            self.frame(vec![Event::PointerButton {
+                pos,
+                pressed,
+                button: PointerButton::Secondary,
+                modifiers: Modifiers::NONE,
+            }]);
+        }
+        self.frame(vec![]);
+    }
 }
+
+#[test]
+fn row_menu_keeps_checked_rows_and_completes_pairs_for_cut_and_paste() {
+    let original = vec![Down(4), Delay(50), Up(4), Delay(300)];
+    let mut h = Harness::new(original.clone());
+    h.click(700., 95.);
+    h.click(700., 221.);
+    h.right_click(700., 95.);
+    h.click_text("Cut");
+    assert_eq!(h.app.editor.clipboard, [Down(4), Up(4), Delay(300)]);
+    assert_eq!(h.app.seq.steps, [Delay(50)]);
+    h.right_click(700., 260.);
+    h.click_text("Paste");
+    assert_eq!(h.app.seq.steps, [Delay(50), Down(4), Up(4), Delay(300)]);
+    assert_eq!(h.app.editor.undo.len(), 2);
+    h.app.editor.undo_redo(&mut h.app.seq, false);
+    h.app.editor.undo_redo(&mut h.app.seq, false);
+    assert_eq!(h.app.seq.steps, original);
+}
+
+#[test]
+fn row_menu_retargets_outside_selection_and_keeps_loop_and_clear_rules() {
+    let mut h = Harness::new(vec![LoopStart(2), Delay(80), LoopEnd, Delay(200)]);
+    h.click(700., 221.);
+    h.right_click(928., 179.);
+    h.click_text("Delete");
+    assert_eq!(h.app.seq.steps, [Delay(80), Delay(200)]);
+    h.right_click(700., 95.);
+    h.click_text("Select all");
+    h.right_click(700., 137.);
+    h.click_text("Delete");
+    assert!(matches!(h.app.editor.pending, Some(Intent::Clear)));
+    assert_eq!(h.app.seq.steps, [Delay(80), Delay(200)]);
+    assert_eq!(h.app.editor.undo.len(), 1);
+}
+
+#[test]
+fn row_menu_handles_sequence_commands_and_leaves_recording_alone() {
+    let cmd = [Part(MacroPart::Sequence), Down(4), Up(4)];
+    let mut h = Harness::new(cmd.to_vec());
+    h.right_click(700., 95.);
+    h.click_text("Duplicate");
+    assert_eq!(h.app.seq.steps, [cmd.clone(), cmd].concat());
+    h.app.recorder = Some(Recorder::new(0));
+    h.right_click(700., 95.);
+    assert!(!Popup::is_any_open(&h.ctx));
+    assert!(h.app.recorder.is_some());
+}
+
+#[test]
+fn row_menu_shares_the_keyboard_clipboard_and_respects_the_active_phase() {
+    let mut h = Harness::new(phased_rows());
+    h.right_click(700., 145.);
+    h.click_text("Copy");
+    assert_eq!(h.app.editor.clipboard, [Delay(123)]);
+    assert!(h.app.editor.undo.is_empty());
+    h.click(700., 237.);
+    h.frame(vec![Event::Paste("external text".into())]);
+    let mut expected = phased_rows();
+    expected.insert(4, Delay(123));
+    assert_eq!(h.app.seq.steps, expected);
+    assert_eq!(h.app.editor.undo.len(), 1);
+    h.right_click(700., 237.);
+    h.click_text("Edit");
+    assert_eq!(h.app.editor.inline, Some(3));
+    assert_eq!(h.app.editor.phase.active, 1);
+}
+
 #[test]
 fn inline_mouse_dropdown_changes_both_endpoints_and_converts_to_scroll() {
     let mut h = Harness::new(vec![
@@ -754,32 +846,112 @@ fn record_then_assign_requires_a_real_take_and_explicit_save() {
 
 #[test]
 fn viper_key_binds_routes_even_simple_macros_to_desktop_review() {
-    for pid in [0xc0, 0xc1, 0xde] {
-        let mut h = Harness::new(vec![Down(4), Up(4)]);
-        let p = &crate::catalog::PRODUCTS[&pid];
-        h.app.hardware.discovered(Ok(vec![pid]));
-        h.app.seq.name = "Example".into();
-        h.app.library.macros.push(h.app.seq.clone());
-        h.app.open_sequence(h.app.seq.clone(), true);
-        h.app.editor.view = 1;
-        h.click_text("ADD KEY BIND");
-        h.click_text("Choose a control");
-        let b = p
-            .layout()
-            .buttons
-            .iter()
-            .find(|b| b.input == "Button4")
-            .unwrap();
-        h.click_text(&format!("{} · {}", b.view, b.label));
-        h.text_center("Play in UnSynapsed");
-        h.click_text("ASSIGN IN CUSTOMIZE");
-        assert_eq!(
-            h.app.shortcuts.panel(),
-            Some(assignment::Extra::DesktopMacro)
-        );
-        assert!(h.app.global_links().is_empty());
-        assert!(h.app.pending.is_none());
+    for pid in [0xc0, 0xc1, 0xde, 0xdf] {
+        viper_review(pid);
     }
+}
+
+fn viper_review(pid: u16) -> Harness {
+    let mut h = Harness::new(vec![Down(4), Up(4)]);
+    let p = &crate::catalog::PRODUCTS[&pid];
+    h.app.hardware.discovered(Ok(vec![pid]));
+    h.app.seq.name = "Example".into();
+    h.app.library.macros.push(h.app.seq.clone());
+    h.app.open_sequence(h.app.seq.clone(), true);
+    h.app.editor.view = 1;
+    h.click_text("ADD KEY BIND");
+    h.click_text("Choose a control");
+    let b = p
+        .layout()
+        .buttons
+        .iter()
+        .find(|b| b.input == "Button4")
+        .unwrap();
+    h.click_text(&format!("{} · {}", b.view, b.label));
+    h.text_center("Play in UnSynapsed");
+    h.click_text("ASSIGN IN CUSTOMIZE");
+    assert_eq!(
+        h.app.shortcuts.panel(),
+        Some(assignment::Extra::DesktopMacro)
+    );
+    assert!(h.app.global_links().is_empty());
+    assert!(h.app.pending.is_none());
+    // Do not start a physical controls read. Continue through the
+    // offline Customize drawer opened by the Key Binds selection.
+    h.app.hardware.connected.clear();
+    h.show_product = true;
+    h.click_text("Use macro");
+    assert!(h.app.shortcuts.panel().is_none());
+    assert!(h.app.shortcuts.proposed());
+    let waiting = h.app.shortcuts.unfinished();
+    #[cfg(target_os = "linux")]
+    assert_eq!(waiting, crate::hotkeys::wayland::session());
+    #[cfg(not(target_os = "linux"))]
+    assert!(!waiting);
+    h.text_center(if waiting {
+        "SAVE DRAFT"
+    } else {
+        "SAVE LOCALLY"
+    });
+    assert_eq!(h.app.desk.changes.can_save(), !waiting);
+    assert!(h.app.global_links().is_empty());
+    assert!(h.app.pending.is_none());
+    h
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn wayland_save_draft_preserves_only_the_local_assignment() -> Result<()> {
+    // Exercise the actual Save button and file reload. Isolate both the
+    // desktop session and the library without changing other tests' env.
+    const ROOT: &str = "UNSYNAPSED_TEST_DRAFT_HOME";
+    let Some(root) = std::env::var_os(ROOT) else {
+        let dir = tempfile::tempdir()?;
+        let output = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "wayland_save_draft_preserves_only_the_local_assignment",
+                "--nocapture",
+            ])
+            .env_clear()
+            .env(ROOT, dir.path())
+            .env("HOME", dir.path())
+            .env("XDG_CONFIG_HOME", dir.path())
+            .env("XDG_RUNTIME_DIR", dir.path())
+            .env("XDG_SESSION_TYPE", "wayland")
+            .env("WAYLAND_DISPLAY", "test-no-compositor")
+            .output()?;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(dir.path().join("UnSynapsed/library.json").is_file());
+        return Ok(());
+    };
+    let mut h = viper_review(0xc1);
+    let model = route(h.app.pid).model;
+    let path = PathBuf::from(root).join("UnSynapsed/library.json");
+    assert_eq!(Library::path(model)?, path);
+    std::fs::create_dir(path.parent().unwrap())?;
+    h.app.library.save(model, &Library::default())?;
+    h.click_text("SAVE DRAFT");
+    assert!(!h.app.product.assigning());
+    assert!(h.app.pending.is_none() && h.app.global_links().is_empty());
+    let library = Library::load(model)?;
+    assert!(library == h.app.library);
+    let p = &crate::catalog::PRODUCTS[&0xc1];
+    let button = p
+        .layout()
+        .buttons
+        .iter()
+        .find(|b| b.input == "Button4")
+        .unwrap();
+    let profiles = &library.products[&p.model];
+    let saved = &profiles.entries[&profiles.selected][0][&button.id];
+    assert_eq!(saved.name.as_deref(), Some("Example"));
+    assert!(saved.binding.kind.is_macro());
+    assert_eq!(saved.binding.value, 0);
+    Ok(())
 }
 
 #[test]

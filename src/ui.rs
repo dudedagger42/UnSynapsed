@@ -323,7 +323,44 @@ impl App {
             }
         }
     }
+    fn resolve_confirmation(&mut self, yes: bool) {
+        let Some(mut job) = self.confirmation.take() else {
+            return;
+        };
+        if matches!(job, Job::Scene(_)) {
+            self.takeover_answer(yes);
+            return;
+        }
+        if !yes {
+            if let Job::Change(change) = job {
+                self.cancel_live_change(change);
+            }
+            return;
+        }
+        if let Job::StoreButton(plan) = &mut job {
+            plan.approve(&self.library);
+        }
+        if let Job::QuickLighting(plan) = &mut job {
+            plan.approve_storage();
+        }
+        if !matches!(job, Job::Tracking(..)) || self.save_profile_tracking() {
+            self.send(job);
+        }
+    }
     fn send(&mut self, job: Job) {
+        if let Job::StoreButton(plan) = &job
+            && (!plan.approved() || !self.current_button_store(plan))
+        {
+            self.info("The mouse, slot or assignment changed. Review this button again.");
+            return;
+        }
+        if let Job::QuickLighting(plan) = &job
+            && let Some(request) = plan.storage()
+            && self.static_color_request(plan.pid).as_ref() != Some(request)
+        {
+            self.info("The device, profile or color changed. Review the color again.");
+            return;
+        }
         if let Job::Activate(ticket, _) = &job
             && (self.pending.is_some() || !self.current_activation(ticket))
         {
@@ -399,9 +436,11 @@ impl App {
                 | Job::Switchblade(..)
                 | Job::Freyja(_)
                 | Job::SampleSurface(_)
+                | Job::ReviewStaticColor(_)
                 | Job::QuickLighting(_)
                 | Job::Boss(_)
                 | Job::Button(..)
+                | Job::StoreButton(_)
                 | Job::LiveButtons(_)
                 | Job::Polling(_)
                 | Job::StopRate(..)
@@ -456,6 +495,7 @@ impl App {
                     Job::Change(change) => temporary && change.pid == pid,
                     Job::Boss(_) => temporary && pid == crate::product::boss::MODEL,
                     Job::Button(target, _) => temporary && target.pid == pid,
+                    Job::StoreButton(plan) => plan.target().pid == pid,
                     Job::Inspect(id) => temporary && *id == pid,
                     Job::Pair(..) | Job::Unpair(..) => temporary,
                     _ => false,
@@ -675,6 +715,7 @@ impl App {
             Some(Job::Oled(r)) => Some(r.pid),
             Some(Job::SampleRate(r, _)) => Some(r.pid),
             Some(Job::Button(t, ..)) => Some(t.pid),
+            Some(Job::StoreButton(plan)) => Some(plan.target().pid),
             Some(Job::LiveButtons(r)) => Some(r.plan.pid),
             Some(Job::Polling(r)) => Some(r.pid),
             Some(Job::Memory(r)) => Some(r.pid()),
@@ -717,6 +758,15 @@ impl App {
             };
             event.finish(&mut self.scan);
             match event.reply {
+                #[cfg(windows)]
+                Reply::InputSupport(pid, report) => {
+                    if completed
+                        && self.hardware.selected == Some(pid)
+                        && self.hardware.connected.contains(&pid)
+                    {
+                        self.info(report);
+                    }
+                }
                 #[cfg(windows)]
                 Reply::LightingOwner(pid, result) => match result {
                     Ok(mode) => {
@@ -1002,15 +1052,32 @@ impl App {
                         }
                     }
                 }
-                Reply::Button(target, result, write) => {
+                Reply::Button(target, result, write, review) => {
                     if let Some(turn) = turn
                         && write
                         && let Ok(bytes) = &result
                     {
                         self.confirm_turn(turn, target, *bytes);
                     }
+                    if completed && self.hardware.selected == Some(target.pid) {
+                        self.receive_catalog_button(target, result, write, review);
+                    }
+                }
+                Reply::ButtonStored(target, result) => {
+                    let message = match result {
+                        Ok(slot) => format!("Button verified in onboard slot {slot}."),
+                        Err(e) => {
+                            if self.hardware.selected == Some(target.pid) {
+                                self.product.forget_button(target);
+                            }
+                            self.info(format!("Check the stored assignment before retrying. {e}"));
+                            "Review the button in Onboard profiles.".into()
+                        }
+                    };
                     if self.hardware.selected == Some(target.pid) {
-                        self.hardware.message = self.product.received(target, result, write);
+                        self.hardware.message = message;
+                    } else {
+                        self.msg = message;
                     }
                 }
                 Reply::SpeakerPreset(pid, result) => self.preset_received(pid, result),
@@ -1149,11 +1216,35 @@ impl App {
                         self.hardware.message = outcome.into();
                     }
                 }
-                Reply::QuickLighting(pid, outcome, result) => {
+                Reply::StaticColorReview(pid, result) => {
+                    if self.hardware.selected == Some(pid) && self.product.opened(pid) {
+                        match result {
+                            Ok(plan)
+                                if self.confirmation.is_none()
+                                    && plan.storage().is_some()
+                                    && self.static_color_request(pid).as_ref()
+                                        == plan.storage() =>
+                            {
+                                self.confirmation = Some(Job::QuickLighting(plan));
+                            }
+                            Ok(_) => {
+                                self.hardware.message =
+                                    "Review expired. Check the active profile and color.".into()
+                            }
+                            Err(e) => self.hardware.message = e,
+                        }
+                    }
+                }
+                Reply::QuickLighting(pid, slot, outcome, result) => {
                     let ok = result.is_ok();
                     self.hardware.received(pid, result);
                     if ok && self.hardware.selected == Some(pid) {
-                        self.hardware.message = outcome.into();
+                        self.hardware.message = match slot {
+                            Some(slot) => {
+                                format!("Static color verified in onboard slot {slot}.")
+                            }
+                            None => outcome.into(),
+                        };
                     }
                 }
                 Reply::Wheel(pid, result, write, monitor) => {
@@ -2048,6 +2139,7 @@ impl App {
                     old.label(),
                     next.label()
                 ),
+                Job::StoreButton(plan) => self.stored_button_message(plan),
                 Job::Button(t, Some(edit)) if edit.upload.is_some() => {
                     let retained = edit.upload.as_ref().unwrap().earlier();
                     let name = edit
@@ -2299,7 +2391,9 @@ impl App {
                     if primary(
                         ui,
                         "Confirm",
-                        if matches!(job, Job::SampleRate(..) | Job::Screen(_) | Job::Cooling(_) | Job::Fans(_) | Job::PowerLight(_) | Job::Change(_) | Job::QuickLighting(_) | Job::Scene(_) | Job::Button(..) | Job::LiveButtons(_) | Job::Polling(_) | Job::StopRate(..) | Job::Wheel(..)) {
+                        if let Job::StoreButton(plan) = job {
+                            self.current_button_store(plan)
+                        } else if matches!(job, Job::SampleRate(..) | Job::Screen(_) | Job::Cooling(_) | Job::Fans(_) | Job::PowerLight(_) | Job::Change(_) | Job::QuickLighting(_) | Job::Scene(_) | Job::Button(..) | Job::LiveButtons(_) | Job::Polling(_) | Job::StopRate(..) | Job::Wheel(..)) {
                             self.pending.is_none()
                         } else {
                             self.ready()
@@ -2314,18 +2408,8 @@ impl App {
             {
                 change.high_resolution = value;
             }
-            if let Some(yes) = result
-                && let Some(job) = self.confirmation.take()
-            {
-                if matches!(job, Job::Scene(_)) {
-                    self.takeover_answer(yes);
-                } else if yes {
-                    if !matches!(job, Job::Tracking(..)) || self.save_profile_tracking() {
-                        self.send(job)
-                    }
-                } else if let Job::Change(change) = job {
-                    self.cancel_live_change(change);
-                }
+            if let Some(yes) = result {
+                self.resolve_confirmation(yes);
             }
         }
         if self.pending.is_some() {

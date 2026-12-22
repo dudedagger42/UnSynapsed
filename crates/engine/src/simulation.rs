@@ -366,6 +366,55 @@ fn no_writes_to_another_mouse() {
     assert!(l.set_rate(rate, 500).is_err());
     assert_eq!(l.polling().unwrap().hz, 1000);
 }
+
+#[test]
+fn dock_polling_requires_a_complete_live_reply_before_changing_rates() -> Result<()> {
+    // The V2 dock capture returns [0, 1] at 8 kHz. An equally valid
+    // divisor from another selector is not a live report.
+    for (len, echo) in [(1, 0), (2, 1), (3, 0)] {
+        let mut first = true;
+        let mut l = intercept(move |m, d| {
+            assert!(d[7] >= 128, "Unexpected polling write");
+            m.send(d)?;
+            if d[6..8] == [0, 0xc0] {
+                assert_eq!(d[5..10], [2, 0, 0xc0, 0, 0]);
+                if !first {
+                    m.reply[5] = len;
+                    m.reply[8] = echo;
+                }
+                m.reply[9] = 1;
+                m.reply[88] = checksum(&m.reply);
+                first = false;
+            }
+            Ok(())
+        });
+        let before = l.polling()?;
+        assert_eq!(before.hz, 8000);
+        assert!(l.set_rate(before, 1000).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn dedicated_polling_lost_ack_checks_once_without_another_set() -> Result<()> {
+    for pid in [WIRED, DONGLE, DOCK] {
+        let mut sent = false;
+        let mut l = intercept(move |m, d| {
+            m.send(d)?;
+            if d[6..8] == [0, 0x40] || d[6..8] == [0, 0x0e] {
+                assert!(!sent);
+                sent = true;
+                bail!("Simulated lost acknowledgment")
+            }
+            Ok(())
+        });
+        l.pid = pid;
+        let before = l.polling()?;
+        let error = l.set_rate(before, 500).unwrap_err();
+        assert!(error.to_string().contains("now reads 500 Hz"));
+    }
+    Ok(())
+}
 #[test]
 fn truncated_saved_dpi_blocks_even_the_stage_write() {
     let mut link = intercept(|m, d| {

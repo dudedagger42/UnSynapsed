@@ -510,9 +510,11 @@ impl App {
                 .buttons
                 .iter()
                 .any(|b| inputs::route(p, b).is_some_and(|r| r.windows_filter(p.pid)))
-            && ui.button("Check Windows support").clicked()
+            && ui
+                .add_enabled(self.pending.is_none(), Button::new("Check Windows support"))
+                .clicked()
         {
-            self.info(local::windows_support(p.pid));
+            self.send(Job::InputSupport(p.pid));
         }
         self.local_assignment_picker(ui, p, eight);
         let (rules, warnings, _) = local::playback_rules(p, &self.library, eight);

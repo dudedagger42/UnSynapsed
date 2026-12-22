@@ -23,7 +23,7 @@ pub fn stored_address(p: &Product, input: &crate::product::Input) -> Option<u8> 
         .then(|| stored::physical(p, s, input))
         .flatten()
 }
-pub use stored::validate_stored;
+pub use stored::{SlotEdit, validate_stored};
 pub(crate) use stored::{StoredKeys, reserved, review_stored, snapshot_keys, verify_key};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -31,6 +31,12 @@ pub struct Target {
     pub pid: u16,
     pub id: u8,
     pub shift: bool,
+}
+
+struct LiveReading {
+    action: [u8; 7],
+    other: Option<[u8; 7]>,
+    fixed_mode: bool,
 }
 
 pub struct Edit {
@@ -144,6 +150,10 @@ impl Target {
     }
 
     fn read(self, link: &mut Link) -> Result<[u8; 7]> {
+        Ok(self.read_layers(link)?.action)
+    }
+
+    fn read_layers(self, link: &mut Link) -> Result<LiveReading> {
         if self.turn_capable() && super::onboard::active(link)? == 1 {
             let stored = self.stored_action(link)?;
             ensure!(
@@ -151,25 +161,45 @@ impl Target {
                 "The active profile changed"
             );
             if stored[0] == 22 {
-                return Ok(stored);
+                return Ok(LiveReading {
+                    action: stored,
+                    other: None,
+                    fixed_mode: false,
+                });
             }
         }
-        let mut once = || -> Result<[u8; 7]> {
-            let address = self.address();
-            let data = link.get(2, 12, 80, &address)?;
-            // The shared transport accepts old layer echoes on dedicated routes.
-            // Catalog devices must echo the complete live-slot address.
-            ensure!(
-                data.starts_with(&address),
-                "Device did not confirm the button layer"
-            );
-            let bytes = data.get(3..10).context("Incomplete button action")?;
-            ensure!(bytes[1] <= 5, "Malformed button action");
-            Ok(bytes.try_into()?)
-        };
-        let first = once()?;
-        ensure!(once()? == first, "Button changed between reads");
-        Ok(first)
+        self.live_read(link)
+    }
+
+    fn put(self, link: &mut Link, before: LiveReading, value: [u8; 7]) -> Result<[u8; 7]> {
+        ensure!(
+            link.pid == self.pid && self.id != 1,
+            "Wrong mouse or protected input"
+        );
+        if before.fixed_mode {
+            stored::distinct(self.id, value, before.other.context("Missing mouse layer")?)?;
+        }
+        let mut args = [0; 10];
+        args[..3].copy_from_slice(&self.address());
+        args[3..].copy_from_slice(&value);
+        // A single assignment is ten bytes. Only the button inventory is
+        // eighty. Never reissue an uncertain SET.
+        link.set(2, 12, 10, &args)
+            .context("Assignment unconfirmed. Read the button before retrying")?;
+        let actual = self
+            .read_layers(link)
+            .context("Could not verify the new assignment")?;
+        ensure!(
+            actual.other == before.other,
+            "The other layer of button {} changed",
+            self.id
+        );
+        ensure!(
+            key_action(actual.action) == key_action(value),
+            "The mouse did not confirm button {}",
+            self.id
+        );
+        Ok(actual.action)
     }
 }
 
@@ -328,8 +358,9 @@ impl Session {
             ensure!(sequence.is_none(), "Unexpected macro data");
         }
         let next = binding.encode()?;
+        let before = target.read_layers(link)?;
         ensure!(
-            target.read(link)? == old,
+            before.action == old,
             "Assignment changed. Read the button again"
         );
         if next[0] == 22 || old[0] == 22 {
@@ -339,22 +370,9 @@ impl Session {
         if key_action(old) == key_action(next) {
             return Ok(old);
         }
-        let mut args = [0; 10];
-        args[..3].copy_from_slice(&target.address());
-        args[3..].copy_from_slice(&next);
         // A physical profile switch can happen during a slow macro lookup.
         super::onboard::guard(link, self.2)?;
-        // Never retry or roll back an ambiguous write. Confirm both layer and data.
-        link.set(2, 12, 80, &args)
-            .context("Assignment unconfirmed. Read the button before retrying")?;
-        let actual = target
-            .read(link)
-            .context("Could not verify the new assignment")?;
-        ensure!(
-            key_action(actual) == key_action(next),
-            "Mouse did not confirm the new assignment"
-        );
-        Ok(actual)
+        target.put(link, before, next)
     }
 }
 
@@ -376,6 +394,10 @@ mod tests {
     enum Response {
         Normal,
         BadLayer,
+        DelayedLayer,
+        FixedLayer,
+        IgnoredLayer,
+        ClobberOther,
         Changed,
         Truncated,
         Missing,
@@ -393,7 +415,12 @@ mod tests {
     }
     impl Transport for Mouse {
         fn send(&mut self, cmd: &[u8; 90]) -> Result<()> {
-            assert_eq!(cmd[1], MOUSE);
+            let paired = matches!(self.target.pid, 0x8f | 0x90);
+            if paired && cmd[6..8] == [2, 0x8c] {
+                assert!(cmd[1] < 31);
+            } else {
+                assert_eq!(cmd[1], MOUSE);
+            }
             let bytes = match (cmd[6], cmd[7]) {
                 (0, 0x84) => vec![0, 0],
                 (5, 0x84) => vec![1],
@@ -403,22 +430,41 @@ mod tests {
                     _ => vec![3, 1, self.target.id, 65],
                 },
                 (2, 0x8c) => {
-                    assert_eq!(cmd[5], 80);
-                    assert_eq!(cmd[8..11], self.target.address());
+                    assert_eq!(cmd[5], 10);
+                    assert_eq!(cmd[8..10], self.target.address()[..2]);
+                    let other = cmd[10] != u8::from(self.target.shift);
+                    assert!(!other || paired && cmd[10] <= 1);
                     self.reads += 1;
-                    let mut data = self.target.address().to_vec();
-                    if self.mode == Response::BadLayer {
+                    let mut data = cmd[8..11].to_vec();
+                    if self.mode == Response::BadLayer
+                        || self.mode == Response::DelayedLayer && self.reads == 1
+                    {
                         data[2] ^= 1;
+                    } else if matches!(
+                        self.mode,
+                        Response::FixedLayer | Response::IgnoredLayer | Response::ClobberOther
+                    ) {
+                        data[2] = 1;
                     }
                     if self.mode == Response::Changed && self.reads == 2 {
                         self.action[3] += 1;
                     }
-                    data.extend(self.action);
+                    data.extend(if other {
+                        if self.mode == Response::IgnoredLayer
+                            || self.mode == Response::ClobberOther && self.writes.get() > 0
+                        {
+                            self.action
+                        } else {
+                            [1, 1, 9, 0, 0, 0, 0]
+                        }
+                    } else {
+                        self.action
+                    });
                     data
                 }
                 (2, 0x0c) => {
                     assert_eq!(cmd[8..11], self.target.address());
-                    assert_eq!(cmd[5], 80);
+                    assert_eq!(cmd[5], 10);
                     assert!(self.reads >= 2);
                     if cmd[11] == 3 {
                         assert_eq!(&cmd[13..15], &[0, 7], "use the matched macro ID");
@@ -451,7 +497,7 @@ mod tests {
             };
             self.reply = [0; 90];
             self.reply[0] = 2;
-            self.reply[1] = MOUSE;
+            self.reply[1] = cmd[1];
             self.reply[5] = bytes.len() as u8;
             self.reply[6..8].copy_from_slice(&cmd[6..8]);
             self.reply[8..8 + bytes.len()].copy_from_slice(&bytes);
@@ -614,8 +660,8 @@ mod tests {
     #[test]
     fn horizontal_scroll_writes_the_switch_and_verifies_the_direction_on_both_routes() -> Result<()>
     {
-        for pid in [0x8f, 0x90] {
-            for (id, value) in [(52, 104), (53, 105), (3, 104)] {
+        for pid in [0x8f, 0x90, 0x99] {
+            for (id, value) in [(9, 104), (10, 105), (52, 104), (53, 105), (3, 104)] {
                 let target = Target {
                     pid,
                     id,
@@ -634,6 +680,61 @@ mod tests {
                 same.binding = Binding::from_report(&actual).unwrap();
                 session.button(target, Some(same))?;
                 assert_eq!(writes.get(), 1);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn live_layer_recovery_needs_stable_actions_and_an_unchanged_sibling() -> Result<()> {
+        for pid in [0x8f, 0x90, 0x99] {
+            for shift in [false, true] {
+                let t = Target { pid, id: 9, shift };
+                let (mut s, writes) = for_target(t, Response::DelayedLayer);
+                s.button(t, Some(key()))?;
+                assert_eq!(writes.get(), 1);
+                for bad in [Response::Changed, Response::BadLayer] {
+                    let (mut s, writes) = for_target(t, bad);
+                    assert!(s.button(t, Some(key())).is_err());
+                    assert_eq!(writes.get(), 0);
+                }
+                if pid != 0x99 {
+                    let (mut s, writes) = for_target(t, Response::FixedLayer);
+                    s.button(t, Some(key()))?;
+                    assert_eq!(writes.get(), 1);
+                    let (mut s, writes) = for_target(t, Response::ClobberOther);
+                    assert!(s.button(t, Some(key())).is_err());
+                    assert_eq!(writes.get(), 1);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn fixed_layer_requires_distinct_live_actions_before_and_after_an_edit() -> Result<()> {
+        for pid in [0x8f, 0x90] {
+            for shift in [false, true] {
+                let t = Target { pid, id: 9, shift };
+                let (mut s, writes) = for_target(t, Response::IgnoredLayer);
+                assert!(s.button(t, Some(key())).is_err());
+                assert_eq!(writes.get(), 0);
+                for mode in [Response::FixedLayer, Response::Normal] {
+                    let (mut s, writes) = for_target(t, mode);
+                    let mut edit = key();
+                    edit.binding = Binding {
+                        value: 9,
+                        ..Binding::new(ActionKind::Mouse)
+                    };
+                    let result = s.button(t, Some(edit));
+                    if mode == Response::Normal {
+                        result?;
+                        assert_eq!(writes.get(), 1);
+                    } else {
+                        assert!(result.is_err());
+                        assert_eq!(writes.get(), 0);
+                    }
+                }
             }
         }
         Ok(())

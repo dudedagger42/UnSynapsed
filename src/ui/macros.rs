@@ -165,6 +165,16 @@ enum LibraryAction {
     Remove,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SelectionCommand {
+    Cut,
+    Copy,
+    Paste,
+    Duplicate,
+    Delete,
+    SelectAll,
+}
+
 enum BindingStart {
     PickDevice,
     Recorded,
@@ -664,6 +674,9 @@ impl App {
                     ui,
                     format!("{} · {} events", self.seq.name, self.seq.steps.len()),
                 );
+                if can_save && let Some(error) = &self.load_error {
+                    ui.colored_label(Color32::LIGHT_RED, error);
+                }
                 ui.horizontal_wrapped(|ui| {
                     if command(ui, "Cancel").clicked() {
                         answer = Some(false)
@@ -942,7 +955,7 @@ impl App {
         self.artwork
             .symbol(ui, "help", right + vec2(-21., 101.), 20.);
         if hit(ui, rect(right, -32., 90., 22., 22.), "macro-help").clicked() {
-            self.info("Choose a macro by name. Use … to rename, import or export. Click an event value to edit it. Click or drag an item from Add to insert it. Select rows individually or Shift-click a range. Drag the dots to reorder. Click either loop marker to set the repeat count.\n\nUse Ctrl+A to select all, Ctrl+C/X/V to copy, cut or paste rows, Ctrl+D to duplicate, Delete to remove, Ctrl+Z to undo, Ctrl+Y to redo and Ctrl+S to save locally. On macOS use Command.\n\nRecord inserts after the selection. In a phased macro, select Press, Hold or Release first. Escape or losing focus stops an editor recording. Use Key Binds to assign a saved macro or review existing assignments.");
+            self.info("Choose a macro by name. Use … to rename, import or export. Click an event value to edit it. Click or drag an item from Add to insert it. Select rows individually or Shift-click a range. Right-click a row for editing options. Drag the dots to reorder. Click either loop marker to set the repeat count.\n\nUse Ctrl+A to select all, Ctrl+C/X/V to copy, cut or paste rows, Ctrl+D to duplicate, Delete to remove, Ctrl+Z to undo, Ctrl+Y to redo and Ctrl+S to save locally. On macOS use Command.\n\nRecord inserts after the selection. In a phased macro, select Press, Hold or Release first. Escape or losing focus stops an editor recording. Use Key Binds to assign a saved macro or review existing assignments.");
         }
     }
     fn onboard_menu(&mut self, ui: &mut Ui, right: Pos2) {
@@ -1076,12 +1089,13 @@ impl App {
             }
         }
     }
-    fn timeline(&mut self, ui: &mut Ui, b: Rect) {
-        let o = b.min;
-        let can_shortcut = ui.is_enabled()
+    fn can_edit_rows(&self, ui: &Ui) -> bool {
+        ui.is_enabled()
             && self.desk.guide.is_none()
             && ui.input(|i| i.focused)
-            && ui.memory(|m| m.focused().is_none())
+            && self.recorder.is_none()
+            && self.editor.game_take.is_none()
+            && self.editor.armed.is_none()
             && !self.editor.capture_key
             && self.editor.inline.is_none()
             && !self.editor.listening
@@ -1091,6 +1105,59 @@ impl App {
             && self.desk.message.is_none()
             && self.confirmation.is_none()
             && !self.editor.import_open
+    }
+    // Shortcuts, the selection toolbar and the row menu use the same
+    // clipboard, pairing rules, clear confirmation and undo boundary.
+    fn selection_command(&mut self, command: SelectionCommand) {
+        use SelectionCommand::*;
+        let (selected, total) = self.editor.action_counts(&self.seq.steps);
+        match command {
+            SelectAll => {
+                self.editor.clear_selection();
+                self.editor.all = total > 0;
+                if self.editor.all && self.seq.steps.len() == 1 {
+                    self.editor.row = Some(0);
+                }
+                self.editor.show_properties = self.editor.all;
+                return;
+            }
+            Paste if self.editor.clipboard.is_empty() => return,
+            Paste => {}
+            _ if selected == 0 => return,
+            Copy | Cut => {
+                self.editor.clipboard = self.editor.copy_rows(&self.seq.steps);
+                if command == Copy {
+                    return;
+                }
+                let rows = self.editor.action_indices(&self.seq.steps);
+                self.editor
+                    .select_rows(events::Pairs::new(&self.seq.steps).complete(rows));
+            }
+            Delete if selected == total => return self.ask(Intent::Clear),
+            Duplicate | Delete => {}
+        }
+        let before = self.seq.clone();
+        if command == Paste {
+            self.editor
+                .insert_steps(&mut self.seq, self.editor.clipboard.clone());
+        } else {
+            let action = if command == Duplicate {
+                RowAction::Duplicate
+            } else {
+                RowAction::Delete
+            };
+            self.editor.row_action(&mut self.seq.steps, action);
+        }
+        if before != self.seq {
+            self.editor.remember(before);
+        } else if command == Paste {
+            self.msg = "Cannot paste here. Check held inputs and timeline length.".into();
+        }
+    }
+    fn timeline(&mut self, ui: &mut Ui, b: Rect) {
+        let o = b.min;
+        let can_shortcut = self.can_edit_rows(ui)
+            && ui.memory(|m| m.focused().is_none())
             && !Popup::is_any_open(ui.ctx());
         let pressed = can_shortcut
             .then(|| {
@@ -1122,13 +1189,10 @@ impl App {
         let mut all = total > 0 && selected == total;
         let was_all = all;
         check(ui, o + vec2(12., 17.), "", &mut all);
-        if all != was_all || select_all {
+        if select_all || all && !was_all {
+            self.selection_command(SelectionCommand::SelectAll);
+        } else if !all && was_all {
             self.editor.clear_selection();
-            self.editor.all = (all || select_all) && total > 0;
-            if self.editor.all && self.seq.steps.len() == 1 {
-                self.editor.row = Some(0);
-            }
-            self.editor.show_properties = self.editor.all;
         }
         let cut = key(Key::X, true, false)
             || can_shortcut && ui.input(|i| i.events.contains(&Event::Cut));
@@ -1137,24 +1201,6 @@ impl App {
         let paste = key(Key::V, true, false)
             || can_shortcut && ui.input(|i| i.events.iter().any(|e| matches!(e, Event::Paste(_))));
         let (n, _) = self.editor.action_counts(&self.seq.steps);
-        if n > 0 && (copy || cut) {
-            self.editor.clipboard = self.editor.copy_rows(&self.seq.steps);
-            if cut {
-                let selected = self.editor.action_indices(&self.seq.steps);
-                let complete = events::Pairs::new(&self.seq.steps).complete(selected);
-                self.editor.select_rows(complete);
-            }
-        }
-        if paste && !self.editor.clipboard.is_empty() {
-            let before = self.seq.clone();
-            self.editor
-                .insert_steps(&mut self.seq, self.editor.clipboard.clone());
-            if before != self.seq {
-                self.editor.remember(before);
-            } else {
-                self.msg = "Cannot paste here. Check held inputs and timeline length.".into();
-            }
-        }
         let mut trash = false;
         if n > 0 {
             label_at(ui, o, 47., 27., format!("{n} selected"));
@@ -1185,23 +1231,16 @@ impl App {
                     .on_hover_text(&summary);
             });
         }
-        if (duplicate || delete && !shortcut || trash || cut) && n > 0 {
-            if !duplicate && !cut && n == total {
-                self.ask(Intent::Clear);
-            } else {
-                let before = self.seq.clone();
-                self.editor.row_action(
-                    &mut self.seq.steps,
-                    if duplicate {
-                        RowAction::Duplicate
-                    } else {
-                        RowAction::Delete
-                    },
-                );
-                if self.seq != before {
-                    self.editor.remember(before);
-                }
-            }
+        if cut {
+            self.selection_command(SelectionCommand::Cut);
+        } else if copy {
+            self.selection_command(SelectionCommand::Copy);
+        } else if paste {
+            self.selection_command(SelectionCommand::Paste);
+        } else if duplicate {
+            self.selection_command(SelectionCommand::Duplicate);
+        } else if delete && !shortcut || trash {
+            self.selection_command(SelectionCommand::Delete);
         }
         let record = rect(o, 240., 14., 94., 26.);
         let arrow = rect(o, 334., 14., 28., 26.);

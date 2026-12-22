@@ -39,13 +39,13 @@ impl Link {
 
     pub fn polling(&mut self) -> Result<Polling> {
         let r = self.polling_route();
-        let (selector, base, divisor) = if matches!(r.connection, Connection::HyperPolling { .. }) {
+        let (selector, base, divisor) = if r.receiver_polling() {
+            // The V2 dock also echoes the live selector. A valid divisor
+            // from a stale stored-profile reply cannot authorize an edit.
             let [0, divisor] = cmd::DOCK_POLL_RATE.read(self, 2, &[0])?[..] else {
                 bail!("Unexpected live polling reply")
             };
             (0, 8000, divisor)
-        } else if r.receiver_polling() {
-            (0, 8000, cmd::DOCK_POLL_RATE.byte(self, 2, &[0], 1)?)
         } else {
             let slot = self.slot()?;
             let reply = cmd::POLL_RATE.read(self, 2, &[slot])?;
@@ -85,11 +85,29 @@ impl Link {
             return Ok(before);
         }
         // Do not select a new write destination if the user cycles profiles.
-        if before.selector == 0 {
+        let ack = if before.selector == 0 {
             self.check_polling_link(hz)?;
-            cmd::DOCK_POLL_RATE.write(self, 2, &[0, (8000 / hz) as u8])?
+            cmd::DOCK_POLL_RATE.write(self, 2, &[0, (8000 / hz) as u8])
         } else {
-            cmd::POLL_RATE.write(self, 2, &[before.selector, (1000 / hz) as u8])?
+            cmd::POLL_RATE.write(self, 2, &[before.selector, (1000 / hz) as u8])
+        };
+        if let Err(error) = ack {
+            // A timeout can follow an applied change. Report only a
+            // reading from this route and slot, never repeat the SET.
+            let status = if let Ok(rate) = self.polling()
+                && rate.selector == before.selector
+                && rate.connection == before.connection
+                && rate.route == before.route
+            {
+                format!(
+                    "Polling change unconfirmed. The rate now reads {} Hz",
+                    rate.hz
+                )
+            } else {
+                "Polling change unconfirmed. Could not verify the original connection and profile"
+                    .into()
+            };
+            return Err(error.context(status));
         }
         let expected = Polling { hz, ..before };
         self.confirm(|l| Ok(l.polling()? == expected), "polling rate")?;

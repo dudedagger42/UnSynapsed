@@ -27,7 +27,10 @@ PnpLockdown=1
 %Controls%=Controls,HID\VID_1532&PID_0244&MI_02
 ; Keyboard wheels only.
 %Controls%=Controls,HID\VID_1532&PID_0226&MI_02
+%Controls%=Controls,HID\VID_1532&PID_0228&MI_02
 %Controls%=Controls,HID\VID_1532&PID_024E&MI_02
+%Controls%=Controls,HID\VID_1532&PID_025A&MI_02
+%Controls%=Controls,HID\VID_1532&PID_025C&MI_02
 %Controls%=Controls,HID\VID_1532&PID_025D&MI_02
 %Controls%=Controls,HID\VID_1532&PID_0266&MI_02
 %Controls%=Controls,HID\VID_1532&PID_026C&MI_02

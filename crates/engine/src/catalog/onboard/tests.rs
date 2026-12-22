@@ -84,6 +84,8 @@ struct State {
     serial: u8,
     wrong_offset: bool,
     wrong_count: bool,
+    fixed_echo: Option<u8>,
+    clobber_live: bool,
     export_reads: bool,
     driver: bool,
     function_row: Option<(u8, bool)>,
@@ -108,7 +110,7 @@ impl Transport for Device {
         } else {
             self.spec.tx
         };
-        if self.pid == 0x0067 && (class, op) == (2, 0x8c) {
+        if matches!(self.pid, 0x0067 | 0x008f | 0x0090) && (class, op) == (2, 0x8c) {
             assert!(req[1] < 31);
         } else {
             assert_eq!(req[1], expected);
@@ -173,6 +175,7 @@ impl Transport for Device {
             }
             (2, 0xa8) => vec![u8::from(s.function_row.unwrap().1)],
             (2, 0x84) if self.pid == 0x0067 => vec![4, 11, 52, 53, 64],
+            (2, 0x84) if matches!(self.pid, 0x8f | 0x90 | 0x99) => vec![4, 3, 9, 10, 64],
             (2, 0x84) => vec![2, 64, 65],
             (2, 0x8c | 12 | 0x8d | 13) => {
                 let key: [u8; 3] = a[..3].try_into()?;
@@ -183,6 +186,16 @@ impl Transport for Device {
                 let mut result = [key.to_vec(), action.clone()].concat();
                 if self.pid == 0x0067 && op == 0x8c && key[0] != 0 {
                     result[2] = u8::from(key[0] == 1);
+                }
+                if let Some(mode) = s.fixed_echo {
+                    if op == 12 {
+                        s.fixed_echo = Some(key[2]);
+                        if s.clobber_live {
+                            s.keys.get_mut(&[0, key[1], key[2] ^ 1]).unwrap()[3] ^= 1;
+                        }
+                    } else {
+                        result[2] = mode;
+                    }
                 }
                 result
             }
@@ -218,6 +231,8 @@ fn device(pid: u16) -> (Link, Rc<RefCell<State>>) {
         active: 1,
         serial: b'Y',
         wrong_count: false,
+        fixed_echo: None,
+        clobber_live: false,
         export_reads: false,
         wrong_offset: false,
         driver: !s.controller(),
@@ -607,9 +622,46 @@ fn all_special_inputs_are_explicit_and_never_matrix_addresses() {
             }] += 1;
         }
     }
-    assert_eq!(direct, 4256);
-    assert_eq!(models.len(), 25);
-    assert_eq!(counts, [4, 9, 46, 13, 12]);
+    assert_eq!(direct, 4262);
+    assert_eq!(models.len(), 27);
+    assert_eq!(counts, [4, 9, 50, 17, 12]);
+}
+
+#[test]
+fn media_buttons_use_physical_keys_only_when_firmware_supports_them() {
+    for pid in [0x0226, 0x0228, 0x025a, 0x025c, 0x028d, 0x02cc] {
+        let p = &PRODUCTS[&pid];
+        for (name, key, code, usage) in [
+            ("DKM_KBMK_01", 201, 0x54, 0xb6),
+            ("DKM_KBMK_02", 205, 0x55, 0xcd),
+            ("DKM_KBMK_03", 202, 0x53, 0xb5),
+            ("DKM_KBMK_04", 200, 0x52, 0xe2),
+        ] {
+            let b = p.layout().buttons.iter().find(|b| b.id == name).unwrap();
+            assert!(b.layer_editable(p, false), "{pid:04X} {name}");
+            assert_eq!(
+                crate::product::defaults::binding(p.model, name, false)
+                    .unwrap()
+                    .value,
+                usage
+            );
+            if pid == 0x0228 {
+                assert_eq!(buttons::stored_address(p, b), None);
+                assert_eq!(inputs::route(p, b), Some(inputs::Route::Special));
+                assert_eq!(reports::code(p.model, name), Some(code));
+                assert!(!b.layer_editable(p, true));
+            } else {
+                assert_eq!(buttons::stored_address(p, b), Some(key));
+                assert_eq!(inputs::route(p, b), None);
+            }
+        }
+        for id in inputs::volume_wheel(p).unwrap() {
+            let b = p.layout().buttons.iter().find(|b| b.id == id).unwrap();
+            assert!(b.layer_editable(p, false));
+            assert_eq!(buttons::stored_address(p, b), None);
+        }
+    }
+    assert!(!local::supported(0x025b));
 }
 
 #[test]
@@ -698,6 +750,223 @@ fn keypad_links_survive_rename_and_never_reuse_the_last_profile_for_an_unknown_m
         .or_default()
         .insert(2, "Unlinked".into());
     assert!(!set.validate());
+}
+
+pub use single_button::button_slot_sample;
+mod single_button {
+    use super::*;
+    use crate::{
+        catalog::{Control, Session},
+        model::Library,
+    };
+
+    struct Fixture {
+        session: Session,
+        state: Rc<RefCell<State>>,
+        target: buttons::Target,
+        lib: Library,
+        next: Binding,
+    }
+
+    impl Fixture {
+        fn new(pid: u16, slot: u8, shift: bool) -> Result<Self> {
+            let (link, state) = device(pid);
+            let p = &PRODUCTS[&pid];
+            let dpi = *p
+                .controls
+                .iter()
+                .find(|k| matches!(k, Control::Dpi { .. }))
+                .unwrap();
+            let mut session = Session(
+                Some((link, vec![(dpi, Value::Dpi(800, 800))])),
+                None,
+                Some(slot),
+            );
+            let mut next = Binding::new(ActionKind::Mouse);
+            next.value = 104;
+            let target = buttons::Target { pid, id: 9, shift };
+            {
+                let mut s = state.borrow_mut();
+                s.driver = false;
+                s.active = slot;
+                s.slots
+                    .insert(2, onboard_meta::new_header("Stored")?.to_vec());
+                let old = vec![1, 1, 9, 0, 0, 0, 0];
+                let sibling = vec![2, 2, 0, 7, 0, 0, 0];
+                s.keys.insert([slot, 9, u8::from(shift)], old);
+                s.keys.insert([slot, 9, u8::from(!shift)], sibling.clone());
+                s.keys.insert([0, 9, u8::from(!shift)], sibling);
+                s.keys
+                    .insert([0, 9, u8::from(shift)], next.encode()?.to_vec());
+            }
+            let mut lib = Library::default();
+            let set = lib.products.entry(p.model).or_default();
+            set.entries.get_mut(&set.selected).unwrap()[usize::from(shift)].insert(
+                "ScrollUp".into(),
+                Assignment {
+                    binding: next.clone(),
+                    name: None,
+                },
+            );
+            set.link_slot(slot, None, set.selected.clone());
+            set.stored_slots
+                .insert(slot, session.observed_key().unwrap());
+            Ok(Self {
+                session,
+                state,
+                target,
+                lib,
+                next,
+            })
+        }
+
+        fn review(&mut self) -> Result<buttons::SlotEdit> {
+            self.session.review_button_slot(
+                self.target,
+                self.next.encode()?,
+                "Default".into(),
+                self.next.clone(),
+            )
+        }
+    }
+
+    /// A review made from simulated HID replies, without a stored write.
+    pub fn button_slot_sample() -> Result<(Library, Box<buttons::SlotEdit>)> {
+        let mut f = Fixture::new(0x99, 2, false)?;
+        let review = f.review()?;
+        assert!(f.state.borrow().writes.is_empty());
+        Ok((f.lib, Box::new(review)))
+    }
+
+    #[test]
+    fn confirmation_writes_only_the_linked_button_and_layer() -> Result<()> {
+        for (pid, slot, shift) in [
+            (0x99, 1, false),
+            (0x99, 2, true),
+            (0x8f, 2, true),
+            (0x90, 2, false),
+        ] {
+            let mut f = Fixture::new(pid, slot, shift)?;
+            let mut expected = f.state.borrow().keys.clone();
+            let mut edit = f.review()?;
+            assert_eq!(
+                edit.slot_name(),
+                if slot == 1 { "Default" } else { "Stored" }
+            );
+            assert_eq!(edit.previous(), [1, 1, 9, 0, 0, 0, 0]);
+            assert!(!edit.approved());
+            assert!(edit.approve(&f.lib));
+            assert!(f.state.borrow().writes.is_empty());
+            assert_eq!(f.session.store_button(edit)?, slot);
+            expected.insert([slot, 9, u8::from(shift)], f.next.encode()?.to_vec());
+            assert_eq!(f.state.borrow().keys, expected);
+            assert_eq!(f.state.borrow().writes, [(2, 12)]);
+            assert!(
+                f.review().is_err(),
+                "No repeat offer after a confirmed save"
+            );
+            assert_eq!(f.state.borrow().writes, [(2, 12)]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn post_save_mode_change_requires_the_exact_same_live_payloads() -> Result<()> {
+        for pid in [0x8f, 0x90] {
+            for shift in [false, true] {
+                for case in 0..3 {
+                    let mut f = Fixture::new(pid, 2, shift)?;
+                    f.state.borrow_mut().fixed_echo = Some(u8::from(!shift));
+                    let mut edit = f.review()?;
+                    assert!(edit.approve(&f.lib));
+                    if case == 1 {
+                        f.state.borrow_mut().fixed_echo = Some(u8::from(shift));
+                    } else if case == 2 {
+                        f.state.borrow_mut().clobber_live = true;
+                    }
+                    let result = f.session.store_button(edit);
+                    if case == 0 {
+                        assert_eq!(result?, 2);
+                    } else {
+                        assert!(result.is_err());
+                    }
+                    let state = f.state.borrow();
+                    assert_eq!(state.writes.len(), usize::from(case != 1));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn no_store_on_stale_or_missing_profile_and_action_approval() -> Result<()> {
+        let mut f = Fixture::new(0x99, 2, true)?;
+        let mut edit = f.review()?;
+        for change in 0..6 {
+            let mut stale = f.lib.clone();
+            let set = stale.products.get_mut(&0x99).unwrap();
+            match change {
+                0 => set.selected = "Another".into(),
+                1 => set.onboard.clear(),
+                2 => set.stored_slots.clear(),
+                3 => set.stored_slots.get_mut(&2).unwrap().identity = None,
+                4 => set.entries.get_mut("Default").unwrap().swap(0, 1),
+                _ => {
+                    set.entries.get_mut("Default").unwrap()[1]
+                        .get_mut("ScrollUp")
+                        .unwrap()
+                        .binding
+                        .value = 105
+                }
+            }
+            assert!(edit.approve(&f.lib));
+            assert!(!edit.approve(&stale));
+        }
+        assert!(f.session.store_button(edit).is_err());
+        assert!(f.state.borrow().writes.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn confirmation_refuses_changed_mouse_mode_slot_identity_or_either_bank() -> Result<()> {
+        for change in 0..9 {
+            let mut f = Fixture::new(0x99, 2, false)?;
+            let mut edit = f.review()?;
+            assert!(edit.approve(&f.lib));
+            {
+                let mut state = f.state.borrow_mut();
+                match change {
+                    0 => state.serial = b'Z',
+                    1 => state.driver = true,
+                    2 => state.active = 1,
+                    3 => state.slots.get_mut(&2).unwrap()[0] ^= 1,
+                    8 => state.wrong_count = true,
+                    _ => {
+                        let addr = [if change < 6 { 0 } else { 2 }, 9, change % 2];
+                        state.keys.get_mut(&addr).unwrap()[2] ^= 1;
+                    }
+                }
+            }
+            assert!(f.session.store_button(edit).is_err(), "change {change}");
+            assert!(f.state.borrow().writes.is_empty());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn unknown_or_driver_mode_is_never_a_stored_edit() -> Result<()> {
+        let mut f = Fixture::new(0x99, 2, false)?;
+        f.state.borrow_mut().driver = true;
+        assert!(f.review().is_err());
+        f.state.borrow_mut().driver = false;
+        f.state.borrow_mut().serial = 0;
+        assert!(f.review().is_err());
+        f.state.borrow_mut().serial = b'L';
+        f.state.borrow_mut().slots.insert(2, vec![0; 250]);
+        assert!(f.review().is_err());
+        assert!(f.state.borrow().writes.is_empty());
+        Ok(())
+    }
 }
 
 #[test]

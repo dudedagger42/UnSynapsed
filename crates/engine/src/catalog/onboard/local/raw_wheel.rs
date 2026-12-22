@@ -1,5 +1,5 @@
 //! Windows owns mouse collections. Raw Input registration is per process,
-//! so use a message-only window in a separate instance of this executable.
+//! so use a separate instance of this executable for Raw Input.
 //! Replacing winit's registration would break input in the main window.
 use super::{PRODUCTS, Route, inputs, wheel};
 use anyhow::{Context, Result, ensure};
@@ -14,7 +14,7 @@ use std::{
 use windows_sys::Win32::{
     Foundation::{HANDLE, HWND},
     Storage::FileSystem::{FILE_TYPE_PIPE, GetFileType},
-    System::{Pipes::PeekNamedPipe, Threading::CREATE_NO_WINDOW},
+    System::{LibraryLoader::GetModuleHandleW, Pipes::PeekNamedPipe, Threading::CREATE_NO_WINDOW},
     UI::{Input::*, WindowsAndMessaging::*},
 };
 
@@ -224,36 +224,79 @@ fn register(hwnd: HWND, flags: u32) -> bool {
 
 impl Receiver {
     pub fn new() -> Result<Self> {
+        Self::create(false)
+    }
+
+    pub(crate) fn foreground() -> Result<Self> {
+        Self::create(true)
+    }
+
+    fn create(foreground: bool) -> Result<Self> {
         let mut count = 0;
         let rc = unsafe {
             GetRegisteredRawInputDevices(null_mut(), &mut count, size_of::<RAWINPUTDEVICE>() as u32)
         };
         ensure!(rc == 0 && count == 0, "Raw input already registered");
-        let window = unsafe {
-            CreateWindowExW(
-                0,
-                windows_sys::w!("STATIC"),
-                null(),
-                0,
-                0,
-                0,
-                0,
-                0,
-                HWND_MESSAGE,
-                null_mut(),
-                null_mut(),
-                null(),
-            )
+        // The polling diagnostic needs foreground delivery. Keep the
+        // wheel and calibration helpers on their hidden background window.
+        let window = if foreground {
+            // STATIC is transparent to hit-testing. Use a normal window
+            // for the user to activate, with standard close and move behavior.
+            unsafe {
+                let class = WNDCLASSW {
+                    hInstance: GetModuleHandleW(null()),
+                    hCursor: LoadCursorW(null_mut(), IDC_ARROW),
+                    lpszClassName: windows_sys::w!("UnSynapsedPollingTest"),
+                    lpfnWndProc: Some(DefWindowProcW),
+                    ..Default::default()
+                };
+                ensure!(
+                    RegisterClassW(&class) != 0,
+                    "Cannot register the polling window"
+                );
+                CreateWindowExW(
+                    0,
+                    class.lpszClassName,
+                    windows_sys::w!("UnSynapsed | Mouse polling test"),
+                    WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN,
+                    CW_USEDEFAULT,
+                    CW_USEDEFAULT,
+                    460,
+                    136,
+                    null_mut(),
+                    null_mut(),
+                    class.hInstance,
+                    null(),
+                )
+            }
+        } else {
+            unsafe {
+                CreateWindowExW(
+                    0,
+                    windows_sys::w!("STATIC"),
+                    null(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    HWND_MESSAGE,
+                    null_mut(),
+                    null_mut(),
+                    null(),
+                )
+            }
         };
-        ensure!(!window.is_null(), "Cannot create wheel receiver");
+        ensure!(!window.is_null(), "Cannot create mouse input receiver");
         let receiver = Self(window);
+        let flags = if foreground { 0 } else { RIDEV_INPUTSINK };
         ensure!(
-            register(window, RIDEV_DEVNOTIFY | RIDEV_INPUTSINK),
+            register(window, RIDEV_DEVNOTIFY | flags),
             "Raw mouse input unavailable"
         );
         ensure!(
             unsafe { SetTimer(window, 1, 100, None) } != 0,
-            "Cannot watch parent pipe"
+            "Cannot schedule mouse input checks"
         );
         Ok(receiver)
     }
@@ -269,9 +312,9 @@ impl Drop for Receiver {
     }
 }
 
-fn delta(input: HRAWINPUT, target: HANDLE) -> Option<i16> {
-    // Windows delivers mouse notifications for every mouse. Check the
-    // device handle before requesting the payload.
+/// Raw Input delivers notifications for every mouse. Read only the
+/// header to select a device without requesting movement or button data.
+pub(crate) fn mouse_sender(input: HRAWINPUT) -> Option<HANDLE> {
     let mut header = RAWINPUTHEADER::default();
     let hsize = size_of::<RAWINPUTHEADER>() as u32;
     let mut size = hsize;
@@ -284,11 +327,16 @@ fn delta(input: HRAWINPUT, target: HANDLE) -> Option<i16> {
             hsize,
         )
     };
-    if n != hsize || header.hDevice != target || header.dwType != RIM_TYPEMOUSE {
+    (n == hsize && header.dwType == RIM_TYPEMOUSE).then_some(header.hDevice)
+}
+
+fn delta(input: HRAWINPUT, target: HANDLE) -> Option<i16> {
+    if mouse_sender(input)? != target {
         return None;
     }
     let mut raw = RAWINPUT::default();
-    size = size_of::<RAWINPUT>() as u32;
+    let hsize = size_of::<RAWINPUTHEADER>() as u32;
+    let mut size = size_of::<RAWINPUT>() as u32;
     let n = unsafe { GetRawInputData(input, RID_INPUT, (&raw mut raw).cast(), &mut size, hsize) };
     if n != size_of::<RAWINPUT>() as u32
         || raw.header.dwType != RIM_TYPEMOUSE

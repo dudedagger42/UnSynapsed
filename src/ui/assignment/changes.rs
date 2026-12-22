@@ -106,6 +106,9 @@ impl Changes {
     pub(in crate::ui) fn asking(&self) -> bool {
         self.confirm_shift || self.destination.is_some()
     }
+    pub(in crate::ui) fn can_save(&self) -> bool {
+        self.valid
+    }
     fn defer(&mut self, to: Leave) -> bool {
         if !self.dirty {
             return false;
@@ -285,7 +288,7 @@ impl App {
         if self.desk.message.is_some() || self.onboard.is_some() {
             return;
         }
-        let ready = guard.valid && !self.shortcuts.unfinished();
+        let ready = guard.can_save() && !self.shortcuts.unfinished();
         if guard.confirm_shift {
             let mut accept = false;
             let modal = Modal::new(Id::new("save-hypershift")).show(ctx, |ui| {
@@ -312,6 +315,14 @@ impl App {
             }
             return;
         }
+        let can_keep_draft = !ready
+            && self.page == Screen::Product
+            && self.load_error.is_none()
+            && self.product.editing_macro_shortcut()
+            && self
+                .shortcuts
+                .unapproved_macro(&self.product.draft.binding)
+                .is_some();
         let mut discard = false;
         let mut keep = false;
         let mut save = false;
@@ -325,7 +336,12 @@ impl App {
             });
             ui.add_space(8.);
             ui.label("Save your changes to this button assignment?");
-            if !ready {
+            if can_keep_draft {
+                caption(
+                    ui,
+                    "Choose Keep Editing, then Save Draft to keep the macro without activating its shortcut.",
+                );
+            } else if !ready {
                 caption(
                     ui,
                     "Finish the assignment before saving, or discard these changes.",

@@ -14,7 +14,7 @@ use std::collections::BTreeMap;
 mod manual;
 pub use manual::Applied;
 
-fn side_plate(pid: u16, id: u8) -> Option<u8> {
+pub(super) fn side_plate(pid: u16, id: u8) -> Option<u8> {
     if !matches!(pid, 0x67 | 0x8f | 0x90 | 0xa7 | 0xa8) {
         return None;
     }
@@ -258,6 +258,7 @@ struct Change {
     target: Target,
     old: [u8; 7],
     new: [u8; 7],
+    sibling: Option<[u8; 7]>,
     original_macro: Option<[u8; 32]>,
 }
 impl Change {
@@ -271,6 +272,7 @@ impl Change {
             target,
             old,
             new,
+            sibling: None,
             original_macro,
         })
     }
@@ -283,18 +285,6 @@ impl Change {
                 self.target.id
             );
         }
-        Ok(())
-    }
-    fn put(&self, link: &mut Link, value: [u8; 7]) -> Result<()> {
-        let mut args = [0; 10];
-        args[..3].copy_from_slice(&self.target.address());
-        args[3..].copy_from_slice(&value);
-        link.set(2, 12, 80, &args)?;
-        ensure!(
-            key_action(self.target.read(link)?) == key_action(value),
-            "The mouse did not confirm button {}",
-            self.target.id
-        );
         Ok(())
     }
 }
@@ -350,16 +340,16 @@ impl Active {
     fn undo(&mut self, change: &Change) -> Result<()> {
         self.guard()?;
         change.check_original(&mut self.link)?;
-        let now = change.target.read(&mut self.link)?;
-        if key_action(now) == key_action(change.old) {
+        let now = change.target.read_layers(&mut self.link)?;
+        if key_action(now.action) == key_action(change.old) {
             return Ok(());
         }
         ensure!(
-            key_action(now) == key_action(change.new),
+            key_action(now.action) == key_action(change.new) && now.other == change.sibling,
             "The assignment changed outside UnSynapsed"
         );
         self.guard()?;
-        change.put(&mut self.link, change.old)
+        change.target.put(&mut self.link, now, change.old).map(drop)
     }
     pub fn restore(mut self) -> Result<()> {
         let mut failures = vec![];
@@ -448,18 +438,19 @@ impl Active {
             }
         }
         for change in changes {
-            ensure!(
-                change.target.read(&mut self.link)? == change.old,
-                "The mouse button changed"
-            );
+            let before = change.target.read_layers(&mut self.link)?;
+            ensure!(before.action == change.old, "The mouse button changed");
             self.guard()?;
             if !self.current() {
                 break;
             }
             // Keep the original even on a lost acknowledgement. Restoration
             // is allowed only after reading back the exact attempted action.
-            self.changed.push(change);
-            change.put(&mut self.link, change.new)?;
+            self.changed.push(Change {
+                sibling: before.other,
+                ..change
+            });
+            change.target.put(&mut self.link, before, change.new)?;
         }
         self.guard()?;
         Ok(owned)

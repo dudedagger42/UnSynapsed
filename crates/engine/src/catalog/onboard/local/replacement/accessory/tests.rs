@@ -73,7 +73,7 @@ fn every_windows_filter_endpoint_has_a_real_catalog_route() {
         .map(|p| p.pid)
         .collect();
     assert_eq!(expected, WHEELS.iter().copied().collect());
-    assert_eq!(expected.len(), 33);
+    assert_eq!(expected.len(), 36);
     assert_eq!(u32::from(keypad::CLICK), CLICK);
     assert_eq!(u32::from(keypad::UP), UP);
     assert_eq!(u32::from(keypad::DOWN), DOWN);

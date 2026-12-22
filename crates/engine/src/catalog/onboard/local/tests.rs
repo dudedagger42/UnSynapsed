@@ -107,7 +107,7 @@ fn every_local_input_matches_its_model_and_direction() {
             }
         }
     }
-    assert_eq!(count, 279);
+    assert_eq!(count, 287);
 }
 
 #[test]
@@ -154,7 +154,69 @@ fn automatic_playback_covers_each_assignable_local_control() -> Result<()> {
             count += 1;
         }
     }
-    assert_eq!((count, models.len()), (279, 50));
+    assert_eq!((count, models.len()), (287, 52));
+    Ok(())
+}
+
+#[test]
+fn legacy_mouse_dpi_buttons_have_distinct_local_press_and_release_events() -> Result<()> {
+    for pid in [0x005c, 0x0046] {
+        let p = &PRODUCTS[&pid];
+        let mut lib = Library::default();
+        let mut plan = Automatic::default();
+        for (id, key) in [("DKM_M_01", 4), ("DKM_M_02", 5)] {
+            let b = p.layout().buttons.iter().find(|b| b.id == id).unwrap();
+            assert!(b.assignment_allowed(p));
+            assert!(crate::catalog::buttons::physical(p, id, &b.view).is_none());
+            lib.products
+                .entry(p.model)
+                .or_default()
+                .entries
+                .get_mut("Default")
+                .unwrap()[0]
+                .insert(
+                    id.into(),
+                    Assignment {
+                        binding: Binding {
+                            value: key,
+                            ..Default::default()
+                        },
+                        name: None,
+                    },
+                );
+            plan.record(p, &lib, false, &[id])?;
+        }
+        let (rules, errors, _) = selected_rules(p, &lib, false, Some(&plan));
+        assert!(errors.is_empty() && rules.len() == 2);
+        let state = Control::automatic(3);
+        state.select_auto(0, None);
+        let selection = Selection::new(&rules, 3, &state, false)?;
+        assert!(selection.mode.is_some() && selection.wheel.is_none());
+        state.isolated.store(true, Ordering::Release);
+        state.activate_auto();
+        let log = Log::default();
+        let mut player = Player::new(&log, rules.len());
+        let mut gates = [Gate::default(), Gate::default()];
+        let desc = [
+            5, 1, 9, 0, 0xa1, 1, 0x85, 4, 9, 3, 0x75, 8, 0x95, 7, 0x81, 0, 0xc0,
+        ];
+        let layout = reports::MouseKeys::layout(pid, &desc).unwrap();
+        for (a, b) in [(0x20, 0), (0x20, 0x21), (0x21, 0), (0x21, 0), (0, 0)] {
+            let report = [4, a, b, 0, 0, 0, 0, 0];
+            dispatch(
+                &rules,
+                &mut gates,
+                &state,
+                Some(&mut player),
+                Signal::Special,
+                Sample::Keys(layout.decode(&report).unwrap()),
+            )?;
+        }
+        assert_eq!(
+            *log.0.borrow(),
+            [(4, true), (5, true), (4, false), (5, false)]
+        );
+    }
     Ok(())
 }
 
@@ -673,7 +735,7 @@ fn manual_wheel_tests_never_fire_from_passive_copies() -> Result<()> {
             }
         }
     }
-    assert_eq!((models, reversed), (25, 5));
+    assert_eq!((models, reversed), (27, 5));
     Ok(())
 }
 
@@ -812,7 +874,7 @@ fn manual_special_key_and_stick_tests_require_a_complete_vendor_cycle() -> Resul
             assert_eq!(*log.0.borrow(), [(4, true), (4, false)]);
         }
     }
-    assert_eq!((keys, directions), (98, 12));
+    assert_eq!((keys, directions), (102, 12));
     Ok(())
 }
 

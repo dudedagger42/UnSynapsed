@@ -29,7 +29,7 @@ mod stick;
 #[cfg(any(test, feature = "test-support"))]
 mod tests;
 #[cfg(any(test, feature = "test-support"))]
-pub use tests::exported_sample;
+pub use tests::{button_slot_sample, exported_sample};
 mod wheel;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -201,7 +201,7 @@ fn ids(data: &[u8], count: u8, limit: u8) -> Result<Vec<u8>> {
     );
     Ok(items)
 }
-fn occupied(l: &mut Link, s: Spec) -> Result<Vec<u8>> {
+pub(super) fn occupied(l: &mut Link, s: Spec) -> Result<Vec<u8>> {
     if s.slots == 1 {
         return Ok(vec![1]);
     }

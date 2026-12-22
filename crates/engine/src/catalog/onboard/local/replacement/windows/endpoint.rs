@@ -14,7 +14,8 @@ use windows_sys::{
 
 const CONTROL: GUID = GUID::from_u128(0xe3be005d_d130_4910_88ff_09ae02f680e9);
 const ACCESSORY: GUID = GUID::from_u128(0x601d9c3d_bc56_47bb_afcc_bc3809858d98);
-const MISSING: &str = "No compatible filter found. Replacing this control needs the optional UnSynapsed Controls driver. The original action is unchanged.";
+const MISSING: &str = "No compatible filter found. Replacing the original action on Windows requires a compatible device filter. UnSynapsed Controls is still in development.";
+const NO_CONTROL: &str = "The Razer input filter is installed, but its control interface is missing. Reconnect the device and check again.";
 
 fn exact(id: &str, bus: &str, pid: u16, ports: &[&str]) -> bool {
     let mut parts = id.split('\\');
@@ -58,6 +59,37 @@ fn child(input: &Node) -> Result<Option<String>> {
     }
     ensure!(channels.len() <= 1, "Ambiguous accessory interface");
     Ok(channels.pop())
+}
+
+// A receiver can use the wired model's RzDev service. The HID identifiers,
+// control path, service and container must still belong to the receiver.
+fn filter_ids(pid: u16) -> impl Iterator<Item = u16> {
+    let wired = crate::catalog::PRODUCTS.get(&pid).filter(|p| {
+        p.variant == "Receiver"
+            && p.model != pid
+            && Source::new(pid, 2).allowed() != 0
+            && Source::new(pid, 2).allowed() == Source::new(p.model, 2).allowed()
+    });
+    std::iter::once(pid).chain(wired.map(|p| p.model))
+}
+
+fn check_filters(pid: u16, present: u8, filtered: u8) -> Result<()> {
+    // The Tartarus V2 exposes a generic MI_00 boot keyboard alongside
+    // RzDev_022b on MI_01&Col01. Its wheel is a separate MI_02 filter.
+    // This exception applies only to the existing vendor backend.
+    let required = if pid == 0x022b && present & 0b010 != 0 {
+        present & !0b001
+    } else {
+        present
+    };
+    let missing = required & !filtered;
+    ensure!(required != 0 && filtered != 0, MISSING);
+    ensure!(
+        missing == 0,
+        "The Razer filter is missing on USB interface MI_{}. Test the other controls separately.",
+        PORTS[missing.trailing_zeros() as usize]
+    );
+    Ok(())
 }
 
 /// Resolve the whole group before opening it. Prefer the independent
@@ -108,7 +140,7 @@ pub(super) fn route(pid: u16, mask: u32) -> Result<Route> {
         if let Some(path) = child(&input)? {
             ports.push((source, path));
         }
-        inputs.push(input);
+        inputs.push((index, input));
     }
     ensure!(mask != 0 && primary == mask, "Unsupported input selection");
     if !ports.is_empty() {
@@ -121,29 +153,37 @@ pub(super) fn route(pid: u16, mask: u32) -> Result<Route> {
 
     // Compatibility with an already installed vendor filter. Never load,
     // install or start any vendor software, or fall back after a failed test.
-    for input in inputs {
-        ensure!(
+    let (mut present, mut filtered) = (0, 0);
+    for (index, input) in inputs {
+        present |= 1 << index;
+        if filter_ids(pid).any(|id| {
             input
                 .contains(
                     &DEVPKEY_Device_UpperFilters,
                     DEVPROP_TYPE_STRING_LIST,
-                    &format!("RzDev_{pid:04x}")
+                    &format!("RzDev_{id:04x}"),
                 )
-                .unwrap_or(false),
-            MISSING
-        );
+                .unwrap_or(false)
+        }) {
+            filtered |= 1 << index;
+        }
     }
-    let control = single("RZCONTROL", MISSING, |id| {
+    check_filters(pid, present, filtered)?;
+    let control = single("RZCONTROL", NO_CONTROL, |id| {
         exact(id, "RZCONTROL", pid, &["00", "01", "02"]) && crate::catalog::units::node(pid, id)
     })?;
     let driver = Node::locate(&control)?;
     ensure!(
         parent == driver.container()?
             && driver.contains(&DEVPKEY_Device_Service, DEVPROP_TYPE_STRING, "RzCommon")?,
-        MISSING
+        "The Razer control interface does not match this device. Reconnect it and check again."
     );
     let mut paths = paths_for(&CONTROL, &control)?;
-    ensure!(paths.len() == 1, MISSING);
+    ensure!(
+        paths.len() == 1,
+        "Expected one Razer control path, found {}. Reconnect the device.",
+        paths.len()
+    );
     Ok(Route::Existing(paths.remove(0)))
 }
 
@@ -155,24 +195,53 @@ pub fn windows_support(pid: u16) -> String {
 
 fn describe_support(pid: u16, lookup: impl Fn(u16, u32) -> Result<Route>) -> String {
     let keys = Source::new(pid, 0).allowed();
-    let mask = keys | Source::new(pid, 2).allowed();
+    let wheel = Source::new(pid, 2).allowed();
+    let mask = keys | wheel;
     if mask == 0 {
         return "This device has no local assignments that require a Windows input filter.".into();
     }
-    let controls = if keys != 0 {
-        "Keypad, wheel and thumbstick"
-    } else if mask & KEYPAD_WHEEL != 0 {
-        "Keyboard wheel"
-    } else {
-        "Side buttons"
+    let report = |label: &str, result: Result<Route>| {
+        let status = match result {
+            Ok(Route::Accessory(_)) => "UnSynapsed Controls detected.".to_owned(),
+            Ok(Route::Existing(_)) => "Razer filter detected. Synapse can stay closed.".to_owned(),
+            Err(e) => format!("{e:#}"),
+        };
+        format!("{label}\n{status}")
     };
-    let status = match lookup(pid, mask) {
-        Ok(Route::Accessory(_)) => "UnSynapsed Controls detected. These remaps can use the independent driver without Razer software.".to_owned(),
-        Ok(Route::Existing(_)) => "Only the Razer filter was found. These remaps need that driver until UnSynapsed Controls is installed. The Synapse app can stay closed.".to_owned(),
-        Err(e) => format!("{e:#}"),
+    let found = lookup(pid, mask);
+    let status = if keys == 0 {
+        report(
+            if wheel & KEYPAD_WHEEL != 0 {
+                "Keyboard wheel"
+            } else {
+                "Side buttons"
+            },
+            found,
+        )
+    } else if found.is_ok() {
+        report("Keypad, wheel and thumbstick", found)
+    } else {
+        let pad = lookup(pid, keys);
+        let dial = lookup(pid, wheel);
+        if let (Err(a), Err(b)) = (&pad, &dial)
+            && format!("{a:#}") == format!("{b:#}")
+        {
+            report("Keypad, wheel and thumbstick", pad)
+        } else {
+            let together = if pad.is_ok() && dial.is_ok() {
+                "\n\nTest each group separately. They cannot be combined."
+            } else {
+                ""
+            };
+            format!(
+                "{}\n\n{}{together}",
+                report("Keypad and thumbstick", pad),
+                report("Wheel", dial)
+            )
+        }
     };
     format!(
-        "{controls}\n\n{status}\n\nThis check reads device information only. Use Test replacement to verify your selected controls."
+        "{status}\n\nThis check reads device information only. Use Test replacement to verify your selected controls."
     )
 }
 
@@ -195,15 +264,41 @@ mod tests {
             assert_eq!(mask, 0xfff);
             Ok(Route::Existing("private path".into()))
         });
-        assert!(existing.contains("Only the Razer filter"));
+        assert!(existing.contains("Razer filter detected"));
         assert!(!existing.contains("private path"));
-        let missing = describe_support(0x0244, |pid, mask| {
-            assert_eq!(mask, Source::new(pid, 0).allowed() | KEYPAD_WHEEL);
-            anyhow::bail!(MISSING)
-        });
+        let missing = describe_support(0x0244, |_, _| anyhow::bail!(MISSING));
         assert!(missing.contains("No compatible filter"));
         let unrelated = describe_support(0x02eb, |_, _| panic!("unexpected PnP scan"));
         assert!(unrelated.contains("no local assignments"));
+    }
+
+    #[test]
+    fn tartarus_v2_boot_keyboard_does_not_mask_the_filtered_keypad() {
+        assert!(check_filters(0x022b, 0b111, 0b110).is_ok());
+        assert!(check_filters(0x022b, 0b011, 0b010).is_ok());
+        assert!(check_filters(0x022b, 0b011, 0b001).is_err());
+        assert!(check_filters(0x022b, 0b111, 0b010).is_err());
+        assert!(check_filters(0x022b, 0b100, 0).is_err());
+        assert!(check_filters(0x0244, 0b111, 0b110).is_err());
+        assert!(check_filters(0x0053, 0b110, 0b010).is_err());
+        let message = describe_support(0x022b, |pid, mask| {
+            if mask == Source::new(pid, 0).allowed() {
+                Ok(Route::Existing("private path".into()))
+            } else {
+                anyhow::bail!(MISSING)
+            }
+        });
+        assert!(message.contains("Keypad and thumbstick\nRazer filter detected"));
+        assert!(message.contains("Wheel\nNo compatible filter"));
+        assert!(!message.contains("private path"));
+    }
+
+    #[test]
+    fn receiver_driver_must_belong_to_the_same_wheel_model() {
+        assert_eq!(filter_ids(0x02d2).collect::<Vec<_>>(), [0x02d2, 0x02d4]);
+        assert_eq!(filter_ids(0x02d4).collect::<Vec<_>>(), [0x02d4]);
+        assert_eq!(filter_ids(0x02d3).collect::<Vec<_>>(), [0x02d3]);
+        assert_eq!(filter_ids(0x00e8).collect::<Vec<_>>(), [0x00e8]);
     }
 
     #[test]

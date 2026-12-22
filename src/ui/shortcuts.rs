@@ -223,6 +223,9 @@ impl State {
         self.inline.panel
     }
     pub(super) fn unfinished(&self) -> bool {
+        self.awaiting_approval() || self.inline.unfinished()
+    }
+    fn awaiting_approval(&self) -> bool {
         #[cfg(target_os = "linux")]
         if crate::hotkeys::wayland::session()
             && let Some(l) = &self.inline.link
@@ -231,7 +234,23 @@ impl State {
         {
             return true;
         }
-        self.inline.unfinished()
+        false
+    }
+    pub(super) fn blocker(&self) -> Option<&str> {
+        if self.awaiting_approval() {
+            return self
+                .inline
+                .link
+                .as_ref()
+                .and_then(|link| self.registry.errors.get(&link.chord))
+                .map(String::as_str)
+                .or(Some("Approve the shortcut in the Wayland prompt."));
+        }
+        self.inline.error.as_deref().or_else(|| {
+            self.inline
+                .unfinished()
+                .then_some("Finish choosing the shortcut first.")
+        })
     }
 }
 struct Draft {

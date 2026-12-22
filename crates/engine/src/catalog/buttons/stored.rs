@@ -10,6 +10,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 mod diagnostic;
 pub(super) mod keyboard;
+mod slot;
+pub use slot::SlotEdit;
 mod snapshot;
 pub(crate) use snapshot::snapshot_keys;
 #[cfg(test)]
@@ -19,6 +21,28 @@ const MOUSE: u8 = 0x0c;
 const KEY: u8 = 0x0d;
 const ANALOG: u8 = 0x12;
 const TRINITY: u16 = 0x0067;
+
+// Direct USB and the included 2.4 GHz receiver use the same Naga Pro
+// middleware. A child reached through a shared receiver must retain the
+// receiver's transaction routing and strict layer checks.
+fn naga_layer_pair(link: &Link) -> bool {
+    matches!(link.pid, 0x008f | 0x0090) && link.io.paired_receiver().is_none()
+}
+
+/// Without an independent layer echo, equal actions cannot demonstrate
+/// that the device honors the selector. A length-byte difference alone
+/// does not distinguish functions. Apply the same rule before each SET.
+pub(super) fn distinct(id: u8, a: [u8; 7], b: [u8; 7]) -> Result<()> {
+    ensure!(
+        super::key_action(a) != super::key_action(b),
+        "Cannot distinguish Standard and HyperShift on input {id} with a fixed layer echo"
+    );
+    Ok(())
+}
+
+fn fixed_naga(link: &Link, layers: &[Record]) -> bool {
+    naga_layer_pair(link) && matches!(layers, [a, b] if a.reported == b.reported)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Route {
@@ -91,9 +115,9 @@ impl Route {
     }
 
     fn sample(self, link: &mut Link, address: [u8; 3]) -> Result<(u8, Record)> {
-        // Trinity's rzDevice25._getTransactionId cycles through 0..30.
-        // Give each GET a fresh ID, leaving the write address unchanged.
-        let tx = if self.pid == TRINITY {
+        // rzDevice25._getTransactionId cycles through 0..30. Fresh IDs
+        // distinguish successive replies even when the mode byte is fixed.
+        let tx = if self.pid == TRINITY || naga_layer_pair(link) {
             use std::sync::atomic::{AtomicU8, Ordering};
             static NEXT: AtomicU8 = AtomicU8::new(0);
             NEXT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| Some((v + 1) % 31))
@@ -108,7 +132,7 @@ impl Route {
             "Incorrect profile, input or layer echo. Expected {address:?}, got {echo:?} ({} bytes)",
             reply.len()
         );
-        if self.pid == TRINITY || reply[2] != address[2] {
+        if self.pid == TRINITY || naga_layer_pair(link) || reply[2] != address[2] {
             ensure!(reply.len() == 10, "Invalid assignment size");
         }
         let body = reply.get(3..10).context("Short assignment reply")?;
@@ -150,7 +174,7 @@ impl Route {
             if record.reported != address[2] {
                 // A late reply must not count towards either matching read.
                 // Three identical wrong echoes can only be evaluated as part
-                // of a stored pair, never as a verified standalone address.
+                // of a pair, never as a verified standalone address.
                 if self.op == MOUSE && !self.controller && siblings < 2 {
                     fixed = if siblings == 0 {
                         Some(record)
@@ -200,16 +224,16 @@ impl Route {
         id: u8,
         mut observe: impl FnMut(u8, u8, Record) -> Result<()>,
     ) -> Result<Vec<Record>> {
+        // The Naga Pro and Trinity storage engines index the action by the
+        // requested layer. Firmware can echo one mode for both requests
+        // (#13, #17). A single inverted response is never sufficient.
+        let naga = naga_layer_pair(link);
+        let paired = (self.pid == TRINITY && slot != 0) || naga;
         let mut sample = |address: [u8; 3]| {
             let (tx, value) = self.sample(link, address)?;
             observe(tx, address[2], value)?;
             Ok(value)
         };
-        // Product 103's storage engine indexes the action by the requested
-        // layer. Trinity 1.2.0.0 can report a single mode for both requests
-        // (issue #17). Only its stored GETs have the observed behavior and
-        // fresh transaction IDs. Never generalize this to a live assignment.
-        let paired = self.pid == TRINITY && slot != 0;
         let records = (0..=u8::from(self.has_shift(id)))
             .map(|layer| self.repeated([slot, id, layer], paired, &mut sample))
             .collect::<Result<Vec<_>>>()?;
@@ -220,6 +244,9 @@ impl Route {
                 paired && normal.reported == shifted.reported,
                 "Inverted layer replies for input {id} in slot {slot}"
             );
+            if naga {
+                distinct(id, normal.action, shifted.action)?;
+            }
             // Each action and the common mode must survive a reverse pass.
             // No SET, mode change or slot activation is needed to check it.
             for layer in [1, 0] {
@@ -354,6 +381,11 @@ fn plan(pid: u16, layers: &Layers) -> Result<(Route, Changes)> {
                 );
             }
             ensure!(
+                !(a.binding.kind.is_macro() && b.requires_macro_shortcut(p)),
+                "Review the desktop macro on {} in Customize and save its shortcut before writing this profile",
+                b.label
+            );
+            ensure!(
                 if matches!(
                     a.binding.kind,
                     ActionKind::NativeDefault | ActionKind::Perfect180
@@ -399,6 +431,33 @@ fn plan(pid: u16, layers: &Layers) -> Result<(Route, Changes)> {
 }
 
 impl super::Target {
+    // Slot zero uses the same selector as numbered slots. Never redirect
+    // a live edit to a persistent slot because a read failed.
+    pub(super) fn live_read(self, link: &mut Link) -> Result<super::LiveReading> {
+        let route = Route {
+            pid: self.pid,
+            tx: crate::model::MOUSE,
+            op: MOUSE,
+            controller: false,
+        };
+        route.check(link, route.tx)?;
+        if naga_layer_pair(link) {
+            let pair = route.layers(link, 0, self.id)?;
+            let layer = usize::from(self.shift);
+            Ok(super::LiveReading {
+                action: pair[layer].action,
+                other: Some(pair[1 - layer].action),
+                fixed_mode: fixed_naga(link, &pair),
+            })
+        } else {
+            Ok(super::LiveReading {
+                action: route.read(link, self.address())?.action,
+                other: None,
+                fixed_mode: false,
+            })
+        }
+    }
+
     pub(in crate::catalog) fn stored_action(self, link: &mut Link) -> Result<[u8; 7]> {
         let p = PRODUCTS.get(&self.pid).context("Unknown product")?;
         let route = Route::new(p, *spec(self.pid).context("No onboard profile route")?)?;
@@ -443,12 +502,27 @@ pub(crate) fn review_stored(
                 ids.contains(&id),
                 "Input {id} is unavailable on this device"
             );
-            original.insert(
-                id,
-                route
-                    .layers(link, slot, id)
-                    .with_context(|| format!("Cannot read input {id} in slot {slot}"))?,
-            );
+            let pair = route
+                .layers(link, slot, id)
+                .with_context(|| format!("Cannot read input {id} in slot {slot}"))?;
+            if fixed_naga(link, &pair) {
+                // Verify intermediate states too. A first edit that would
+                // hide its sibling cannot be confirmed before the second.
+                let mut actions = [Some(pair[0].action), Some(pair[1].action)];
+                for (layer, change) in edits[&id].iter().enumerate() {
+                    let Some(a) = change else { continue };
+                    // Named macro IDs are resolved later. Recheck at commit.
+                    actions[layer] = if a.name.is_none() {
+                        Some(a.binding.encode()?)
+                    } else {
+                        None
+                    };
+                    if let [Some(a), Some(b)] = actions {
+                        distinct(id, a, b)?;
+                    }
+                }
+            }
+            original.insert(id, pair);
         }
     }
     Ok(StoredKeys {
@@ -531,6 +605,9 @@ impl StoredKeys {
                 if next.matches(expected[layer]) {
                     continue;
                 }
+                if fixed_naga(link, &expected) {
+                    distinct(id, next.action, expected[1 - layer].action)?;
+                }
                 guard(link)?;
                 let args = next.packet(route.op, [self.slot, id, layer as u8]);
                 // Do not retry a write after a timeout. The next review reads
@@ -575,7 +652,7 @@ pub(crate) fn reserved(link: &mut Link, tx: u8, slots: &[u8]) -> Result<BTreeSet
             // Include references from transient samples too. A free ID in
             // the directory might still have been used by a button. This
             // scan authorizes allocation only, never deletion.
-            route.observe_layers(link, slot, id, |_, _, Record { action, .. }| {
+            let verified = route.observe_layers(link, slot, id, |_, _, Record { action, .. }| {
                 match action[0] {
                     // Macro IV is a sequence. It still stores its ID in
                     // the same first two bytes as the three editable modes.
@@ -596,6 +673,17 @@ pub(crate) fn reserved(link: &mut Link, tx: u8, slots: &[u8]) -> Result<BTreeSet
                 }
                 Ok(())
             })?;
+            // A paired read can verify a remap while still being too
+            // ambiguous to authorize a new macro allocation.
+            if naga_layer_pair(link) {
+                ensure!(
+                    verified
+                        .iter()
+                        .enumerate()
+                        .all(|(i, r)| usize::from(r.reported) == i),
+                    "Cannot verify macro references on input {id} in slot {slot}"
+                );
+            }
         }
     }
     ensure!(

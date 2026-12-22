@@ -352,7 +352,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!((filtered.len(), models.len()), (141, 29));
+        assert_eq!((filtered.len(), models.len()), (145, 31));
         assert!(!models.contains("00E7") && !models.contains("00F1"));
     }
     #[test]

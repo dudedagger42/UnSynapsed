@@ -46,6 +46,27 @@ impl Inline {
     pub(super) fn proposed(&self) -> bool {
         self.link.is_some()
     }
+    // A named local macro is inert on devices with no macro bank. Never
+    // persist the proposed function key before the desktop has approved it.
+    fn macro_draft(&self, binding: &Binding) -> Option<crate::product::Assignment> {
+        let link = self.link.as_ref()?;
+        let Destination::Macro { name, method, .. } = &link.action else {
+            return None;
+        };
+        if self.unfinished() || link.chord.binding() != *binding {
+            return None;
+        }
+        let (kind, count) = method.pair();
+        Some(crate::product::Assignment {
+            binding: Binding {
+                kind,
+                count,
+                value: 0,
+                ..Default::default()
+            },
+            name: Some(name.clone()),
+        })
+    }
     pub(super) fn unfinished(&self) -> bool {
         self.panel.is_some()
             || self.picker.is_some()
@@ -55,6 +76,15 @@ impl Inline {
                 .link
                 .as_ref()
                 .is_some_and(|l| !sensitivity::can_bind(&l.action, l.chord))
+    }
+}
+impl State {
+    pub(in crate::ui) fn unapproved_macro(
+        &self,
+        binding: &Binding,
+    ) -> Option<crate::product::Assignment> {
+        self.awaiting_approval()
+            .then(|| self.inline.macro_draft(binding))?
     }
 }
 pub(super) fn next_chord(
@@ -594,6 +624,7 @@ impl App {
         if current.kind.is_macro()
             && self.shortcuts.panel().is_none()
             && !local
+            && binding.is_none()
             && small(ui, Extra::DesktopMacro.label())
                 .on_hover_text(
                     "Run this macro on the computer instead of using a hardware macro slot.",
@@ -747,11 +778,16 @@ impl App {
             None
         };
         if let Some((name, method)) = selected {
-            self.select_desktop_macro(Some(name.clone()), method);
-            self.shortcuts.inline.original_macro = Some((name, method));
+            self.reopen_macro_picker(Some(name), method);
             return true;
         }
         false
+    }
+    // Reopening a saved draft is not an edit. Only a new choice, a change
+    // to playback or a proposed trigger should prompt when leaving.
+    pub(in crate::ui) fn reopen_macro_picker(&mut self, name: Option<String>, method: Playback) {
+        self.select_desktop_macro(name.clone(), method);
+        self.shortcuts.inline.original_macro = name.map(|n| (n, method));
     }
     pub(in crate::ui) fn select_desktop_macro(&mut self, name: Option<String>, method: Playback) {
         self.start_extra(Extra::DesktopMacro);
@@ -1143,6 +1179,56 @@ mod tests {
             })
             .is_none()
         );
+    }
+    #[test]
+    fn saved_macro_picker_only_flags_changes_to_the_existing_draft() {
+        let mut app = App::workspace(&Context::default());
+        app.reopen_macro_picker(Some("Example".into()), Playback::Multiple(3));
+        let draft = &mut app.shortcuts.inline;
+        assert!(!draft.pending_content());
+        draft.method = Playback::Once;
+        assert!(draft.pending_content());
+        draft.method = Playback::Multiple(3);
+        assert!(!draft.pending_content());
+        draft.sequence = Some("Another".into());
+        assert!(draft.pending_content());
+    }
+    #[test]
+    fn pending_macro_keeps_the_local_name_and_playback_but_not_the_proposed_key() {
+        for method in [
+            Playback::Once,
+            Playback::Multiple(3),
+            Playback::Toggle,
+            Playback::Held,
+            Playback::Queue,
+        ] {
+            let chord = Chord {
+                usage: 104,
+                mods: 0,
+            };
+            let mut inline = Inline {
+                link: Some(Link {
+                    chord,
+                    action: Destination::Macro {
+                        name: "Example".into(),
+                        revision: [0; 32],
+                        method,
+                    },
+                    enabled: true,
+                }),
+                ..Default::default()
+            };
+            let draft = inline.macro_draft(&chord.binding()).unwrap();
+            assert_eq!(draft.name.as_deref(), Some("Example"));
+            assert_eq!(draft.binding.value, 0);
+            assert_eq!(draft.binding.kind, method.pair().0);
+            assert_eq!(Playback::from_binding(&draft.binding), method);
+            let mut other = chord;
+            other.usage += 1;
+            assert!(inline.macro_draft(&other.binding()).is_none());
+            inline.panel = Some(Extra::DesktopMacro);
+            assert!(inline.macro_draft(&chord.binding()).is_none());
+        }
     }
     #[test]
     fn back_retains_the_whole_macro_proposal_and_rejects_a_changed_library() {

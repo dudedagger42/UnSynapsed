@@ -1319,7 +1319,8 @@ impl App {
                 // choices. Keep the reading visible with no button selected.
                 let unlisted_rate = matches!(*old, Value::Polling(hz)
                     if hz > rate_limit || !c.rates_for(pid).contains(&hz));
-                if menu && (*old != *edit || unlisted_rate) && !matches!(c, Control::Threshold(_)) {
+                let rate_differs = matches!(old, Value::Polling(_)) && stored.is_some_and(|v| v != *old);
+                if menu && (*old != *edit || unlisted_rate || rate_differs) && !matches!(c, Control::Threshold(_)) {
                     caption(ui, format!("On device · {}", reading(pid, *c, *old)));
                 }
                 let mut options = if stored == Some(*edit) || crate::catalog::local_stages(pid) && matches!(edit, Value::Dpi(..)) {
@@ -1337,7 +1338,13 @@ impl App {
                 }
                 let old_options = options.clone();
                 dependencies.gate(ui, *c, *edit);
-                if let Value::Oled(crate::catalog::oled::Setting::Active, n) = edit
+                let mut rate_click = false;
+                if let Value::Polling(hz) = edit {
+                    // A local profile may already highlight this rate even
+                    // though the current connection still reports another.
+                    rate_click = polling_editor(ui, pid, *c, hz, rate_limit)
+                        && (*old != *edit || stored != Some(*edit));
+                } else if let Value::Oled(crate::catalog::oled::Setting::Active, n) = edit
                     && filter.is_some()
                 {
                     self.product.oled.select(ui, pid, n);
@@ -1350,6 +1357,10 @@ impl App {
                 }
                 if let Some(hz) = unavailable {
                     caption(ui, format!("Saved in this profile · {hz} Hz. Unavailable on this connection."));
+                } else if let Some(Value::Polling(hz)) = stored
+                    && Some(*old) != stored
+                {
+                    caption(ui, format!("Saved in this profile · {hz} Hz"));
                 }
                 if matches!(edit, Value::Polling(_))
                     && let Some(note) = crate::catalog::polling::mouse_hint(
@@ -1362,29 +1373,31 @@ impl App {
                     self.hardware.stage_draft = Some((*edit, options.clone()));
                 }
                 let can_save = savable(pid, *c, *edit);
-                let committed = finished_edit(ui, ui.id().with("live"), Some(before), Some(*edit));
+                let committed = finished_edit(ui, ui.id().with("live"), Some(before), Some(*edit))
+                    || (rate_click && ui.input(|i| i.focused));
                 let change = Change {
                     pid,
                     control: *c,
                     previous: *old,
                     next: *edit,
                 };
-                let changed = old != edit
-                    && can_save
-                    && match (*old, *edit) {
+                let differs = |v: Value| *old != v
+                    && match (*old, v) {
+                        (Value::Threshold(a), Value::Threshold(b)) => power::threshold_percent(a) != power::threshold_percent(b),
                         (Value::Dynamic(a), Value::Dynamic(b)) => !a.matches(b),
                         (Value::Picture(a), Value::Picture(b)) => !a.same(b),
                         (Value::Framing(a), Value::Framing(b)) => a.axes != b.axes,
                         (Value::Optics(a), Value::Optics(b)) => !a.same(b),
                         _ => true,
                     };
+                let changed = can_save && differs(*edit);
                 let metadata = options_changed(ui, &old_options, &options);
                 let commit = ready && can_save && (committed || metadata || choice == Choice::Save);
                 let live_only = c.live_only();
                 // Keep the same profile for these controls on the device
                 // page and in Devices & Modules.
                 let remember = filter.is_some()
-                    || matches!(c, Control::Threshold(_))
+                    || power_or_polling(*c)
                     || (crate::catalog::audio_restore::eligible(*c)
                         && crate::catalog::audio_restore::supported(pid));
                 if remember && !live_only && commit {
@@ -1394,6 +1407,12 @@ impl App {
                     !preview && ready && changed && committed && !matches!(*c, Control::Tracking | Control::SurfaceTracking | Control::Cooler(_) | Control::Ports);
                 if immediate {
                     write = Some(change);
+                }
+                if !preview && ready && !commit && *old == *edit && power_or_polling(*c)
+                    && let Some(value) = stored.filter(|v| differs(*v))
+                    && command(ui, format!("Apply saved {}", reading(pid, *c, value))).clicked()
+                {
+                    write = Some(Change { next: value, ..change });
                 }
                 if !preview
                     && ready
@@ -1599,6 +1618,32 @@ impl Browser {
     }
 }
 
+fn power_or_polling(c: Control) -> bool {
+    matches!(
+        c,
+        Control::Threshold(_)
+            | Control::Sleep(_)
+            | Control::Polling(_)
+            | Control::ProfilePolling(_)
+            | Control::FastPolling { .. }
+    )
+}
+
+// The Synapse mouse payload has one lowPowerMode and powerSavingValue
+// per profile, but separate pollingRate and pollingRateWireless fields.
+// As in the importer, project only to connections with a matching control.
+fn shared_power(p: &crate::catalog::Product, key: &str, v: Value) -> bool {
+    p.family == "Mouse"
+        && matches!(p.variant, "Main" | "Receiver")
+        && p.controls.iter().copied().any(|c| {
+            matches!(
+                (c, v),
+                (Control::Threshold(_), Value::Threshold(_)) | (Control::Sleep(_), Value::Sleep(_))
+            ) && c.label() == key
+                && compatible(p.pid, v, v, c)
+        })
+}
+
 fn save_setting(
     profiles: &mut crate::product::Profiles,
     name: String,
@@ -1658,12 +1703,16 @@ fn save_setting(
             .or_default()
             .insert(pid, options);
     }
-    let fields = profiles
-        .settings
-        .entry(name)
-        .or_default()
-        .entry(pid)
-        .or_default();
+    let routes = profiles.settings.entry(name).or_default();
+    if let Some(p) = PRODUCTS.get(&pid).filter(|p| shared_power(p, &key, v)) {
+        for other in PRODUCTS
+            .values()
+            .filter(|q| q.pid != pid && q.model == p.model && shared_power(q, &key, v))
+        {
+            routes.entry(other.pid).or_default().insert(key.clone(), v);
+        }
+    }
+    let fields = routes.entry(pid).or_default();
     // A full profile applies the table first, then the single DPI. Mirror a
     // changed selection so the older scalar cannot undo the user's choice.
     if matches!(v, Value::Stages { .. })
@@ -1746,12 +1795,33 @@ pub(super) fn editor_settings(
     profiles: &crate::product::Profiles,
     p: &crate::catalog::Product,
 ) -> std::collections::BTreeMap<String, Value> {
-    let mut settings = profiles
-        .settings
-        .get(&profiles.selected)
+    let routes = profiles.settings.get(&profiles.selected);
+    let mut settings = routes
         .and_then(|s| s.get(&p.pid))
         .cloned()
         .unwrap_or_default();
+    // Older versions saved a device-wide edit only on the open connection.
+    // Fill gaps in this view without changing existing per-connection data.
+    if p.family == "Mouse"
+        && let Some(routes) = routes
+    {
+        for (&pid, values) in routes {
+            let Some(other) = PRODUCTS
+                .get(&pid)
+                .filter(|q| q.pid != p.pid && q.model == p.model)
+            else {
+                continue;
+            };
+            for (key, &v) in values {
+                if !settings.contains_key(key)
+                    && shared_power(other, key, v)
+                    && shared_power(p, key, v)
+                {
+                    settings.insert(key.clone(), v);
+                }
+            }
+        }
+    }
     migrate_editor_values(p.pid, &mut settings);
     if let Some(prefs) = profiles.preferences.get(&profiles.selected) {
         for (key, value) in p.profile_values(prefs) {
@@ -2063,6 +2133,26 @@ pub(super) fn rate_button(ui: &mut Ui, rate: u16, active: bool) -> bool {
     )
     .on_hover_text(format!("{rate} Hz"))
     .clicked()
+}
+fn polling_editor(ui: &mut Ui, pid: u16, c: Control, hz: &mut u16, limit: u16) -> bool {
+    let mut clicked = false;
+    ui.horizontal_wrapped(|ui| {
+        for &rate in c.rates_for(pid).iter().filter(|&&rate| rate <= limit) {
+            if rate_button(ui, rate, *hz == rate) {
+                *hz = rate;
+                clicked = true;
+            }
+        }
+    });
+    if c.rates_for(pid).iter().any(|hz| *hz > limit) {
+        caption(
+            ui,
+            format!(
+                "Up to {limit} Hz on this connection. Higher rates require a compatible receiver with one device paired."
+            ),
+        );
+    }
+    clicked
 }
 fn tracking_key(label: &str) -> String {
     preference_key("Calibration", "Smart Tracking", label)
@@ -2849,21 +2939,7 @@ fn value_editor(
             }
         }
         (_, Value::Polling(hz)) => {
-            ui.horizontal_wrapped(|ui| {
-                for &rate in c.rates_for(pid).iter().filter(|&&rate| rate <= rate_limit) {
-                    if rate_button(ui, rate, *hz == rate) {
-                        *hz = rate;
-                    }
-                }
-            });
-            if c.rates_for(pid).iter().any(|hz| *hz > rate_limit) {
-                caption(
-                    ui,
-                    format!(
-                        "Up to {rate_limit} Hz on this connection. Higher rates require a compatible receiver with one device paired."
-                    ),
-                );
-            }
+            polling_editor(ui, pid, c, hz, rate_limit);
         }
         (Control::Rotation, Value::Rotation(on, degrees)) => sensor::rotation(ui, on, degrees),
         (Control::Dynamic, Value::Dynamic(config)) => sensor::dynamic(ui, config),
@@ -3349,7 +3425,7 @@ mod tests {
         }
         let saved = editor_settings(&profiles, p);
         assert_eq!(saved[&key], Value::Threshold(13));
-        assert!(editor_settings(&profiles, &PRODUCTS[&0xab]).is_empty());
+        assert_eq!(editor_settings(&profiles, &PRODUCTS[&0xab]), saved);
         assert_eq!(
             threshold_status(Some(77), Some(saved[&key])),
             "On device 30% · Saved in this profile 5%"
@@ -3367,6 +3443,110 @@ mod tests {
             browser.readings,
             [(c, Ok(Value::Threshold(77)), Some(Value::Threshold(77)))]
         );
+    }
+
+    #[test]
+    fn a_polling_rate_highlight_does_not_count_as_an_explicit_click() {
+        let ctx = Context::default();
+        let pid = 0xaa;
+        let control = *PRODUCTS[&pid]
+            .controls
+            .iter()
+            .find(|c| c.label() == "Polling")
+            .unwrap();
+        let mut rate = 500;
+        let mut draw = |events, expected| {
+            let mut clicked = false;
+            let frame = crate::ui::offscreen_frame(
+                &ctx,
+                RawInput {
+                    events,
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(340., 130.))),
+                    ..Default::default()
+                },
+                |ui| {
+                    clicked |= polling_editor(ui, pid, control, &mut rate, 1000);
+                },
+            );
+            assert_eq!(clicked, expected);
+            frame
+        };
+        let pos = draw(vec![], false)
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                Shape::Text(t) if t.galley.text() == "500" => Some(t.pos + t.galley.size() * 0.5),
+                _ => None,
+            })
+            .unwrap();
+        let click = |pressed| Event::PointerButton {
+            pos,
+            pressed,
+            button: PointerButton::Primary,
+            modifiers: Modifiers::NONE,
+        };
+        draw(vec![Event::PointerMoved(pos), click(true)], false);
+        draw(vec![click(false)], true);
+        draw(vec![], false);
+        assert_eq!(rate, 500);
+    }
+
+    #[test]
+    fn older_profiles_fill_only_missing_device_wide_power_settings() {
+        use crate::product::Profiles;
+        let p = &PRODUCTS[&0xaa];
+        let receiver = &PRODUCTS[&0xab];
+        let mut profiles = Profiles::default();
+        let threshold = "Low battery threshold";
+        let sleep = "Sleep after inactivity";
+        let wired = std::collections::BTreeMap::from([
+            (threshold.into(), Value::Threshold(77)),
+            (sleep.into(), Value::Sleep(120)),
+            ("Polling".into(), Value::Polling(500)),
+            ("Smart-Reel".into(), Value::Toggle(true)),
+        ]);
+        let radio = std::collections::BTreeMap::from([
+            (threshold.into(), Value::Threshold(64)),
+            ("Polling".into(), Value::Polling(1000)),
+        ]);
+        profiles.settings.insert(
+            profiles.selected.clone(),
+            [(p.pid, wired.clone()), (receiver.pid, radio)].into(),
+        );
+        let original = profiles.clone();
+        let saved = editor_settings(&profiles, receiver);
+        assert_eq!(saved[threshold], Value::Threshold(64));
+        assert_eq!(saved[sleep], Value::Sleep(120));
+        assert_eq!(saved["Polling"], Value::Polling(1000));
+        assert!(!saved.contains_key("Smart-Reel"));
+        for id in [0xac, 0xcc] {
+            // Bluetooth and a different mouse
+            assert!(editor_settings(&profiles, &PRODUCTS[&id]).is_empty());
+        }
+        assert_eq!(profiles, original);
+        for (k, v) in [
+            (threshold, Value::Threshold(39)),
+            (sleep, Value::Sleep(300)),
+            ("Polling", Value::Polling(125)),
+        ] {
+            save_setting(
+                &mut profiles,
+                "Default".into(),
+                receiver.pid,
+                k.into(),
+                v,
+                StageOptions::default(),
+            );
+        }
+        for (id, hz) in [(p.pid, 500), (receiver.pid, 125)] {
+            let settings = &profiles.settings["Default"][&id];
+            assert_eq!(settings[threshold], Value::Threshold(39));
+            assert_eq!(settings[sleep], Value::Sleep(300));
+            assert_eq!(settings["Polling"], Value::Polling(hz));
+        }
+        assert_eq!(profiles.settings["Default"].len(), 2);
+        profiles.selected = "Other".into();
+        assert!(editor_settings(&profiles, p).is_empty());
     }
 
     #[test]

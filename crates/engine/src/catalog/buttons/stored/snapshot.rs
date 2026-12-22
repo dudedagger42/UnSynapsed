@@ -24,7 +24,7 @@ pub(crate) fn snapshot_keys(l: &mut Link, slot: u8, warnings: &mut Vec<String>) 
         if !seen.insert(id) {
             continue;
         }
-        let pair = (p.pid == TRINITY)
+        let pair = (p.pid == TRINITY || naga_layer_pair(l))
             .then(|| route.layers(l, slot, id))
             .transpose()
             .with_context(|| format!("Cannot verify {} in slot {slot}", b.label))?;

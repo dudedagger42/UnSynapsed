@@ -87,7 +87,7 @@ pub fn read(p: &Product, mut link: Link) -> Result<(Readings, String)> {
     let (before, rows) = verified_controls(p, &mut link)?;
     // Check the saved selector independently when a live rate was read.
     // Do not promote this diagnostic value to an editable control.
-    if let Some((c, _)) = rows.iter().find(|(c, result)| {
+    if let Some((c, Ok(Value::Polling(live)))) = rows.iter().find(|(c, result)| {
         matches!(
             c,
             Control::FastPolling {
@@ -103,6 +103,7 @@ pub fn read(p: &Product, mut link: Link) -> Result<(Readings, String)> {
             "Active profile changed during read"
         );
         let saved = match c.read_at(&mut link, slot) {
+            Ok(Value::Polling(hz)) if hz != *live => format!("{hz} Hz (live {live} Hz)"),
             Ok(Value::Polling(hz)) => format!("{hz} Hz"),
             _ => "unavailable".into(),
         };

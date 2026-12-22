@@ -81,7 +81,7 @@ pub(super) fn compare(
     result
 }
 
-fn target_path(name: &str, pid: u16) -> bool {
+pub(crate) fn target_path(name: &str, pid: u16) -> bool {
     let mut part = name.split('#');
     if !part
         .next()

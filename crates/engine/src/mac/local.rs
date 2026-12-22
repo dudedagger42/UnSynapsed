@@ -7,6 +7,7 @@ use std::collections::VecDeque;
 const MAX_REPORT: usize = 256;
 const QUEUE_LIMIT: usize = 64;
 const ALLOWED: u16 = 1 | (1 << 2) | (1 << 4) | (1 << 5) | (1 << 11);
+type UsbDescriptor = (Owned, i32, Vec<u8>);
 
 struct State {
     sender: Ref,
@@ -218,15 +219,9 @@ impl LocalInput {
         Ok(sources)
     }
 
-    pub fn open(pid: u16, accepts: impl Fn(&[u8]) -> u16) -> Result<Vec<(Self, Vec<u8>)>> {
-        if pid == crate::catalog::onboard::pod::PID {
-            return Self::open_pod(pid, accepts);
-        }
+    fn usb_descriptors(pid: u16) -> Result<Vec<UsbDescriptor>> {
         let key = cf_string(c"ReportDescriptor")?;
-        let mut selected = Vec::new();
-        let mut location = None;
-        let mut interfaces = Vec::new();
-        let mut seen = 0;
+        let mut descriptors = Vec::new();
         for d in devices()? {
             if prop(&d, c"VendorID") != 0x1532
                 || prop(&d, c"ProductID") != i32::from(pid)
@@ -241,6 +236,27 @@ impl LocalInput {
             let Some(desc) = descriptor(&d, &key)? else {
                 continue;
             };
+            descriptors.push((d, interface, desc));
+        }
+        Ok(descriptors)
+    }
+
+    pub(crate) fn descriptors(pid: u16) -> Result<Vec<Vec<u8>>> {
+        Ok(Self::usb_descriptors(pid)?
+            .into_iter()
+            .map(|(_, _, desc)| desc)
+            .collect())
+    }
+
+    pub fn open(pid: u16, accepts: impl Fn(&[u8]) -> u16) -> Result<Vec<(Self, Vec<u8>)>> {
+        if pid == crate::catalog::onboard::pod::PID {
+            return Self::open_pod(pid, accepts);
+        }
+        let mut selected = Vec::new();
+        let mut location = None;
+        let mut interfaces = Vec::new();
+        let mut seen = 0;
+        for (d, interface, desc) in Self::usb_descriptors(pid)? {
             let mask = accepts(&desc);
             if mask == 0 {
                 continue;

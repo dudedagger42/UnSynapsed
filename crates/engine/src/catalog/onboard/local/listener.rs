@@ -131,6 +131,7 @@ fn open(pid: u16, accepts: impl Fn(&[u8]) -> u16) -> Result<Vec<(Device, Vec<u8>
 struct Source {
     device: Device,
     mask: u16,
+    mouse_keys: Option<reports::MouseKeys>,
     media: Option<wheel::Layout>,
     relative: Option<wheel::Layout>,
     #[cfg(target_os = "macos")]
@@ -269,7 +270,14 @@ impl Listener {
                 wheel: None,
             });
         }
-        let accepts = |d: &[u8]| mask(wanted, d);
+        let accepts = |d: &[u8]| {
+            let bits = mask(wanted, d);
+            if wanted & SPECIAL != 0 && reports::MouseKeys::layout(pid, d).is_some() {
+                bits | SPECIAL
+            } else {
+                bits
+            }
+        };
         #[cfg(target_os = "macos")]
         let devices = Device::open(pid, |desc| report_ids(accepts(desc)))?;
         #[cfg(not(target_os = "macos"))]
@@ -290,6 +298,7 @@ impl Listener {
             sources.push(Source {
                 device,
                 mask: bits,
+                mouse_keys: reports::MouseKeys::layout(pid, &desc),
                 media: wheel::consumer(&desc).filter(|_| bits & MEDIA != 0),
                 relative: wheel::relative(&desc).filter(|_| bits & RELATIVE != 0),
                 #[cfg(target_os = "macos")]
@@ -353,7 +362,11 @@ impl Listener {
                         consume(Signal::Wheel, Sample::Pulse(v))?;
                     }
                 } else if s.mask & (SPECIAL | DYNAMIC) != 0 && data[0] == 4 {
-                    let keys = key_report(s.mask, data).context("Unexpected special-key report")?;
+                    let keys = match &s.mouse_keys {
+                        Some(layout) => layout.decode(data),
+                        None => key_report(s.mask, data),
+                    }
+                    .context("Unexpected special-key report")?;
                     consume(Signal::Special, Sample::Keys(keys))?;
                 } else if s.mask & POD != 0 && data[0] == 1 {
                     if let Some(gesture) = pod::decode(data) {

@@ -192,8 +192,12 @@ pub fn decode(bytes: &[u8], mask: u16, slot: u8, zone: u8) -> Result<Value> {
         bail!("Incomplete effect response")
     };
     ensure!(
-        s == slot && z == zone && id < 16 && mask & (1 << id) != 0,
-        "Unexpected lighting profile, zone or effect"
+        s == slot && z == zone,
+        "0F/82 expected slot {slot}, zone {zone}, received slot {s}, zone {z}"
+    );
+    ensure!(
+        id < 16 && mask & (1 << id) != 0,
+        "0F/82 slot {slot}, zone {zone} reported ID {id} outside supported effects {mask:04X}"
     );
     let palette = match n {
         0 => Palette::Random,

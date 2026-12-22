@@ -18,7 +18,9 @@ use std::{
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
+mod diagnostic;
 mod listener;
+pub use diagnostic::special_input_diagnostic;
 mod maps;
 pub mod record_switch;
 pub use listener::{

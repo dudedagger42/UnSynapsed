@@ -58,6 +58,7 @@ impl App {
     pub(in crate::ui) fn inactive_catalog_edit(&self, job: &Job) -> bool {
         let pid = match job {
             Job::Boss(_) => crate::product::boss::MODEL,
+            Job::StoreButton(plan) => plan.target().pid,
             // Regular button edits use bank zero. Perfect 180 transitions
             // also touch a stored assignment and need the linked slot.
             Job::Button(target, Some(edit)) => {
