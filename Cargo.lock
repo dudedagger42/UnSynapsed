@@ -4311,6 +4311,7 @@ dependencies = [
  "cpal",
  "crossbeam-queue",
  "csv",
+ "directories",
  "dispatch2",
  "flate2",
  "futures-lite",

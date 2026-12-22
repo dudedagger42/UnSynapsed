@@ -553,6 +553,32 @@ pub fn usb_identity(name: Option<&str>, revision: Option<u16>) -> String {
     format!(" · USB product {name} · bcdDevice {revision}")
 }
 
+/// One HID collection of a Razer device. It carries no path or serial.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Collection {
+    pub pid: u16,
+    pub interface: i32,
+    pub usage: (u16, u16),
+}
+/// Every Razer HID collection the system lists, without opening any.
+pub fn collections() -> Result<Vec<Collection>> {
+    #[cfg(target_os = "macos")]
+    let mut all = crate::mac::collections()?;
+    #[cfg(not(target_os = "macos"))]
+    let mut all: Vec<_> = hidapi::HidApi::new()?
+        .device_list()
+        .filter(|d| d.vendor_id() == 0x1532)
+        .map(|d| Collection {
+            pid: d.product_id(),
+            interface: d.interface_number(),
+            usage: (d.usage_page(), d.usage()),
+        })
+        .collect();
+    all.sort();
+    all.dedup();
+    Ok(all)
+}
+
 pub fn inventory() -> Result<String> {
     let mut out = String::new();
     for pid in connected()? {

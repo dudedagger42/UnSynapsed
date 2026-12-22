@@ -496,6 +496,29 @@ impl Product {
         };
         Ok(Link { pid: self.pid, io })
     }
+    /// The USB interface that carries this connection's controls.
+    pub fn control_interface(&self) -> Option<i32> {
+        self.interface
+    }
+    /// Whether every control uses the common 90-byte report on one HID
+    /// interface. Opening the other protocols can take more than reads.
+    pub fn common_protocol(&self) -> bool {
+        self.interface.is_some()
+            && !self.bluetooth
+            && ![0x53e, 0x30a, 0x301, hanbo::PID].contains(&self.pid)
+            && gamepad::layout(self.pid).is_none()
+            && audio::layout(self.pid).is_none()
+            && kraken::route(self.pid).is_none()
+            && !matches!(self.controls.first(), Some(Control::Sound(_)))
+            && !nxp::known(self.pid)
+            && !stream::known(self.pid)
+            && !ble::known(self.pid)
+            && !microphone::supported(self.pid)
+            && !display::supported(self.pid)
+            && !camera::supported(self.pid)
+            && !switchblade::supported(self.pid)
+            && !room_lights::supported(self.pid)
+    }
     pub fn battery_control(&self) -> Option<&Control> {
         self.controls
             .iter()
@@ -2311,6 +2334,12 @@ fn fan_speed(link: &mut Link, port: u8, ports: &[u8]) -> Result<Value> {
 
 fn read_controls(p: &Product, link: &mut Link) -> Readings {
     read_controls_with(p, link, Control::read)
+}
+
+/// The active slot and every control for a device report. The caller limits
+/// the link to reads.
+pub(crate) fn report_controls(p: &Product, link: &mut Link) -> (Result<Option<u8>>, Readings) {
+    (onboard::baseline(link), read_controls(p, link))
 }
 
 fn verified_controls(p: &Product, link: &mut Link) -> Result<(Option<u8>, Readings)> {

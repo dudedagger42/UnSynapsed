@@ -13,6 +13,7 @@ pub fn discover(usb: &[u16]) -> (Routes, bool) {
         .filter(|(pid, _)| usb.contains(pid))
         .filter_map(|&(pid, _)| {
             let mut link = open_receiver(pid).ok()?;
+            link.io = Box::new(crate::link::ReadOnly(link.io));
             Inventory::read(&mut link).ok()
         });
     let mut shared_dock = false;
@@ -77,6 +78,16 @@ pub fn dedicated(pid: u16, routes: &Routes) -> Result<Link> {
 /// receiver selected by --via. Do not include names or USB paths.
 pub fn diagnostic(pid: u16, receiver: u16) -> Result<(Link, String)> {
     diagnostic_on(pid, open_receiver(receiver)?)
+}
+/// The same check behind a transport that can stop it at any request.
+pub fn diagnostic_guarded(
+    pid: u16,
+    receiver: u16,
+    guard: impl FnOnce(Box<dyn crate::link::Transport>) -> Box<dyn crate::link::Transport>,
+) -> Result<Link> {
+    let mut link = open_receiver(receiver)?;
+    link.io = guard(link.io);
+    diagnostic_on(pid, link).map(|(link, _)| link)
 }
 
 fn diagnostic_on(pid: u16, mut receiver: Link) -> Result<(Link, String)> {

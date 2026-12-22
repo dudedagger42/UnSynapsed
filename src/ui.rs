@@ -50,8 +50,10 @@ mod style;
 mod switching;
 mod sync;
 mod units;
+pub(crate) use desktop::preferences::saved_lighting;
 pub(crate) use units::Window;
 mod firmware;
+mod problem;
 mod updates;
 mod welcome;
 mod window;
@@ -130,6 +132,7 @@ pub struct App {
     startup: window::Startup,
     updates: updates::State,
     firmware: firmware::State,
+    report: problem::Report,
     // Stop local input and restore temporary wheel modes before Worker::drop.
     game_keys: game_keys::State,
     turns: Vec<crate::catalog::turn::Rule>,
@@ -247,6 +250,7 @@ impl App {
             startup: window::Startup::Normal,
             updates: Default::default(),
             firmware: Default::default(),
+            report: Default::default(),
             worker: Worker::start(wake(ctx)),
             writes: Default::default(),
             switching: Default::default(),
@@ -551,6 +555,7 @@ impl App {
         self.editor.loading = false;
         let reason = "Device worker stopped. Reopen UnSynapsed to reconnect.";
         self.firmware.stopped(reason);
+        self.report.stopped(reason);
         self.pair.checked(Err(reason.into()));
         self.pair.finished(Err(reason.into()));
         self.msg = reason.into();
@@ -737,6 +742,7 @@ impl App {
                 Reply::OnboardReview(review) => self.onboard_reviewed(completed, review),
                 Reply::OnboardStored(review) => self.remember_onboard(*review),
                 Reply::Panel(pid, result) => self.panel_result(pid, result),
+                Reply::Report(result) => self.report.received(event.completed, result),
                 Reply::LightingRules(status) => self.hardware.lighting_rules = status,
                 Reply::PowerRules(status) => self.hardware.power_rules = status,
                 Reply::Cooling(status) => self.hardware.fan_rules = status,
@@ -1925,6 +1931,7 @@ impl eframe::App for App {
             std::mem::swap(&mut self.p, &mut self.desk.dock);
         }
         self.options(&ctx);
+        self.report_dialog(&ctx);
         if let Some(frame) = edits {
             frame.finish(self);
         }

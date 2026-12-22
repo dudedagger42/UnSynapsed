@@ -458,7 +458,32 @@ fn navigation(ui: &Ui, prefs: &Preferences) -> Option<TargetPage> {
     })
 }
 
+/// The saved lighting switches, for a report from the command line.
+pub(crate) fn saved_lighting() -> Option<(bool, bool)> {
+    let data = Preferences::read(&path().ok()?).ok()?;
+    Some((data.manage_lighting, data.game_lighting))
+}
 impl App {
+    /// Names the user chose. They must not end up in a report.
+    pub(in crate::ui) fn private_names(&self) -> Vec<String> {
+        let p = &self.desk.prefs.data;
+        let l = &self.library;
+        p.scenes
+            .keys()
+            .chain(p.timelines.keys())
+            .chain(p.games.keys())
+            .chain(p.games.values().map(|g| &g.title))
+            .chain(p.room.keys())
+            .chain(l.onboard.values())
+            .chain(l.profiles.iter().map(|p| &p.name))
+            .chain(l.profiles.iter().flat_map(|p| p.macro_names.values()))
+            .chain(self.snap.previous_names.values())
+            .chain(l.macros.iter().map(|m| &m.name))
+            .chain(l.products.values().flat_map(|p| p.entries.keys()))
+            .chain(self.snap.names.values())
+            .cloned()
+            .collect()
+    }
     pub(in crate::ui) fn key_navigation(&self) -> bool {
         self.desk.prefs.data.key_navigation
     }
@@ -573,6 +598,7 @@ impl App {
             || self.desk.more
             || self.desk.assignment
             || self.desk.message.is_some()
+            || self.report.open()
         {
             return;
         }
@@ -1007,6 +1033,12 @@ impl App {
                     .clicked()
                 {
                     self.go(Screen::Devices);
+                }
+                if command(ui, "Report a problem")
+                    .on_hover_text("Collect facts about your devices in a file for a bug report.")
+                    .clicked()
+                {
+                    self.report_problem(None);
                 }
                 if command(ui, "Connection status").clicked() {
                     self.go(Screen::General);

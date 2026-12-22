@@ -7,7 +7,7 @@ use unsynapsed_engine::mac;
 use unsynapsed_engine::simulation;
 use unsynapsed_engine::{
     bindings, brightness, catalog, chroma, device, game_keys, games, input_mode, lighting, link,
-    live_effects, model, pairing, panels, product, routes, studio, wheel,
+    live_effects, model, pairing, panels, product, report, routes, studio, wheel,
 };
 
 pub mod game_input;

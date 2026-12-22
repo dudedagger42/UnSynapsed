@@ -575,7 +575,7 @@ On Windows, **X** and **Alt+F4** hide the window when the tray icon is available
 
 On native Wayland with a tray icon, **X**, **Alt+F4** and the taskbar’s **Close** command remove the window from the taskbar. UnSynapsed keeps running with your drafts open. Choose **Show Window** in the tray or launch UnSynapsed again to return. **Minimize** keeps a taskbar entry. Choose **Exit** in the tray to quit. If the tray disappears, the window reopens. Without a tray, closing the window quits after any prompts for unsaved work.
 
-Exit the desktop app to run `--status`, `--probe`, `--check-device`, `--check-lighting` or `--read-controls`. Inventory, catalog queries and offline draft checks can run while the app is open.
+Exit the desktop app to run `--status`, `--probe`, `--check-device`, `--check-lighting`, `--device-report` or `--read-controls`. Inventory, catalog queries and offline draft checks can run while the app is open.
 
 ### Verify a download
 
@@ -618,6 +618,14 @@ The portable app needs its original filename and a writable folder. The updater 
 
 Maintainers can find build and signing instructions in [Preparing a release](releasing.md).
 
+### Report a problem
+
+Choose **Report a problem** in **Settings** or in a device’s options. UnSynapsed checks the device and shows the text. Click **Save**, then **Open GitHub issue**, and drag the file onto the page. UnSynapsed sends nothing itself.
+
+The report starts with what works, what does not and the likely cause. It only reads. It leaves out serial numbers, user names, folders, and profile, macro and game names.
+
+For a Razer device that UnSynapsed does not support yet, the report lists what the system knows: its IDs, interfaces, HID collections and report descriptors, and similar known models. UnSynapsed tries to open each collection on Windows and Linux, but sends no command. The end of the file repeats these facts as one JSON object per line for tools.
+
 ### Diagnostics
 
 On Windows, the portable executable opens as a desktop application. PowerShell can return the prompt before diagnostics finish. Use a pipeline when you need to wait for output.
@@ -639,6 +647,7 @@ On Windows, the portable executable opens as a desktop application. PowerShell c
 | `UnSynapsed --status` | Reads the connected USB list, V2 charge and verified V3 dock pairing. No writes. |
 | `UnSynapsed --check-device PID` | Checks one dedicated route, including the active settings, live bindings, both layers of all five saved profiles and macro references. It refuses USB writes and exits with an error on incomplete reads. Use 00F1 for Mouse Dock V2 Pro, 00E7 for V3 USB or 00E8 for its receiver. |
 | `UnSynapsed --check-lighting PID` | Reads the lighting zones, effects, profile and light map of a catalog connection. Reports why Gamer Room can or cannot play on it. It refuses USB writes. |
+| `UnSynapsed --device-report [PID]` | Saves a problem report as a text file on the desktop and prints its path. Without an ID it covers every connected Razer device. See [Report a problem](#report-a-problem). |
 | `UnSynapsed --probe` | Reads supported devices and prints a summary without serials, macro contents or key assignments. |
 | `UnSynapsed --check-drafts FILE` | Parses local drafts and checks their hardware encoding without opening the mouse. |
 | `UnSynapsed --check-buttons PID [DB]` | Previews assignments and supported profile settings for a hexadecimal connection ID. Leaves the library and device unchanged. |

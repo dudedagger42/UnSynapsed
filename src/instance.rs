@@ -106,7 +106,12 @@ impl Instance {
 pub fn diagnostic(command: &str) -> Result<Option<(File, File)>> {
     if !matches!(
         command,
-        "--status" | "--read-controls" | "--check-device" | "--check-lighting" | "--probe"
+        "--status"
+            | "--read-controls"
+            | "--check-device"
+            | "--check-lighting"
+            | "--probe"
+            | "--device-report"
     ) {
         return Ok(None);
     }

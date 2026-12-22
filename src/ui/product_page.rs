@@ -986,6 +986,9 @@ impl App {
                 "Local settings stay on this computer. Live controls update the device on selection or slider release after a successful read.",
             );
         }
+        if command(ui, "Report a problem").clicked() {
+            self.report_problem(Some(p.pid));
+        }
         for (i, &section) in tabs.iter().enumerate() {
             if section == "Overview" {
                 continue;
@@ -1893,6 +1896,10 @@ impl App {
             if crate::synapse::profiles::can_import(p) && command(ui, "Import Razer profiles").clicked() {
                 self.product.manage = false;
                 self.import_source(imports::Source::Product(p.pid));
+            }
+            if command(ui, "Report a problem").clicked() {
+                self.product.manage = false;
+                self.report_problem(Some(p.pid));
             }
             command(ui, "Close").clicked()
         });
