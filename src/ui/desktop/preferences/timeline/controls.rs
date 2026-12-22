@@ -259,6 +259,17 @@ impl App {
             .filter_map(|&t| self.studio_map(t).map(|layout| (t, layout)))
             .collect();
         self.panel_status(ui);
+        let state = &self.desk.prefs.studio;
+        let title = match state.name.trim() {
+            "" => "Timeline".to_owned(),
+            name => name.to_owned(),
+        };
+        let program = state
+            .draft
+            .validate()
+            .is_ok()
+            .then(|| Program::Layers(state.draft.clone()));
+        self.apply_control(ui, &title, program);
         let prefs = &mut self.desk.prefs;
         let mut request = None;
         let mut save = false;
@@ -348,5 +359,65 @@ mod tests {
         app.request_exit(&ctx);
         assert!(matches!(app.desk.prefs.studio.pending, Some(Intent::Exit)));
         assert!(!app.closing);
+    }
+    #[test]
+    fn apply_button_stays_visible_and_says_why_it_cannot_work() {
+        let ctx = Context::default();
+        let mut app = App::workspace(&ctx);
+        app.go(Screen::GamerRoom);
+        for (disabled, connected, reason) in [
+            (
+                false,
+                false,
+                "No connected device has lighting this app can play.",
+            ),
+            (
+                true,
+                true,
+                "Manage device lighting is off in Settings → UnSynapsed.",
+            ),
+            (
+                false,
+                true,
+                "BlackWidow V4 Tenkeyless Hyperspeed · Checking lighting…",
+            ),
+        ] {
+            app.online = false;
+            app.hardware.lighting_disabled = disabled;
+            app.hardware.connected.clear();
+            if connected {
+                app.hardware.connected.push(0x02D7);
+            }
+            let mut frame = || {
+                crate::ui::offscreen_frame(
+                    &ctx,
+                    RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(700., 500.))),
+                        ..Default::default()
+                    },
+                    |ui| app.studio_editor(ui),
+                )
+            };
+            frame();
+            let out = frame();
+            let texts: Vec<_> = out
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    Shape::Text(t) => Some((
+                        t.galley.text().to_owned(),
+                        t.visual_bounding_rect().bottom(),
+                    )),
+                    _ => None,
+                })
+                .collect();
+            assert!(
+                texts
+                    .iter()
+                    .any(|(t, y)| t == "Apply to devices" && *y < 200.),
+                "{texts:?}"
+            );
+            assert!(texts.iter().any(|(t, _)| t.contains(reason)), "{texts:?}");
+        }
     }
 }

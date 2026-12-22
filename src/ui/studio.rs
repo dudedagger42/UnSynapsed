@@ -688,12 +688,65 @@ impl App {
             self.stop_scene(id, None);
         }
     }
-    pub(super) fn scene_play_controls(&mut self, ui: &mut Ui, name: &str, program: Program) {
-        let targets: Vec<_> = self
-            .scene_outputs()
+    /// Connected devices that can play this program now.
+    fn playable(&self, program: &Program) -> Vec<Output> {
+        self.scene_outputs()
             .into_iter()
-            .filter(|&t| self.can_play_target(t) && self.scene_supported(&program, t))
+            .filter(|&t| self.can_play_target(t) && self.scene_supported(program, t))
+            .collect()
+    }
+    /// Why nothing can play this program. Always gives a reason.
+    fn apply_blocked(&self) -> String {
+        if self.hardware.lighting_disabled {
+            return "Manage device lighting is off in Settings → UnSynapsed.".into();
+        }
+        let candidates: Vec<_> = self
+            .hardware
+            .connected
+            .iter()
+            .filter(|&&pid| scenes::candidate(pid))
+            .filter_map(|pid| PRODUCTS.get(pid))
             .collect();
+        if candidates.is_empty() {
+            return "No connected device has lighting this app can play.".into();
+        }
+        candidates
+            .into_iter()
+            .map(|p| {
+                let reason = if self.panel(p.model).is_some() {
+                    "This device cannot play this effect.".into()
+                } else {
+                    self.lighting_problem(Output::Product(p.model))
+                        .unwrap_or_else(|| "Lighting is not ready.".into())
+                };
+                format!("{} · {reason}", p.name)
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+    /// The main button. It never disappears. When it cannot work it says why.
+    pub(super) fn apply_control(&mut self, ui: &mut Ui, name: &str, program: Option<Program>) {
+        let targets = program
+            .as_ref()
+            .map(|p| self.playable(p))
+            .unwrap_or_default();
+        let ready = !targets.is_empty() && self.scene_ready();
+        if primary(ui, "Apply to devices", ready)
+            && let Some(program) = &program
+        {
+            self.request_scene(
+                name.into(),
+                targets.iter().map(|t| (*t, program.clone())).collect(),
+            );
+        }
+        if program.is_none() {
+            caption(ui, "Finish editing this lighting first.");
+        } else if targets.is_empty() {
+            caption(ui, self.apply_blocked());
+        }
+    }
+    pub(super) fn scene_play_controls(&mut self, ui: &mut Ui, name: &str, program: Program) {
+        let targets = self.playable(&program);
         for (device, reason) in self.lighting_problems() {
             caption(ui, format!("{device} · {reason}"));
         }
