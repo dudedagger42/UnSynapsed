@@ -4275,7 +4275,6 @@ dependencies = [
  "unsynapsed-wifi",
  "ureq",
  "windows",
- "windows-core",
  "windows-sys 0.61.2",
  "x11rb",
  "zbus",
@@ -4377,10 +4376,8 @@ dependencies = [
  "ring",
  "serde",
  "serde_json",
- "tempfile",
  "unsynapsed-base",
  "unsynapsed-engine",
- "windows",
  "windows-sys 0.61.2",
  "x11rb",
 ]
