@@ -12,6 +12,7 @@ mod foreground;
 mod game_keys;
 mod games;
 mod hotkeys;
+mod input_mode;
 mod instance;
 mod launcher;
 mod lighting;

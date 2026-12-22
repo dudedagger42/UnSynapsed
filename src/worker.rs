@@ -12,8 +12,9 @@ use crate::{
         Area, DeleteTicket, EditTarget, Fields, MacroResolution, OnboardRequest, OnboardReview,
         Polling, Snapshot,
     },
-    foreground,
+    foreground, input_mode,
     link::Link,
+    live_effects::{FRAME, next_frame},
     model::*,
     wake::Wake,
 };
@@ -24,7 +25,6 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-pub(crate) mod input_mode;
 pub(crate) mod keymaps;
 pub(crate) mod profiles;
 pub enum Job {
@@ -357,18 +357,11 @@ impl Drop for Worker {
     }
 }
 
-const FRAME: Duration = Duration::from_millis(100);
 const PAIR_POLL: Duration = Duration::from_millis(40);
 const TICK: Duration = Duration::from_secs(1);
 const PRESENCE_INTERVAL: Duration = Duration::from_secs(2);
 const POWER_INTERVAL: Duration = Duration::from_secs(5);
 const INVENTORY_INTERVAL: Duration = Duration::from_secs(20);
-
-/// Keep both the maximum frame rate and the quiet period after transfers.
-/// A slow frame never causes a burst of catch-up requests.
-pub(crate) fn next_frame(start: Instant, end: Instant, quiet: Duration) -> Instant {
-    (start + FRAME).max(end + quiet)
-}
 
 impl Worker {
     pub fn manage_lighting(&self, enabled: bool) {
@@ -384,6 +377,17 @@ impl Worker {
         let id = RequestId(self.last_id);
         self.tx.send(Request { id, job }).map_err(|_| ())?;
         Ok(id)
+    }
+    /// Lets a listener thread change the device mode on this thread.
+    pub(crate) fn input_mode(&self) -> input_mode::Host {
+        let tx = self.tx.clone();
+        input_mode::Host::new(move |cmd| {
+            tx.send(Request {
+                id: RequestId(0),
+                job: Job::InputMode(cmd),
+            })
+            .is_ok()
+        })
     }
     /// `wake` runs on the worker thread after each delivery.
     pub fn start(wake: Wake) -> Self {

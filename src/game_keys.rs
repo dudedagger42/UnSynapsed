@@ -7,8 +7,8 @@ use crate::{
         onboard::actuation::priority::{Feature, Row, Rule},
     },
     foreground::Target,
+    input_mode,
     product::{Preference, Profiles, preference_key},
-    worker::input_mode,
 };
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};

@@ -13,7 +13,7 @@ use crate::{
         local::{TravelInput, desktop},
         output,
     },
-    worker::input_mode::{Host, Mode},
+    input_mode::{Host, Mode},
 };
 use anyhow::{Context, bail};
 use std::{
@@ -641,7 +641,7 @@ fn read(
     plan: &Plan,
     path: Option<&Path>,
     sensor: &TravelInput,
-    mode: &crate::worker::input_mode::Guard,
+    mode: &crate::input_mode::Guard,
     status: &Status,
     ports: &mut [pad::Output],
 ) -> Result<()> {

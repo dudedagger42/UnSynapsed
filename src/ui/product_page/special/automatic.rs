@@ -121,7 +121,7 @@ impl App {
                 pid,
                 &self.library,
                 eight,
-                &self.worker,
+                self.worker.input_mode(),
                 &self.local_approvals()[&pid],
             ) {
                 Ok(Some(session)) => {

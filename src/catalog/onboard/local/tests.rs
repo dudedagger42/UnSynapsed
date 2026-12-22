@@ -640,7 +640,7 @@ fn stick_sample(id: &str, eight: bool) -> Sample<'static> {
 
 #[test]
 fn manual_special_key_and_stick_tests_require_a_complete_vendor_cycle() -> Result<()> {
-    use crate::worker::input_mode::Mode;
+    use crate::input_mode::Mode;
     let (mut keys, mut directions) = (0, 0);
     for p in PRODUCTS
         .values()
@@ -778,7 +778,7 @@ fn mute_and_wheel_share_one_mode_and_native_mute_can_never_arm_or_play() -> Resu
     assert!(selection.wheel.unwrap().media);
     assert!(matches!(
         selection.mode,
-        Some(crate::worker::input_mode::Mode::Buttons { special: true, .. })
+        Some(crate::input_mode::Mode::Buttons { special: true, .. })
     ));
     s.state.isolated.store(true, Ordering::Release);
     assert!(feed(Signal::Consumer, Sample::Media(2)).is_err());
@@ -846,7 +846,7 @@ fn all_legacy_pad_controls_fit_including_eight_directions() -> Result<()> {
         assert!(selection.wheel.is_none());
         assert_eq!(
             selection.mode,
-            Some(crate::worker::input_mode::Mode::Stick { eight: true })
+            Some(crate::input_mode::Mode::Stick { eight: true })
         );
     }
     Ok(())

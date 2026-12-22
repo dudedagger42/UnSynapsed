@@ -540,7 +540,7 @@ impl App {
             );
         }
         if primary(ui, "Test inputs", ready) {
-            match local::Session::start(p.pid, &self.library, eight, &self.worker) {
+            match local::Session::start(p.pid, &self.library, eight, self.worker.input_mode()) {
                 Ok(s) => {
                     self.playback.insert(p.pid, s);
                 }

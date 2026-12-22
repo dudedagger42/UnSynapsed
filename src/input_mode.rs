@@ -1,7 +1,6 @@
 //! Temporary device modes for controls mapped by the host. The hardware
 //! worker owns each original link. Stop never reopens a device by PID.
 pub(crate) mod legacy;
-use super::{Job, Request, RequestId, Worker};
 use crate::{
     catalog::{
         PRODUCTS,
@@ -20,7 +19,7 @@ use std::{
     collections::BTreeMap,
     sync::{
         Arc, Mutex,
-        mpsc::{Sender, SyncSender, sync_channel},
+        mpsc::{SyncSender, sync_channel},
     },
     time::{Duration, Instant},
 };
@@ -50,27 +49,27 @@ pub(crate) struct Change {
     reply: SyncSender<Result<(), String>>,
 }
 
-pub(crate) struct Host(Sender<Request>);
-impl Worker {
-    pub(crate) fn input_mode(&self) -> Host {
-        Host(self.tx.clone())
-    }
-}
+/// Queues a command on the thread that owns the device links. The sender
+/// returns false once that thread has stopped.
+#[derive(Clone)]
+pub(crate) struct Host(Arc<dyn Fn(Command) -> bool + Send + Sync>);
 impl Host {
+    pub(crate) fn new(queue: impl Fn(Command) -> bool + Send + Sync + 'static) -> Self {
+        Self(Arc::new(queue))
+    }
+    fn send(&self, cmd: Command) -> Result<()> {
+        ensure!((self.0)(cmd), "Device worker stopped");
+        Ok(())
+    }
     fn change(&self, pid: u16, start: Option<(Mode, Health)>) -> Result<()> {
         let (reply, rx) = sync_channel(0);
         let deadline = Instant::now() + TIMEOUT;
-        self.0
-            .send(Request {
-                id: RequestId(0),
-                job: Job::InputMode(Command::Change(Change {
-                    pid,
-                    start,
-                    deadline,
-                    reply,
-                })),
-            })
-            .map_err(|_| anyhow::anyhow!("Device worker stopped"))?;
+        self.send(Command::Change(Change {
+            pid,
+            start,
+            deadline,
+            reply,
+        }))?;
         rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
             .context("Device mode did not respond")?
             .map_err(anyhow::Error::msg)
@@ -79,7 +78,7 @@ impl Host {
         let health = Arc::new(Mutex::new(Ok(Instant::now())));
         self.change(pid, Some((mode, health.clone())))?;
         Ok(Guard {
-            host: Some(Host(self.0.clone())),
+            host: Some(self.clone()),
             pid,
             health,
         })

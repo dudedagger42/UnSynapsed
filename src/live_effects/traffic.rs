@@ -1,7 +1,7 @@
 //! Count the actual feature reports emitted to the simulated mouse. Timings
 //! are projections at fixed per-request latencies, independent of CI speed.
 use super::*;
-use crate::{link::Transport, worker::next_frame};
+use crate::link::Transport;
 use std::{cell::Cell, rc::Rc};
 
 struct Counted {
