@@ -1,7 +1,9 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 mod audit;
+mod host;
 mod instance;
 mod recorder;
+mod soft;
 mod tray;
 mod ui;
 mod update;
@@ -324,21 +326,27 @@ fn main() -> eframe::Result {
     let Some(mut instance) = instance::Instance::start(restart).map_err(app_error)? else {
         return Ok(());
     };
-    let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title(APP_NAME)
-            .with_inner_size([1280., 910.])
-            .with_min_inner_size([920., 630.])
-            .with_decorations(false)
-            .with_icon(ui::icon()),
-        ..Default::default()
-    };
+    let viewport = egui::ViewportBuilder::default()
+        .with_title(APP_NAME)
+        .with_inner_size([1280., 910.])
+        .with_min_inner_size([920., 630.])
+        .with_decorations(false)
+        .with_icon(ui::icon());
     let (install, staged) = std::sync::mpsc::channel();
-    tray::run_native(APP_NAME, options, |cc| {
-        let app = ui::Window::create(|| ui::App::new(cc, install, rollback, restart));
-        instance.attach(cc)?;
+    let create = |host: &host::Host| {
+        let app = ui::Window::create(|| ui::App::new(host, install, rollback, restart));
+        instance.attach(host)?;
         Ok(app)
-    })?;
+    };
+    if soft::renderer_is_software() {
+        soft::run(viewport, create).map_err(app_error)?;
+    } else {
+        let options = eframe::NativeOptions {
+            viewport,
+            ..Default::default()
+        };
+        tray::run_native(APP_NAME, options, |cc| create(&host::Host::from_eframe(cc)))?;
+    }
     // Drop the tray and join the device worker before reopening.
     if let Ok(update) = staged.try_recv() {
         let _handoff = instance.handoff().map_err(app_error)?;

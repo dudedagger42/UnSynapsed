@@ -1,7 +1,7 @@
 use super::file_browser::{Browser, Kind};
 use super::*;
 mod audio;
-mod covers;
+pub(super) mod covers;
 mod gallery;
 mod scan;
 use crate::{
@@ -39,7 +39,7 @@ pub(super) struct State {
     audio_game: bool,
     presets: crate::catalog::game_audio::Request,
     mixes: crate::catalog::game_audio::Rules,
-    covers: covers::Cache,
+    pub(super) covers: covers::Cache,
     view: gallery::View,
     order: gallery::Order,
     // Exactly one opportunity per activation, even if a user subsequently changes

@@ -7,8 +7,8 @@ use std::time::Duration;
 const INITIAL_LEVEL: u8 = 3;
 
 #[derive(Default)]
-pub(super) struct Editor {
-    photos: Option<photos::Photos>,
+pub(in crate::ui) struct Editor {
+    pub(in crate::ui) photos: Option<photos::Photos>,
     picker: Option<Picker>,
     drag: Option<(u64, Option<usize>, u8)>,
     remove: Option<usize>,

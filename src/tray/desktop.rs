@@ -15,7 +15,7 @@ pub(crate) enum WindowMode {
     Wayland,
 }
 impl WindowMode {
-    pub(crate) fn for_window(_cc: &eframe::CreationContext<'_>) -> Self {
+    pub(crate) fn for_window(_cc: &crate::host::Host) -> Self {
         #[cfg(target_os = "linux")]
         {
             use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -104,7 +104,7 @@ pub(crate) struct Tray {
     items: std::cell::RefCell<Vec<Item>>,
 }
 impl Tray {
-    pub(crate) fn new(cc: &eframe::CreationContext<'_>) -> Option<Self> {
+    pub(crate) fn new(cc: &crate::host::Host) -> Option<Self> {
         if cfg!(test) {
             return None;
         }

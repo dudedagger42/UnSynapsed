@@ -328,19 +328,50 @@ impl Window {
         if !closing {
             self.tray_choices();
         }
+        if ctx.input(|i| i.viewport().visible()) == Some(false) {
+            self.release_pictures(ctx, None);
+        }
         closing
+    }
+    /// The primary app and every duplicate device keep their own pictures.
+    fn release_pictures(&mut self, ctx: &Context, shown_since: Option<Instant>) {
+        let now = Instant::now();
+        let on_screen = |unit| shown_since.filter(|_| self.active == unit);
+        let main = self.main.release_pictures(on_screen(None), now);
+        let next = self
+            .peers
+            .iter_mut()
+            .map(|(&unit, app)| app.release_pictures(on_screen(Some(unit)), now))
+            .fold(main, |a, b| a.into_iter().chain(b).min());
+        if let Some(wait) = next {
+            ctx.request_repaint_after(wait);
+        }
     }
 }
 impl eframe::App for Window {
     fn logic(&mut self, ctx: &Context, _: &mut eframe::Frame) {
         self.tick(ctx);
     }
-    fn ui(&mut self, root: &mut Ui, frame: &mut eframe::Frame) {
+    fn ui(&mut self, root: &mut Ui, _: &mut eframe::Frame) {
+        self.frame_ui(root);
+    }
+}
+impl crate::soft::Shell for Window {
+    fn logic(&mut self, ctx: &Context) {
+        self.tick(ctx);
+    }
+    fn ui(&mut self, root: &mut Ui) {
+        self.frame_ui(root);
+    }
+}
+impl Window {
+    fn frame_ui(&mut self, root: &mut Ui) {
+        let start = Instant::now();
         let (next, lighting, games, tabs, places) = self.foreground(|a| {
             if let Some((unit, _)) = a.devices.current {
-                root.push_id(unit, |ui| a.ui(ui, frame));
+                root.push_id(unit, |ui| a.frame_ui(ui));
             } else {
-                a.ui(root, frame);
+                a.frame_ui(root);
             }
             (
                 a.devices.next.take(),
@@ -350,6 +381,7 @@ impl eframe::App for Window {
                 a.desk.places.take_changes(),
             )
         });
+        self.release_pictures(root.ctx(), Some(start));
         if let Some(closed) = tabs {
             if !self.primary.run(|| self.main.save_tab_visibility(closed)) && self.active.is_some()
             {

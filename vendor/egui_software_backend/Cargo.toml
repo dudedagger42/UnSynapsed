@@ -1,0 +1,30 @@
+# Vendored from egui_software_backend 0.0.3 (https://github.com/DGriffin91/egui_software_backend)
+# by Griffin and contributors, MIT OR Apache-2.0. Ported to egui 0.36; the winit
+# runner, test renderer and benchmarks were removed. UnSynapsed has its own runner.
+[package]
+name = "egui_software_backend"
+version = "0.0.3-unsynapsed"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "CPU software rasterizer for egui (vendored)"
+publish = false
+
+[lib]
+doctest = false
+
+[features]
+default = ["std"]
+std = []
+raster_stats = ["std"]
+
+[dependencies]
+ahash = { version = "0.8", default-features = false, features = ["std"] }
+constify = "0.0.1"
+egui = { version = "=0.36.2", default-features = false }
+strength_reduce = "0.2.4"
+log = { version = "0.4", optional = true }
+rayon = { version = "1.11.0", optional = true }
+
+# Keep the vendored code close to upstream instead of restyling it.
+[lints.clippy]
+all = "allow"

@@ -7,6 +7,7 @@ use std::{
     io::{Cursor, Read, Write},
     path::{Path, PathBuf},
     sync::mpsc,
+    time::Instant,
 };
 
 type Digest = [u8; 32];
@@ -102,7 +103,7 @@ fn load(ctx: &Context, id: Digest) -> Result<TextureHandle> {
     texture(ctx, &data)
 }
 #[derive(Default)]
-pub(super) struct Cache(BTreeMap<Digest, Option<TextureHandle>>);
+pub(in crate::ui) struct Cache(BTreeMap<Digest, (Option<TextureHandle>, Instant)>);
 impl Cache {
     pub(super) fn get(&mut self, ctx: &Context, id: Digest) -> Option<TextureId> {
         if self.0.len() >= 64 && !self.0.contains_key(&id) {
@@ -110,9 +111,23 @@ impl Cache {
         }
         self.0
             .entry(id)
-            .or_insert_with(|| load(ctx, id).ok())
+            .and_modify(|(_, drawn)| *drawn = Instant::now())
+            .or_insert_with(|| (load(ctx, id).ok(), Instant::now()))
+            .0
             .as_ref()
             .map(TextureHandle::id)
+    }
+    /// Frees covers no page needs. A cover that failed to load is remembered,
+    /// so its file isn't read again on every frame.
+    pub(in crate::ui) fn release(
+        &mut self,
+        shown_since: Option<Instant>,
+        now: Instant,
+        next: &mut Option<Duration>,
+    ) {
+        self.0.retain(|_, (cover, drawn)| {
+            cover.is_none() || !photos::expired(*drawn, shown_since, now, next)
+        });
     }
 }
 #[derive(Default)]

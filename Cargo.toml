@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/*"]
+members = ["crates/*", "vendor/egui_software_backend"]
 default-members = [".", "crates/*"]
 # Keeps features that only tests enable out of normal builds.
 resolver = "3"
@@ -35,6 +35,13 @@ image = { version = "=0.25.10", default-features = false, features = ["png", "jp
 anyhow = "1"
 directories = "6"
 raw-window-handle = "0.6"
+# The CPU renderer draws the window without loading a graphics driver.
+egui_software_backend = { path = "vendor/egui_software_backend" }
+egui-winit = { version = "=0.36.2", default-features = false, features = ["clipboard"] }
+winit = { version = "0.30.13", default-features = false, features = ["rwh_06"] }
+softbuffer = { version = "0.4", default-features = false }
+bytemuck = "1"
+ahash = "0.8"
 # The Switchblade display uses bulk USB endpoints, separate from its HID keys.
 nusb = { version = "=0.2.9", default-features = false }
 tempfile = "3"
@@ -145,9 +152,11 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_IO",
     "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
     "Win32_System_Performance",
     "Win32_System_Pipes",
     "Win32_System_Power",
+    "Win32_System_ProcessStatus",
     "Win32_System_Registry",
     "Win32_System_StationsAndDesktops",
     "Win32_System_SystemInformation",
@@ -200,10 +209,14 @@ unsynapsed-engine.workspace = true
 unsynapsed-import.workspace = true
 unsynapsed-runtime.workspace = true
 unsynapsed-wifi.workspace = true
+ahash.workspace = true
 anyhow.workspace = true
 arboard.workspace = true
+bytemuck.workspace = true
 directories.workspace = true
 eframe.workspace = true
+egui-winit.workspace = true
+egui_software_backend.workspace = true
 image.workspace = true
 raw-window-handle.workspace = true
 ring.workspace = true
@@ -212,8 +225,10 @@ serde.workspace = true
 serde_json.workspace = true
 skrifa.workspace = true
 snap.workspace = true
+softbuffer.workspace = true
 tempfile.workspace = true
 ureq.workspace = true
+winit.workspace = true
 zeroize.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
@@ -233,6 +248,7 @@ rfd.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 ksni.workspace = true
+softbuffer = { workspace = true, features = ["x11", "x11-dlopen"] }
 x11rb.workspace = true
 zbus.workspace = true
 

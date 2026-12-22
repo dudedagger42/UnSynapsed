@@ -5,6 +5,7 @@ use std::{
     collections::{BTreeMap, VecDeque},
     io::Cursor,
     sync::LazyLock,
+    time::Instant,
 };
 
 // Keep artwork and interactive paths in the same coordinate system, even
@@ -12,6 +13,36 @@ use std::{
 pub(super) fn fit(bounds: Rect, native: Vec2) -> Rect {
     let size = native * (bounds.width() / native.x).min(bounds.height() / native.y);
     Rect::from_center_size(bounds.center(), size)
+}
+
+/// A picture stays decoded this long after a page last drew it. Returning to
+/// a page is instant; browsing many devices doesn't add up.
+const KEEP: Duration = Duration::from_secs(10);
+
+/// Whether a decoded picture can go. `shown_since` is when the visible page
+/// began its frame, so the pictures on it stay however old that frame is.
+/// Lowers `next` to when a picture that stays for now is due.
+pub(super) fn expired(
+    drawn: Instant,
+    shown_since: Option<Instant>,
+    now: Instant,
+    next: &mut Option<Duration>,
+) -> bool {
+    if shown_since.is_some_and(|start| drawn >= start) {
+        return false;
+    }
+    let left = KEEP.saturating_sub(now.saturating_duration_since(drawn));
+    if left.is_zero() {
+        return true;
+    }
+    *next = Some(next.map_or(left, |n| n.min(left)));
+    false
+}
+
+struct Picture {
+    id: u16,
+    texture: TextureHandle,
+    drawn: Instant,
 }
 
 type Index<'a> = BTreeMap<u16, &'a [u8]>;
@@ -66,7 +97,7 @@ enum Encoding {
 pub(super) struct Photos {
     entries: Index<'static>,
     hotspots: Option<&'static LazyLock<Hotspots>>,
-    visible: VecDeque<(u16, TextureHandle)>,
+    visible: VecDeque<Picture>,
     encoding: Encoding,
 }
 impl Photos {
@@ -184,8 +215,8 @@ impl Photos {
         let native = self
             .visible
             .iter()
-            .find(|(key, _)| *key == id)?
-            .1
+            .find(|picture| picture.id == id)?
+            .texture
             .size_vec2();
         let image = fit(bounds, native);
         Some(
@@ -194,6 +225,16 @@ impl Photos {
                 .collect(),
         )
     }
+    /// Frees the pictures no page needs any more.
+    pub fn release(
+        &mut self,
+        shown_since: Option<Instant>,
+        now: Instant,
+        next: &mut Option<Duration>,
+    ) {
+        self.visible
+            .retain(|picture| !expired(picture.drawn, shown_since, now, next));
+    }
     pub fn draw(&mut self, ui: &Ui, id: u16, bounds: Rect) -> bool {
         if !self.entries.contains_key(&id) {
             return false;
@@ -201,15 +242,20 @@ impl Photos {
         if !ui.is_rect_visible(bounds) {
             return true;
         }
-        let entry = if let Some(i) = self.visible.iter().position(|e| e.0 == id) {
+        let mut entry = if let Some(i) = self.visible.iter().position(|e| e.id == id) {
             self.visible.remove(i).unwrap()
-        } else if let Some(t) = self.decode(ui.ctx(), id) {
-            (id, t)
+        } else if let Some(texture) = self.decode(ui.ctx(), id) {
+            Picture {
+                id,
+                texture,
+                drawn: Instant::now(),
+            }
         } else {
             self.entries.remove(&id);
             return false;
         };
-        let tex = &entry.1;
+        entry.drawn = Instant::now();
+        let tex = &entry.texture;
         ui.painter().image(
             tex.id(),
             fit(bounds, tex.size_vec2()),
@@ -306,9 +352,9 @@ mod tests {
         let bounds = Rect::from_min_size(pos2(10., 10.), vec2(200., 260.));
         let frame = crate::ui::offscreen_frame(&ctx, RawInput::default(), |ui| {
             assert!(products.draw(ui, WIRED, bounds));
-            let texture = products.visible[0].1.id();
+            let texture = products.visible[0].texture.id();
             assert!(products.draw(ui, WIRED, bounds));
-            assert_eq!(products.visible[0].1.id(), texture);
+            assert_eq!(products.visible[0].texture.id(), texture);
             assert!(sides.draw(ui, 12519, bounds));
             let key = plates::plate_key(WIRED, 12, 0).unwrap();
             let points = sides.hotspot(12519, key, bounds).unwrap();
@@ -316,11 +362,43 @@ mod tests {
         });
         assert_eq!(products.visible.len(), 1);
         assert_eq!(sides.visible.len(), 1);
-        for (_, texture) in products.visible.iter().chain(sides.visible.iter()) {
+        for Picture { texture, .. } in products.visible.iter().chain(sides.visible.iter()) {
             assert!(frame.shapes.iter().any(|s| {
                 matches!(&s.shape, Shape::Mesh(mesh) if mesh.texture_id == texture.id())
             }));
         }
+    }
+
+    #[test]
+    fn pictures_go_once_no_page_draws_them() {
+        let mut products = Photos::products();
+        let ctx = Context::default();
+        let bounds = Rect::from_min_size(pos2(10., 10.), vec2(200., 260.));
+        let start = Instant::now();
+        crate::ui::offscreen_frame(&ctx, RawInput::default(), |ui| {
+            assert!(products.draw(ui, WIRED, bounds));
+        });
+        let decoded = || ctx.tex_manager().read().num_allocated();
+        let with_picture = decoded();
+
+        // A still page may not repaint for hours. Its pictures stay.
+        let mut next = None;
+        let later = start + Duration::from_secs(3600);
+        products.release(Some(start), later, &mut next);
+        assert_eq!((products.visible.len(), next), (1, None));
+
+        // Another page, or a hidden window, drops them when they are due.
+        products.release(None, products.visible[0].drawn, &mut next);
+        assert_eq!((products.visible.len(), next), (1, Some(KEEP)));
+        products.release(None, later, &mut next);
+        assert!(products.visible.is_empty());
+        assert_eq!(decoded(), with_picture - 1);
+
+        // Showing the page again decodes the picture again.
+        crate::ui::offscreen_frame(&ctx, RawInput::default(), |ui| {
+            assert!(products.draw(ui, WIRED, bounds));
+        });
+        assert_eq!(decoded(), with_picture);
     }
 
     #[test]
