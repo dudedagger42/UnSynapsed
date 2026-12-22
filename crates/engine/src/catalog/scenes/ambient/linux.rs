@@ -10,7 +10,7 @@ use x11rb::{
 
 pub(super) fn color(area: Area) -> Result<Rgb> {
     ensure!(
-        std::env::var_os("WAYLAND_DISPLAY").is_none(),
+        !crate::foreground::LINUX_SESSION.wayland,
         "Ambient requires access to the display. Choose an X11 session to use this effect."
     );
     let display = std::env::var("DISPLAY").unwrap_or_default();

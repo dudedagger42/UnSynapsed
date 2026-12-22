@@ -54,6 +54,9 @@ struct StrokeState {
 }
 #[derive(Default)]
 pub(super) struct Canvas {
+    // Preview only the canvas pointer. No keyboard input in the editor.
+    pulse: Option<(Output, u16, Instant, Rgb)>,
+    hover_key: Option<(Output, u16)>,
     tool: Tool,
     pub(super) current: Option<Output>,
     search: String,
@@ -396,7 +399,15 @@ impl Board<'_> {
         }
     }
     fn set(&self, l: &mut Layer, cells: Set) {
-        if self.pixels {
+        if self.pixels
+            && l.kind == Kind::Reactive
+            && !cells.is_empty()
+            && cells == self.layout.all()
+        {
+            // Selecting All should restore the native preset path.
+            l.pixels = None;
+            l.mask.clear();
+        } else if self.pixels {
             l.pixels = Some(Selection {
                 layout: self.id,
                 cells,
@@ -455,10 +466,19 @@ impl Board<'_> {
             }
         });
     }
-    fn color(&self, t: &Timeline, cell: &Cell, ms: u32, battery: Option<u8>) -> Option<Rgb> {
+    fn color(
+        &self,
+        t: &Timeline,
+        cell: &Cell,
+        ms: u32,
+        battery: Option<u8>,
+        press: Option<crate::studio::Press>,
+    ) -> Option<Rgb> {
         let z = zone(cell, self.zones);
         let rank = self.zones.iter().position(|(id, _)| *id == z).unwrap_or(0);
-        if t.matrix_layout().is_some() {
+        if t.reactive() {
+            t.pixel_with_press(ms, z, self.layout, cell, 0., press).ok()
+        } else if t.matrix_layout().is_some() {
             t.pixel(ms, z, self.layout, cell, 0.).ok()
         } else {
             t.sample(ms, z, rank, battery, 0.).ok()
@@ -790,11 +810,40 @@ impl Canvas {
         let selected = b.selection(layer);
         let explicit = layer.pixels.is_some() || !layer.mask.is_empty();
         let scene = t.selected(b.target);
+        let next = hot
+            .filter(|_| enabled && scene.reactive())
+            .map(|c| (b.target, c.id));
+        if self.hover_key != next {
+            self.hover_key = next;
+            if let Some((target, id)) = next {
+                self.pulse = Some((
+                    target,
+                    id,
+                    Instant::now(),
+                    crate::studio::Press::random_color(),
+                ));
+            }
+        }
+        let pulse = self.pulse.and_then(|(target, id, start, color)| {
+            let age = start.elapsed().as_millis();
+            if target != b.target || age >= 2000 || !scene.reactive() {
+                return None;
+            }
+            ui.ctx().request_repaint_after(Duration::from_millis(25));
+            Some((
+                id,
+                crate::studio::Press {
+                    age_ms: age as u32,
+                    color,
+                },
+            ))
+        });
         for (c, r) in rects {
             if !r.intersects(frame) {
                 continue;
             }
-            let color = swatch(b.color(&scene, c, ms, battery).unwrap_or_default())
+            let press = pulse.filter(|(id, _)| *id == c.id).map(|(_, p)| p);
+            let color = swatch(b.color(&scene, c, ms, battery, press).unwrap_or_default())
                 .gamma_multiply(0.4 + scene.level as f32 * 0.006);
             let active = hover.contains(&c.id);
             let border = if active {

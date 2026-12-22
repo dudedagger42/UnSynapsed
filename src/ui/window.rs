@@ -78,6 +78,10 @@ impl App {
     }
 
     fn end_capture(&mut self) {
+        #[cfg(target_os = "linux")]
+        if let Some(s) = self.app_audio.get(&crate::catalog::levels::Flow::Capture) {
+            s.stop();
+        }
         self.freyja.stop();
         self.mixer.close_desk();
         if let Some(s) = &self.mixer.session {

@@ -143,11 +143,20 @@ impl File {
     pub fn vendor(&self) -> bool {
         matches!(self.data, Data::Vendor(_))
     }
+    #[cfg(any(test, feature = "test-support"))]
     pub fn merge(self, before: &Library, model: &Model) -> Result<(Library, String)> {
-        let options = self.options;
-        let (mut after, details) = match self.data {
-            Data::Local(file) => file.select(&options)?.merge(before)?,
-            Data::Vendor(package) => package.merge(&options, before)?,
+        self.merge_selected(before, model, &Default::default())
+    }
+    pub fn merge_selected(
+        &self,
+        before: &Library,
+        model: &Model,
+        choices: &crate::model::reuse::Choices,
+    ) -> Result<(Library, String)> {
+        let options = &self.options;
+        let (mut after, details) = match &self.data {
+            Data::Local(file) => file.clone().select(options)?.merge(before, choices)?,
+            Data::Vendor(package) => package.clone().merge(options, before, choices)?,
         };
         // A file import can't change a previous profile selection or connect
         // a new local profile to a hardware slot.
@@ -177,7 +186,7 @@ impl File {
         if added.is_empty() {
             added.push("No new profiles or macros.".into());
         }
-        added.extend(options.warnings);
+        added.extend(options.warnings.iter().cloned());
         if !details.is_empty() {
             added.push(details);
         }

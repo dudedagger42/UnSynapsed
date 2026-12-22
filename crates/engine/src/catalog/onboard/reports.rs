@@ -4,12 +4,24 @@
 // The legacy mice and lighting accessories can share interface zero with
 // configuration traffic. Still require the exact DKM input descriptor.
 pub fn input_interface(pid: u16, interface: i32) -> bool {
+    if crate::catalog::switchblade::supported(pid) {
+        return interface == 1;
+    }
     interface != 0
         || crate::catalog::levels::outputs::supported(pid)
         || matches!(pid, 0x0046 | 0x005c | 0x0f59 | 0x0f5c)
 }
 
 pub fn code(model: u16, id: &str) -> Option<u8> {
+    if crate::catalog::switchblade::supported(model) {
+        // The dynamic LCD keys emit 04 50 through 04 59 on the secondary
+        // HID interface. The same bytes are media keys on other products.
+        return crate::catalog::switchblade::LAYOUT
+            .buttons
+            .iter()
+            .position(|button| button.id == id)
+            .map(|i| 0x50 + i as u8);
+    }
     match (model, id) {
         (0x0046 | 0x005c, "DKM_M_01") => Some(0x20),
         (0x0046 | 0x005c, "DKM_M_02") => Some(0x21),

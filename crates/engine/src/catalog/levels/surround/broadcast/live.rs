@@ -191,9 +191,8 @@ impl Session {
         let patch = routes.patch();
         let live = Live::new(&routes);
         let shared = live.clone();
-        let handle = thread::Builder::new()
-            .name("stream-mixer".into())
-            .spawn(move || {
+        let handle = thread::Builder::new().name("stream-mixer".into()).spawn(
+            crate::catalog::units::scoped(move || {
                 let devices = Wiring::open(pid, &routes)?;
                 if shared.bus.stopped() {
                     return Ok(());
@@ -202,7 +201,8 @@ impl Session {
                 return super::super::pulse::broadcast(devices, shared);
                 #[cfg(any(windows, target_os = "macos"))]
                 return super::super::native::broadcast(devices, shared);
-            })?;
+            }),
+        )?;
         Ok(Self {
             pid,
             routes: patch,

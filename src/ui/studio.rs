@@ -150,12 +150,7 @@ impl App {
             let output = Output::Product(PRODUCTS[&pid].model);
             let accessory = self.page == Screen::Product
                 && self.product.opened(pid)
-                && matches!(
-                    pid,
-                    crate::catalog::hanbo::PID
-                        | crate::catalog::strips::USB
-                        | crate::catalog::strips::WIRELESS
-                );
+                && crate::studio::quick::handles(pid);
             if !editing
                 && !accessory
                 && !self

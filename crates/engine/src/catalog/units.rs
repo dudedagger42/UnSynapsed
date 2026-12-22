@@ -110,6 +110,23 @@ pub fn accepts(pid: u16, identify: impl FnOnce() -> Option<Unit>) -> bool {
     ACTIVE.with_borrow(|s| s.accepts(pid, identify))
 }
 
+/// Pin even an unsplit device to its current USB arrival while opening a
+/// second transport. Recheck in the original scope after claiming it.
+pub(super) fn unique_usb(pid: u16) -> Result<Unit> {
+    use anyhow::{Context, ensure};
+    let mut devices = physical()?
+        .into_iter()
+        .filter(|u| u.pid == pid && !u.bluetooth && accepts(pid, || Some(*u)));
+    let unit = devices
+        .next()
+        .context("USB device disconnected. Refresh the device list.")?;
+    ensure!(
+        devices.next().is_none(),
+        "More than one matching USB device. Select a single device."
+    );
+    Ok(unit)
+}
+
 // Keep the survivor in its own workspace when a twin is unplugged. Remember
 // the split across restarts as soon as a unit has its own saved data.
 fn partition(
@@ -141,20 +158,23 @@ fn partition(
     units
 }
 
-// Keep the physical identity for audio restores even when there is only
-// one headset. A new USB arrival can have the same product ID as the old one.
+// Keep the physical identity for audio restores and display transfers even
+// when there is only one device. A new USB arrival can share the old PID.
 #[derive(Default)]
 pub struct Discovery {
     pub usb: Vec<u16>,
     pub units: Vec<Unit>,
-    pub headsets: BTreeMap<u16, Unit>,
+    pub arrivals: BTreeMap<u16, Unit>,
 }
 
 impl Discovery {
     fn track(&mut self, physical: &[Unit]) {
         for &unit in physical {
-            if self.usb.contains(&unit.pid) && super::audio_restore::supported(unit.pid) {
-                self.headsets.insert(unit.pid, unit);
+            if self.usb.contains(&unit.pid)
+                && (super::audio_restore::supported(unit.pid)
+                    || (super::switchblade::supported(unit.pid) && !unit.bluetooth))
+            {
+                self.arrivals.insert(unit.pid, unit);
             }
         }
     }
@@ -290,10 +310,16 @@ pub fn node(pid: u16, id: &str) -> bool {
     })
 }
 
+#[cfg(target_os = "linux")]
+mod audio_access;
+
 #[cfg(not(target_os = "macos"))]
 pub fn open_hid(d: &hidapi::DeviceInfo, api: &hidapi::HidApi) -> Result<hidapi::HidDevice> {
     // hidraw numbers can be recycled between enumeration and open.
-    let device = d.open_device(api)?;
+    let opened = d.open_device(api);
+    #[cfg(target_os = "linux")]
+    let opened = opened.map_err(|e| audio_access::explain(d, e));
+    let device = opened?;
     anyhow::ensure!(
         hid(d),
         "The selected device changed. Refresh the device list."

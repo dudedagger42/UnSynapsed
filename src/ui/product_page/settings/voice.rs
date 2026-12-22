@@ -19,13 +19,25 @@ pub(super) fn has_preview(p: &Product) -> bool {
     voice::supported(p.pid)
 }
 pub(super) fn enhancements(g: &Group) -> bool {
+    !g.fields.is_empty()
+        && (matches!(
+            g.name,
+            "Enhancements" | "Mic Enhancement" | "Mic Enhancements"
+        ) || g
+            .fields
+            .iter()
+            .any(|f| f.label == GATE || f.label == "Mic AI Noise Cancellation"))
+}
+// Use the same capability check as the panel. A saved setting for a
+// hardware switch must not add a second, invisible filter to the mic.
+pub(super) fn local_effect(p: &Product, group: &str, label: &str) -> bool {
     matches!(
-        g.name,
-        "Enhancements" | "Mic Enhancement" | "Mic Enhancements"
-    ) || g
-        .fields
-        .iter()
-        .any(|f| f.label == GATE || f.label == "Mic AI Noise Cancellation")
+        label,
+        GATE | "Mic AI Noise Cancellation"
+            | "Vocal Clarity"
+            | "Mic Noise Cancellation"
+            | "Volume Normalization"
+    ) && !superseded(p, group, label, false)
 }
 fn read(form: &Form, group: &str, label: &str, default: i32) -> i32 {
     if let Some(Preference::Number(n)) = form.get(&key(MIC, group, label)) {
@@ -103,7 +115,11 @@ pub(super) fn settings(ui: &mut Ui, form: &mut Form, g: &Group) {
     }
     caption(
         ui,
-        "Listen to these effects in Mic Preview. They do not change the microphone feed in other apps.",
+        if cfg!(target_os = "linux") {
+            "Listen in Mic Preview or choose UnSynapsed Mic in your voice app when processing is active."
+        } else {
+            "Listen to these effects in Mic Preview. They do not change the microphone feed in other apps."
+        },
     );
 }
 pub(super) fn mix(p: &Product, form: &Form) -> Mix {
@@ -116,16 +132,23 @@ pub(super) fn mix(p: &Product, form: &Form) -> Mix {
         }
     };
     for g in panels::for_tab(p.model, MIC) {
-        if g.fields.iter().any(|f| f.label == GATE) && enabled(form, &g.title, GATE) {
-            plan.gate = read(form, &g.title, LEVEL, 2).clamp(1, 5) as u8 * 20;
-        }
-        if matches!(
-            g.title.as_str(),
-            "Enhancements" | "Mic Enhancement" | "Mic Enhancements"
-        ) {
-            plan.normalize = strength(&g.title, "Volume Normalization");
-            plan.clarity = strength(&g.title, "Vocal Clarity");
-            plan.denoise = strength(&g.title, "Mic Noise Cancellation");
+        for f in &g.fields {
+            let name = f.label.as_str();
+            if !local_effect(p, &g.title, name) {
+                continue;
+            }
+            match name {
+                GATE if enabled(form, &g.title, GATE) => {
+                    plan.gate = read(form, &g.title, LEVEL, 2).clamp(1, 5) as u8 * 20;
+                }
+                "Volume Normalization" => plan.normalize = strength(&g.title, name),
+                "Vocal Clarity" => plan.clarity = strength(&g.title, name),
+                "Mic Noise Cancellation" => plan.denoise = strength(&g.title, name),
+                "Mic AI Noise Cancellation" if enabled(form, &g.title, name) => {
+                    plan.denoise = 100;
+                }
+                _ => {}
+            }
         }
         if g.title == "Mic Equalizer"
             && !p.controls.contains(&Control::MicEq)
@@ -151,9 +174,6 @@ pub(super) fn mix(p: &Product, form: &Form) -> Mix {
             }
         }
     }
-    if enabled(form, "Microphone", "Mic AI Noise Cancellation") {
-        plan.denoise = 100;
-    }
     Mix {
         rear: 40,
         mic: Some(plan),
@@ -177,6 +197,10 @@ impl App {
             }
         }
         let mic = self.hardware.mixer.preview_channel(pid);
+        if self.processing_apps() {
+            caption(ui, "Stop app processing to use Mic Preview.");
+            return;
+        }
         if let Some(s) = &self.surround {
             if s.mode == Mode::Mic && s.route.pid == pid {
                 if !mic.is_some_and(|m| {
@@ -284,6 +308,22 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn hardware_noise_cancellation_is_never_applied_to_monitor_audio_twice() {
+        for pid in [0x057c, 0x05a4, 0x05b3] {
+            let p = &crate::catalog::PRODUCTS[&pid];
+            let mut f = Form::default();
+            for (section, name) in [
+                ("Mic Enhancements", "Mic Noise Cancellation"),
+                ("Enhancements", "Mic Noise Cancellation"),
+                ("Microphone", "Mic AI Noise Cancellation"),
+            ] {
+                f.saved
+                    .insert(key(MIC, section, name), Preference::Toggle(true));
+            }
+            assert_eq!(mix(p, &f).mic.unwrap().denoise, 0, "{pid:04x}");
+        }
+    }
     #[test]
     fn imported_mic_toggles_and_legacy_gate_are_independent() {
         let p = &crate::catalog::PRODUCTS[&1398];

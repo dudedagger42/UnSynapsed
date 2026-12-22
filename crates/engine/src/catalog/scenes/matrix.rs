@@ -90,6 +90,7 @@ pub(super) struct Stream {
     ports: Option<(strips::Ports, port::OutputPort)>,
     id: u8,
     ids: Vec<u8>,
+    pub(super) reactive: Option<reactive::Input>,
     last: Vec<u8>,
     refresh: Option<Instant>,
 }
@@ -113,9 +114,17 @@ impl Stream {
         let Program::Layers(t) = program else {
             return Ok(None);
         };
-        let Some(id) = t.matrix_layout() else {
+        let Some(id) = panel.stream_layout(t)? else {
             return Ok(None);
         };
+        let mut stream = Self::open(panel, id)?;
+        if t.reactive() {
+            stream.reactive = Some(reactive::Input::open(panel, t, &stream.layout)?);
+        }
+        Ok(Some(stream))
+    }
+
+    pub(super) fn open(panel: &Panel, id: u8) -> Result<Self> {
         let model = PRODUCTS[&panel.pid].model;
         let layout = match panel.port_map() {
             Some(layout) => std::sync::Arc::new(layout),
@@ -136,20 +145,36 @@ impl Stream {
         } else {
             None
         };
-        Ok(Some(Self {
+        Ok(Self {
             ports,
+            reactive: None,
             layout,
             tx,
             id,
             ids: panel.zones.keys().copied().collect(),
             last: Vec::new(),
             refresh: None,
-        }))
+        })
     }
-    pub(super) fn render(&self, t: &Timeline, ms: u32, peak: f32) -> Result<Vec<u8>> {
+    pub(super) fn render(&mut self, t: &Timeline, ms: u32, peak: f32) -> Result<Vec<u8>> {
+        if let Some(input) = &mut self.reactive {
+            input.sample()?;
+        }
+        self.image(|_, cell| {
+            let press = self
+                .reactive
+                .as_ref()
+                .and_then(|input| input.press(cell.key));
+            t.pixel_with_press(ms, zone(cell, &self.ids), &self.layout, cell, peak, press)
+        })
+    }
+    pub(super) fn game_image(&self, frame: &crate::chroma::Frame) -> Result<Vec<u8>> {
+        self.image(|i, cell| Ok(frame.cell(&self.layout, cell, i)))
+    }
+    fn image(&self, mut sample: impl FnMut(usize, &Cell) -> Result<[u8; 3]>) -> Result<Vec<u8>> {
         let mut image = vec![0; self.layout.rows as usize * self.layout.cols as usize * 3];
-        for cell in &self.layout.cells {
-            let c = t.pixel(ms, zone(cell, &self.ids), &self.layout, cell, peak)?;
+        for (i, cell) in self.layout.cells.iter().enumerate() {
+            let c = sample(i, cell)?;
             let stride = if self.ports.is_some() { 128 } else { 32 };
             for &address in &cell.leds {
                 let at = ((address / stride) as usize * self.layout.cols as usize
@@ -200,7 +225,7 @@ impl Stream {
         key: &Profile,
         zones: &mut BTreeMap<u8, Zone>,
         image: Vec<u8>,
-        level: Levels,
+        level: Option<Levels>,
         full: bool,
     ) -> Result<()> {
         let refresh = full
@@ -221,7 +246,10 @@ impl Stream {
         }
         self.activate(l, key, zones)?;
         for z in zones.values_mut() {
-            let level = level.for_port(z.saved.level)?;
+            let level = match &level {
+                Some(level) => level.for_port(z.saved.level)?,
+                None => z.last.level,
+            };
             if refresh || z.last.level != level {
                 z.put(
                     l,
@@ -272,6 +300,7 @@ mod tests {
     #[derive(Default)]
     struct State {
         mismatch: bool,
+        custom_only: bool,
         partial: bool,
         external: bool,
         second: bool,
@@ -302,7 +331,7 @@ mod tests {
                         s.effects.insert(10, vec![0, 10, 8, 0, 0, 0]);
                     }
                 }
-                (2, [0, id, 1, ..]) => {
+                (2, [0, id, 1 | 3, ..]) => {
                     s.effects.insert(*id, value.into());
                 }
                 (4, [0, id, n]) => {
@@ -325,6 +354,7 @@ mod tests {
                     }
                     v
                 }
+                (15, 0x81) if s.custom_only => vec![b[8], 3, 8],
                 (15, 0x81) => vec![b[8], 0, 1, 3, 8],
                 (15, 0x82) if s.external => vec![0, z, 3, 0, 0, 0],
                 (15, 0x82) => s
@@ -343,14 +373,17 @@ mod tests {
             Ok(b)
         }
     }
-    fn start(state: &Rc<RefCell<State>>) -> Result<Player> {
-        let mut l = Link {
+    fn simulated_link(state: &Rc<RefCell<State>>) -> Link {
+        Link {
             pid: 0xc04,
             io: Box::new(Simulator {
                 request: [0; 90],
                 state: state.clone(),
             }),
-        };
+        }
+    }
+    fn start(state: &Rc<RefCell<State>>) -> Result<Player> {
+        let mut l = simulated_link(state);
         let routes = radio::Routes::new();
         let panel = Panel::capture(&mut l, &routes)?.0;
         let mut over = Layer::new(Kind::Static, 4000);
@@ -396,6 +429,132 @@ mod tests {
         };
         assert_eq!(dim.for_port(Value::Brightness(152))?, Value::Brightness(76));
         assert_eq!(dim.for_port(Value::Brightness(0))?, Value::Brightness(0));
+        Ok(())
+    }
+    #[test]
+    fn chroma_can_use_verified_stream_without_static_support_and_leaves_off_devices_alone()
+    -> Result<()> {
+        for level in [0, 131] {
+            let state = Rc::new(RefCell::new(State {
+                custom_only: true,
+                levels: [(5, level)].into(),
+                effects: [(5, vec![0, 5, 3, 0, 0, 0])].into(),
+                ..Default::default()
+            }));
+            let mut link = simulated_link(&state);
+            let routes = radio::Routes::new();
+            let panel = Panel::capture(&mut link, &routes)?.0;
+            let (program, group) = super::super::game::initial(link.pid);
+            assert!(!panel.supports(&program));
+            let mut player = Player::prepare(link, &routes, &panel, &group, program, None)?;
+            let paint = crate::chroma::fixture(
+                crate::chroma::Kind::Mousepad,
+                serde_json::json!({"effect":"CHROMA_STATIC","param":{"color":0x123456}}),
+            );
+            let attached = player.attach_game(&panel, &paint);
+            if level == 0 {
+                assert!(attached.is_err() && state.borrow().writes.is_empty());
+            } else {
+                attached?;
+                player.frame()?;
+                assert_eq!(state.borrow().effects[&5][2], 8);
+                player.restore()?;
+                assert_eq!(state.borrow().effects[&5][2], 3);
+                assert_eq!(state.borrow().levels[&5], level);
+            }
+        }
+        Ok(())
+    }
+    #[test]
+    fn chroma_studio_probe_checks_the_live_game_without_writes() -> Result<()> {
+        let state = Rc::new(RefCell::new(State::default()));
+        let routes = radio::Routes::new();
+        let mut link = simulated_link(&state);
+        let pid = link.pid;
+        let panel = Panel::capture(&mut link, &routes)?.0;
+        let (program, group) = super::super::game::initial(pid);
+        let mut player = Player::prepare(link, &routes, &panel, &group, program, None)?;
+        let paint = crate::chroma::fixture(
+            crate::chroma::Kind::Mousepad,
+            serde_json::json!({"effect":"CHROMA_STATIC","param":{"color":1234}}),
+        );
+        player.attach_game(&panel, &paint)?;
+        player.frame()?;
+        assert_eq!(state.borrow().effects[&5][2], 8);
+        let writes = state.borrow().writes.len();
+        // Custom mode is still rejected without an owner.
+        assert!(Panel::capture(&mut player.link, &routes).is_err());
+        let mut bank = Bank::default();
+        bank.0.insert(Output::Product(pid), player);
+        assert_eq!(bank.probe(pid, &routes)?, panel);
+        assert!(bank.probe(pid, &[(pid, 0xf1)].into()).is_err());
+        state.borrow_mut().levels.insert(5, 120);
+        assert!(bank.probe(pid, &routes).is_err());
+        state.borrow_mut().levels.remove(&5);
+        state.borrow_mut().external = true;
+        assert!(bank.probe(pid, &routes).is_err());
+        assert_eq!(state.borrow().writes.len(), writes);
+        assert!(bank.tokens().next().is_none());
+        state.borrow_mut().external = false;
+        bank.end_games(&Default::default())?;
+        assert_eq!(state.borrow().effects[&5], [0, 5, 1, 0, 0, 1, 255, 0, 0]);
+        Ok(())
+    }
+    #[test]
+    fn chroma_frame_failure_releases_the_game_without_overwriting_a_foreign_effect() -> Result<()> {
+        let state = Rc::new(RefCell::new(State::default()));
+        let mut player = start(&state)?;
+        let pid = player.link.pid;
+        let out = Output::Product(pid);
+        player.frame()?;
+        let mut bank = Bank::default();
+        bank.0.insert(out, player);
+        let paint = crate::chroma::fixture(
+            crate::chroma::Kind::Mousepad,
+            serde_json::json!({"effect":"CHROMA_STATIC","param":{"color":1234}}),
+        );
+        bank.game(pid, &paint, true, &radio::Routes::new())?;
+        bank.tick()?;
+        assert_eq!(bank.game_owner(out), Some(paint.owner));
+        let writes = state.borrow().writes.len();
+        state.borrow_mut().external = true;
+        bank.0.get_mut(&out).unwrap().verified = Instant::now() - Duration::from_secs(2);
+        assert!(bank.tick().is_err());
+        assert!(bank.game_owner(out).is_none());
+        assert_eq!(state.borrow().writes.len(), writes);
+        Ok(())
+    }
+    #[test]
+    fn game_pauses_studio_preserves_raw_brightness_and_resumes_without_input_sampling() -> Result<()>
+    {
+        let state = Rc::new(RefCell::new(State::default()));
+        let mut p = start(&state)?;
+        p.frame()?;
+        let original = state.borrow().writes.last().unwrap().clone();
+        let level = state.borrow().levels.clone();
+        let output = Output::Product(p.link.pid);
+        let mut bank = Bank::default();
+        bank.0.insert(output, p);
+        let paint = crate::chroma::fixture(
+            crate::chroma::Kind::Mousepad,
+            serde_json::json!({"effect":"CHROMA_STATIC","param":{"color":0x123456}}),
+        );
+        bank.game(0xc04, &paint, true, &radio::Routes::new())?;
+        assert!(bank.sample_keys().is_none());
+        bank.tick()?;
+        assert_eq!(bank.tokens().collect::<Vec<_>>(), vec![(output, 1)]);
+        assert_eq!(state.borrow().levels, level);
+        let frame = state.borrow().writes.last().unwrap().clone();
+        assert!(frame[7..].chunks_exact(3).all(|p| p == [0x56, 0x34, 0x12]));
+        let writes = state.borrow().writes.len();
+        bank.tick()?;
+        assert_eq!(state.borrow().writes.len(), writes);
+        bank.end_games(&Default::default())?;
+        assert_eq!(state.borrow().writes.last(), Some(&original));
+        assert_eq!(state.borrow().levels, level);
+        bank.stop(None, None, None)?;
+        assert_eq!(state.borrow().levels[&5], 131);
+        assert_eq!(state.borrow().effects[&5], [0, 5, 1, 0, 0, 1, 255, 0, 0]);
         Ok(())
     }
     #[test]

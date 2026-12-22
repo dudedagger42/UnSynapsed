@@ -5,6 +5,12 @@ use super::*;
 
 const CLASS: u8 = 13;
 const CORE_FAN: u8 = 6;
+// products/3907/mw/6259.1529b31132d0cecf69ed.js cycles a standalone
+// pad's transaction ID through 00..1E. The 0D/10 Off report on hardware
+// uses 02 (github.com/Benson5650/FanControl.RazerCoolingPadPlugin,
+// Program.cs SendOff and github.com/ehog/razerpad, razerpad.c).
+const PAD_TX: u8 = 2;
+const LEGACY_PAD_TX: u8 = 0x1f;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Reading {
@@ -45,7 +51,7 @@ impl Reading {
                 if step == 0 {
                     name.into()
                 } else {
-                    format!("{name} · {} RPM", u16::from(step) * 50)
+                    format!("{name} · Target {} RPM", u16::from(step) * 50)
                 }
             }
             Self::Core { manual, rpm, .. } => {
@@ -228,7 +234,8 @@ pub(in crate::catalog) fn pwm(l: &mut Link, port: u8, list: &[u8]) -> Result<Rea
         duty: level[2],
     })
 }
-fn pad_power(l: &mut Link) -> Result<()> {
+fn pad_power(l: &mut Link, bound: Option<u8>) -> Result<u8> {
+    let mut tx = bound.unwrap_or(PAD_TX);
     for (op, message) in [
         (
             0xb7,
@@ -239,34 +246,47 @@ fn pad_power(l: &mut Link) -> Result<()> {
             "Turn on the cooling pad with its physical power button and refresh.",
         ),
     ] {
-        match l.request(31, 0, op, 1, &[])?.as_slice() {
+        // Only the first GET may select the legacy transaction. Never
+        // bypass a reported Off, invalid status or later failed check.
+        let reply = match l.request(tx, 0, op, 1, &[]) {
+            Err(_) if bound.is_none() && op == 0xb7 => {
+                tx = LEGACY_PAD_TX;
+                l.request(tx, 0, op, 1, &[])?
+            }
+            result => result?,
+        };
+        match reply.as_slice() {
             [1] => (),
             [0] => bail!("{message}"),
             other => bail!("Invalid cooling pad power status (00/{op:02X} {other:02X?})"),
         }
     }
-    Ok(())
+    Ok(tx)
+}
+
+fn pad_read(l: &mut Link, bound: Option<u8>) -> Result<(u8, Reading)> {
+    let tx = pad_power(l, bound)?;
+    let reply = l.request(tx, CLASS, 0x90, 3, &[])?;
+    let &[owner, mode, step] = reply.as_slice() else {
+        bail!("Invalid cooling pad response (0D/90 {reply:02X?})")
+    };
+    let reading = if owner > 1 || mode > 6 || (mode < 3 && !(10..=54).contains(&step)) {
+        Reading::PadUnknown([owner, mode, step])
+    } else {
+        // Only fixed modes encode a target in units of 50 RPM.
+        Reading::Pad {
+            software: owner == 1,
+            mode,
+            step: if mode < 3 { step } else { 0 },
+        }
+    };
+    Ok((tx, reading))
 }
 
 pub(in crate::catalog) fn read(l: &mut Link, port: u8) -> Result<Reading> {
     ensure!(ports(l.pid).contains(&port), "Unsupported fan channel");
     match l.pid {
-        PAD => {
-            pad_power(l)?;
-            let reply = l.request(31, CLASS, 0x90, 3, &[])?;
-            let &[owner, mode, step] = reply.as_slice() else {
-                bail!("Invalid cooling pad response (0D/90 {reply:02X?})")
-            };
-            if owner > 1 || mode > 6 || (mode < 3 && !(10..=54).contains(&step)) {
-                return Ok(Reading::PadUnknown([owner, mode, step]));
-            }
-            // Only fixed modes encode a target in units of 50 RPM.
-            Ok(Reading::Pad {
-                software: owner == 1,
-                mode,
-                step: if mode < 3 { step } else { 0 },
-            })
-        }
+        PAD => pad_read(l, None).map(|(_, reading)| reading),
         CORE => {
             let info = l.request(0, CLASS, 0x83, 12, &[CORE_FAN])?;
             ensure!(
@@ -319,6 +339,7 @@ pub(super) fn chassis(l: &mut Link) -> Result<u16> {
 // in somebody else's mode or has moved to a different speed.
 pub(super) struct Driver {
     pub port: u8,
+    pad_tx: Option<u8>,
     start: Reading,
     current: Reading,
     pending: Option<Reading>,
@@ -328,14 +349,24 @@ impl Driver {
     pub fn new(port: u8, start: Reading) -> Self {
         Self {
             port,
+            pad_tx: None,
             start,
             current: start,
             pending: None,
             changed: false,
         }
     }
+    fn observe(&mut self, l: &mut Link) -> Result<Reading> {
+        if l.pid == PAD && self.port == 1 {
+            let (tx, reading) = pad_read(l, self.pad_tx)?;
+            self.pad_tx = Some(tx);
+            Ok(reading)
+        } else {
+            read(l, self.port)
+        }
+    }
     pub fn check(&mut self, l: &mut Link) -> Result<()> {
-        let v = read(l, self.port)?;
+        let v = self.observe(l)?;
         ensure!(
             self.current.same(v),
             "Fan {} changed outside UnSynapsed. Refresh before continuing.",
@@ -353,12 +384,12 @@ impl Driver {
     }
     // Some controllers acknowledge a command before the new setting
     // becomes visible. Retry only the read, and only for the old state.
-    fn after_write(&self, l: &mut Link) -> Result<Reading> {
-        let observed = read(l, self.port)?;
+    fn after_write(&mut self, l: &mut Link) -> Result<Reading> {
+        let observed = self.observe(l)?;
         if self.pending.is_some() && self.current.same(observed) {
             #[cfg(not(any(test, feature = "test-support")))]
             std::thread::sleep(std::time::Duration::from_millis(200));
-            return read(l, self.port);
+            return self.observe(l);
         }
         Ok(observed)
     }
@@ -376,10 +407,26 @@ impl Driver {
                 },
             ) if l.pid == PAD && mode <= 6 && step <= 54 => {
                 ensure!(mode >= 3 || step >= 10, "Invalid cooling pad target");
+                let tx = self.pad_tx.context("Check the cooling pad first")?;
+                pad_power(l, Some(tx))?;
                 let payload = [software as u8, mode, if mode < 3 { step } else { 0 }];
                 self.pending = Some(target);
                 self.changed = !matches!(self.start, Reading::PadUnknown(_));
-                l.request(31, CLASS, 0x10, 3, &payload)?;
+                if let Err(error) = l.request(tx, CLASS, 0x10, 3, &payload) {
+                    if self.changed {
+                        // The session will read back before restoring a known setting.
+                        return Err(error);
+                    }
+                    // An unknown original skips restoration. Observe the
+                    // bound pad here without replaying the command.
+                    let status = match self.after_write(l) {
+                        Ok(observed) => format!("The pad now reports {}.", observed.title()),
+                        Err(read) => format!("Could not read the current setting ({read:#})."),
+                    };
+                    return Err(error.context(format!(
+                        "Cooling pad command unacknowledged. {status} The previous setting is unknown and cannot be restored."
+                    )));
+                }
             }
             (
                 Reading::Core {
@@ -485,7 +532,7 @@ impl Driver {
         if !self.changed {
             return Ok(());
         }
-        let observed = read(l, self.port)?;
+        let observed = self.observe(l)?;
         if !self.start.same(observed) {
             ensure!(
                 self.current.same(observed)

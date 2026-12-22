@@ -237,11 +237,56 @@ pub fn mode(l: &mut Link, s: Spec) -> Result<bool> {
     driver_mode(l, s.tx)
 }
 
+// Synapse 2.5 getDeviceMode (e.g. product 661, rzDevice25) decodes
+// 00:84 as a mode and a separate parameter. Only normal and driver
+// modes are eligible. In particular, 02 is a factory test mode.
+fn mode_bytes(l: &mut Link, tx: u8) -> Result<[u8; 2]> {
+    let data = l.request(tx, 0, 0x84, 2, &[])?;
+    match data[..] {
+        [mode @ (0 | 3), param] => Ok([mode, param]),
+        [mode, _] => bail!("Unsupported device mode {mode:02X}. Reconnect the device and refresh."),
+        _ => bail!(
+            "Device mode returned {} bytes, expected 2. Refresh the device.",
+            data.len()
+        ),
+    }
+}
+
 pub fn driver_mode(l: &mut Link, tx: u8) -> Result<bool> {
-    match l.request(tx, 0, 0x84, 2, &[])?[..] {
-        [0, 0] => Ok(false),
-        [3, 0] => Ok(true),
-        _ => bail!("Unknown device mode. Exit other device software and refresh."),
+    let [mode, param] = mode_bytes(l, tx)?;
+    // Mode changes and restoration only know how to write parameter zero.
+    ensure!(
+        param == 0,
+        "Unsupported device mode parameter {param:02X}. Reconnect the device and refresh."
+    );
+    Ok(mode == 3)
+}
+
+/// Lighting never writes device mode. Bind the whole reply to the live
+/// session without treating the parameter as permission to change modes.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct LightingMode {
+    pid: u16,
+    bytes: [u8; 2],
+}
+impl LightingMode {
+    fn read(l: &mut Link, s: Spec) -> Result<Self> {
+        ensure!(
+            matches!(s.protocol, "rz25" | "oled"),
+            "Unknown lighting profile protocol"
+        );
+        Ok(Self {
+            pid: l.pid,
+            bytes: mode_bytes(l, s.tx)?,
+        })
+    }
+    pub(super) fn check(&self, l: &mut Link) -> Result<()> {
+        let s = supported(l)?;
+        ensure!(
+            self.pid == l.pid && self.bytes == mode_bytes(l, s.tx)?,
+            "Lighting device mode changed"
+        );
+        Ok(())
     }
 }
 
@@ -311,16 +356,28 @@ fn read_key(
 /// Only fetch the current profile when resuming a local rule. Unrelated
 /// profile names must not make the active profile unusable.
 pub(super) fn active_key(l: &mut Link, id: u8) -> Result<(crate::model::Slot, bool)> {
+    active_key_with(l, id, mode)
+}
+
+pub(super) fn lighting_key(l: &mut Link, id: u8) -> Result<(crate::model::Slot, LightingMode)> {
+    active_key_with(l, id, LightingMode::read)
+}
+
+fn active_key_with<M>(
+    l: &mut Link,
+    id: u8,
+    read_mode: impl FnOnce(&mut Link, Spec) -> Result<M>,
+) -> Result<(crate::model::Slot, M)> {
     let spec = supported(l)?;
     let peer = super::gamepad::peer(l)?;
     ensure!(active(l)? == id, "The active profile changed");
-    let driver = mode(l, spec)?;
+    let mode = read_mode(l, spec)?;
     let key = read_key(l, spec, id, peer)?;
     ensure!(
         active(l)? == id && peer == super::gamepad::peer(l)?,
         "The device or active profile changed"
     );
-    Ok((key, driver))
+    Ok((key, mode))
 }
 pub fn inspect(l: &mut Link) -> Result<Inventory> {
     let s = supported(l)?;

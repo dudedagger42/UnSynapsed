@@ -1,0 +1,18 @@
+# Optional USB audio controls for the active desktop user. Some of these
+# hidraw nodes also carry media buttons. Keep only the products you use.
+ACTION!="add|change", GOTO="unsynapsed_audio_end"
+SUBSYSTEM!="hidraw", GOTO="unsynapsed_audio_end"
+# Match the HID interface separately from the parent USB device.
+SUBSYSTEMS=="usb", ATTRS{bInterfaceClass}=="03", ATTRS{bInterfaceNumber}=="?*", ENV{.UNSYNAPSED_AUDIO_IFACE}="$attr{bInterfaceNumber}"
+ATTRS{idVendor}=="1532", ATTRS{idProduct}=="054a|055a|055c|055e|0570|057c|057d|059f|05a2|05a3|05a4|05ab", ENV{.UNSYNAPSED_AUDIO_IFACE}=="00", TAG+="uaccess"
+ATTRS{idVendor}=="1532", ATTRS{idProduct}=="05ad|05b2|05b3|05b6|0a54|0a5b|0a64|0a68|0a6c|0a81|1021|1022", ENV{.UNSYNAPSED_AUDIO_IFACE}=="00", TAG+="uaccess"
+ATTRS{idVendor}=="1532", ATTRS{idProduct}=="0517|0518", ENV{.UNSYNAPSED_AUDIO_IFACE}=="01", TAG+="uaccess"
+ATTRS{idVendor}=="1532", ATTRS{idProduct}=="0532|056a", ENV{.UNSYNAPSED_AUDIO_IFACE}=="02", TAG+="uaccess"
+ATTRS{idVendor}=="1532", ATTRS{idProduct}=="0501|0504|0506|0510|051e|0521|0526|0527|0528|0533|0537|0539", ENV{.UNSYNAPSED_AUDIO_IFACE}=="03", TAG+="uaccess"
+ATTRS{idVendor}=="1532", ATTRS{idProduct}=="053b|0549|0554|0555|0560|0565|056d|056e|056f|0574|0583|0584", ENV{.UNSYNAPSED_AUDIO_IFACE}=="03", TAG+="uaccess"
+ATTRS{idVendor}=="1532", ATTRS{idProduct}=="058e|0592|0593|05a6|05b9|0a61", ENV{.UNSYNAPSED_AUDIO_IFACE}=="03", TAG+="uaccess"
+ATTRS{idVendor}=="1532", ATTRS{idProduct}=="0548|0568", ENV{.UNSYNAPSED_AUDIO_IFACE}=="04", TAG+="uaccess"
+ATTRS{idVendor}=="1532", ATTRS{idProduct}=="051a|051c|0520|0567|056b|056c|0576|0577|0579|057a|0587|0588", ENV{.UNSYNAPSED_AUDIO_IFACE}=="05", TAG+="uaccess"
+ATTRS{idVendor}=="1532", ATTRS{idProduct}=="0a4e|0a51|0a55|0a58|0f1b|101b|101c|101e", ENV{.UNSYNAPSED_AUDIO_IFACE}=="05", TAG+="uaccess"
+ATTRS{idVendor}=="1532", ATTRS{idProduct}=="053e", ENV{.UNSYNAPSED_AUDIO_IFACE}=="06", TAG+="uaccess"
+LABEL="unsynapsed_audio_end"

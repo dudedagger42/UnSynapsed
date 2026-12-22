@@ -3,7 +3,7 @@
 use crate::{bindings::switch::Action, wake::Wake};
 use anyhow::{Context, Result, bail, ensure};
 use std::{
-    sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError},
+    sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender},
     time::{Duration, Instant},
 };
 const TIMEOUT: Duration = Duration::from_secs(10);
@@ -57,7 +57,7 @@ impl Sender {
         focused: &impl Fn() -> bool,
     ) -> Result<()> {
         ensure!(
-            matches!(cancel.try_recv(), Err(TryRecvError::Empty)) && focused(),
+            super::guard::active(cancel, focused),
             "Macro stopped before its next action."
         );
         let (done, result) = mpsc::sync_channel(1);
@@ -72,7 +72,7 @@ impl Sender {
         self.wake.now();
         loop {
             ensure!(
-                matches!(cancel.try_recv(), Err(TryRecvError::Empty)) && focused(),
+                super::guard::active(cancel, focused),
                 "Macro stopped before its next action."
             );
             ensure!(
@@ -90,6 +90,23 @@ impl Sender {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn cancellation_during_focus_lookup_does_not_queue_a_device_request() {
+        let (sender, rx) = channel(&Wake::default());
+        let (cancel, stop) = mpsc::channel();
+        let next = Action::Navigate {
+            model: 44,
+            backward: false,
+            wrap: true,
+        };
+        let result = sender.switch(&next, &stop, || {
+            cancel.send(()).unwrap();
+            true
+        });
+        assert!(result.is_err());
+        assert!(matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
+    }
+
     #[test]
     fn profile_scene_requires_confirmation_and_a_fresh_target() {
         use crate::{bindings::switch::Scene, model::Slot, studio::Output};

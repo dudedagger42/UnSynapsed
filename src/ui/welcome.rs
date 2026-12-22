@@ -2,20 +2,15 @@
 use super::*;
 use crate::synapse;
 use anyhow::{Result, ensure};
-use imports::Pending;
+use imports::{Change as Review, Data, Pending};
 use std::path::{Path, PathBuf};
-
-struct Review {
-    before: Library,
-    after: Library,
-    report: String,
-}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Action {
     None,
     Skip,
     Read,
+    Refresh,
     Back,
     Save,
     Done,
@@ -38,10 +33,16 @@ fn is_export(path: &Path) -> bool {
         .is_some_and(|ext| ext.eq_ignore_ascii_case("xml") || ext.eq_ignore_ascii_case("json"))
 }
 
-fn stage(path: &Path, before: Library, profiles: bool, macros: bool) -> Result<Review> {
+fn stage(
+    path: &Path,
+    before: Library,
+    model: &'static Model,
+    profiles: bool,
+    macros: bool,
+) -> Result<Review> {
     ensure!(profiles || macros, "Select profiles, macros or both.");
-    let (after, report) = if path.join("CURRENT").is_file() {
-        synapse::profiles::welcome(path, &before, profiles, macros)?
+    if path.join("CURRENT").is_file() {
+        Review::database(before, model, path, None, profiles, macros)
     } else {
         ensure!(
             !profiles,
@@ -51,13 +52,13 @@ fn stage(path: &Path, before: Library, profiles: bool, macros: bool) -> Result<R
             path.is_dir() || (path.is_file() && is_export(path)),
             "Drop a macro XML or JSON file, an XML folder, or a copied Synapse database."
         );
-        synapse::merge_preview(&before, synapse::read_group(&[path.to_owned()])?)?
-    };
-    Ok(Review {
-        before,
-        after,
-        report,
-    })
+        Review::read(
+            before,
+            model,
+            Data::Macros(synapse::read_group(&[path.to_owned()])?),
+            None,
+        )
+    }
 }
 
 impl Welcome {
@@ -98,12 +99,12 @@ impl Welcome {
         }
     }
 
-    fn read(&mut self, lib: &Library) {
+    fn read(&mut self, lib: &Library, model: &'static Model) {
         let Some(source) = self.source() else { return };
         let before = lib.clone();
         let (profiles, macros) = (self.profiles, self.macros);
         self.error = None;
-        match Pending::spawn(move || stage(&source, before, profiles, macros)) {
+        match Pending::spawn(move || stage(&source, before, model, profiles, macros)) {
             Ok(task) => self.pending = Some(task),
             Err(e) => self.error = Some(format!("Could not start import. {e}")),
         }
@@ -175,8 +176,8 @@ impl Welcome {
 
     fn body(&mut self, ui: &mut Ui, load_error: Option<&str>) -> bool {
         let mut allow = false;
-        if let Some(review) = &self.review {
-            if review.before == review.after {
+        if let Some(review) = &mut self.review {
+            if !review.pending() && review.before == review.after {
                 heading(ui, "No new changes");
                 ui.label(
                     "Your local library is unchanged. Check the details below for skipped items.",
@@ -192,7 +193,7 @@ impl Welcome {
                 .inner_margin(13)
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    ui.label(&review.report);
+                    review.show(ui);
                 });
         } else if self.pending.is_some() {
             ui.horizontal(|ui| {
@@ -254,7 +255,15 @@ impl Welcome {
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if let Some(review) = &self.review {
-                    if review.before == review.after {
+                    if review.pending() {
+                        if primary(
+                            ui,
+                            "Update preview",
+                            can_save && self.error.is_none() && review.can_refresh(),
+                        ) {
+                            action = Action::Refresh;
+                        }
+                    } else if review.before == review.after {
                         if primary(ui, "Done", true) {
                             action = Action::Done;
                         }
@@ -330,7 +339,15 @@ impl App {
         match dialog.show(ctx, self.load_error.as_deref()) {
             Action::None => {}
             Action::Read => {
-                dialog.read(&self.library);
+                dialog.read(&self.library, route(self.pid).model);
+                ctx.request_repaint();
+            }
+            Action::Refresh => {
+                let review = dialog.review.take().unwrap();
+                match Pending::spawn(move || review.refresh()) {
+                    Ok(task) => dialog.pending = Some(task),
+                    Err(e) => dialog.error = Some(format!("Could not update preview. {e}")),
+                }
                 ctx.request_repaint();
             }
             Action::Back => {
@@ -344,7 +361,10 @@ impl App {
             }
             Action::Save => {
                 let review = dialog.review.as_ref().unwrap();
-                if review.before != self.library {
+                if review.pending()
+                    || review.before != self.library
+                    || route(self.pid).model.key != review.model.key
+                {
                     dialog.error =
                         Some("Your library changed. Go back and review the import again.".into());
                 } else if let Err(e) = self.commit_library(review.after.clone()) {
@@ -365,5 +385,89 @@ impl App {
             }
         }
         self.welcome = Some(dialog);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn first_run_xml_offscreen_keeps_matching_names_and_reviews_reuse_before_saving() -> Result<()>
+    {
+        let dir = tempfile::tempdir()?;
+        for name in ["First", "Second"] {
+            let xml = format!(
+                "<Macro><Name>{name}</Name><Version>4</Version><MacroEvents><MacroEvent><Type>0</Type><Number>0.025</Number></MacroEvent></MacroEvents></Macro>"
+            );
+            std::fs::write(dir.path().join(format!("{name}.xml")), xml)?;
+        }
+        let preview = stage(
+            dir.path(),
+            Library::default(),
+            route(WIRED).model,
+            false,
+            true,
+        )?;
+        assert_eq!(preview.after.macros.len(), 2);
+        let mut welcome = Welcome {
+            detected: None,
+            manual: true,
+            path: String::new(),
+            browser: Default::default(),
+            profiles: false,
+            macros: true,
+            pending: None,
+            review: Some(preview),
+            error: None,
+        };
+        let ctx = Context::default();
+        let mut frame = |events| {
+            let mut action = Action::None;
+            let output = crate::ui::offscreen_frame(
+                &ctx,
+                RawInput {
+                    screen_rect: Some(rect(Pos2::ZERO, 0., 0., 920., 630.)),
+                    events,
+                    ..Default::default()
+                },
+                |ui| action = welcome.show(ui.ctx(), None),
+            );
+            assert!(action == Action::None);
+            output
+                .shapes
+                .into_iter()
+                .filter_map(|s| match s.shape {
+                    Shape::Text(t) => Some((
+                        t.galley.text().to_owned(),
+                        t.visual_bounding_rect().center(),
+                    )),
+                    _ => None,
+                })
+                .collect::<std::collections::BTreeMap<_, _>>()
+        };
+        for _ in 0..3 {
+            frame(vec![]);
+        }
+        let names = frame(vec![]);
+        assert!(names.contains_key("Keep “Second”") && names.contains_key("Import"));
+        let pos = names["Reuse “First”"];
+        frame(vec![Event::PointerMoved(pos)]);
+        for pressed in [true, false] {
+            frame(vec![Event::PointerButton {
+                pos,
+                pressed,
+                button: PointerButton::Primary,
+                modifiers: Modifiers::NONE,
+            }]);
+        }
+        let names = frame(vec![]);
+        assert!(names.contains_key("Update preview") && !names.contains_key("Import"));
+        let review = welcome.review.take().unwrap().refresh()?;
+        assert_eq!(review.after.macros.len(), 1);
+        assert_eq!(review.after.macros[0].name, "First");
+        assert!(review.before.macros.is_empty());
+        assert_eq!(std::fs::read_dir(dir.path())?.count(), 2);
+        Ok(())
     }
 }

@@ -156,6 +156,7 @@ fn select_existing(
     };
     ticket.check(&before, &dest)?;
     if old != id {
+        live.end_games(link, &Default::default())?;
         live.stop_preview(link, None)?;
     }
     link.verify()?;

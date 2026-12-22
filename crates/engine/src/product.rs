@@ -140,6 +140,17 @@ impl Product {
                     if crate::catalog::system::screen::laptop_rate(p.pid).is_some() {
                         names.push(crate::catalog::system::screen::RATE);
                     }
+                    if p.pid == crate::catalog::kraken::INLINE {
+                        // Windows identifies the bundled adapter by its USB
+                        // product string, without the retail headset name.
+                        names.extend([
+                            "Razer Kraken TE",
+                            "RZ04-02051000",
+                            "Razer USB Audio Controller - Game",
+                            "Razer USB Audio Controller - Chat",
+                            "Game/Chat balance",
+                        ]);
+                    }
                     for tab in p.tabs() {
                         names.push(tab);
                         if tab == "Demo"
@@ -167,6 +178,9 @@ impl Product {
         INDEX.get(&self.pid).is_some_and(|s| s.contains(query))
     }
     pub fn layout(&self) -> &'static Layout {
+        if crate::catalog::switchblade::supported(self.model) {
+            return &crate::catalog::switchblade::LAYOUT;
+        }
         let model = legacy_keyboard_layout(self.model).unwrap_or(self.model);
         LAYOUTS.get(&model).unwrap_or(&EMPTY)
     }
@@ -200,6 +214,9 @@ impl Product {
         }
         if can_assign && !tabs.contains(&"Customize") {
             tabs.insert(0, "Customize")
+        }
+        if crate::catalog::switchblade::supported(self.pid) {
+            tabs.push("Display");
         }
         for c in &self.controls {
             if !tabs.contains(&c.tab_for(self.pid)) {
@@ -258,6 +275,7 @@ pub enum Preference {
     Surfaces(Box<crate::catalog::calibration::surfaces::Bank>),
     Wiring(Box<crate::catalog::strips::Wiring>),
     Emote(crate::catalog::emote::Animation),
+    Switchblade(Box<crate::catalog::switchblade::Screens>),
     CameraViews(Box<crate::catalog::camera::Views>),
     Parametric(Box<crate::catalog::dsp::Presets>),
     AudioMixer(Box<crate::catalog::levels::surround::broadcast::console::Console>),

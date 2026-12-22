@@ -70,7 +70,7 @@ pub struct LocalInput {
     state: Rc<State>,
 }
 
-fn descriptor(d: &Owned, key: &Owned) -> Result<Option<Vec<u8>>> {
+pub(super) fn descriptor(d: &Owned, key: &Owned) -> Result<Option<Vec<u8>>> {
     // SAFETY: copy the borrowed CFData before releasing its owner.
     unsafe {
         let raw = IOHIDDeviceGetProperty(d.0, key.0);
@@ -372,7 +372,7 @@ impl Drop for LocalInput {
     }
 }
 
-fn string_property(d: &Owned, name: &std::ffi::CStr) -> Result<Option<String>> {
+pub(super) fn string_property(d: &Owned, name: &std::ffi::CStr) -> Result<Option<String>> {
     let key = cf_string(name)?;
     let mut buf = [0i8; 128];
     // SAFETY: the property belongs to the retained HID object. Verify
@@ -419,6 +419,25 @@ mod tests {
                 bytes.len() as isize,
             );
         }
+    }
+
+    #[test]
+    fn switchblade_subscription_delivers_report_four_only() {
+        let mask = 1 << 4;
+        assert_eq!(mask & !ALLOWED, 0);
+        let state = listener(mask);
+        for id in [1, 2, 4, 6] {
+            let mut report = [0; 16];
+            report[0] = id;
+            report[1] = 0x50;
+            input(&state, id.into(), &mut report);
+        }
+        assert!(!state.failed.get());
+        let queue = state.queue.borrow();
+        assert_eq!(queue.len(), 1);
+        let (data, len) = &queue[0];
+        assert_eq!(*len, 16);
+        assert_eq!(data[..2], [4, 0x50]);
     }
 
     #[test]

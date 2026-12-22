@@ -61,6 +61,7 @@ pub mod sound;
 pub mod speakers;
 pub mod stream;
 pub mod strips;
+pub mod switchblade;
 pub mod system;
 pub mod timers;
 pub mod turn;
@@ -137,6 +138,7 @@ pub enum Control {
         tx: u8,
         max: u16,
         store_tx: Option<u8>,
+        query: polling::Query,
     },
     GameMode {
         live: bool,
@@ -215,6 +217,7 @@ pub enum Value {
         level: u8,
     },
     SpeakerEq(speakers::Curve),
+    NommoEq(speakers::v2::Equalizer),
     AudioEnhancement(speakers::nommo::Equalizer),
     HeadphoneEq(valkyrie::Bank),
     BandEq(bands::Bank),
@@ -393,6 +396,7 @@ impl Value {
             Self::Socd(mode) => mode.label().into(),
             Self::Trigger(value) => value.describe(),
             Self::SpeakerEq(c) => c.describe(),
+            Self::NommoEq(eq) => eq.describe(),
             Self::AudioEnhancement(c) => c.describe(),
             Self::HeadphoneEq(c) => c.describe(),
             Self::BandEq(c) => c.display(),
@@ -476,6 +480,10 @@ pub struct Product {
 }
 impl Product {
     pub fn open_controls(&self) -> Result<Link> {
+        ensure!(
+            kraken::route(self.pid).is_none(),
+            "Use the headset output and input reports"
+        );
         let interface = self.interface.context("No registered controls")?;
         let io = if self.pid == 0x53e {
             mixer::open(self.pid, interface)?
@@ -495,6 +503,26 @@ impl Product {
     }
     pub fn dedicated(&self) -> bool {
         ROUTES.iter().any(|r| r.pid == self.pid)
+    }
+    pub fn mouse_receiver(&self) -> bool {
+        // Radio-only mice have no separate receiver entry. Their published
+        // productId and dongleId match, even though the route is marked Main.
+        self.family == "Mouse"
+            && (self.variant == "Receiver"
+                || matches!(
+                    self.pid,
+                    0x62 | 0x83
+                        | 0x94
+                        | 0x9a
+                        | 0x9c
+                        | 0xb4
+                        | 0xb8
+                        | 0xb9
+                        | 0xdd
+                        | 0xe0
+                        | 0xb005
+                        | 0xb007
+                ))
     }
     // The dashboard also assigns catalog IDs to devices without a
     // corresponding Razer USB endpoint.
@@ -516,6 +544,7 @@ impl Product {
     /// lifetime and restoration of fan programs and accessory mode changes.
     pub fn can_write(&self) -> bool {
         self.dedicated()
+            || switchblade::supported(self.pid)
             || onboard::spec(self.pid).is_some()
             || (onboard::bluetooth(self.pid) && onboard::MODELS[&self.model].slots > 1)
             || self.pid == 0x301
@@ -524,7 +553,11 @@ impl Product {
             || crate::pairing::RECEIVERS.iter().any(|r| r.0 == self.pid)
     }
     pub fn separate_actions(&self) -> &'static [&'static str] {
-        if freyja::supported(self.pid) {
+        if switchblade::supported(self.pid) {
+            &["Show key icons", "Show trackpad image"]
+        } else if speakers::v2::lighting(self.pid) {
+            &["Stream left and right speaker lighting (no color readback)"]
+        } else if freyja::supported(self.pid) {
             &["Test haptic zones", "Audio-reactive pulses"]
         } else if self.controls.contains(&Control::PodBattery) {
             &["Start Bluetooth pairing", "Switch to Audio mode"]
@@ -535,6 +568,9 @@ impl Product {
         }
     }
     pub fn support(&self) -> String {
+        if switchblade::supported(self.pid) {
+            return "10 dynamic keys · Local assignments and macros · Key icons (115×115) · Trackpad LCD (800×480)".into();
+        }
         if self.controls.contains(&Control::PodBattery) {
             return "Bluetooth · Battery · Command mode · Audio mode · Pairing".into();
         }
@@ -731,6 +767,7 @@ fn table() -> Result<BTreeMap<u16, Product>> {
                     tx: address,
                     max,
                     store_tx,
+                    query: polling::Query::Standard,
                 });
             } else {
                 ensure!(family == "Mouse", "Invalid legacy polling route");
@@ -855,9 +892,9 @@ fn table() -> Result<BTreeMap<u16, Product>> {
                         controls.extend(camera::controls(pid));
                     }
                 }
-                "kraken" if family == "Audio" && interface == Some(3) => {
-                    let rgb = kraken::layout(pid)?.rgb.is_some();
-                    controls.push(Control::Kraken { rgb });
+                "kraken" if family == "Audio" && model == pid => {
+                    let (_, control) = kraken::route(pid).context("Unknown Kraken connection")?;
+                    controls.push(control);
                 }
                 "hanbo"
                     if pid == 0xf35 && interface == Some(0) && family == "Liquid controller" =>
@@ -1022,14 +1059,14 @@ fn table() -> Result<BTreeMap<u16, Product>> {
         if chroma != "-" {
             controls.push(Control::Chroma(tx(chroma)?))
         }
-        if controls.iter().any(|c| matches!(c, Control::Kraken { .. })) {
+        if let Some((expected, control)) = kraken::route(pid) {
             ensure!(
-                controls.len() == 1,
-                "Cannot mix headset and feature reports"
+                options == "kraken"
+                    && interface == Some(expected)
+                    && controls == [control]
+                    && (pid != kraken::INLINE || variant == "Main"),
+                "Incorrect Kraken route for {pid:04X}"
             );
-            if pid == kraken::INLINE {
-                controls.push(kraken::MONITOR);
-            }
         }
         if let Some(layout) = audio::layout(pid) {
             let valid = if matches!(pid, 0x55e | 0xf66) {
@@ -1080,7 +1117,7 @@ fn table() -> Result<BTreeMap<u16, Product>> {
         if pid == speakers::nommo::PID {
             controls.extend([Control::BassBoost, Control::AudioEnhancement]);
         }
-        if bands::v4::supports(pid) {
+        if bands::v4::supports(pid) || speakers::v2::supported(pid) {
             controls.push(Control::PlaybackEq);
         }
         controls.extend(valkyrie::controls(pid));
@@ -1145,6 +1182,7 @@ fn table() -> Result<BTreeMap<u16, Product>> {
             let allowed = (0..=3).contains(&i)
                 || (pid == 0x548 && i == 4)
                 || (pid == 0x53e && i == 6)
+                || (pid == kraken::INLINE && i == 5)
                 || (options == "sound" && i == 5)
                 || (options == "headset" && audio::layout(pid).is_some() && matches!(i, 4 | 5));
             allowed && !p.dedicated() && !p.bluetooth && variant != "Shared" && !custom_endpoint
@@ -1341,7 +1379,9 @@ impl Control {
         if pid == 0xcf && self == Self::System(system::Field::Charge) {
             return "Customize";
         }
-        if self == Self::PlaybackEq && matches!(pid, 0x574 | 0x5ab | 0x5ad | 0x5b9) {
+        if self == Self::PlaybackEq
+            && (matches!(pid, 0x574 | 0x5ab | 0x5ad | 0x5b9) || speakers::v2::supported(pid))
+        {
             return "EQ";
         }
         if self == Self::PlaybackEq && valkyrie::supports(pid) {
@@ -1624,6 +1664,9 @@ impl Control {
             Self::PlaybackEq if bands::v4::supports(l.pid) => Value::BandEq(bands::v4::read(l)?),
             Self::PlaybackEq if bands::modern(l.pid) => Value::BandEq(bands::read(l)?),
             Self::PlaybackEq if valkyrie::supports(l.pid) => Value::HeadphoneEq(valkyrie::read(l)?),
+            Self::PlaybackEq if speakers::v2::supported(l.pid) => {
+                Value::NommoEq(speakers::v2::read(l)?)
+            }
             Self::PlaybackEq => Value::SpeakerEq(speakers::curve(l)?),
             Self::Valkyrie(s) => s.read(l)?,
             Self::Cancellation => noise::read(l)?,
@@ -1738,10 +1781,13 @@ impl Control {
                 );
                 Value::Sleep(seconds)
             }
-            Self::Threshold(tx) => match l.request(tx, 7, 0x81, 1, &[])?.as_slice() {
-                &[v] if power::readable_threshold(l.pid, v) => Value::Threshold(v),
-                _ => bail!("Unsupported battery threshold"),
-            },
+            Self::Threshold(tx) => {
+                let (get, _) = power::threshold_transactions(l, tx)?;
+                match l.request(get, 7, 0x81, 1, &[])?.as_slice() {
+                    &[v] if power::readable_threshold(l.pid, v) => Value::Threshold(v),
+                    _ => bail!("Unsupported battery threshold"),
+                }
+            }
             Self::DischargeCurve if matches!(l.pid, 0xb8 | 0xe0) => {
                 let [index] = <[u8; 1]>::try_from(l.request(31, 7, 0x94, 1, &[])?.as_slice())?;
                 Value::Chemistry(
@@ -1779,7 +1825,9 @@ impl Control {
                 &[1, raw] => Value::Brightness(raw),
                 _ => bail!("Invalid keyboard brightness"),
             },
-            Self::FastPolling { .. } if polling::profile_keyboard(l.pid) => {
+            Self::FastPolling { .. }
+                if polling::profile_keyboard(l.pid) || self.profile_polling_slot().is_some() =>
+            {
                 let slot = self.edit_slot(l)?;
                 self.read_at(l, slot)?
             }
@@ -1883,6 +1931,12 @@ impl Control {
                 bail!("Expected an onboard playback edit")
             };
             return bands::order::change(l, b, cmd);
+        }
+        if self == Self::PlaybackEq && speakers::v2::supported(l.pid) {
+            let (Value::NommoEq(a), Value::NommoEq(b)) = (old, new) else {
+                bail!("Expected a Nommo V2 equalizer")
+            };
+            return speakers::v2::change(l, a, b);
         }
         if let (Self::Gamepad(s), Value::UsbMode(mode)) = (self, new) {
             return s.enumerate(l, old, mode);
@@ -2033,14 +2087,23 @@ impl Control {
             (Self::SilenceTimeout, Value::Sleep(seconds))
                 if power::valid_silence_timeout(l.pid, seconds) =>
             {
+                if l.pid == speakers::v2::X {
+                    return speakers::v2::set_timeout(l, seconds);
+                }
                 l.request(0x1f, 7, 3, 2, &seconds.to_be_bytes())?;
             }
             (Self::Threshold(tx), Value::Threshold(level))
                 if power::writable_threshold(l.pid, level) =>
             {
-                // The Naga V2 HyperSpeed driver reads on 1F and writes on FF.
-                let tx = if l.pid == 0xb4 { 0xff } else { tx };
-                l.request(tx, 7, 1, 1, &[level])?;
+                let (_, set) = power::threshold_transactions(l, tx)?;
+                if let Err(error) = l.request(set, 7, 1, 1, &[level]) {
+                    // The device can apply a SET even if its reply was lost.
+                    // Verify the exact byte on the same handle, never resend.
+                    if self.read(l).is_ok_and(|actual| actual == new) {
+                        return Ok(());
+                    }
+                    return Err(error.context("Could not verify the battery threshold"));
+                }
             }
             (Self::DischargeCurve, Value::Chemistry(kind)) if matches!(l.pid, 0xb8 | 0xe0) => {
                 l.request(31, 7, 0x14, 1, &[kind as u8])?;
@@ -2079,37 +2142,21 @@ impl Control {
             {
                 profile.write(l, hz)?;
             }
-            (Self::FastPolling { tx, store_tx, .. }, Value::Polling(hz))
+            (Self::FastPolling { store_tx, .. }, Value::Polling(hz))
                 if self.rates_for(l.pid).contains(&hz) =>
             {
-                ensure!(
-                    polling::fits_link(l, hz),
-                    "This receiver cannot use {hz} Hz"
-                );
-                let code = (8000 / hz) as u8;
-                let selector = if polling::profile_keyboard(l.pid) {
-                    slot
+                if self.profile_polling_slot().is_some() {
+                    // Only this slot replied. Do not issue an unverified live SET.
+                    self.write_at(l, slot, old, new)?;
+                } else if store_tx.is_some() {
+                    polling::change_live_and_stored(l, self, slot, old, hz)?;
                 } else {
-                    0
-                };
-                if let Some(store) = store_tx
-                    && l.io.paired_receiver().is_some()
-                {
-                    polling::change_paired_mouse(l, self, slot, old, hz, tx, store)?;
-                } else {
-                    l.request(tx, 0, 0x40, 2, &[selector, code])?;
-                    if let Some(store) = store_tx {
-                        ensure!(
-                            self.read(l)? == new,
-                            "Live polling rate did not change. Storage was skipped"
-                        );
-                        ensure!(
-                            self.edit_slot(l)? == slot,
-                            "Profile changed. Polling rate was not stored"
-                        );
-                        l.request(store, 0, 0x40, 2, &[slot, code])
-                            .context("Live rate changed. Saving the rate failed")?;
-                    }
+                    let selector = if polling::profile_keyboard(l.pid) {
+                        slot
+                    } else {
+                        0
+                    };
+                    self.set_fast(l, selector, hz)?;
                 }
             }
             (Self::Effect { .. } | Self::Zone { .. }, _) => self.write_at(l, 0, old, new)?,
@@ -2265,6 +2312,48 @@ fn fan_speed(link: &mut Link, port: u8, ports: &[u8]) -> Result<Value> {
 fn read_controls(p: &Product, link: &mut Link) -> Readings {
     read_controls_with(p, link, Control::read)
 }
+
+fn verified_controls(p: &Product, link: &mut Link) -> Result<(Option<u8>, Readings)> {
+    let receiver = link.io.paired_receiver();
+    let slot = onboard::baseline(link)?;
+    let values = read_controls(p, link);
+    ensure!(
+        onboard::baseline(link)? == slot,
+        "Profile switched during read. Refresh the device."
+    );
+    ensure!(
+        link.io.paired_receiver() == receiver,
+        "Receiver pairing changed during read. Refresh the device."
+    );
+    Ok((slot, values))
+}
+
+/// CLI diagnostics select one receiver explicitly. Do not discover every
+/// dock or fall back to a direct device if the requested child is asleep.
+pub fn read_paired_mouse(pid: u16, receiver: u16) -> Result<(Readings, String)> {
+    use crate::pairing::{radio, supports};
+    let p = PRODUCTS.get(&pid).context("Unknown mouse")?;
+    ensure!(
+        p.mouse_receiver() && !p.dedicated() && supports(receiver, pid),
+        "No catalog mouse route for {pid:04X} via {receiver:04X}"
+    );
+    let (link, info) = radio::diagnostic(pid, receiver)?;
+    let (rows, summary) = paired_readings(p, receiver, link)?;
+    Ok((rows, format!("{info}\n{summary}")))
+}
+
+pub fn paired_readings(p: &Product, receiver: u16, link: Link) -> Result<(Readings, String)> {
+    ensure!(
+        link.pid == p.pid
+            && link
+                .io
+                .paired_receiver()
+                .is_some_and(|(rx, _)| rx == receiver),
+        "Paired device changed"
+    );
+    polling::diagnostic::read(p, link)
+}
+
 fn read_controls_with(
     p: &Product,
     link: &mut Link,
@@ -2329,7 +2418,14 @@ fn read_controls_with(
                 Err(e) => readings.push((c, Err(format!("{e:#}")))),
             }
         } else {
-            readings.push((c, read(c, link).map_err(|e| format!("{e:#}"))))
+            let result = read(c, link);
+            if result.is_err()
+                && let Some((control, value)) = polling::direct_fallback(link, c)
+            {
+                readings.push((control, Ok(value)));
+            } else {
+                readings.push((c, result.map_err(|e| format!("{e:#}"))));
+            }
         }
     }
     readings
@@ -2479,18 +2575,13 @@ impl Session {
             self.1 = Some(SpecialSession::Camera(session));
             return Ok(values);
         }
-        if matches!(p.controls.first(), Some(Control::Kraken { .. })) {
+        if kraken::route(pid).is_some() {
             let (session, rows) = kraken::open(pid)?;
             self.1 = Some(SpecialSession::Kraken(session));
             return Ok(rows);
         }
         let mut link = crate::pairing::radio::controls(pid, routes)?;
-        let slot = onboard::baseline(&mut link)?;
-        let values = read_controls(p, &mut link);
-        ensure!(
-            onboard::baseline(&mut link)? == slot,
-            "Profile switched during read. Refresh the device."
-        );
+        let (slot, values) = verified_controls(p, &mut link)?;
         self.2 = slot;
         let allowed = values
             .iter()
@@ -2537,6 +2628,9 @@ impl Session {
             l.pid == c.pid && allowed.contains(&(c.control, c.previous)),
             "Control not available"
         );
+        if matches!(c.control, Control::Threshold(_)) {
+            power::check_threshold_rate(&mut l, &allowed)?;
+        }
         if let Control::Effect { mask, .. } = c.control {
             ensure!(
                 presets::supported_on(c.pid, mask, c.next, Some(c.previous)),
@@ -2597,6 +2691,12 @@ mod tests {
                     _ => bail!("Unexpected write"),
                 }
                 let mut stored = b[8..8 + b[5] as usize].to_vec();
+                if (b[1], class, op, b[9]) == (0x3f, 15, 4, 0) {
+                    // The Trinity's all-region SET changes each stored LED.
+                    for id in [1, 4, 17] {
+                        self.values.insert((15, 4, b[8], id), vec![b[8], id, b[10]]);
+                    }
+                }
                 if (class, op) == (4, 5) {
                     assert_eq!(stored[0], 1);
                     stored[0] = 0;
@@ -3124,6 +3224,121 @@ mod tests {
     }
 
     #[test]
+    fn trinity_brightness_reads_each_real_region_and_confirms_the_selected_slot() -> Result<()> {
+        let mut sim = Simulated::default();
+        let writes = sim.writes.clone();
+        sim.values.insert(
+            (15, 0, 0, 0),
+            vec![4, 1, 1, 1, 1, 1, 1, 1, 1, 1, 17, 1, 1, 1, 1, 0],
+        );
+        // Region zero cannot answer GET, and the other slots have a different level.
+        sim.values.insert((15, 4, 2, 0), vec![]);
+        for zone in [1, 4, 17] {
+            sim.values.insert((15, 4, 2, zone), vec![2, zone, 60]);
+        }
+        let mut link = Link {
+            pid: 0x67,
+            io: Box::new(sim),
+        };
+        let master = Control::Brightness {
+            tx: 0x3f,
+            extended: true,
+            zone: 0,
+        };
+        assert!(PRODUCTS[&link.pid].controls.contains(&master));
+        assert_eq!(master.read_at(&mut link, 2)?, Value::Brightness(60));
+        let mut settings = BTreeMap::from([("Brightness".into(), Value::Brightness(20))]);
+        let plan = onboard_settings::review(&mut link, 2, &settings)?;
+        settings.insert("zone-4".into(), Value::Brightness(90));
+        assert!(onboard_settings::review(&mut link, 2, &settings).is_err());
+        assert!(writes.borrow().is_empty());
+        onboard_settings::store(&mut link, &plan, |_| Ok(()))?;
+        assert_eq!(*writes.borrow(), [vec![0x3f, 15, 4, 2, 0, 20]]);
+        assert_eq!(master.read_at(&mut link, 2)?, Value::Brightness(20));
+        assert_eq!(master.read_at(&mut link, 1)?, Value::Brightness(127));
+        Ok(())
+    }
+
+    #[test]
+    fn trinity_brightness_rejects_missing_extra_duplicate_or_mixed_regions() {
+        for zones in [&[1, 4][..], &[1, 4, 17, 3], &[1, 4, 4], &[1, 4, 17]] {
+            let mut sim = Simulated::default();
+            let writes = sim.writes.clone();
+            sim.values.insert(
+                (15, 0, 0, 0),
+                zones.iter().flat_map(|&id| [id, 1, 1, 1, 1]).collect(),
+            );
+            if zones == [1, 4, 17] {
+                sim.values.insert((15, 4, 2, 17), vec![2, 17, 60]);
+            }
+            let mut link = Link {
+                pid: 0x67,
+                io: Box::new(sim),
+            };
+            let settings = BTreeMap::from([("Brightness".into(), Value::Brightness(20))]);
+            assert!(onboard_settings::review(&mut link, 2, &settings).is_err());
+            assert!(writes.borrow().is_empty());
+        }
+    }
+
+    #[test]
+    fn trinity_effect_reads_keep_unknown_palettes_out_of_live_edits() {
+        let pid = 0x67;
+        let tx = 0x1f;
+        for standard in [true, false] {
+            let mut sim = Simulated::default();
+            let writes = sim.writes.clone();
+            let zones = [1, 4, 17];
+            sim.values.insert(
+                (15, 0, 0, 0),
+                zones.into_iter().flat_map(|id| [id, 1, 1, 1, 1]).collect(),
+            );
+            for zone in zones {
+                // Synthetic counterexample for #17. The dock's startup
+                // variant has never been confirmed on the Trinity.
+                let report = if standard {
+                    vec![0, zone, 3, 0, 0, 0]
+                } else {
+                    vec![0, zone, 3, 0, 4, 1, 255, 0, 0]
+                };
+                sim.values.insert((15, 2, 0, zone), report);
+                sim.values.insert((15, 4, 0, zone), vec![0, zone, 255]);
+            }
+            let mut link = Link {
+                pid,
+                io: Box::new(sim),
+            };
+            let rows = read_controls(&PRODUCTS[&pid], &mut link);
+            for zone in zones {
+                assert!(rows.contains(&(Control::Zone { tx, zone }, Ok(Value::Brightness(255)))));
+                let (_, effect) = rows.iter().find(|(c, _)| {
+                    matches!(*c, Control::Effect { tx: t, zone: z, .. } if t == tx && z == zone)
+                }).unwrap();
+                if standard {
+                    assert_eq!(effect, &Ok(Value::Effect(3, [0; 3])));
+                } else {
+                    assert_eq!(
+                        effect.as_ref().unwrap_err(),
+                        &format!(
+                            "Spectrum reported with an unsupported palette (0F/82 slot 0, zone {zone}, ID 3, flags 00, rate 4, colors 1, 9 bytes)"
+                        )
+                    );
+                }
+            }
+            let allowed: Vec<_> = rows
+                .into_iter()
+                .filter_map(|(c, v)| v.ok().map(|v| (c, v)))
+                .collect();
+            let next = Value::Effect(1, [1, 2, 3]);
+            assert_eq!(
+                quick_lighting::Plan::build(pid, &allowed, None, Some(next)).is_ok(),
+                standard
+            );
+            assert!(writes.borrow().is_empty());
+        }
+    }
+
+    #[test]
     fn unified_lighting_resolves_only_advertised_decorative_profile_zones() {
         use crate::product::{Preference, Profiles, preference_key};
         let mut profiles = Profiles::default();
@@ -3295,6 +3510,11 @@ mod tests {
                 || matches!(pid, 0x548 | 0x54a | 0x55a | 0x55c | 0x55e | 0x5ab | 0x5ad)
             {
                 let mut sim = headset();
+                if speakers::v2::supported(pid) {
+                    let mut bands = vec![12; 11];
+                    bands[0] = 0;
+                    sim.values.insert((8, 4, 0, 0), bands);
+                }
                 if matches!(pid, 0x567 | 0x568) {
                     // Kraken V4 Pro uses preset 1 for Mic Boost, not BlackShark index 32.
                     sim.values.insert((24, 22, 0, 0), vec![1]);
@@ -3322,6 +3542,15 @@ mod tests {
                     .insert((11, 5, 0, 0), vec![class, id, 0, 0, 0, 0, 0, 0, 0, 0]);
                 if pid == 0x62 {
                     sim.values.insert((7, 1, 0, 0), vec![13]);
+                }
+                if pid == 0x67 {
+                    sim.values.insert(
+                        (15, 0, 0, 0),
+                        [1, 4, 17]
+                            .into_iter()
+                            .flat_map(|id| [id, 1, 1, 1, 1])
+                            .collect(),
+                    );
                 }
                 sim
             } else {
@@ -4348,6 +4577,7 @@ mod tests {
                 tx: 0x1f,
                 max: 8000,
                 store_tx: Some(0xff),
+                query: polling::Query::Standard,
             },
             Value::Polling(4000),
             &[&[0x1f, 0, 0x40, 0, 2], &[0xff, 0, 0x40, 1, 2]],
@@ -4358,6 +4588,7 @@ mod tests {
                 tx: 0x9f,
                 max: 4000,
                 store_tx: None,
+                query: polling::Query::Standard,
             },
             Value::Polling(250),
             &[&[0x9f, 0, 0x40, 1, 32]],
@@ -4529,6 +4760,7 @@ mod tests {
             tx: 0x1f,
             max: 8000,
             store_tx: Some(0xff),
+            query: polling::Query::Standard,
         };
         let mut sim = Simulated::default();
         sim.values.insert((7, 1, 0, 0), vec![64]);
@@ -4707,7 +4939,10 @@ mod tests {
             let old = c.read(&mut l)?;
             assert!(c.change(&mut l, old, Value::Subwoofer(8)).is_err());
             c.change(&mut l, old, Value::Subwoofer(7))?;
-            assert!(Control::PlaybackEq.read(&mut l).is_err());
+            assert_eq!(
+                Control::PlaybackEq.read(&mut l).is_ok(),
+                matches!(pid, 0x55a | 0x55c)
+            );
         }
         Ok(())
     }
@@ -4931,6 +5166,7 @@ mod tests {
                     | Value::GameOnly
                     | Value::Processor(_)
                     | Value::SpeakerEq(_)
+                    | Value::NommoEq(_)
                     | Value::AudioEnhancement(_)
                     | Value::Subwoofer(_)
                     | Value::Headset(..) => {
@@ -5300,13 +5536,9 @@ mod tests {
                 assert_eq!(p.controls, sound::controls(p.pid, p.interface).unwrap());
                 continue;
             }
-            if let [Control::Kraken { .. }, extra @ ..] = p.controls.as_slice() {
-                assert_eq!(p.interface, Some(3));
-                if p.pid == kraken::INLINE {
-                    assert_eq!(extra, [kraken::MONITOR]);
-                } else {
-                    assert!(extra.is_empty());
-                }
+            if let Some((interface, control)) = kraken::route(p.pid) {
+                assert_eq!(p.interface, Some(interface));
+                assert_eq!(p.controls, [control]);
                 continue;
             }
             if p.pid == 0xf35 {

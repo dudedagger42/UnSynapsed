@@ -2,8 +2,10 @@
 //! Worker cancellation drops the receiver. A read can never save on its own.
 use super::*;
 mod files;
+mod review;
 use crate::{model::recovery::Recovery, synapse};
 use anyhow::{Context as _, Result, anyhow};
+pub(super) use review::{Change, Data};
 use std::{
     path::PathBuf,
     sync::mpsc::{self, Receiver, TryRecvError},
@@ -39,14 +41,6 @@ pub(super) enum Source {
     Product(u16),
 }
 
-struct Change {
-    model: &'static Model,
-    before: Library,
-    after: Library,
-    report: String,
-    macros_only: bool,
-}
-
 enum Input {
     Macros(Vec<PathBuf>),
     Database(PathBuf, Option<u16>),
@@ -70,29 +64,24 @@ impl Input {
     fn start(self, library: &Library, model: &'static Model) -> Dialog {
         let before = library.clone();
         start(Phase::Reading, move || {
-            self.read(before, model).map(Transfer::Read)
+            self.read(before, model)
+                .map(Box::new)
+                .map(Transfer::Checked)
         })
     }
 
     fn read(self, before: Library, model: &'static Model) -> Result<Change> {
-        let macros_only = matches!(self, Self::Macros(_));
-        let (after, report) = match self {
-            Self::Macros(paths) => synapse::merge_preview(&before, synapse::read_group(&paths)?)?,
-            Self::Database(dir, None) => synapse::profiles::import(&dir, &before)?,
-            Self::Database(dir, Some(pid)) => {
-                let p = crate::catalog::PRODUCTS
-                    .get(&pid)
-                    .context("Unknown device")?;
-                synapse::profiles::import_buttons(&dir, p, &before)?
+        match self {
+            Self::Macros(paths) => Change::read(
+                before,
+                model,
+                Data::Macros(synapse::read_group(&paths)?),
+                None,
+            ),
+            Self::Database(dir, product) => {
+                Change::database(before, model, &dir, product, true, false)
             }
-        };
-        Ok(Change {
-            model,
-            before,
-            after,
-            report,
-            macros_only,
-        })
+        }
     }
 }
 
@@ -100,8 +89,8 @@ enum Transfer {
     File(Box<files::Picker>),
     Checked(Box<Change>),
     Written(PathBuf),
-    Read(Change),
-    Saved(Change),
+    Accepted(Box<Change>),
+    Saved(Box<Change>),
     Preview(Recovery),
     Restored(Library, PathBuf),
 }
@@ -140,6 +129,7 @@ enum Action {
     Close,
     Restore,
     CheckFile,
+    Refresh,
     SaveFile,
     OpenFile(PathBuf),
     Import(PathBuf),
@@ -147,24 +137,39 @@ enum Action {
 
 impl Dialog {
     fn body(&mut self, ui: &mut Ui) -> Action {
-        ui.set_width(492.);
+        ui.set_width((ui.ctx().content_rect().width() - 64.).clamp(270., 492.));
         match self {
             Dialog::Profiles(p) => return p.show(ui),
             Dialog::Confirm(change) => {
-                heading(ui, "Review import");
-                caption(
-                    ui,
-                    "Only your local library will change. Existing profiles and device memory stay in place.",
-                );
+                let unchanged = !change.pending() && change.before == change.after;
+                if unchanged {
+                    heading(ui, "No new changes");
+                    caption(
+                        ui,
+                        "Your local library is unchanged. Check the details for skipped items.",
+                    );
+                } else {
+                    heading(ui, "Review import");
+                    caption(
+                        ui,
+                        "Only your local library will change. Your devices and source files will stay as they are.",
+                    );
+                }
                 ScrollArea::vertical()
                     .max_height(ui.ctx().content_rect().height() * 0.48)
-                    .show(ui, |ui| ui.label(&change.report));
+                    .show(ui, |ui| change.show(ui));
                 ui.separator();
                 return ui
                     .horizontal(|ui| {
-                        if command(ui, "Cancel").clicked() {
+                        if command(ui, if unchanged { "Done" } else { "Cancel" }).clicked() {
                             Action::Close
-                        } else if primary(ui, "Import", change.before != change.after) {
+                        } else if change.pending() {
+                            if primary(ui, "Update preview", change.can_refresh()) {
+                                Action::Refresh
+                            } else {
+                                Action::Wait
+                            }
+                        } else if !unchanged && primary(ui, "Import", true) {
                             Action::SaveFile
                         } else {
                             Action::Wait
@@ -352,10 +357,11 @@ impl App {
                     backup.display()
                 )))
             }
-            Transfer::Read(change) if change.before != change.after => {
+            Transfer::Accepted(change) => {
                 if self.load_error.is_some()
                     || self.library != change.before
                     || route(self.pid).model.key != change.model.key
+                    || change.pending()
                 {
                     return Some(Dialog::Message(
                         "The library changed while reading. Try again.".into(),
@@ -366,7 +372,7 @@ impl App {
                     Ok(Transfer::Saved(change))
                 }))
             }
-            Transfer::Read(change) | Transfer::Saved(change) => {
+            Transfer::Saved(change) => {
                 if self.load_error.is_some()
                     || route(self.pid).model.key != change.model.key
                     || (self.library != change.before && self.library != change.after)
@@ -436,10 +442,17 @@ impl App {
                 ctx.request_repaint();
             }
             self.imports.dialog = Some(picker.next(modal.inner, &self.library, model));
+        } else if let Action::Refresh = modal.inner
+            && let Dialog::Confirm(change) = dialog
+        {
+            self.imports.dialog = Some(start(Phase::Reading, move || {
+                change.refresh().map(Box::new).map(Transfer::Checked)
+            }));
+            ctx.request_repaint();
         } else if let Action::SaveFile = modal.inner
             && let Dialog::Confirm(change) = dialog
         {
-            self.imports.dialog = self.accept_step(Transfer::Read(*change));
+            self.imports.dialog = self.accept_step(Transfer::Accepted(change));
             ctx.request_repaint();
         } else if let Action::Import(dir) = modal.inner
             && let Dialog::Folder { product, .. } = &dialog

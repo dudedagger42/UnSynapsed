@@ -942,7 +942,15 @@ impl Model {
             sent[62] = xor(&sent[3..62]);
             return Ok(sent);
         }
-        let (op, payload, _) = self.eq_inner(p)?;
+        let (op, mut payload, _) = self.eq_inner(p)?;
+        // Both BlackShark V2 HyperSpeed connections store wire gain minus
+        // five. Bias only this speaker write, never reads or microphone EQ.
+        // https://github.com/openrazer/openrazer/pull/2862#issuecomment-5039183724
+        if self.kind == Kind::Odessa && op == 0x95 {
+            for gain in &mut payload {
+                *gain = (*gain as i8 + 5) as u8;
+            }
+        }
         let mut sent = [0u8; 64];
         sent[0] = self.report_id();
         sent[2] = if self.kind == Kind::Odessa {

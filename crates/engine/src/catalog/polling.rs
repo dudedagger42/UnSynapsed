@@ -2,7 +2,100 @@
 //! All updates use the same verified handle and, where applicable, onboard slot.
 use super::{Control, Link, PRODUCTS, Product, Session, Value, onboard};
 use crate::model::{DOCK, MOUSE};
+use crate::pairing::HYPERPOLLING;
 use anyhow::{Context, Result, bail, ensure};
+
+pub mod diagnostic;
+
+/// Keep the verified GET form with the reading. Changing a setting must
+/// never switch to a different selector if a reply is missing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Query {
+    Standard,
+    ShortLive,
+    LongLive,
+    Profile {
+        slot: u8,
+        receiver: Option<(u16, bool)>,
+    },
+}
+
+impl Query {
+    pub(super) fn size(self, link: &Link, slot: u8) -> Result<u8> {
+        let receiver = link.io.paired_receiver();
+        match self {
+            Self::Standard if slot == 0 && receiver.is_none() => Ok(request_size(link.pid)),
+            Self::Standard => Ok(2),
+            Self::ShortLive if receiver == Some((HYPERPOLLING, false)) => {
+                Ok(if slot == 0 { 1 } else { 2 })
+            }
+            Self::LongLive
+                if receiver.is_none()
+                    && direct_profile(link.pid)
+                    && request_size(link.pid) == 1 =>
+            {
+                Ok(2)
+            }
+            Self::Profile {
+                receiver: bound, ..
+            } if receiver == bound => {
+                ensure!(slot != 0, "No live polling reading for this mouse");
+                Ok(2)
+            }
+            _ => bail!("Polling receiver changed. Read controls again"),
+        }
+    }
+}
+
+impl Control {
+    pub fn profile_polling_slot(self) -> Option<u8> {
+        match self {
+            Self::FastPolling {
+                query: Query::Profile { slot, .. },
+                ..
+            } => Some(slot),
+            _ => None,
+        }
+    }
+
+    /// A lost acknowledgement may follow a successful SET. Observe that
+    /// same selector once and stop. Never continue to storage or rollback.
+    pub(super) fn set_fast(self, link: &mut Link, slot: u8, hz: u16) -> Result<()> {
+        let Self::FastPolling {
+            tx,
+            store_tx,
+            query,
+            ..
+        } = self
+        else {
+            bail!("Expected a high-speed polling control")
+        };
+        query.size(link, slot)?;
+        ensure!(
+            self.rates_for(link.pid).contains(&hz) && fits_link(link, hz),
+            "This receiver cannot use {hz} Hz"
+        );
+        let tx = if slot == 0 {
+            tx
+        } else {
+            store_tx.unwrap_or(tx)
+        };
+        if let Err(error) = link.request(tx, 0, 0x40, 2, &[slot, (8000 / hz) as u8]) {
+            let source = if slot == 0 {
+                "live rate".to_owned()
+            } else {
+                format!("rate in profile {slot}")
+            };
+            return Err(error.context(match self.read_at(link, slot) {
+                Ok(Value::Polling(actual)) => {
+                    format!("Polling change unconfirmed. The {source} now reads {actual} Hz")
+                }
+                _ => format!("Polling change unconfirmed. Could not read the {source}"),
+            }));
+        }
+        Ok(())
+    }
+}
 
 // Synapse's highSpeedPollingRate feature is conditional on the *master*
 // receiver. Its UMA, ZIA and ZIA_REFRESH routes use 00:C0/40. HyperFlux
@@ -20,6 +113,18 @@ fn mouse_rates(pid: u16) -> Option<(u16, [u8; 4])> {
         0xbf | 0xe3 | 0xea | 0xb005 | 0xb007 => (8000, [0; 4]),
         _ => return None,
     })
+}
+
+// These mouse receivers have isDongleHyperpollingDevice enabled in
+// products 158, 192 and 194. Their high-speed list starts at a 4 kHz cap.
+// 00C3 is the factory HyperPolling edition, distinct from 00B7 via 00B3.
+fn bundled_threshold(pid: u16) -> Option<[u8; 4]> {
+    match pid {
+        0x9f => Some([1, 3, 1, 0]),
+        0xc1 => Some([1, 10, 5, 0]),
+        0xc3 => Some([2, 0, 0, 0]),
+        _ => None,
+    }
 }
 
 pub fn mouse_firmware(link: &mut Link) -> Option<[u8; 4]> {
@@ -52,12 +157,82 @@ pub fn paired_mouse(
         tx: MOUSE,
         max,
         store_tx: Some(MOUSE),
+        query: Query::Standard,
     })
+}
+
+// Synapse 182/mw/6259.ec5b9efcd6f165af8d73.js uses 00:C0 with two
+// bytes. Its profile query defaults to slot 1 and also addresses OBM
+// slots individually. OpenRazer uses a one-byte live GET on 00B3
+// (razermouse_driver.c, razer_chroma_misc_get_polling_rate2).
+// Both GET forms must still return the selector and a valid divisor.
+fn probe_mouse(link: &mut Link, fast: Control) -> Option<Control> {
+    let Control::FastPolling {
+        tx, max, store_tx, ..
+    } = fast
+    else {
+        return None;
+    };
+    let with = |query| Control::FastPolling {
+        tx,
+        max,
+        store_tx,
+        query,
+    };
+    if fast.read_at(link, 0).is_ok() {
+        return Some(fast);
+    }
+    if link.io.paired_receiver() == Some((HYPERPOLLING, false)) {
+        let short = with(Query::ShortLive);
+        if short.read_at(link, 0).is_ok() {
+            return Some(short);
+        }
+    }
+    profile_reading(link, fast).map(|(control, _)| control)
+}
+
+fn profile_reading(link: &mut Link, mut fast: Control) -> Option<(Control, Value)> {
+    let receiver = link.io.paired_receiver();
+    let slot = onboard::active(link).ok()?;
+    let value = fast.read_at(link, slot).ok()?;
+    if onboard::active(link).ok()? != slot || link.io.paired_receiver() != receiver {
+        return None;
+    }
+    let Control::FastPolling { query, .. } = &mut fast else {
+        return None;
+    };
+    *query = Query::Profile { slot, receiver };
+    Some((fast, value))
+}
+
+/// Only during discovery, after a failed direct live reading. A separate
+/// successful stored GET authorizes editing that profile alone. Never
+/// reinterpret a truncated response or switch selectors during a change.
+pub(super) fn direct_fallback(link: &mut Link, mut control: Control) -> Option<(Control, Value)> {
+    let Control::FastPolling {
+        store_tx: Some(_),
+        query,
+        ..
+    } = &mut control
+    else {
+        return None;
+    };
+    if *query != Query::Standard || link.io.paired_receiver().is_some() || !direct_profile(link.pid)
+    {
+        return None;
+    }
+    if request_size(link.pid) == 1 {
+        *query = Query::LongLive;
+        if let Ok(value) = control.read_at(link, 0) {
+            return Some((control, value));
+        }
+    }
+    profile_reading(link, control)
 }
 
 // Resolve on the already verified link, never by the child PID alone. The
 // catalog entry still describes what the bundled receiver can do.
-pub(super) fn for_link(link: &mut Link, control: Control) -> Control {
+pub(super) fn for_link(link: &mut Link, mut control: Control) -> Control {
     if !matches!(
         control,
         Control::Polling(_) | Control::ProfilePolling(_) | Control::FastPolling { .. }
@@ -65,6 +240,12 @@ pub(super) fn for_link(link: &mut Link, control: Control) -> Control {
         return control;
     }
     let Some((receiver, shared)) = link.io.paired_receiver() else {
+        if let Control::FastPolling { max, .. } = &mut control
+            && let Some(required) = bundled_threshold(link.pid)
+            && mouse_firmware(link).is_none_or(|v| v < required)
+        {
+            *max = 4000;
+        }
         return control;
     };
     let pid = link.pid;
@@ -74,13 +255,14 @@ pub(super) fn for_link(link: &mut Link, control: Control) -> Control {
         } else {
             paired_mouse(pid, receiver, shared, mouse_firmware(link)).unwrap_or(fast)
         };
-        // Some firmware only answers the ordinary query (see the 45066
-        // middleware). Resolve that before showing the choices. Never try a
-        // second protocol after a write, even if its response was missing.
-        if !matches!(control, Control::FastPolling { .. }) && candidate.read_at(link, 0).is_err() {
-            return control;
-        }
-        return candidate;
+        // Some firmware only answers the ordinary query (see product
+        // 45066). Keep that path only if neither high-speed selector works.
+        let fallback = if matches!(control, Control::FastPolling { .. }) {
+            candidate
+        } else {
+            control
+        };
+        return probe_mouse(link, candidate).unwrap_or(fallback);
     }
     // Models whose own receiver already supports high-speed polling use
     // isObm.yes.pollingRate when paired to a non-HyperPolling master.
@@ -97,7 +279,94 @@ pub(super) fn for_link(link: &mut Link, control: Control) -> Control {
 /// A saved profile may have been created with a different receiver. This
 /// check permits keeping its rate offline, never applying it to a live link.
 pub fn saved_rate(pid: u16, hz: u16) -> bool {
-    mouse_rates(pid).is_some() && matches!(hz, 2000 | 4000 | 8000)
+    (mouse_rates(pid).is_some() || bundled_threshold(pid).is_some())
+        && matches!(hz, 2000 | 4000 | 8000)
+}
+
+pub fn paired_diagnostic(pid: u16, control: Control) -> Option<String> {
+    let source = match control {
+        Control::FastPolling {
+            query: Query::Profile { slot, .. },
+            ..
+        } => format!("high-speed profile {slot}, live rate unavailable"),
+        Control::FastPolling {
+            query: Query::ShortLive,
+            ..
+        } => "high-speed live, one-byte query".into(),
+        Control::FastPolling { .. } => "high-speed live".into(),
+        Control::ProfilePolling(p) => format!("standard profile {}", p.slot?),
+        Control::Polling(_) => "standard live".into(),
+        _ => return None,
+    };
+    let rates = control
+        .rates_for(pid)
+        .iter()
+        .map(u16::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
+    Some(format!(
+        "Polling source  {source}\nPolling choices  {rates} Hz"
+    ))
+}
+
+/// Describe the verified mouse connection. Keep a profile-only reading
+/// visibly distinct from a live polling measurement.
+pub fn mouse_hint(
+    pid: u16,
+    via: Option<u16>,
+    shared_dock: bool,
+    control: Control,
+) -> Option<String> {
+    let reason = mouse_limit_hint(pid, via, shared_dock, control);
+    let Some(slot) = control.profile_polling_slot() else {
+        return reason;
+    };
+    let mut hint = format!("Editing onboard profile {slot} only. Live polling rate unavailable.");
+    if let Some(reason) = reason {
+        hint.push(' ');
+        hint.push_str(&reason);
+    }
+    Some(hint)
+}
+
+fn mouse_limit_hint(
+    pid: u16,
+    via: Option<u16>,
+    shared_dock: bool,
+    control: Control,
+) -> Option<String> {
+    if via == Some(DOCK) && shared_dock && mouse_rates(pid).is_some() {
+        return Some("Up to 1,000 Hz while two devices are paired to the dock.".into());
+    }
+    if !matches!(control, Control::FastPolling { .. }) {
+        mouse_rates(pid)?;
+        let note = match via {
+            Some(receiver) if paired_mouse(pid, receiver, false, None).is_some() => {
+                "The receiver only confirmed standard polling. Wake the mouse and read the controls again."
+            }
+            Some(0xcf) => "HyperFlux supports up to 1,000 Hz on this connection.",
+            None => {
+                "The bundled receiver supports up to 1,000 Hz. Use HyperPolling for higher rates."
+            }
+            _ => return None,
+        };
+        return Some(note.into());
+    }
+    if control.rates_for(pid).contains(&8000) {
+        return None;
+    }
+    let [a, b, c, d] = if via.is_some() {
+        let (base, required) = mouse_rates(pid)?;
+        if base == 1000 {
+            return Some("Read the mouse firmware to check for higher polling rates.".into());
+        }
+        required
+    } else {
+        bundled_threshold(pid)?
+    };
+    Some(format!(
+        "8,000 Hz requires mouse firmware {a}.{b}.{c}.{d} or later. Refresh after updating."
+    ))
 }
 
 /// On these wireless keyboards the bundled radio has a different cap
@@ -112,20 +381,60 @@ pub fn limit(pid: u16, via: Option<u16>, shared_dock: bool) -> u16 {
         u16::MAX
     }
 }
-pub(super) fn fits_link(l: &Link, rate: u16) -> bool {
+pub(super) fn fits_link(l: &mut Link, rate: u16) -> bool {
     let radio = l.io.paired_receiver();
+    if rate == 8000
+        && radio.is_none()
+        && let Some(required) = bundled_threshold(l.pid)
+    {
+        return mouse_firmware(l).is_some_and(|v| v >= required);
+    }
     rate <= limit(l.pid, radio.map(|s| s.0), radio.is_some_and(|s| s.1))
 }
 
 pub fn request_size(pid: u16) -> u8 {
-    match PRODUCTS.get(&pid).map(|p| p.family) {
-        Some("Keyboard" | "Keypad") => 2,
-        _ => 1,
+    // OpenRazer razermouse_driver.c uses get_polling_rate2 (one byte)
+    // for live GETs on these exact mouse IDs. Synapse's two-byte query
+    // applies to all stored selectors and newer direct connections.
+    match pid {
+        0x91 | 0x9e | 0x9f | 0xb2 | 0xbe | 0xbf | 0xc1 | 0xc3 | 0xe5 | 0xe6 => 1,
+        _ => 2,
     }
 }
+
+// Synapse mouse modules 158/mw/6259, 192 and 194/mw/6120,
+// 226/mw/7846.ae8d7fabde5fd1d432b8.js (Basilisk V4 Pro) and peers use
+// getUSBHighSpeedPollingRate(profileId) with [2, 00, C0]. Synapse Web
+// products/226/static/js/main.037e737e.js also reads and sets the current
+// profile ID independently of live selector zero. Only allow
+// profile discovery where highSpeedPollingRate is enabled on this link.
+// 009E enables it on wireless 009F only. Keep its wired 1 kHz live path.
+fn direct_profile(pid: u16) -> bool {
+    matches!(
+        pid,
+        0x91 | 0x9f
+            | 0xb2
+            | 0xbe
+            | 0xbf
+            | 0xc1
+            | 0xc3
+            | 0xdd
+            | 0xe2
+            | 0xe3
+            | 0xe5
+            | 0xe6
+            | 0xeb
+            | 0xef
+            | 0xf0
+            | 0xb005
+            | 0xb007
+    )
+}
 pub(super) fn profile_keyboard(pid: u16) -> bool {
-    // The single-profile keyboard uses selector 1 without a slot directory.
-    (pid == 0x2e3 || onboard::spec(pid).is_some_and(|s| s.feature("highSpeedPollingRate")))
+    // Products/739/mw/6737.fe9240b08e955150d996.js uses selector 1
+    // even though the keyboard has no general profile memory.
+    (onboard::actuation::fixed(pid)
+        || onboard::spec(pid).is_some_and(|s| s.feature("highSpeedPollingRate")))
         && PRODUCTS
             .get(&pid)
             .is_some_and(|p| matches!(p.family, "Keyboard" | "Keypad"))
@@ -225,19 +534,16 @@ impl Profile {
     }
 }
 
-// Paired mice expose a temporary rate (selector zero) and a stored
-// rate per slot. Another controller can change either independently.
-pub(super) fn change_paired_mouse(
+// High-speed mice expose a temporary rate
+// (selector zero) and a stored rate per slot. Check both independently.
+pub(super) fn change_live_and_stored(
     l: &mut Link,
     control: Control,
     slot: u8,
     old: Value,
     hz: u16,
-    tx: u8,
-    store: u8,
 ) -> Result<()> {
     let new = Value::Polling(hz);
-    let code = (8000 / hz) as u8;
     let saved = control
         .read_at(l, slot)
         .context("Cannot verify the saved polling rate")?;
@@ -245,7 +551,7 @@ pub(super) fn change_paired_mouse(
         control.edit_slot(l)? == slot,
         "Profile changed. Read controls again"
     );
-    l.request(tx, 0, 0x40, 2, &[0, code])?;
+    control.set_fast(l, 0, hz)?;
     ensure!(
         control.read(l)? == new,
         "Live rate did not change. Storage was skipped"
@@ -262,8 +568,9 @@ pub(super) fn change_paired_mouse(
         current == saved,
         "Live rate changed. The saved rate changed separately and was left alone"
     );
-    l.request(store, 0, 0x40, 2, &[slot, code])
-        .context("Live rate changed. Saving the rate failed")?;
+    control
+        .set_fast(l, slot, hz)
+        .context("Live rate changed. Could not confirm the saved rate")?;
     let confirmed = control.read_at(l, slot)?;
     ensure!(
         control.edit_slot(l)? == slot,
@@ -281,7 +588,7 @@ pub(super) fn change_paired_mouse(
         && control.read(l)? == new
         && control.edit_slot(l)? == slot
     {
-        l.request(tx, 0, 0x40, 2, &[0, (8000 / original) as u8])?;
+        control.set_fast(l, 0, original)?;
         ensure!(
             control.read(l)? == old,
             "Could not verify the restored polling rate"
@@ -356,9 +663,23 @@ impl Switcher {
             })
             .context("Read this device's polling rate first")?;
         ensure!(
+            control.profile_polling_slot().is_none(),
+            "Switching requires a verified live polling rate"
+        );
+        // Direct discovery can verify a two-byte GET in place of the
+        // catalog's one-byte GET. Compare the catalog form only here.
+        // All live checks and transitions must keep the verified length.
+        let mut catalog_form = control;
+        if let Control::FastPolling { query, .. } = &mut catalog_form
+            && *query == Query::LongLive
+        {
+            query.size(link, 0)?;
+            *query = Query::Standard;
+        }
+        ensure!(
             model.controls.iter().any(|&c| {
                 let expected = for_link(link, c);
-                expected == control
+                expected == catalog_form
                     || matches!((expected, control),
                         (Control::ProfilePolling(a), Control::ProfilePolling(b))
                         if a.tx == b.tx && a.fixed == b.fixed)
@@ -411,18 +732,14 @@ impl Switcher {
         let (link, _) = session.0.as_mut().context("Device no longer open")?;
         ensure!(link.pid == self.rule.pid, "Device changed");
         ensure!(self.slot == session.2, "Polling profile changed");
-        if let Control::FastPolling { tx, .. } = self.control {
+        if let Control::FastPolling { .. } = self.control {
             // Use only the live selector for HyperPolling.
             ensure!(
                 self.control.read_at(link, 0)? == Value::Polling(self.current),
                 "Polling rate was changed by another controller"
             );
             onboard::guard(link, self.slot)?;
-            ensure!(
-                fits_link(link, target),
-                "The receiver no longer supports this rate"
-            );
-            link.request(tx, 0, 0x40, 2, &[0, (8000 / target) as u8])?;
+            self.control.set_fast(link, 0, target)?;
             ensure!(
                 self.control.read_at(link, 0)? == Value::Polling(target),
                 "Temporary polling change was not confirmed"
@@ -547,6 +864,13 @@ mod tests {
     use super::*;
     use crate::link::Transport;
     use std::{cell::RefCell, rc::Rc};
+
+    const BUNDLES: [(u16, [u8; 4], u8); 3] = [
+        (0x9f, [1, 3, 1, 0], MOUSE),
+        (0xc1, [1, 10, 5, 0], MOUSE),
+        (0xc3, [2, 0, 0, 0], 0xff),
+    ];
+
     #[derive(Default)]
     struct Device {
         slot: u8,
@@ -554,7 +878,16 @@ mod tests {
         divisor: u8,
         receiver: Option<(u16, bool)>,
         firmware: [u8; 4],
+        firmware_on_live_write: Option<[u8; 4]>,
+        bundled_store_tx: Option<u8>,
         fast: [u8; 6],
+        short_live_only: bool,
+        long_live_only: bool,
+        wrong_selector: bool,
+        truncated: bool,
+        corrupt_profile_only: bool,
+        missing_ack: Option<u8>,
+        queries: Vec<(u8, u8)>,
         external_rate_on_live_write: Option<u8>,
         ignore_slot_write: bool,
         writes: Vec<(u8, u8)>,
@@ -572,6 +905,7 @@ mod tests {
             match (r[6], r[7]) {
                 (5, 0x84) => r[8] = d.slot,
                 (0, 0x84) => r[8..10].fill(0),
+                (15, 0x80) => r[0] = 5, // Some mice also query lighting zones during discovery.
                 (5, 0x88) => {
                     assert_eq!(r[8], d.slot);
                     if r[10] == 0 {
@@ -585,12 +919,35 @@ mod tests {
                     r[8..12].copy_from_slice(&d.firmware);
                 }
                 (0, 0xc0 | 0x40) => {
-                    assert_eq!((r[1], r[5]), (MOUSE, 2));
                     let slot = usize::from(r[8]);
                     if r[7] == 0xc0 {
+                        assert_eq!(r[1], MOUSE);
                         assert_eq!(r[9], 0);
+                        assert!(matches!(r[5], 1 | 2));
+                        d.queries.push((r[5], r[8]));
                         r[9] = d.fast[slot];
+                        if slot == 0 && d.short_live_only && r[5] != 1 {
+                            r[0] = 5;
+                        }
+                        let corrupt = slot != 0 || !d.corrupt_profile_only;
+                        if corrupt && d.wrong_selector {
+                            r[8] ^= 1;
+                        }
+                        r[5] = if corrupt && d.truncated
+                            || slot == 0 && d.long_live_only && r[5] == 1
+                        {
+                            1
+                        } else {
+                            2
+                        };
                     } else {
+                        let tx = if slot == 0 {
+                            MOUSE
+                        } else {
+                            d.bundled_store_tx.unwrap_or(MOUSE)
+                        };
+                        assert_eq!(r[1], tx);
+                        assert_eq!(r[5], 2);
                         d.writes.push((r[8], r[9]));
                         if slot == 0 || !d.ignore_slot_write {
                             d.fast[slot] = r[9];
@@ -600,6 +957,11 @@ mod tests {
                         {
                             let selected = usize::from(d.slot);
                             d.fast[selected] = other;
+                        }
+                        if slot == 0
+                            && let Some(firmware) = d.firmware_on_live_write.take()
+                        {
+                            d.firmware = firmware;
                         }
                     }
                 }
@@ -614,7 +976,578 @@ mod tests {
             Ok(())
         }
         fn recv(&mut self) -> Result<[u8; 90]> {
+            if self.1[7] == 0x40 && self.0.borrow().missing_ack == Some(self.1[8]) {
+                bail!("Lost polling acknowledgment");
+            }
             Ok(self.1)
+        }
+    }
+    fn control(pid: u16) -> Control {
+        PRODUCTS[&pid]
+            .controls
+            .iter()
+            .copied()
+            .find(|c| !c.rates_for(pid).is_empty())
+            .unwrap()
+    }
+
+    fn fixture(pid: u16, device: Device) -> (Link, Rc<RefCell<Device>>) {
+        let d = Rc::new(RefCell::new(device));
+        let link = Link {
+            pid,
+            io: Box::new(Wire(d.clone(), [0; 90])),
+        };
+        (link, d)
+    }
+
+    #[test]
+    fn deathadder_v3_pro_follows_the_verified_receiver_and_live_get_length() -> Result<()> {
+        let pid = 0xb7;
+        let ordinary = control(pid);
+        for short in [false, true] {
+            let (mut link, device) = fixture(
+                pid,
+                Device {
+                    slot: 1,
+                    receiver: Some((HYPERPOLLING, false)),
+                    firmware: [2, 0, 2, 0],
+                    short_live_only: short,
+                    fast: [8; 6],
+                    divisor: 1,
+                    ..Default::default()
+                },
+            );
+            let rows = super::super::read_controls_with(&PRODUCTS[&pid], &mut link, |c, l| {
+                if c.rates_for(pid).is_empty() {
+                    bail!("No simulated reading")
+                }
+                c.read(l)
+            });
+            let (fast, old) = rows
+                .into_iter()
+                .find(|(c, _)| c.label() == "Polling")
+                .unwrap();
+            let old = old.unwrap();
+            assert_eq!(old, Value::Polling(1000));
+            assert_eq!(fast.rates_for(pid), [125, 500, 1000, 2000, 4000, 8000]);
+            assert_eq!(fast.profile_polling_slot(), None);
+            assert_eq!(
+                device.borrow().queries.last(),
+                Some(&(if short { 1 } else { 2 }, 0))
+            );
+            assert!(device.borrow().writes.is_empty());
+            fast.change(&mut link, old, Value::Polling(8000))?;
+            assert_eq!(device.borrow().writes, [(0, 1), (1, 1)]);
+            assert_eq!(device.borrow().fast[..2], [1, 1]);
+
+            device.borrow_mut().firmware = [2, 0, 1, 255];
+            let limited = for_link(&mut link, ordinary);
+            assert_eq!(limited.rates_for(pid), [125, 500, 1000, 2000, 4000]);
+            assert!(
+                mouse_hint(pid, Some(HYPERPOLLING), false, limited)
+                    .unwrap()
+                    .contains("2.0.2.0")
+            );
+            device.borrow_mut().receiver = None;
+            assert_eq!(for_link(&mut link, ordinary), ordinary);
+            assert_eq!(ordinary.rates_for(pid), [125, 500, 1000]);
+            assert_eq!(control(0xb6).rates_for(0xb6), [125, 500, 1000]);
+            assert_eq!(ordinary.read(&mut link)?, old);
+            assert!(
+                ordinary
+                    .change(&mut link, old, Value::Polling(2000))
+                    .is_err()
+            );
+            assert_eq!(device.borrow().writes.len(), 2);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn malformed_high_speed_replies_cannot_authorize_a_polling_write() -> Result<()> {
+        let pid = 0xb7;
+        let ordinary = control(pid);
+        for (truncated, wrong_selector, code) in [
+            (true, false, 8),
+            (false, true, 8),
+            (false, false, 3),
+            (false, false, 32),
+        ] {
+            let (mut link, device) = fixture(
+                pid,
+                Device {
+                    slot: 1,
+                    receiver: Some((HYPERPOLLING, false)),
+                    firmware: [2, 0, 2, 0],
+                    fast: [8; 6],
+                    ..Default::default()
+                },
+            );
+            let fast = for_link(&mut link, ordinary);
+            let old = fast.read(&mut link)?;
+            {
+                let mut d = device.borrow_mut();
+                d.truncated = truncated;
+                d.wrong_selector = wrong_selector;
+                d.fast.fill(code);
+            }
+            assert!(fast.change(&mut link, old, Value::Polling(2000)).is_err());
+            // No permission to use even the ordinary protocol without its own fresh GET.
+            assert_eq!(for_link(&mut link, ordinary), ordinary);
+            assert!(ordinary.read(&mut link).is_err());
+            assert!(device.borrow().writes.is_empty());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn paired_profile_only_replies_bind_the_slot_and_never_write_selector_zero() -> Result<()> {
+        for (pid, slot, version) in [(0xb7, 1, [2, 0, 2, 0]), (0xcd, 4, [1, 0, 4, 0])] {
+            let (mut link, device) = fixture(
+                pid,
+                Device {
+                    slot,
+                    receiver: Some((HYPERPOLLING, false)),
+                    firmware: version,
+                    fast: [0, 8, 8, 8, 8, 8],
+                    ..Default::default()
+                },
+            );
+            let fast = for_link(&mut link, control(pid));
+            assert_eq!(fast.profile_polling_slot(), Some(slot));
+            assert_eq!(fast.rates_for(pid).last(), Some(&8000));
+            assert!(fast.read_at(&mut link, 0).is_err());
+            assert!(
+                mouse_hint(pid, Some(HYPERPOLLING), false, fast)
+                    .unwrap()
+                    .contains("onboard profile")
+            );
+            let old = fast.read(&mut link)?;
+            assert!(device.borrow().writes.is_empty());
+            let mut session = Session(
+                Some((link, vec![(fast, old)])),
+                None,
+                (slot > 1).then_some(slot),
+            );
+            assert!(
+                Switcher::start(
+                    &mut session,
+                    Rule {
+                        pid,
+                        desktop: 1000,
+                        fullscreen: 8000
+                    }
+                )
+                .is_err()
+            );
+            let link = &mut session.0.as_mut().unwrap().0;
+            if slot > 1 {
+                device.borrow_mut().slot = 2;
+                assert!(fast.change(link, old, Value::Polling(4000)).is_err());
+                assert!(device.borrow().writes.is_empty());
+                device.borrow_mut().slot = slot;
+            }
+            fast.change(link, old, Value::Polling(4000))?;
+            assert_eq!(device.borrow().writes, [(slot, 2)]);
+            assert_eq!(fast.read(link)?, Value::Polling(4000));
+            device.borrow_mut().missing_ack = Some(slot);
+            let error = fast.change(link, Value::Polling(4000), old).unwrap_err();
+            assert!(error.to_string().contains("now reads 1000 Hz"));
+            assert_eq!(device.borrow().writes, [(slot, 2), (slot, 8)]);
+            assert_eq!(fast.read(link)?, old);
+            device.borrow_mut().receiver = None;
+            assert!(fast.change(link, old, Value::Polling(2000)).is_err());
+            assert_eq!(device.borrow().writes.len(), 2);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn lost_polling_ack_reads_the_same_selector_then_stops() -> Result<()> {
+        for lost in [0, 1] {
+            let pid = 0xb7;
+            let (mut link, device) = fixture(
+                pid,
+                Device {
+                    slot: 1,
+                    receiver: Some((HYPERPOLLING, false)),
+                    firmware: [2, 0, 2, 0],
+                    fast: [8; 6],
+                    missing_ack: Some(lost),
+                    ..Default::default()
+                },
+            );
+            let fast = for_link(&mut link, control(pid));
+            let old = fast.read(&mut link)?;
+            let error = fast
+                .change(&mut link, old, Value::Polling(4000))
+                .unwrap_err();
+            assert!(format!("{error:#}").contains("now reads 4000 Hz"));
+            let d = device.borrow();
+            assert_eq!(d.queries.last(), Some(&(2, lost)));
+            assert_eq!(d.writes, [(0, 2), (1, 2)][..=usize::from(lost)]);
+        }
+        Ok(())
+    }
+
+    fn bundle(firmware: [u8; 4], tx: u8) -> Device {
+        Device {
+            slot: 1,
+            firmware,
+            bundled_store_tx: Some(tx),
+            fast: [8; 6],
+            ..Default::default()
+        }
+    }
+
+    fn read_mouse(link: &mut Link) -> Option<(Control, Value)> {
+        let pid = link.pid;
+        super::super::read_controls_with(&PRODUCTS[&pid], link, |c, l| {
+            ensure!(!c.rates_for(pid).is_empty(), "Not a polling control");
+            c.read(l)
+        })
+        .into_iter()
+        .filter(|(c, _)| !c.rates_for(pid).is_empty())
+        .find_map(|(c, v)| Some((c, v.ok()?)))
+    }
+
+    #[test]
+    fn all_direct_fast_mice_check_the_saved_selector_before_changing_live() -> Result<()> {
+        let short = [0x91, 0x9e, 0x9f, 0xb2, 0xbe, 0xbf, 0xc1, 0xc3, 0xe5, 0xe6];
+        let long = [0xdd, 0xe2, 0xe3, 0xeb, 0xef, 0xf0, 0xb005, 0xb007];
+        for &pid in PRODUCTS.keys() {
+            let supported = short.contains(&pid) || long.contains(&pid);
+            assert_eq!(diagnostic::direct(pid).is_some(), supported, "{pid:04X}");
+            assert_eq!(direct_profile(pid), supported && pid != 0x9e);
+        }
+        for pid in short.into_iter().chain(long) {
+            let slot = onboard::spec(pid).unwrap().slots;
+            let live_len = if short.contains(&pid) { 1 } else { 2 };
+            let (mut link, device) = fixture(
+                pid,
+                Device {
+                    slot,
+                    ..bundle(
+                        [9; 4],
+                        if matches!(pid, 0x91 | 0xc3) {
+                            0xff
+                        } else {
+                            MOUSE
+                        },
+                    )
+                },
+            );
+            let (fast, old) = read_mouse(&mut link).unwrap();
+            assert_eq!(old, Value::Polling(1000), "{pid:04X}");
+            assert_eq!(device.borrow().queries, [(live_len, 0)], "{pid:04X}");
+            device.borrow_mut().corrupt_profile_only = true;
+            device.borrow_mut().truncated = true;
+            assert!(fast.change(&mut link, old, Value::Polling(500)).is_err());
+            assert_eq!(device.borrow().queries.last(), Some(&(2, slot)));
+            assert!(device.borrow().writes.is_empty());
+            device.borrow_mut().truncated = false;
+            device.borrow_mut().queries.clear();
+            fast.change(&mut link, old, Value::Polling(500))?;
+            let d = device.borrow();
+            assert_eq!(
+                d.queries,
+                [
+                    (live_len, 0),
+                    (2, slot),
+                    (live_len, 0),
+                    (2, slot),
+                    (2, slot),
+                    (live_len, 0)
+                ]
+            );
+            assert_eq!(d.writes, [(0, 16), (slot, 16)]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn direct_mouse_discovery_remembers_the_verified_live_length_or_profile() -> Result<()> {
+        let (mut link, device) = fixture(
+            0xc3,
+            Device {
+                long_live_only: true,
+                ..bundle([9; 4], 0xff)
+            },
+        );
+        let (fast, old) = read_mouse(&mut link).unwrap();
+        assert_eq!(device.borrow().queries, [(1, 0), (2, 0)]);
+        device.borrow_mut().receiver = Some((HYPERPOLLING, false));
+        assert!(fast.change(&mut link, old, Value::Polling(2000)).is_err());
+        assert!(device.borrow().writes.is_empty());
+        device.borrow_mut().receiver = None;
+        fast.change(&mut link, old, Value::Polling(2000))?;
+        assert!(
+            device.borrow().queries[1..]
+                .iter()
+                .all(|&(len, _)| len == 2)
+        );
+        assert_eq!(device.borrow().writes, [(0, 4), (1, 4)]);
+
+        for &pid in PRODUCTS
+            .keys()
+            .filter(|&&pid| direct_profile(pid) || pid == 0x9e)
+        {
+            let slot = onboard::spec(pid).unwrap().slots;
+            let (mut link, device) = fixture(
+                pid,
+                Device {
+                    slot,
+                    fast: [0, 8, 8, 8, 8, 8],
+                    ..bundle(
+                        [9; 4],
+                        if matches!(pid, 0x91 | 0xc3) {
+                            0xff
+                        } else {
+                            MOUSE
+                        },
+                    )
+                },
+            );
+            if pid == 0x9e {
+                assert!(read_mouse(&mut link).is_none());
+                assert_eq!(device.borrow().queries, [(1, 0)]);
+                continue;
+            }
+            let (fast, old) = read_mouse(&mut link).unwrap();
+            assert_eq!(fast.profile_polling_slot(), Some(slot), "{pid:04X}");
+            assert_eq!(device.borrow().queries.last(), Some(&(2, slot)));
+            assert!(fast.read_at(&mut link, 0).is_err());
+            if slot > 1 {
+                device.borrow_mut().slot = 1;
+                assert!(fast.change(&mut link, old, Value::Polling(4000)).is_err());
+                device.borrow_mut().slot = slot;
+            }
+            device.borrow_mut().receiver = Some((DOCK, false));
+            assert!(fast.change(&mut link, old, Value::Polling(4000)).is_err());
+            device.borrow_mut().receiver = None;
+            assert!(device.borrow().writes.is_empty());
+            fast.change(&mut link, old, Value::Polling(4000))?;
+            assert_eq!(device.borrow().writes, [(slot, 2)]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn direct_switcher_keeps_the_verified_two_byte_live_get_through_restore() -> Result<()> {
+        for (pid, firmware, tx) in BUNDLES {
+            let (mut link, device) = fixture(
+                pid,
+                Device {
+                    long_live_only: true,
+                    ..bundle(firmware, tx)
+                },
+            );
+            let reading = read_mouse(&mut link).unwrap();
+            assert_eq!(device.borrow().queries, [(1, 0), (2, 0)]);
+            let mut session = Session(Some((link, vec![reading])), None, None);
+            let rule = Rule {
+                pid,
+                desktop: 1000,
+                fullscreen: 4000,
+            };
+
+            device.borrow_mut().receiver = Some((HYPERPOLLING, false));
+            assert!(Guarded::start(&mut session, rule).is_err());
+            device.borrow_mut().receiver = None;
+            device.borrow_mut().firmware = [0; 4];
+            assert!(Guarded::start(&mut session, rule).is_err());
+            device.borrow_mut().firmware = firmware;
+            device.borrow_mut().truncated = true;
+            assert!(Guarded::start(&mut session, rule).is_err());
+            device.borrow_mut().truncated = false;
+            assert!(device.borrow().writes.is_empty());
+
+            let mut switcher = Guarded::start(&mut session, rule)?;
+            assert!(switcher.step(&mut session, Some(true))?);
+            switcher.finish(&mut session)?;
+            let d = device.borrow();
+            assert!(d.queries[1..].iter().all(|&q| q == (2, 0)));
+            assert_eq!(d.writes, [(0, 2), (0, 8)]);
+            assert_eq!(d.fast, [8; 6]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn bundled_polling_checks_both_selectors_and_the_exact_transaction() -> Result<()> {
+        for &pid in PRODUCTS.keys() {
+            assert_eq!(
+                bundled_threshold(pid).is_some(),
+                BUNDLES.iter().any(|b| b.0 == pid)
+            );
+        }
+        for (pid, required, tx) in BUNDLES {
+            let (mut link, device) = fixture(pid, bundle(required, tx));
+            let fast = for_link(&mut link, control(pid));
+            let old = fast.read(&mut link)?;
+            fast.change(&mut link, old, Value::Polling(8000))?;
+            let d = device.borrow();
+            assert_eq!(d.writes, [(0, 1), (1, 1)]);
+            assert_eq!(d.fast[..2], [1, 1]);
+            // Read storage before changing live, before saving and after saving.
+            assert_eq!(
+                d.queries,
+                [(1, 0), (1, 0), (2, 1), (1, 0), (2, 1), (2, 1), (1, 0)]
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn bundled_polling_rejects_missing_or_changed_storage() -> Result<()> {
+        for (pid, required, tx) in BUNDLES {
+            for truncated in [false, true] {
+                let (mut link, device) = fixture(
+                    pid,
+                    Device {
+                        corrupt_profile_only: true,
+                        wrong_selector: !truncated,
+                        truncated,
+                        ..bundle(required, tx)
+                    },
+                );
+                let fast = for_link(&mut link, control(pid));
+                let old = fast.read(&mut link)?;
+                assert!(fast.change(&mut link, old, Value::Polling(4000)).is_err());
+                assert_eq!(device.borrow().queries.last(), Some(&(2, 1)));
+                assert!(device.borrow().writes.is_empty());
+            }
+            let (mut link, device) = fixture(pid, bundle(required, tx));
+            let fast = for_link(&mut link, control(pid));
+            let old = fast.read(&mut link)?;
+            device.borrow_mut().ignore_slot_write = true;
+            assert!(fast.change(&mut link, old, Value::Polling(4000)).is_err());
+            assert_eq!(device.borrow().writes, [(0, 2), (1, 2), (0, 8)]);
+            assert_eq!(device.borrow().fast[..2], [8, 8]);
+            device.borrow_mut().external_rate_on_live_write = Some(4);
+            assert!(fast.change(&mut link, old, Value::Polling(4000)).is_err());
+            assert_eq!(device.borrow().writes[3..], [(0, 2)]);
+            assert_eq!(device.borrow().fast[..2], [2, 4]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn bundled_polling_lost_ack_checks_the_same_selector_without_retry() -> Result<()> {
+        for (pid, required, tx) in BUNDLES {
+            for lost in [0, 1] {
+                let (mut link, device) = fixture(
+                    pid,
+                    Device {
+                        missing_ack: Some(lost),
+                        ..bundle(required, tx)
+                    },
+                );
+                let fast = for_link(&mut link, control(pid));
+                let old = fast.read(&mut link)?;
+                let err = fast
+                    .change(&mut link, old, Value::Polling(4000))
+                    .unwrap_err();
+                assert!(format!("{err:#}").contains("now reads 4000 Hz"));
+                let d = device.borrow();
+                assert_eq!(d.writes, [(0, 2), (1, 2)][..=usize::from(lost)]);
+                assert_eq!(d.queries.last(), Some(&(1 + lost, lost)));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn high_speed_bundles_gate_eight_khz_on_mouse_firmware() -> Result<()> {
+        for (pid, required, tx) in BUNDLES {
+            let (mut link, device) = fixture(pid, bundle(required, tx));
+            let fast = for_link(&mut link, control(pid));
+            assert_eq!(fast.rates_for(pid).last(), Some(&8000));
+            let old = fast.read(&mut link)?;
+            for version in [[0; 4], [255; 4], [1, 0, 0, 0]] {
+                device.borrow_mut().firmware = version;
+                assert_eq!(
+                    for_link(&mut link, control(pid)).rates_for(pid).last(),
+                    Some(&4000)
+                );
+                assert!(fast.change(&mut link, old, Value::Polling(8000)).is_err());
+                assert!(device.borrow().writes.is_empty());
+            }
+            // Permission to set 8 kHz live does not authorize a subsequent
+            // stored SET if the firmware check fails between the two.
+            device.borrow_mut().firmware = required;
+            device.borrow_mut().firmware_on_live_write = Some([0; 4]);
+            assert!(fast.change(&mut link, old, Value::Polling(8000)).is_err());
+            assert_eq!(device.borrow().writes, [(0, 1)]);
+            assert_eq!(device.borrow().fast[..2], [1, 8]);
+        }
+        Ok(())
+    }
+    #[test]
+    fn every_paired_high_speed_mouse_can_use_a_confirmed_profile() {
+        // DualDongleCompatibleDevices.json intersected with the mouse
+        // highSpeedPollingRate feature. Naga V3 Pro has a dedicated route.
+        let matrix: &[(u16, &[u16])] = &[
+            (
+                crate::pairing::DOCK_PRO,
+                &[0xab, 0xb0, 0xcd, 0xd7, 0xdb, 0xdf, 0xe3, 0xea, 0xb00b],
+            ),
+            (
+                HYPERPOLLING,
+                &[
+                    0xa6, 0xab, 0xb0, 0xb7, 0xb8, 0xbf, 0xc5, 0xcd, 0xd7, 0xdb, 0xdf, 0xe3, 0xea,
+                    0xb005, 0xb007, 0xb00b,
+                ],
+            ),
+            (
+                DOCK,
+                &[
+                    0xa6, 0xab, 0xb0, 0xb7, 0xbf, 0xc1, 0xc5, 0xcd, 0xd7, 0xdb, 0xdf, 0xe3, 0xea,
+                    0xb00b,
+                ],
+            ),
+            (0xcf, &[]),
+        ];
+        for &(receiver, expected) in matrix {
+            for &pid in PRODUCTS.keys() {
+                assert_eq!(
+                    paired_mouse(pid, receiver, false, Some([9; 4])).is_some(),
+                    expected.contains(&pid),
+                    "{pid:04X} via {receiver:04X}"
+                );
+            }
+            for &pid in expected {
+                let p = &PRODUCTS[&pid];
+                assert!(p.mouse_receiver() && !p.dedicated());
+                let slot = onboard::spec(pid).unwrap().slots;
+                let (mut link, device) = fixture(
+                    pid,
+                    Device {
+                        slot,
+                        receiver: Some((receiver, false)),
+                        firmware: [9; 4],
+                        fast: [0, 8, 8, 8, 8, 8],
+                        ..Default::default()
+                    },
+                );
+                let fast = for_link(&mut link, control(pid));
+                assert_eq!(fast.profile_polling_slot(), Some(slot));
+                assert_eq!(fast.rates_for(pid), [125, 500, 1000, 2000, 4000, 8000]);
+                assert_eq!(fast.read(&mut link).unwrap(), Value::Polling(1000));
+                assert!(device.borrow().writes.is_empty());
+                if receiver == DOCK {
+                    device.borrow_mut().receiver = Some((receiver, true));
+                    assert!(
+                        fast.change(&mut link, Value::Polling(1000), Value::Polling(2000))
+                            .is_err()
+                    );
+                    assert!(device.borrow().writes.is_empty());
+                    let shared = for_link(&mut link, control(pid));
+                    assert_eq!(shared.rates_for(pid), [125, 500, 1000]);
+                    let note = mouse_hint(pid, Some(DOCK), true, shared).unwrap();
+                    assert!(note.contains("onboard profile") && note.contains("two devices"));
+                }
+            }
         }
     }
     #[test]
@@ -682,7 +1615,13 @@ mod tests {
         let old = polling.read(&mut link)?;
         assert_eq!(old, Value::Polling(1000));
         device.borrow_mut().fast[0] = 0;
+        assert_eq!(
+            for_link(&mut link, standard).profile_polling_slot(),
+            Some(3)
+        );
+        device.borrow_mut().fast[3] = 3;
         assert_eq!(for_link(&mut link, standard), standard);
+        device.borrow_mut().fast[3] = 8;
         device.borrow_mut().fast[0] = 8;
         assert!(device.borrow().writes.is_empty());
         polling.change(&mut link, old, Value::Polling(8000))?;
@@ -725,6 +1664,7 @@ mod tests {
             Control::ProfilePolling(_)
         ));
         device.borrow_mut().receiver = None;
+        device.borrow_mut().firmware = [1, 10, 5, 0];
         assert_eq!(for_link(&mut link, direct), direct);
         Ok(())
     }

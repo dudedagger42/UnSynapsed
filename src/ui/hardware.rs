@@ -24,6 +24,7 @@ use crate::product::{Preference, StageOptions, preference_key};
 pub(super) struct Browser {
     pub lighting_disabled: bool,
     pub units: Vec<crate::catalog::units::Unit>,
+    pub arrivals: std::collections::BTreeMap<u16, crate::catalog::units::Unit>,
     #[cfg(target_os = "linux")]
     pub raptors: crate::catalog::display::Ports,
     #[cfg(target_os = "linux")]
@@ -82,6 +83,8 @@ impl Browser {
                     return true;
                 }
                 (!next.usb.contains(pid) && !next.radios.contains_key(pid))
+                    || (crate::catalog::switchblade::supported(*pid)
+                        && self.arrivals.get(pid) != next.arrivals.get(pid))
                     || self.radios.get(pid) != next.radios.get(pid)
             })
             .collect()
@@ -207,6 +210,7 @@ impl Browser {
                     self.raptors = data.raptors;
                 }
                 self.units = data.units;
+                self.arrivals = data.arrivals;
                 self.radios = data.radios;
                 self.shared_dock = data.shared_dock;
                 self.paired_routes = data.paired_routes;
@@ -896,6 +900,8 @@ impl App {
                     || crate::catalog::onboard::spec(pid).is_some()
                 {
                     "Open the memory chip next to the profile menu to read onboard profiles."
+                } else if crate::catalog::switchblade::supported(pid) {
+                    "Open Customize for the ten dynamic keys or Display for the key icons and trackpad LCD."
                 } else if p.has_hardware() {
                     "Pairing is available on this connection. Other options are stored locally."
                 } else {
@@ -1010,6 +1016,8 @@ impl App {
             }
         }
         let rate_limit = self.hardware.rate_limit(pid);
+        let polling_receiver = self.hardware.radios.get(&pid).copied();
+        let shared_dock = self.hardware.shared_dock;
         let editor_options = EditorOptions {
             tracking_modes: preferences,
             rate_limit,
@@ -1066,7 +1074,11 @@ impl App {
                     };
                     if let Some(example) = initial {
                         let key = setting_key(*c);
-                        let stored = settings.get(&key).copied().filter(|v| compatible(pid, *v, example, *c));
+                        let saved = settings.get(&key).copied();
+                        let unavailable = unavailable_rate(pid, *c, saved, rate_limit);
+                        // An offline profile can legitimately have been saved
+                        // through a faster receiver. Don't preselect 1 kHz.
+                        let stored = saved.filter(|v| unavailable.is_some() || compatible(pid, *v, example, *c));
                         let draft = self.hardware.drafts.entry(key.clone()).or_insert(stored.unwrap_or(example));
                         let mut options = saved_options.clone().unwrap_or_default();
                         if saved_options.is_none()
@@ -1096,6 +1108,12 @@ impl App {
                             self.product.oled.select(ui, pid, n);
                         } else {
                             value_editor(ui, pid, *c, draft, &mut options, editor_options);
+                        }
+                        if matches!(c, Control::Threshold(_)) {
+                            caption(ui, threshold_status(None, stored));
+                        }
+                        if let Some(hz) = unavailable {
+                            caption(ui, format!("Saved in this profile · {hz} Hz. Connect a compatible receiver to use this rate."));
                         }
                         if has_stage_options(pid, *draft) {
                             self.hardware.stage_draft = Some((*draft, options.clone()));
@@ -1162,6 +1180,19 @@ impl App {
             && self.hardware.selected == Some(pid)
             && self.pending.is_none()
             && self.confirmation.is_none();
+        let threshold_warning = if online && !preview {
+            power::threshold_polling(
+                pid,
+                polling_receiver.map(|rx| (rx, rx == crate::model::DOCK && shared_dock)),
+                self.hardware
+                    .readings
+                    .iter()
+                    .filter_map(|(c, result, _)| result.as_ref().ok().map(|v| (*c, v))),
+            )
+            .err()
+        } else {
+            None
+        };
         let mut write = None;
         for (i, (c, result, next)) in self.hardware.readings.iter_mut().enumerate() {
             if !show_single && matches!(c, Control::Dpi { .. }) {
@@ -1226,7 +1257,7 @@ impl App {
                     }
                     return;
                 }
-                if !menu {
+                if !menu && !matches!(c, Control::Threshold(_)) {
                     caption(ui, format!("On device · {}", reading(pid, *c, *old)));
                 }
                 if matches!(*c, Control::MicEq | Control::PlaybackEq) {
@@ -1236,13 +1267,21 @@ impl App {
                 if c.read_only() {
                     return;
                 }
+                let ready = if matches!(c, Control::Threshold(_)) && let Some(warning) = threshold_warning {
+                    caption(ui, warning);
+                    false
+                } else {
+                    ready
+                };
                 if !ready {
                     // The worker consumes the current reading and supplies a
                     // fresh one after each write. Don't lose edits in flight.
                     ui.disable();
                 }
                 let key = setting_key(*c);
-                let stored = settings.get(&key).copied().filter(|v| compatible(pid, *v, *old, *c));
+                let saved = settings.get(&key).copied();
+                let unavailable = unavailable_rate(pid, *c, saved, rate_limit);
+                let stored = saved.filter(|v| unavailable.is_none() && compatible(pid, *v, *old, *c));
                 if let (Some(Value::Dynamic(saved)), Value::Dynamic(live)) = (stored, &mut *edit)
                     && *old == Value::Dynamic(*live)
                     && live.matches(saved)
@@ -1264,7 +1303,11 @@ impl App {
                     Choice::Device => *edit = *old,
                     _ => {}
                 }
-                if menu && *old != *edit {
+                // A valid saved rate can exceed this connection's current
+                // choices. Keep the reading visible with no button selected.
+                let unlisted_rate = matches!(*old, Value::Polling(hz)
+                    if hz > rate_limit || !c.rates_for(pid).contains(&hz));
+                if menu && (*old != *edit || unlisted_rate) && !matches!(c, Control::Threshold(_)) {
                     caption(ui, format!("On device · {}", reading(pid, *c, *old)));
                 }
                 let mut options = if stored == Some(*edit) || crate::catalog::local_stages(pid) && matches!(edit, Value::Dpi(..)) {
@@ -1289,10 +1332,24 @@ impl App {
                 } else {
                     value_editor(ui, pid, *c, edit, &mut options, editor_options);
                 }
+                if let Value::Threshold(level) = *old {
+                    // Keep this below the slider so starting a drag cannot move the rail.
+                    caption(ui, threshold_status(Some(level), stored));
+                }
+                if let Some(hz) = unavailable {
+                    caption(ui, format!("Saved in this profile · {hz} Hz. Unavailable on this connection."));
+                }
+                if matches!(edit, Value::Polling(_))
+                    && let Some(note) = crate::catalog::polling::mouse_hint(
+                        pid, polling_receiver, shared_dock, *c,
+                    )
+                {
+                    caption(ui, note);
+                }
                 if has_stage_options(pid, *edit) {
                     self.hardware.stage_draft = Some((*edit, options.clone()));
                 }
-                let can_save = savable(*c, *edit);
+                let can_save = savable(pid, *c, *edit);
                 let committed = finished_edit(ui, ui.id().with("live"), Some(before), Some(*edit));
                 let change = Change {
                     pid,
@@ -1312,9 +1369,10 @@ impl App {
                 let metadata = options_changed(ui, &old_options, &options);
                 let commit = ready && can_save && (committed || metadata || choice == Choice::Save);
                 let live_only = c.live_only();
-                // A confirmed headset edit must use the same profile on the
-                // device page and in Devices & Modules.
+                // Keep the same profile for these controls on the device
+                // page and in Devices & Modules.
                 let remember = filter.is_some()
+                    || matches!(c, Control::Threshold(_))
                     || (crate::catalog::audio_restore::eligible(*c)
                         && crate::catalog::audio_restore::supported(pid));
                 if remember && !live_only && commit {
@@ -1531,6 +1589,16 @@ fn save_setting(
     v: Value,
     options: StageOptions,
 ) {
+    // Firmware can report multiple raw bytes for the same percentage. Keep
+    // the live byte for comparisons and store the exact slider value locally.
+    let v = if let Value::Threshold(raw) = v {
+        let Some(level) = profile_threshold(pid, raw) else {
+            return;
+        };
+        Value::Threshold(level)
+    } else {
+        v
+    };
     if let Value::Processor(crate::catalog::dsp::Setting::Eq(curve)) = v {
         let prefs = profiles.preferences.entry(name.clone()).or_default();
         let mut bank = crate::catalog::dsp::Presets::get(pid, Some(prefs));
@@ -1724,9 +1792,27 @@ impl App {
         }
     }
 }
-fn savable(c: Control, v: Value) -> bool {
+fn unavailable_rate(pid: u16, c: Control, saved: Option<Value>, limit: u16) -> Option<u16> {
+    let Some(Value::Polling(hz)) = saved else {
+        return None;
+    };
+    let offered = c.rates_for(pid).contains(&hz);
+    ((!offered && crate::catalog::polling::saved_rate(pid, hz)) || (offered && hz > limit))
+        .then_some(hz)
+}
+
+fn profile_threshold(pid: u16, raw: u8) -> Option<u8> {
+    if power::writable_threshold(pid, raw) {
+        Some(raw)
+    } else {
+        power::threshold_raw(pid, power::threshold_percent(raw).into())
+    }
+}
+
+fn savable(pid: u16, c: Control, v: Value) -> bool {
     use crate::catalog::camera::Property;
     !matches!(v, Value::Effect(8, _))
+        && !matches!(v, Value::Threshold(raw) if profile_threshold(pid, raw).is_none())
         && !matches!((c,v),(Control::Camera(Property::Isp(f)),Value::Optics(d)) if f.coarse(d))
 }
 fn profile_menu(
@@ -1771,13 +1857,20 @@ fn profile_menu(
                     caption(ui, format!("Saved · {}", reading(pid, c, v)));
                 }
                 ui.separator();
+                let can_save = savable(pid, c, value);
+                if !can_save && matches!(c, Control::Threshold(_)) {
+                    caption(
+                        ui,
+                        "Choose a percentage on the slider to save it to the profile.",
+                    );
+                }
                 let mut item = |title: &str, choice: Choice| {
                     if ui.button(title).clicked() {
                         action = choice;
                         ui.close();
                     }
                 };
-                if savable(c, value) {
+                if can_save {
                     item("Save to profile", Choice::Save);
                 }
                 if stored.is_some_and(|v| v != value) {
@@ -1822,6 +1915,31 @@ fn control_title(pid: u16, c: Control) -> &'static str {
             }
         }
         _ => c.label(),
+    }
+}
+
+fn threshold_status(live: Option<u8>, stored: Option<Value>) -> String {
+    let device = live.map_or_else(
+        || "Device value unknown".to_owned(),
+        |v| format!("On device {}%", power::threshold_percent(v)),
+    );
+    match stored {
+        Some(Value::Threshold(v))
+            if live.map(power::threshold_percent) == Some(power::threshold_percent(v)) =>
+        {
+            format!(
+                "On device and in this profile · {}%",
+                power::threshold_percent(v)
+            )
+        }
+        Some(Value::Threshold(v)) => {
+            format!(
+                "{device} · Saved in this profile {}%",
+                power::threshold_percent(v)
+            )
+        }
+        _ if live.is_none() => format!("{device} · Local draft only"),
+        _ => format!("{device} · No saved value"),
     }
 }
 
@@ -3095,6 +3213,144 @@ fn value_editor(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn threshold_editor_requires_a_live_rate_only_for_high_speed_device_edits() {
+        use crate::{catalog::polling, pairing::HYPERPOLLING};
+        let ctx = Context::default();
+        let mut app = App::workspace(&ctx);
+        let pid = 0xab;
+        app.open_product(pid);
+        app.hardware.connected = vec![pid];
+        app.hardware.radios.insert(pid, HYPERPOLLING);
+        let fast = polling::paired_mouse(pid, HYPERPOLLING, false, Some([2, 0, 2, 0])).unwrap();
+        let mut stored = fast;
+        if let Control::FastPolling { query, .. } = &mut stored {
+            *query = polling::Query::Profile {
+                slot: 1,
+                receiver: Some((HYPERPOLLING, false)),
+            };
+        }
+        let slow = *PRODUCTS[&pid]
+            .controls
+            .iter()
+            .find(|c| c.label() == "Polling")
+            .unwrap();
+        let unknown = "refresh before changing Low Power Mode";
+        let high = "1,000 Hz or less";
+        for (rate, preview, warning) in [
+            (None, false, Some(unknown)),
+            (Some((fast, Err("No reply".into()))), false, Some(unknown)),
+            (
+                Some((stored, Ok(Value::Polling(500)))),
+                false,
+                Some(unknown),
+            ),
+            (Some((slow, Ok(Value::Polling(1000)))), false, Some(unknown)),
+            (Some((fast, Ok(Value::Polling(2000)))), false, Some(high)),
+            (Some((fast, Ok(Value::Polling(1000)))), false, None),
+            (None, true, None),
+        ] {
+            app.product.preview = preview;
+            app.product.edit_locally = preview;
+            let mut rows = vec![(Control::Threshold(0xff), Ok(Value::Threshold(77)))];
+            rows.extend(rate);
+            app.hardware.received(pid, Ok(rows));
+            for filter in [Some(("Power", "Low Power Mode")), None] {
+                let frame = crate::ui::offscreen_frame(&ctx, RawInput::default(), |ui| {
+                    app.product_controls(ui, pid, filter);
+                });
+                let has = |text: &str| {
+                    frame.shapes.iter().any(
+                        |s| matches!(&s.shape, Shape::Text(t) if t.galley.text().contains(text)),
+                    )
+                };
+                assert!(has("On device 30%"));
+                assert_eq!(has(unknown), warning == Some(unknown));
+                assert_eq!(has(high), warning == Some(high));
+                assert!(!app.writes.in_progress() && app.pending.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn threshold_drag_saves_once_on_release_and_preview_keeps_the_device_value() {
+        let ctx = Context::default();
+        let p = &PRODUCTS[&0xaa];
+        let c = Control::Threshold(0xff);
+        let key = setting_key(c);
+        let mut edit = Value::Threshold(77);
+        let mut profiles = crate::product::Profiles::default();
+        let button = |pos, pressed| Event::PointerButton {
+            pos,
+            pressed,
+            button: PointerButton::Primary,
+            modifiers: Modifiers::NONE,
+        };
+        let start = pos2(86., 36.);
+        let end = pos2(8., 36.);
+        for (events, expected) in [
+            (vec![], false),
+            (vec![Event::PointerMoved(start), button(start, true)], false),
+            (vec![Event::PointerMoved(end)], false),
+            (vec![button(end, false)], true),
+            (vec![], false),
+        ] {
+            let mut committed = false;
+            crate::ui::offscreen_frame(
+                &ctx,
+                RawInput {
+                    events,
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(310., 100.))),
+                    ..Default::default()
+                },
+                |ui| {
+                    let before = edit;
+                    value_editor(
+                        ui,
+                        p.pid,
+                        c,
+                        &mut edit,
+                        &mut StageOptions::default(),
+                        EditorOptions::default(),
+                    );
+                    committed |= finished_edit(ui, ui.id().with("live"), Some(before), Some(edit));
+                },
+            );
+            assert_eq!(committed, expected);
+            if committed {
+                save_setting(
+                    &mut profiles,
+                    "Default".into(),
+                    p.pid,
+                    key.clone(),
+                    edit,
+                    StageOptions::default(),
+                );
+            }
+        }
+        let saved = editor_settings(&profiles, p);
+        assert_eq!(saved[&key], Value::Threshold(13));
+        assert!(editor_settings(&profiles, &PRODUCTS[&0xab]).is_empty());
+        assert_eq!(
+            threshold_status(Some(77), Some(saved[&key])),
+            "On device 30% · Saved in this profile 5%"
+        );
+        let mut browser = Browser::default();
+        browser.select(p.pid);
+        browser.received(p.pid, Ok(vec![(c, Ok(Value::Threshold(77)))]));
+        browser.display_profile(p.pid, "Default", true, &saved);
+        assert_eq!(
+            browser.readings,
+            [(c, Ok(Value::Threshold(77)), Some(edit))]
+        );
+        browser.display_profile(p.pid, "Other", true, &Default::default());
+        assert_eq!(
+            browser.readings,
+            [(c, Ok(Value::Threshold(77)), Some(Value::Threshold(77)))]
+        );
+    }
+
     #[test]
     fn preview_uses_saved_fields_before_or_after_the_hardware_reply() {
         let pid = 0xc4;
@@ -3369,6 +3625,113 @@ mod tests {
             let p = &PRODUCTS[&pid];
             assert!(p.bluetooth);
             assert_eq!(p.connection_id(), format!("Bluetooth {pid:04X}"));
+        }
+    }
+
+    #[test]
+    fn copying_a_live_threshold_preserves_its_percent_and_exports_a_valid_setting() {
+        let pid = 0xab;
+        let control = Control::Threshold(0xff);
+        let mut profiles = crate::product::Profiles::default();
+        let key = setting_key(control);
+        // 13 and 14 both mean 5%. A 6% reading cannot be represented on
+        // the 5% grid without changing the user's expressed percentage.
+        assert!(savable(pid, control, Value::Threshold(14)));
+        assert!(!savable(pid, control, Value::Threshold(16)));
+        for raw in [14, 16] {
+            save_setting(
+                &mut profiles,
+                "Default".into(),
+                pid,
+                key.clone(),
+                Value::Threshold(raw),
+                StageOptions::default(),
+            );
+        }
+        let saved = editor_settings(&profiles, &PRODUCTS[&pid])[&key];
+        assert_eq!(saved, Value::Threshold(13));
+        assert!(crate::catalog::saved::accepts(pid, &key, saved));
+        assert_eq!(
+            threshold_status(Some(14), Some(saved)),
+            "On device and in this profile · 5%"
+        );
+    }
+
+    #[test]
+    fn deathadder_polling_editor_tracks_verified_receiver_firmware_and_profile() {
+        use crate::{catalog::polling, pairing::HYPERPOLLING};
+        let pid = 0xb7;
+        let ctx = Context::default();
+        style::configure(&ctx);
+        let mut app = App::workspace(&ctx);
+        app.hardware.select(pid);
+        app.hardware.connected = vec![pid];
+        let bundled = *PRODUCTS[&pid]
+            .controls
+            .iter()
+            .find(|c| c.label() == "Polling")
+            .unwrap();
+        let fast = |v| polling::paired_mouse(pid, HYPERPOLLING, false, Some(v)).unwrap();
+        let full = fast([2, 0, 2, 0]);
+        let eight = Some(Value::Polling(8000));
+        assert_eq!(unavailable_rate(pid, bundled, eight, u16::MAX), Some(8000));
+        assert_eq!(unavailable_rate(pid, full, eight, 1000), Some(8000));
+        assert_eq!(unavailable_rate(pid, full, eight, u16::MAX), None);
+        assert_eq!(
+            unavailable_rate(pid, bundled, Some(Value::Polling(333)), u16::MAX),
+            None
+        );
+        let mut stored = full;
+        if let Control::FastPolling { query, .. } = &mut stored {
+            *query = polling::Query::Profile {
+                slot: 1,
+                receiver: Some((HYPERPOLLING, false)),
+            };
+        }
+        for (control, n, current, caption) in [
+            (bundled, 3, 1000, "bundled receiver"),
+            (fast([2, 0, 1, 0]), 5, 1000, "2.0.2.0"),
+            (fast([0; 4]), 5, 8000, "On device · 8000 Hz"),
+            (full, 6, 1000, ""),
+            (stored, 6, 1000, "onboard profile 1"),
+        ] {
+            if control != bundled {
+                app.hardware.radios.insert(pid, HYPERPOLLING);
+            }
+            app.hardware
+                .received(pid, Ok(vec![(control, Ok(Value::Polling(current)))]));
+            for (width, scale) in [(295., 1.5), (540., 1.)] {
+                let mut input = RawInput {
+                    screen_rect: Some(rect(Pos2::ZERO, 0., 0., width, 320.)),
+                    ..Default::default()
+                };
+                input
+                    .viewports
+                    .get_mut(&ViewportId::ROOT)
+                    .unwrap()
+                    .native_pixels_per_point = Some(scale);
+                let frame = crate::ui::offscreen_frame(&ctx, input, |ui| {
+                    app.product_controls(ui, pid, Some(("Performance", "Polling Rate")));
+                });
+                let labels: Vec<_> = frame
+                    .shapes
+                    .iter()
+                    .filter_map(|s| match &s.shape {
+                        Shape::Text(t) => Some(t.galley.text()),
+                        _ => None,
+                    })
+                    .collect();
+                let rates: Vec<_> = labels
+                    .iter()
+                    .filter_map(|s| s.parse::<u16>().ok())
+                    .collect();
+                assert_eq!(rates, [125, 500, 1000, 2000, 4000, 8000][..n], "{labels:?}");
+                assert!(
+                    caption.is_empty() || labels.iter().any(|s| s.contains(caption)),
+                    "{labels:?}"
+                );
+                assert!(!app.writes.in_progress() && app.pending.is_none());
+            }
         }
     }
 

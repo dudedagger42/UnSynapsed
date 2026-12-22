@@ -4,10 +4,13 @@
 //! reports have a smaller payload and two different XOR conventions.
 //! Keep all framing here. Link still validates the transaction, status,
 //! command, response echo and length before any value reaches the editor.
+use super::speakers::v2;
 use crate::link::Transport;
 pub(super) mod firmware;
 #[path = "modern_audio/mod.rs"]
 mod modern;
+#[cfg(test)]
+pub(super) mod nommo;
 #[cfg(not(target_os = "macos"))]
 use anyhow::Context;
 use anyhow::{Result, ensure};
@@ -89,7 +92,7 @@ pub(super) fn layout(pid: u16) -> Option<Layout> {
             0x570 | 0x5a2 => Protocol::Clio,
             0x5b6 => Protocol::Kitty,
             0x56a => Protocol::Microphone,
-            0x55e => Protocol::Nommo,
+            v2::X => Protocol::Nommo,
             0xf66 => Protocol::Marci,
             _ if valkyrie(pid) => Protocol::Valkyrie,
             _ => Protocol::Chroma,
@@ -134,6 +137,7 @@ fn chair_lighting(p: &[u8; 90]) -> bool {
 }
 impl Layout {
     fn encode(self, packet: &[u8; 90]) -> Result<[u8; 91]> {
+        let nommo_eq = v2::eq_report(self.pid, packet);
         let speaker_power = matches!(self.pid, 0x548 | 0x54a | 0x55a | 0x55c)
             && packet[11..88].iter().all(|&b| b == 0)
             && match packet[5..11] {
@@ -145,6 +149,7 @@ impl Layout {
                 _ => false,
             };
         let allowed = speaker_power
+            || nommo_eq
             || firmware::allowed(self.pid, packet)
             || (matches!(self.protocol, Protocol::Marci)
                 && (chair_lighting(packet) || super::freyja::chair_report(packet)))
@@ -193,6 +198,9 @@ impl Layout {
                     }
                     _ => false,
                 },
+                Protocol::Chroma if v2::lighting(self.pid) => {
+                    super::scenes::nommo::allowed(self.pid, packet)
+                }
                 Protocol::Chroma => matches!(packet[6..8], [15, 0x80 | 0x81 | 0x82 | 0x84 | 2 | 4]),
                 Protocol::Valkyrie => match packet[5..10] {
                     [1, 0, 0xb8, 0, 0]
@@ -207,7 +215,7 @@ impl Layout {
                 },
             };
         ensure!(
-            allowed && packet[..5] == [0, 0x1f, 0, 0, 0],
+            allowed && matches!(packet[..5], [0, _, 0, 0, 0]) && (packet[1] == 0x1f || nommo_eq),
             "Unsupported audio request"
         );
         let end = self.size - 3;
@@ -275,7 +283,13 @@ impl Layout {
             &wire[1..]
         } else {
             ensure!(
-                short && matches!(wire, [1..=5, 0x1f, 0, 0, 0, .., 0]),
+                short
+                    && (matches!(wire, [1..=5, 0x1f, 0, 0, 0, .., 0])
+                        || (self.pid == v2::X
+                            && matches!(
+                                wire,
+                                [1..=5, 0x3f, 0, 0, 0, _, 8, 2 | 4 | 0x82 | 0x84, .., 0]
+                            ))),
                 "Wrong audio report"
             );
             wire
@@ -308,8 +322,11 @@ struct Feature {
 #[cfg(not(target_os = "macos"))]
 fn control_collection(pid: u16, usage: (u16, u16)) -> bool {
     match pid {
-        // Marci's other collection accepts lighting frames only.
-        0xf66 => usage == (12, 1),
+        // On wired Krakens the control reports are on Consumer Control.
+        // The Telephony and vendor collections don't carry 04/05.
+        _ if pid == 0xf66 || v2::supported(pid) || super::sound::wired::registered(pid) => {
+            usage == (12, 1)
+        }
         // Windows enumerates four collections on interface 0. Only FF82:1
         // has feature report 07 (openrazer/openrazer#2844). Linux exposes
         // the whole interface through a single hidraw path.
@@ -318,25 +335,59 @@ fn control_collection(pid: u16, usage: (u16, u16)) -> bool {
     }
 }
 
+// hidapi's Linux backend returns the first collection on an open hidraw
+// node, which may have a different usage from the one we selected. Check
+// that the original collection still exists on that exact USB path.
+#[cfg(not(target_os = "macos"))]
+fn collection_present(
+    pid: u16,
+    usage: (u16, u16),
+    rescan: impl FnOnce() -> Result<bool>,
+) -> Result<bool> {
+    if control_collection(pid, usage) {
+        return Ok(true);
+    }
+    if cfg!(target_os = "linux") {
+        return rescan();
+    }
+    Ok(false)
+}
+
 #[cfg(not(target_os = "macos"))]
 pub(super) fn open_usb(pid: u16, interface: i32) -> Result<hidapi::HidDevice> {
     let api = hidapi::HidApi::new()?;
-    let mut choices = api
-        .device_list()
-        .filter(|d| crate::catalog::units::hid(d))
-        .filter(|d| {
-            d.vendor_id() == 0x1532
-                && d.product_id() == pid
-                && d.interface_number() == interface
-                && control_collection(pid, (d.usage_page(), d.usage()))
-                && matches!(d.bus_type(), hidapi::BusType::Usb)
-        });
+    let same_device = |d: &hidapi::DeviceInfo| {
+        d.vendor_id() == 0x1532
+            && d.product_id() == pid
+            && d.interface_number() == interface
+            && matches!(d.bus_type(), hidapi::BusType::Usb)
+            && crate::catalog::units::hid(d)
+    };
+    let matches = |d: &hidapi::DeviceInfo| {
+        same_device(d) && control_collection(pid, (d.usage_page(), d.usage()))
+    };
+    let mut choices = api.device_list().filter(|d| matches(d));
     let d = choices.next().context("Missing USB control interface")?;
     ensure!(
         choices.all(|other| cfg!(target_os = "linux") && other.path() == d.path()),
         "Ambiguous USB control interface"
     );
-    crate::catalog::units::open_hid(d, &api).context("Cannot open USB control interface")
+    let device =
+        crate::catalog::units::open_hid(d, &api).context("Cannot open USB control interface")?;
+    if super::sound::wired::registered(pid) || v2::supported(pid) {
+        let opened = device.get_device_info()?;
+        ensure!(
+            opened.path() == d.path()
+                && same_device(&opened)
+                && collection_present(pid, (opened.usage_page(), opened.usage()), || {
+                    Ok(hidapi::HidApi::new()?
+                        .device_list()
+                        .any(|entry| entry.path() == d.path() && matches(entry)))
+                })?,
+            "The USB audio device changed. Refresh the device list."
+        );
+    }
+    Ok(device)
 }
 
 pub(super) fn open(pid: u16, layout: Layout) -> Result<Box<dyn Transport>> {
@@ -344,7 +395,7 @@ pub(super) fn open(pid: u16, layout: Layout) -> Result<Box<dyn Transport>> {
         return modern::open(pid, model);
     }
     #[cfg(target_os = "macos")]
-    let device = if pid == 0xf66 {
+    let device = if pid == 0xf66 || v2::supported(pid) {
         crate::mac::Audio::open_usage(pid, layout.interface, (12, 1))?
     } else {
         crate::mac::Audio::open(pid, layout.interface)?
@@ -412,6 +463,35 @@ impl Transport for Feature {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn only_linux_accepts_another_first_collection_after_a_successful_recheck() -> Result<()> {
+        for pid in [0x520, 0x560, 0x55a, 0x55c, 0x55e] {
+            assert!(collection_present(pid, (12, 1), || panic!(
+                "unnecessary rescan"
+            ))?);
+            assert!(!collection_present(pid, (11, 1), || Ok(false))?);
+            assert_eq!(
+                collection_present(pid, (11, 1), || Ok(true))?,
+                cfg!(target_os = "linux")
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn tournament_controller_targets_consumer_reports_only() {
+        for pid in [
+            0x520, 0x521, 0x526, 0x527, 0x533, 0x537, 0x549, 0x554, 0x560, 0x56d,
+        ] {
+            assert!(control_collection(pid, (0x0c, 1)));
+            for usage in [(0x0b, 5), (0x0c, 5), (0x0b, 1), (0xffa0, 1), (0, 0)] {
+                assert!(!control_collection(pid, usage));
+            }
+        }
+    }
 
     #[cfg(windows)]
     #[test]
@@ -578,6 +658,7 @@ mod tests {
                 assert_eq!(
                     l.encode(&packet(frame)).is_ok(),
                     matches!(pid, 0x570 | 0x5a2 | 0xf66)
+                        || (pid == v2::V2 && matches!(frame[2], 0x82 | 0x84))
                 );
             }
             let bank = u8::from(pid == 0x548);
@@ -812,18 +893,19 @@ mod tests {
     #[test]
     fn numbered_frames_have_transport_specific_checksums_and_sizes() {
         let mut packet = [0; 90];
-        packet[..11].copy_from_slice(&[0, 31, 0, 0, 0, 3, 15, 4, 0, 10, 77]);
+        packet[..11].copy_from_slice(&[0, 31, 0, 0, 0, 3, 15, 4, 1, 0, 77]);
         for (pid, id, size, checksum) in [
-            (0x532, 8, 65, 0x4f),
-            (0x548, 8, 65, 0x4f),
-            (0x5a3, 8, 64, 0x4f),
-            (0x54a, 7, 91, 0x4f),
-            (0x55c, 7, 91, 0x4f),
-            (0x56f, 7, 65, 0x50),
+            (0x532, 8, 65, 0x44),
+            (0x548, 8, 65, 0x44),
+            (0x5a3, 8, 64, 0x44),
+            (0x54a, 7, 91, 0x44),
+            (0x55a, 7, 91, 0x44),
+            (0x55c, 7, 91, 0x44),
+            (0x56f, 7, 65, 0x5b),
         ] {
             let l = layout(pid).unwrap();
             let mut wire = l.encode(&packet).unwrap();
-            assert_eq!(&wire[..12], &[id, 0, 31, 0, 0, 0, 3, 15, 4, 0, 10, 77]);
+            assert_eq!(&wire[..12], &[id, 0, 31, 0, 0, 0, 3, 15, 4, 1, 0, 77]);
             assert_eq!(wire[size - 2], checksum);
             let bytes = &mut wire[..size];
             assert!(l.decode(&bytes[1..]).is_err());
@@ -833,7 +915,7 @@ mod tests {
             }
             let reply = l.decode(bytes).unwrap();
             assert_eq!(reply[0], 2);
-            assert_eq!(reply[88], 0x4f);
+            assert_eq!(reply[88], 3 ^ 15 ^ 4 ^ 1 ^ 77);
             bytes[11] ^= 1;
             assert!(l.decode(bytes).is_err());
             bytes[11] ^= 1;

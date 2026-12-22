@@ -70,6 +70,7 @@ impl App {
                 target.pid
             }
             Job::Emote(Some(_)) => crate::catalog::emote::PID,
+            Job::Switchblade(unit, _) => unit.pid,
             Job::Freyja(request) => request.pid,
             Job::Oled(r) if r.edit.is_some() => r.pid,
             Job::Controller(pid, _) => *pid,

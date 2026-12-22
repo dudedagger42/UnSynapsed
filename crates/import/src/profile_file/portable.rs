@@ -120,6 +120,11 @@ impl Item {
                     .get(&model)
                     .filter(|p| !p.dedicated() && p.model == model)
                     .context("Unknown profile model")?;
+                let switchblade = crate::catalog::switchblade::supported(p.model);
+                ensure!(
+                    !switchblade || c.buttons[1].is_empty(),
+                    "Switchblade keys only support the standard layer"
+                );
                 for (shift, key, b) in c
                     .buttons
                     .iter()
@@ -199,7 +204,7 @@ impl Item {
                         );
                     }
                 }
-                for value in c.preferences.values() {
+                for (key, value) in &c.preferences {
                     if let crate::product::Preference::Actuation(s) = value {
                         s.validate(p)?;
                     }
@@ -212,6 +217,12 @@ impl Item {
                     if let crate::product::Preference::Emote(animation) = value {
                         animation.validate(p.model)?;
                     }
+                    let screens = matches!(value, crate::product::Preference::Switchblade(_));
+                    ensure!(
+                        screens == (key == crate::catalog::switchblade::KEY)
+                            && (!screens || switchblade),
+                        "Invalid Switchblade image preference for this device"
+                    );
                     if let crate::product::Preference::CameraViews(bank) = value {
                         ensure!(bank.validate(p.model), "Invalid camera presets");
                     }
@@ -322,7 +333,7 @@ fn target(model: u16) -> Option<Target> {
     }
 }
 
-#[derive(Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Portable {
     version: u8,
@@ -452,9 +463,13 @@ impl Portable {
         self.check()?;
         Ok(self)
     }
-    pub(super) fn merge(self, lib: &Library) -> Result<(Library, String)> {
+    pub(super) fn merge(
+        self,
+        lib: &Library,
+        choices: &crate::model::reuse::Choices,
+    ) -> Result<(Library, String)> {
         let mut out = lib.clone();
-        let names = out.merge_group(&self.macros)?;
+        let names = out.merge_group(&self.macros, choices)?;
         let mut messages = Vec::new();
         for (old, new) in &names {
             if old != new {

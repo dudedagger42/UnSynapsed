@@ -446,6 +446,8 @@ impl App {
             + usize::from(self.freyja.active())
             + usize::from(self.mixer.session.is_some())
             + usize::from(self.game_keys.blocks.is_some());
+        #[cfg(target_os = "linux")]
+        let count = count + usize::from(!self.app_audio.is_empty());
         let wide = title.left() - start.x > 115. * count as f32;
         if self.freyja.active() {
             if stop_session(
@@ -485,6 +487,27 @@ impl App {
             };
             if stop_session(ui, start, wide, label, "Stop audio preview or routing") {
                 s.stop();
+            }
+            start.x += if wide { 115. } else { 36. };
+        }
+        #[cfg(target_os = "linux")]
+        if !self.app_audio.is_empty() {
+            let label = if self
+                .app_audio
+                .contains_key(&crate::catalog::levels::Flow::Capture)
+            {
+                if self.app_audio.len() > 1 {
+                    "Mic + audio"
+                } else {
+                    "App mic"
+                }
+            } else {
+                "App audio"
+            };
+            if stop_session(ui, start, wide, label, "Stop audio processing for apps") {
+                for s in self.app_audio.values() {
+                    s.stop();
+                }
             }
             start.x += if wide { 115. } else { 36. };
         }

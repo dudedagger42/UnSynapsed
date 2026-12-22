@@ -21,6 +21,8 @@ Run `UnSynapsed --audit-catalog` for an offline JSON inventory. This command ope
 
 `writable` counts setting writes and pairing. `read_only` lists individual readings and may coexist with writes. `separate_actions` lists other operations, including mode changes and fan sessions. `acknowledgment_only` flags writes without a value readback. The broader count in `models_with_commands_including_sessions` includes the two models with separate commands. `shared_ids` lists ambiguous identifiers. Check live availability before editing.
 
+`chroma_game_candidate` means the connection has a [game lighting](guide.md#game-lighting) route. The device must still expose usable lighting zones. On Linux, `pipewire_app_audio` lists the [temporary playback and microphone routes](controls.md#linux-audio-for-other-apps) offered on that connection. The inventory never starts a session.
+
 ## Onboard profiles
 
 The [memory registry](../devices/onboard.tsv) covers every model. The [guide](guide.md#storing-profiles-on-the-device) explains how to review, save and switch profiles. The following counts describe implemented routes. Physical testing of standalone switching was limited to the Naga V3 Pro through the Mouse Dock V2 Pro.
@@ -37,7 +39,7 @@ For controllers with `onboard.reported_slots_only`, the slot count is an upper b
 
 Of the 81 multi-slot models, 56 expose programmable navigation and 79 advertise a physical switching mechanism. These groups overlap. In `onboard.navigation`, U/D means cycle up/down, N/P means next/previous and S means a specific slot. A dash means no verified programmable navigation. `profile_route` identifies how a connection accesses storage. Bluetooth supports reading slots on 12 connections and choosing an existing slot on four. A supported dock can address its paired mouse. The catalog identifies 76 models with onboard macro storage, subject to action, size and connection limits.
 
-The remaining 220 models have no enabled general profile route. Product 02E3 includes shared memory code without a confirmed storage layout, and 02A8 lacks product data. Equalizer presets alone do not qualify as device profiles.
+The remaining 220 models have no enabled general profile route. The [Reclusa X Mini 65%](https://dl.razer.com/master-guides/RazerSynapse4/RECLUSAXMINI65-00000739-en.pdf#page=13) (`02E3`) uses fixed device settings and local profiles. Its device page explicitly disables onboard profile storage. The dashboard lists `02A8` without enough information to select a hardware protocol. Equalizer presets alone do not qualify as device profiles.
 
 Across 115 models in the shared editor, `stored_input_ids` lists 4,256 individually addressed inputs. A mapped input can still reject a particular function, layer or macro. The audit classifies another 84 controls on 25 models in `special_inputs`.
 
@@ -53,7 +55,7 @@ The last four groups remain in `excluded_inputs` because they cannot store separ
 
 ## Local controls
 
-The compiled audit groups `local_playback` by connection. Count a layout ID once per model, even when both USB and a receiver support it. Windows, Linux and macOS share the following local playback assignments, including the controls above.
+The compiled audit groups `local_playback` by connection for dashboard products. The table also includes two [legacy Switchblade devices](switchblade.md) from `--catalog`. Count a layout ID once per model, even when both USB and a receiver support it. Windows, Linux and macOS share the following local playback assignments, including the controls above.
 
 | Inputs | Count |
 | --- | ---: |
@@ -64,9 +66,10 @@ The compiled audit groups `local_playback` by connection. Count a layout ID once
 | Number pad buttons on two older mice | 19 |
 | Cooling pad short presses | 2 |
 | Wireless Control Pod gestures | 6 |
-| **Total** | **259 on 48 models** |
+| Switchblade dynamic keys on two legacy devices | 20 |
+| **Total** | **279 on 50 models** |
 
-The connection field `windows_filter_inputs` lists the controls that require a per-device filter to suppress their original Windows action. It covers 141 controls on 29 models. The other 118 Windows controls use a separate signal or device mode. These counts describe code paths. They do not indicate that a filter is installed. See [Windows input support](guide.md#windows-input-support) for availability and testing.
+The connection field `windows_filter_inputs` lists the controls that require a per-device filter to suppress their original Windows action. It covers 141 controls on 29 models. The other 138 Windows controls use a separate signal or device mode. These counts describe code paths. They do not indicate that a filter is installed. See [Windows input support](guide.md#windows-input-support) for availability and testing.
 
 [Local playback](guide.md#local-playback) starts on Save for the selected control. Automatic playback checks the saved action and device access before starting. Some inputs require temporary device modes or a compatible filter. Thumbstick and pod defaults are handled as a group. The manual test remains available to check for unwanted native actions. Coverage uses simulated inputs and still needs physical validation.
 
@@ -134,7 +137,7 @@ These groups cover the 81 devices that needed additional protocols in the Window
 
 | Models | Implemented controls and limits |
 | --- | --- |
-| 39 audio, 5 earbuds, 3 speakers, 1 audio earphone | Selected USB or receiver routes provide brightness, power saving, sidetone, indicators or Do Not Disturb. Six Kitty models use Bluetooth. Three audio adapters use hardware-backed Windows microphone controls. |
+| 39 audio, 5 earbuds, 3 speakers, 1 audio earphone | Selected USB or receiver routes provide playback EQ, brightness, power saving, sidetone, indicators or Do Not Disturb. Six Kitty models use Bluetooth. Three audio adapters use hardware-backed Windows microphone controls. [Linux app audio](controls.md#linux-audio-for-other-apps) processes supported software effects separately from device controls. |
 | 4 microphones, 1 mixer, 1 capture card | Microphone endpoint volume or mute where available, a dedicated Seiren V3 Mini mute command, compatible gain and indicator controls, mixer routing and processing, and four Ripsaw HD monitoring levels. Local mixing requires a running audio session. |
 | 8 gamepads, 1 arcade controller | PC polling, D-pad directions, circular stick mode, sleep and instant switching vary by controller. The eight gamepads use the slots reported by firmware on 15 PC connections (up to four slots per controller). Console connections and the arcade controller are excluded from this slot handling. |
 | 7 cameras | Windows and Linux driver controls and selected vendor features. Availability depends on reported ranges, manual or automatic mode and the selected camera. |

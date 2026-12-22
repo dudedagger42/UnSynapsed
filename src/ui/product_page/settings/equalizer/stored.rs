@@ -286,7 +286,7 @@ impl App {
                 eq.set_curve(g.map(i32::from).to_vec());
             }
             let prior = gains;
-            chart(ui, &mut eq);
+            chart(ui, &mut eq, None);
             ui.horizontal_wrapped(|ui| {
                 caption(ui, format!("{} · Gain (dB)", b.title()));
                 if command(ui, "Reset bands").clicked() {

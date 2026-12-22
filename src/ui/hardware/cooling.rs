@@ -25,14 +25,16 @@ pub(super) fn editor(ui: &mut Ui, pid: u16, v: &mut Setting) {
         caption(ui, reason);
         return;
     }
-    if !v.adequate {
-        ui.label("Only Balanced with automatic cooling is available. Check the power adapter.");
+    if let Some(reason) = v.adapter_warning() {
+        ui.label(format!(
+            "{reason}. Only Balanced with automatic cooling is available."
+        ));
     }
     let initial = v.code;
     let battery = v.battery;
     ui.horizontal_wrapped(|ui| {
         for m in modes(pid).iter().filter(|m| m.shown(battery) && !m.pad) {
-            ui.add_enabled_ui(v.adequate || m.code(false) == 0, |ui| {
+            ui.add_enabled_ui(v.adequate() || m.code(false) == 0, |ui| {
                 let code = m.code(v.battery);
                 if ui.selectable_label(v.code == code, m.name).clicked() {
                     v.select(code);
@@ -43,9 +45,10 @@ pub(super) fn editor(ui: &mut Ui, pid: u16, v: &mut Setting) {
     if v.code != initial {
         return;
     }
+    let adequate = v.adequate();
     if let Some(levels) = v.levels.as_mut() {
         if levels.iter().all(|n| *n <= 2) {
-            ui.add_enabled_ui(v.adequate, |ui| {
+            ui.add_enabled_ui(adequate, |ui| {
                 for (n, kind) in levels.iter_mut().zip(["CPU", "GPU"]) {
                     ui.horizontal_wrapped(|ui| {
                         ui.label(kind);
@@ -62,7 +65,7 @@ pub(super) fn editor(ui: &mut Ui, pid: u16, v: &mut Setting) {
             );
         }
     }
-    if v.battery || !current.fixed || !v.adequate {
+    if v.battery || !current.fixed || !adequate {
         if v.fixed() && ui.button("Return to automatic fan control").clicked() {
             v.set_rpm(0);
         }

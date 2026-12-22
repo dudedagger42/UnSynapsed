@@ -14,11 +14,7 @@ impl Owner {
     pub(super) fn new(keys: Vec<Chord>, events: Events) -> Result<(Self, Errors)> {
         let display = std::env::var("DISPLAY").unwrap_or_default();
         ensure!(
-            crate::foreground::x11::local_display(
-                &display,
-                std::env::var("XDG_SESSION_TYPE").ok().as_deref(),
-                std::env::var_os("WAYLAND_DISPLAY").is_some()
-            ),
+            crate::foreground::x11::local_display(&display),
             "Global shortcuts require a local X11 session."
         );
         let (conn, screen) = x11rb::connect(Some(&format!("unix/{display}")))?;

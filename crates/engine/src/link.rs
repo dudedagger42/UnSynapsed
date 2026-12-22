@@ -97,6 +97,10 @@ pub use crate::mac::open_interface;
 fn crc(b: &[u8; 90]) -> u8 {
     b[2..88].iter().fold(0, |v, x| v ^ x)
 }
+pub fn valid_checksum(b: &[u8; 90]) -> bool {
+    // Some dock firmware leaves old bytes after the declared payload.
+    b[5] <= 80 && (b[88] == crc(b) || b[88] == b[2..8 + b[5] as usize].iter().fold(0, |a, v| a ^ v))
+}
 fn packet(tx: u8, class: u8, op: u8, len: u8, args: &[u8]) -> Result<[u8; 90]> {
     ensure!(
         len <= 80 && args.len() <= len as usize,
@@ -223,7 +227,9 @@ impl Link {
                     50
                 } else if dock_write {
                     25
-                } else if assignment {
+                } else if assignment || (self.pid, class, op) == (0x0067, 2, 0x8c) {
+                    // The wired Trinity middleware waits 5 ms before reading
+                    // and between polls, including consecutive layer GETs.
                     5
                 } else if class == 6 && op < 128 {
                     35
@@ -236,9 +242,7 @@ impl Link {
                 if b[1] != tx || b[6..8] != cmd[6..8] || b[5] > 80 {
                     continue;
                 }
-                // Some dock firmware leaves old bytes after the declared payload.
-                if b[88] != crc(&b) && b[88] != b[2..8 + b[5] as usize].iter().fold(0, |a, v| a ^ v)
-                {
+                if !valid_checksum(&b) {
                     if empty.as_ref() == Some(&b) {
                         empty_reads += 1;
                         if empty_reads == 3 {
@@ -429,6 +433,32 @@ pub fn connected() -> Result<Vec<u16>> {
     pids.dedup();
     Ok(pids)
 }
+/// Only for unclassified products and ambiguous receiver IDs. Descriptors
+/// can help identify a device but cannot select a child or grant a route.
+pub fn needs_usb_identity(pid: u16) -> bool {
+    crate::catalog::PRODUCTS
+        .get(&pid)
+        .is_some_and(|p| p.family == "Other" || p.variant == "Shared")
+}
+
+/// USB strings are untrusted. Keep ordinary factory product labels and
+/// omit paths, control characters, long numbers and serial-like tokens.
+/// Never read serials or use Bluetooth's user-editable name here.
+pub fn usb_identity(name: Option<&str>, revision: Option<u16>) -> String {
+    let name = name
+        .map(str::trim)
+        .filter(|s| {
+            (7..=80).contains(&s.len())
+                && s.get(..6).is_some_and(|v| v.eq_ignore_ascii_case("Razer "))
+                && s.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || " +-.()%™®".contains(c))
+                && s.bytes().filter(u8::is_ascii_digit).count() <= 5
+        })
+        .unwrap_or("unavailable");
+    let revision = revision.map_or_else(|| "unknown".into(), |v| format!("{v:04X}"));
+    format!(" · USB product {name} · bcdDevice {revision}")
+}
+
 pub fn inventory() -> Result<String> {
     let mut out = String::new();
     for pid in connected()? {
@@ -450,12 +480,16 @@ pub fn inventory() -> Result<String> {
         .filter(|d| d.vendor_id() == 0x1532)
     {
         out.push_str(&format!(
-            "1532:{:04X} interface {} usage {:04X}:{:04X}\n",
+            "1532:{:04X} interface {} usage {:04X}:{:04X}",
             d.product_id(),
             d.interface_number(),
             d.usage_page(),
             d.usage()
         ));
+        if needs_usb_identity(d.product_id()) && matches!(d.bus_type(), hidapi::BusType::Usb) {
+            out.push_str(&usb_identity(d.product_string(), Some(d.release_number())));
+        }
+        out.push('\n');
     }
     #[cfg(target_os = "macos")]
     out.push_str(&crate::mac::inventory()?);
@@ -464,6 +498,37 @@ pub fn inventory() -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn unresolved_usb_descriptors_are_sanitized_and_never_authorize_controls() {
+        let unresolved: Vec<_> = crate::catalog::PRODUCTS
+            .keys()
+            .copied()
+            .filter(|&pid| needs_usb_identity(pid))
+            .collect();
+        assert_eq!(unresolved, [0x02a8, 0x0904, 0x0a21, 0x0a65]);
+        for pid in unresolved {
+            let product = &crate::catalog::PRODUCTS[&pid];
+            assert!(!product.has_hardware());
+        }
+        assert_eq!(
+            usb_identity(Some("Razer Sample Mini 65%"), Some(0x0102)),
+            " · USB product Razer Sample Mini 65% · bcdDevice 0102"
+        );
+        for invalid in [
+            None,
+            Some("Unknown"),
+            Some("Razer Foo\nBar"),
+            Some("Razer A123456BCD"),
+            Some("Razer Mini AB1234-CD5678"),
+            Some("Razer C:\\local"),
+            Some("Razer abc@def.com"),
+        ] {
+            assert_eq!(
+                usb_identity(invalid, None),
+                " · USB product unavailable · bcdDevice unknown"
+            );
+        }
+    }
     #[test]
     fn only_the_repeated_empty_dock_layer_is_accepted_for_non_destructive_reads() {
         struct Reply([u8; 90]);

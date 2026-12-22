@@ -25,11 +25,7 @@ pub fn selected_dpi(value: Value) -> Option<Value> {
 
 /// Manual and foreground selection must agree on both the connection and
 /// the active stage. Never copy a different transport's saved DPI.
-pub fn profile_dpi(
-    set: &crate::product::Profiles,
-    name: &str,
-    pid: u16,
-) -> Option<[u16; 2]> {
+pub fn profile_dpi(set: &crate::product::Profiles, name: &str, pid: u16) -> Option<[u16; 2]> {
     if let Some((active, rows)) = set
         .stage_options
         .get(name)

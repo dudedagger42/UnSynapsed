@@ -47,6 +47,10 @@ struct State {
     wrong: bool,
     pad: [u8; 3],
     power: [u8; 2],
+    pad_reports: Vec<(u8, u8, u8)>,
+    legacy_pad: bool,
+    drop_power: Option<[u8; 2]>,
+    fail_after_pad_set: bool,
     stale: Option<(u8, Vec<u8>)>,
     delay: bool,
     ignored: bool,
@@ -63,6 +67,17 @@ impl Transport for Sim {
         self.last = *p;
         let b = &p[8..8 + usize::from(p[5])];
         let mut s = self.state.lock().unwrap();
+        if matches!((p[6], p[7]), (0, 0xb7 | 0xd7) | (13, 0x90 | 0x10)) {
+            s.pad_reports.push((p[1], p[7], p[88]));
+            if p[1] == 2 && s.legacy_pad {
+                assert_eq!(p[7], 0xb7);
+                bail!("Unsupported transaction");
+            }
+            assert_eq!(p[1], if s.legacy_pad { 0x1f } else { 2 });
+            if !s.out.is_empty() && s.fail_after_pad_set {
+                bail!("Power read failed after a pad change");
+            }
+        }
         if p[7] < 128 {
             s.out.push((p[7], b.to_vec()));
         }
@@ -76,13 +91,23 @@ impl Transport for Sim {
                 }
                 v
             }
-            (13, 0x90, [0, 0, 0]) => s.pad.to_vec(),
+            (13, 0x90, [0, 0, 0]) => {
+                if s.pad_reports.iter().filter(|r| r.1 == 0x90).count() == 2
+                    && let Some(power) = s.drop_power.take()
+                {
+                    s.power = power;
+                }
+                s.pad.to_vec()
+            }
             (13, 0x10, [f, m, n]) => {
                 if s.delay {
                     s.stale = Some((0x90, s.pad.to_vec()));
                 }
                 if !s.ignored {
                     s.pad = [*f, *m, *n];
+                }
+                if std::mem::take(&mut s.lose_mode_ack) {
+                    bail!("Lost cooling pad reply")
                 }
                 vec![]
             }
@@ -269,8 +294,105 @@ fn enclosure_session_checks_sensor_before_claiming_manual_and_limits_actual_rpm(
 #[test]
 fn pad_uses_steps_and_native_mode_without_installing_a_background_job() {
     let (mut s, r, v) = board(PAD, &[1], Program::default_for(PAD));
+    assert_eq!(
+        r.start.as_ref().unwrap().1[&1].title(),
+        "Low · Target 1600 RPM"
+    );
     assert!(session::Rule::begin(&mut s, r).unwrap().is_none());
     assert_eq!(v.lock().unwrap().out, [(16, vec![1, 1, 44])]);
+}
+
+#[test]
+fn pad_binds_the_first_verified_power_query_for_the_whole_edit() -> Result<()> {
+    for legacy in [false, true] {
+        for (mode, payload, checksum) in [
+            (Mode::Off, [0, 6, 0], 0x18),
+            (Mode::Fixed, [1, 2, 54], 0x2b),
+            (Mode::Auto, [0, 4, 0], 0x1a),
+        ] {
+            let mut p = Program::default_for(PAD);
+            p.mode = mode;
+            p.fixed = 2;
+            p.index = 1;
+            let (mut session, request, state) = board(PAD, &[1], p);
+            {
+                let mut s = state.lock().unwrap();
+                s.legacy_pad = legacy;
+                s.pad_reports.clear();
+            }
+            assert!(session::Rule::begin(&mut session, request)?.is_none());
+            let s = state.lock().unwrap();
+            let tx = if legacy { 0x1f } else { 2 };
+            let reports = &s.pad_reports[usize::from(legacy)..];
+            assert!(reports.iter().all(|r| r.0 == tx));
+            let index = reports.iter().position(|r| r.1 == 0x10).unwrap();
+            assert_eq!(reports[index], (tx, 0x10, checksum));
+            assert_eq!(reports[index - 1].1, 0xd7);
+            assert_eq!(reports.last().unwrap().1, 0x90);
+            assert_eq!(s.out, [(0x10, payload.to_vec())]);
+            assert_eq!(s.pad, payload);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn pad_does_not_switch_address_on_power_loss_or_after_a_set() {
+    for power in [[0, 1], [1, 0], [255, 1]] {
+        let (mut session, request, state) = board(PAD, &[1], Program::default_for(PAD));
+        {
+            let mut s = state.lock().unwrap();
+            s.pad_reports.clear();
+            s.drop_power = Some(power);
+        }
+        assert!(session::Rule::begin(&mut session, request).is_err());
+        let s = state.lock().unwrap();
+        assert!(s.out.is_empty());
+        assert!(s.pad_reports.iter().all(|r| r.0 == 2));
+    }
+    let (mut session, request, state) =
+        board_with_pad(PAD, &[1], Program::default_for(PAD), [0; 3]);
+    state.lock().unwrap().fail_after_pad_set = true;
+    assert!(session::Rule::begin(&mut session, request).is_err());
+    let s = state.lock().unwrap();
+    assert_eq!(s.out, [(0x10, vec![1, 1, 44])]);
+    assert!(s.pad_reports.iter().all(|r| r.0 == 2));
+}
+
+#[test]
+fn unknown_pad_lost_ack_reads_the_bound_pad_without_retry_or_rollback() {
+    for legacy in [false, true] {
+        for failed_read in [false, true] {
+            let (mut session, request, state) =
+                board_with_pad(PAD, &[1], Program::default_for(PAD), [0; 3]);
+            {
+                let mut s = state.lock().unwrap();
+                s.legacy_pad = legacy;
+                s.lose_mode_ack = true;
+                s.fail_after_pad_set = failed_read;
+            }
+            let Err(error) = session::Rule::begin(&mut session, request) else {
+                panic!("The missing acknowledgment must be reported")
+            };
+            let message = format!("{error:#}");
+            assert!(message.contains("Lost cooling pad reply"));
+            assert!(message.contains("cannot be restored"));
+            let s = state.lock().unwrap();
+            assert_eq!(s.out, [(0x10, vec![1, 1, 44])]);
+            let set = s.pad_reports.iter().position(|r| r.1 == 0x10).unwrap();
+            let tail = &s.pad_reports[set..];
+            let tx = if legacy { 0x1f } else { 2 };
+            assert!(tail.iter().all(|r| r.0 == tx));
+            let commands: Vec<_> = tail.iter().map(|r| r.1).collect();
+            if failed_read {
+                assert_eq!(commands, [0x10, 0xb7]);
+                assert!(message.contains("Power read failed after a pad change"));
+            } else {
+                assert_eq!(commands, [0x10, 0xb7, 0xd7, 0x90]);
+                assert!(message.contains("Medium · Target 2200 RPM"));
+            }
+        }
+    }
 }
 
 #[test]
@@ -329,7 +451,9 @@ fn pad_never_writes_through_power_loss_or_an_external_change() {
             state.lock().unwrap().pad = [1, 1, 33];
         }
         assert!(session::Rule::begin(&mut s, r).is_err());
-        assert!(state.lock().unwrap().out.is_empty());
+        let observed = state.lock().unwrap();
+        assert!(observed.out.is_empty());
+        assert!(observed.pad_reports.iter().all(|r| r.0 == 2));
     }
     let (mut s, r, state) = board_with_pad(PAD, &[1], Program::default_for(PAD), [0, 0, 0]);
     state.lock().unwrap().ignored = true;

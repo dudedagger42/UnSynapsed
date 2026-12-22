@@ -6,6 +6,7 @@ use std::{collections::BTreeMap, fs, path::Path};
 
 pub mod folders;
 pub mod recovery;
+pub mod reuse;
 
 pub use crate::routes::{Connection, ROUTES, default_route, route};
 pub use naga_v3_pro::{DOCK, DONGLE, WIRED};
@@ -675,7 +676,7 @@ impl Library {
     #[cfg(any(test, feature = "test-support"))]
     pub fn merge(&mut self, drafts: Vec<crate::bindings::Sequence>) -> Result<usize> {
         let original = self.macros.len();
-        self.merge_group(&drafts)?;
+        self.merge_group(&drafts, &Default::default())?;
         Ok(self.macros.len() - original)
     }
 
@@ -685,39 +686,42 @@ impl Library {
     pub fn merge_group<'a>(
         &mut self,
         drafts: &'a [crate::bindings::Sequence],
+        choices: &reuse::Choices,
     ) -> Result<BTreeMap<&'a str, String>> {
-        use crate::bindings::{Sequence, Step};
+        let first = self.macros.len();
+        let mut session = reuse::Session::new(choices, first);
+        let names = self.merge_session(drafts, &mut session)?;
+        if let Err(e) = session.verify() {
+            self.macros.truncate(first);
+            return Err(e);
+        }
+        Ok(names)
+    }
+    pub fn merge_session<'a>(
+        &mut self,
+        drafts: &'a [crate::bindings::Sequence],
+        session: &mut reuse::Session,
+    ) -> Result<BTreeMap<&'a str, String>> {
         let mut names = BTreeMap::new();
-        for source in Sequence::dependency_order(drafts, drafts)? {
-            let mut seq = source.clone();
-            for step in &mut seq.steps {
-                if let Step::Macro(name) = step
-                    && !name.is_empty()
-                {
-                    name.clone_from(&names[name.as_str()]);
+        let mut originals = BTreeMap::new();
+        let start = self.macros.len();
+        let checkpoint = session.checkpoint();
+        for source in crate::bindings::Sequence::dependency_order(drafts, drafts)? {
+            let index = match session.merge(self, source, &names, &mut originals) {
+                Ok(index) => index,
+                Err(e) => {
+                    self.macros.truncate(start);
+                    session.rollback(checkpoint);
+                    return Err(e);
                 }
-            }
-            let index = self.merge_one(seq);
+            };
             names.insert(source.name.as_str(), self.macros[index].name.clone());
         }
         Ok(names)
     }
     pub fn merge_one(&mut self, mut seq: crate::bindings::Sequence) -> usize {
-        let mut i = 2;
-        let mut name = seq.name.clone();
-        while name.len() > 80 {
-            name.pop();
-        }
-        while self
-            .macros
-            .iter()
-            .any(|s| s.name == seq.name && !s.same_import(&seq))
-        {
-            seq.name = format!("{name} ({i})");
-            i += 1;
-        }
-        if let Some(i) = self.macros.iter().position(|m| m.same_import(&seq)) {
-            return i;
+        if let Some(index) = reuse::resolve_name(self.macros.iter(), &mut seq) {
+            return index;
         }
         self.macros.push(seq);
         self.macros.len() - 1

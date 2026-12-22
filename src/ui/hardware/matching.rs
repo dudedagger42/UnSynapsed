@@ -80,7 +80,7 @@ impl App {
                 };
                 (Some(*live), *edit)
             };
-            if !savable(control, edit) {
+            if !savable(pid, control, edit) {
                 continue;
             }
             let Some(Value::Dpi(x, y)) = selected_dpi(edit) else {
@@ -230,7 +230,7 @@ impl App {
             }
             _ => return false,
         }
-        if !savable(control, edit) || !compatible(pid, edit, old.unwrap_or(edit), control) {
+        if !savable(pid, control, edit) || !compatible(pid, edit, old.unwrap_or(edit), control) {
             return false;
         }
         let key = setting_key(control);

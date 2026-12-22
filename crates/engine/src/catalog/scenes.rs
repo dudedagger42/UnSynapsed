@@ -1,11 +1,14 @@
-//! Volatile lighting on catalog devices. The catalog only authorizes a
-//! capability query. The device must advertise every region and effect we
-//! will use, including the exact effect needed to restore the user's colors.
+//! Volatile lighting on catalog devices. Generic devices must advertise
+//! every region and effect needed for playback and restoration. Frame-only
+//! devices with a known layout and release sequence have dedicated players.
 pub mod adaptive;
 mod ambient;
 mod cooler;
+mod game;
 mod matrix;
+pub(super) mod nommo;
 mod port;
+mod reactive;
 use super::hanbo;
 use super::strips;
 use super::{Control, Link, PRODUCTS, Readings, Session, Value, effect_control, onboard, regions};
@@ -76,7 +79,12 @@ fn addresses(pid: u16) -> impl Iterator<Item = u8> {
         })
 }
 pub fn candidate(pid: u16) -> bool {
-    pid == hanbo::PID || addresses(pid).next().is_some()
+    pid == hanbo::PID || nommo::supported(pid) || addresses(pid).next().is_some()
+}
+/// Catalog game players still need live zone validation. Dedicated devices
+/// use the worker's current link instead of opening a catalog endpoint.
+pub fn game_candidate(pid: u16) -> bool {
+    candidate(pid) || super::nxp::known(pid)
 }
 fn open(pid: u16, routes: &radio::Routes) -> Result<Link> {
     ensure!(candidate(pid), "No Chroma discovery endpoint");
@@ -90,6 +98,9 @@ impl Panel {
             return Ok(cooler::panel());
         }
         let mut l = open(pid, routes)?;
+        if nommo::supported(pid) {
+            return nommo::probe(&mut l, routes);
+        }
         Ok(Self::capture(&mut l, routes)?.0)
     }
     fn capture(
@@ -101,7 +112,7 @@ impl Panel {
     fn capture_playing(
         l: &mut Link,
         routes: &radio::Routes,
-        prior: Option<&Player>,
+        prior: Option<&BTreeMap<u8, Zone>>,
     ) -> Result<(Self, Profile, BTreeMap<u8, Frame>)> {
         let pid = l.pid;
         let key = Profile::current(l)?;
@@ -121,7 +132,7 @@ impl Panel {
                 ensure!(
                     frame.color != matrix::CUSTOM
                         || prior
-                            .and_then(|p| p.zones.get(&zone))
+                            .and_then(|zones| zones.get(&zone))
                             .is_some_and(|z| z.last == frame),
                     "Stop the other lighting controller before using Studio"
                 );
@@ -168,6 +179,8 @@ impl Panel {
                 r.id,
                 if self.pid == hanbo::PID {
                     cooler::label(r.id)
+                } else if nommo::supported(self.pid) {
+                    nommo::label(r.id)
                 } else {
                     r.color().label().trim_end_matches(" effect")
                 },
@@ -183,13 +196,17 @@ impl Panel {
                     && self.zones.values().all(|r| r.mask & (1 << l.effect) != 0)
             }
             Program::Layers(t) => {
-                program.supports(false)
-                    && !t
-                        .layers
-                        .iter()
-                        .any(|l| l.enabled() && l.kind == Kind::Battery)
+                if t.validate().is_err() || (program.audio() && !meter::AVAILABLE) {
+                    return false;
+                }
+                let Ok(layout) = self.stream_layout(t) else {
+                    return false;
+                };
+                !t.layers
+                    .iter()
+                    .any(|l| l.enabled() && l.kind == Kind::Battery)
                     && self.zones.keys().any(|id| t.uses(*id))
-                    && if let Some(id) = t.matrix_layout() {
+                    && if let Some(id) = layout {
                         self.lighting_map() == Some((id, true))
                             && (strips::spec(self.pid).is_none()
                                 || self.port_map().is_some_and(|m| {
@@ -204,6 +221,10 @@ impl Panel {
                                     out == Output::Product(PRODUCTS[&self.pid].model)
                                 })
                             })
+                    } else if t.reactive() {
+                        // stream_layout already checked the hardware preset on
+                        // every selected region. Static is not required.
+                        true
                     } else {
                         self.zones
                             .values()
@@ -216,12 +237,12 @@ impl Panel {
 }
 
 #[derive(PartialEq, Eq, Debug)]
-struct Profile(Option<(Slot, bool)>);
+struct Profile(Option<(Slot, onboard::LightingMode)>);
 impl Profile {
     fn current(l: &mut Link) -> Result<Self> {
         Ok(Self(
             onboard::baseline(l)?
-                .map(|id| onboard::active_key(l, id))
+                .map(|id| onboard::lighting_key(l, id))
                 .transpose()?,
         ))
     }
@@ -231,10 +252,13 @@ impl Profile {
     fn check(&self, l: &mut Link, full: bool) -> Result<()> {
         if full {
             ensure!(*self == Self::current(l)?, "Lighting profile changed");
-            Ok(())
         } else {
-            onboard::guard(l, self.id())
+            onboard::guard(l, self.id())?;
+            if let Some((_, mode)) = &self.0 {
+                mode.check(l)?;
+            }
         }
+        Ok(())
     }
 }
 
@@ -251,7 +275,14 @@ impl Frame {
             [0; 3]
         };
         Self {
-            color: Value::Effect(light.effect, rgb),
+            color: if light.effect == 5 {
+                Value::Preset(super::presets::Preset::Reactive {
+                    duration: light.speed,
+                    color: light.rgb,
+                })
+            } else {
+                Value::Effect(light.effect, rgb)
+            },
             level: Value::Brightness(((u16::from(light.brightness()) * 255 + 50) / 100) as u8),
         }
     }
@@ -296,6 +327,42 @@ impl Zone {
         Ok(())
     }
 }
+// Frame-only accessories render the preset in software and dim the RGB
+// values directly. Keep their persistent brightness entirely independent.
+fn pixel(
+    program: &Program,
+    now: Duration,
+    peak: f32,
+    map: &crate::studio::layout::Layout,
+    cell: &crate::studio::layout::Cell,
+) -> Result<[u8; 3]> {
+    let (color, level) = match program {
+        Program::Preset(l) => {
+            let time = now.as_secs_f32();
+            let rgb = match l.effect {
+                0 => [0; 3],
+                1 => l.rgb,
+                2 if !l.random => l.rgb.map(|v| {
+                    (v as f32 * (0.5 + 0.5 * (time * std::f32::consts::PI).cos())).round() as u8
+                }),
+                3 => crate::studio::rainbow(time / 9.),
+                _ => bail!("Choose a supported Studio effect"),
+            };
+            (rgb, l.brightness())
+        }
+        Program::Layers(t) => (
+            t.pixel(
+                (now.as_millis() % u128::from(t.length)) as u32,
+                cell.region,
+                map,
+                cell,
+                peak,
+            )?,
+            t.level,
+        ),
+    };
+    Ok(color.map(|x| adaptive::scale(x, level)))
+}
 struct Player {
     link: Link,
     key: Profile,
@@ -308,8 +375,27 @@ struct Player {
     meter: Option<meter::Meter>,
     ambient: ambient::Ambient,
     stream: Option<matrix::Stream>,
+    nommo: Option<nommo::Stream>,
+    game: Option<game::Layer>,
 }
 impl Player {
+    fn check_previous(
+        &self,
+        panel: &Panel,
+        key: &Profile,
+        frames: &BTreeMap<u8, Frame>,
+    ) -> Result<()> {
+        ensure!(
+            self.link.pid == panel.pid
+                && &self.key == key
+                && self.zones.iter().all(|(id, z)| {
+                    panel.zones.get(id) == Some(&z.region) && frames.get(id) == Some(&z.last)
+                }),
+            "The previous scene changed. Stop it before replacing it."
+        );
+        Ok(())
+    }
+
     fn prepare(
         mut link: Link,
         routes: &radio::Routes,
@@ -318,27 +404,36 @@ impl Player {
         program: Program,
         prior: Option<&Self>,
     ) -> Result<Self> {
-        let (mut fresh, key, original) = Panel::capture_playing(&mut link, routes, prior)?;
+        let (mut fresh, key, original, nommo) = if nommo::supported(link.pid) {
+            let (panel, stream) = nommo::prepare(&mut link, routes, prior)?;
+            (panel, Profile(None), BTreeMap::new(), Some(stream))
+        } else {
+            let (panel, key, original) =
+                Panel::capture_playing(&mut link, routes, prior.map(|p| &p.zones))?;
+            (panel, key, original, None)
+        };
         if let Some(w) = &panel.wiring {
             w.validate(fresh.pid)?;
             fresh.wiring = Some(w.clone());
         }
+        // Game frames may use a confirmed custom stream even on devices
+        // without the static preset. Token zero cannot come from Studio.
+        let custom_game = group.token == 0 && matches!(fresh.lighting_map(), Some((_, true)));
         ensure!(
-            panel == &fresh && fresh.supports(&program),
+            panel == &fresh && (custom_game || fresh.supports(&program)),
             "Lighting capabilities changed. Check the device again."
         );
         if let Some(old) = prior {
-            ensure!(
-                old.link.pid == link.pid
-                    && old.key == key
-                    && old
-                        .zones
-                        .iter()
-                        .all(|(id, z)| original.get(id) == Some(&z.last)),
-                "The previous scene changed. Stop it before replacing it."
-            );
+            old.check_previous(&fresh, &key, &original)?;
         }
-        let stream = matrix::Stream::create(&fresh, &program)?;
+        // Nommo exposes two render targets but no readable hardware
+        // effects. Never ask the generic zone player to own those regions.
+        let stream = if nommo.is_some() {
+            fresh.zones.clear();
+            None
+        } else {
+            matrix::Stream::create(&fresh, &program)?
+        };
         let mut zones = BTreeMap::new();
         for (id, region) in fresh.zones {
             if stream.is_none() && matches!(&program,Program::Layers(t) if !t.uses(id)) {
@@ -368,6 +463,8 @@ impl Player {
             meter,
             ambient: Default::default(),
             stream,
+            nommo,
+            game: None,
             verified: Instant::now(),
             scale: 100,
         })
@@ -378,6 +475,9 @@ impl Player {
         if full {
             self.verified = Instant::now();
         }
+        if self.game.is_some() {
+            return self.game_frame(full);
+        }
         let peak = self
             .meter
             .as_mut()
@@ -385,6 +485,16 @@ impl Player {
             .transpose()?
             .unwrap_or(0.);
         self.ambient.refresh(&mut self.program)?;
+        if let Some(s) = &mut self.nommo {
+            let rgb = nommo::render(
+                self.link.pid,
+                &self.program,
+                self.start.elapsed(),
+                peak,
+                self.scale,
+            )?;
+            return s.show(&mut self.link, &rgb, full);
+        }
         let elapsed = self.start.elapsed().as_millis();
         if let (Some(stream), Program::Layers(t)) = (&mut self.stream, &self.program) {
             let data = stream.render(t, (elapsed % u128::from(t.length)) as u32, peak)?;
@@ -398,13 +508,16 @@ impl Player {
                 &self.key,
                 &mut self.zones,
                 data,
-                level,
+                Some(level),
                 full,
             );
         }
         for (i, (&id, zone)) in self.zones.iter_mut().enumerate() {
             let light = match &self.program {
                 Program::Preset(light) => *light,
+                Program::Layers(t) if t.reactive() => t
+                    .native_reactive()
+                    .context("Reactive needs a compatible keyboard layout")?,
                 Program::Layers(t) => Light {
                     effect: 1,
                     level: t.level,
@@ -428,6 +541,9 @@ impl Player {
     }
     fn restore(mut self) -> Result<()> {
         self.key.check(&mut self.link, true)?;
+        if let Some(s) = self.nommo.take() {
+            return s.stop(&mut self.link);
+        }
         let mut error = None;
         for zone in self.zones.values_mut() {
             if zone.saved != zone.last
@@ -452,6 +568,30 @@ impl Player {
 #[derive(Default)]
 pub struct Bank(BTreeMap<Output, Player>, Option<Box<cooler::Cooler>>);
 impl Bank {
+    pub fn probe(&mut self, pid: u16, routes: &radio::Routes) -> Result<Panel> {
+        if pid == hanbo::PID
+            && let Some(cooler) = &self.1
+        {
+            return cooler.probe();
+        }
+        let Some(player) = self.0.values_mut().find(|p| p.link.pid == pid) else {
+            return Panel::probe(pid, routes);
+        };
+        // The user can open Studio after a game entered custom mode. Check
+        // our exact handle, profile and last values without interrupting it.
+        ensure!(
+            player.link.io.paired_receiver().map(|r| r.0) == routes.get(&pid).copied(),
+            "Lighting connection changed"
+        );
+        if player.nommo.is_some() {
+            return nommo::probe(&mut player.link, routes);
+        }
+        let (panel, key, frames) =
+            Panel::capture_playing(&mut player.link, routes, Some(&player.zones))?;
+        player.check_previous(&panel, &key, &frames)?;
+        Ok(panel)
+    }
+
     pub fn relinquish(&mut self) {
         self.0.clear();
         if let Some(mut cooler) = self.1.take() {
@@ -463,13 +603,16 @@ impl Bank {
             .iter()
             .map(|(t, p)| (*t, p.token))
             .chain(self.1.iter().map(|c| (cooler::TARGET, c.token)))
+            .filter(|(_, token)| *token != 0)
     }
     pub fn animated(&self) -> bool {
         self.1.is_some()
-            || self
-                .0
-                .values()
-                .any(|p| matches!(p.program, Program::Layers(_)))
+            || self.0.values().any(|p| {
+                p.game.is_some()
+                    || p.nommo.is_some()
+                    || p.stream.is_some()
+                    || matches!(&p.program, Program::Layers(t) if !t.reactive())
+            })
     }
     pub fn retain(&mut self, ids: &[u16]) {
         self.0.retain(|_, p| ids.contains(&p.link.pid));
@@ -540,6 +683,10 @@ impl Bank {
             let attempt = (|| {
                 if let Some(mut old) = self.0.remove(&t) {
                     old.zones.retain(|id, _| !player.zones.contains_key(id));
+                    if player.nommo.is_some() {
+                        // prepare transferred the checked mode and release duty.
+                        old.nommo = None;
+                    }
                     old.restore()?;
                 }
                 player.frame()
@@ -617,6 +764,8 @@ impl Bank {
     }
 }
 
+#[cfg(test)]
+mod mode_tests;
 #[cfg(test)]
 mod tests {
     use super::*;

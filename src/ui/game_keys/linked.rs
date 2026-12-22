@@ -408,18 +408,7 @@ impl App {
             self.restore_focused_link();
         }
         let mut sessions = std::mem::take(&mut self.game_keys.linked);
-        let active = self.games.focus.as_deref().and_then(|p| {
-            sessions
-                .iter()
-                .position(|s| crate::programs::same_path(p, &s.path))
-        });
-        // Release the old mapping before installing the next one, even when
-        // tabbing backwards through the list of enabled applications.
-        for (i, s) in sessions.iter_mut().enumerate() {
-            if active != Some(i) && s.active() {
-                s.release_focus();
-            }
-        }
+        let active = Session::select_link(&mut sessions, self.games.focus.as_deref());
         for (i, mut s) in sessions.into_iter().enumerate() {
             let focused = active == Some(i);
             if !enabled || !self.armed_key_link(&s, focused) {

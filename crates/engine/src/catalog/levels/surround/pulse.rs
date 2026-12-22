@@ -1,5 +1,7 @@
 //! Route through the user's own PulseAudio/PipeWire server. Only a sink's
-//! verified monitor can be a source. Never request the default input.
+//! verified monitor or an explicit input can be a source. Never request
+//! the default input.
+mod apps;
 use super::{
     dsp::{Sink, Tap},
     *,
@@ -84,7 +86,16 @@ async fn capture(
             s
         }
         Source::Microphone(mic) => {
-            let s = client.source_info(mic.index).await?;
+            // Native PipeWire object serials and Pulse source indexes have
+            // separate namespaces. Only use an index from Pulse itself.
+            let s = match mic.index {
+                Some(index) => client.source_info(index).await?,
+                None => {
+                    client
+                        .source_info_by_name(CString::new(mic.name.as_str())?)
+                        .await?
+                }
+            };
             ensure!(
                 s.name.as_bytes() == mic.name.as_bytes() && s.monitor_of_sink_index.is_none(),
                 "The microphone changed."

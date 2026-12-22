@@ -320,6 +320,7 @@ impl App {
     fn choose_macro(&self, ui: &mut Ui) -> Option<Step> {
         let layout = parts::layout(&self.seq.steps).ok();
         let blocked = self.blocked_sources();
+        let linkable = crate::model::reuse::linkable(&self.library.macros);
         let mut picked = None;
         if self.library.macros.is_empty() {
             caption(ui, "Save a macro to insert its events here.");
@@ -328,7 +329,11 @@ impl App {
             let mut names = self.library.macros.iter().collect::<Vec<_>>();
             names.sort_by_key(|m| m.name.to_lowercase());
             for m in names {
-                let reason = Self::link_restriction(layout, m, &blocked);
+                let reason = Self::link_restriction(layout, m, &blocked).or_else(|| {
+                    (!linkable.contains(m.name.as_str())).then_some(
+                        "Choose a unique macro with no missing, circular or unconfirmed calls.",
+                    )
+                });
                 let response = ui.add_enabled(
                     reason.is_none(),
                     Button::selectable(false, &m.name).min_size(vec2(210., 26.)),
@@ -945,9 +950,10 @@ impl App {
                             ui,
                             "Local draft only. This action cannot run or be written to the mouse.",
                         ),
-                        LegacyMacro(_) => {
-                            caption(ui, "Reselect this reference to confirm which macro to use.")
-                        }
+                        LegacyMacro(_) => caption(
+                            ui,
+                            "This old reference is inactive. Select a saved macro to confirm its target.",
+                        ),
                         Macro(ref name) => {
                             caption(
                                 ui,

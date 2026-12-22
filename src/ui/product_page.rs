@@ -14,6 +14,7 @@ mod pod;
 mod special;
 mod strokes;
 mod surfaces;
+mod switchblade;
 mod turn;
 use crate::catalog::onboard::{inputs, knob};
 pub(crate) mod settings;
@@ -32,6 +33,7 @@ use crate::{
 // together so the ordinary card renderer is never used as an empty fallback.
 enum DevicePanel {
     Emote,
+    Switchblade,
     Hue,
     Dock,
     Room { layout: bool },
@@ -50,6 +52,7 @@ impl DevicePanel {
         };
         Some(match section {
             "Lighting" if p.pid == crate::catalog::emote::PID => Self::Emote,
+            "Display" if crate::catalog::switchblade::supported(p.pid) => Self::Switchblade,
             "Home" if p.pid == 0x301 => Self::Hue,
             "Customize" if p.pid == crate::pairing::DOCK_PRO => Self::Dock,
             "Lighting" if crate::catalog::room_lights::supported(p.pid) => {
@@ -72,6 +75,7 @@ impl DevicePanel {
     fn render(self, app: &mut App, ui: &mut Ui, p: &Product) {
         match self {
             Self::Emote => app.display_emote(ui, p),
+            Self::Switchblade => app.switchblade_display(ui, p),
             Self::Hue => app.hue_page(ui),
             Self::Dock => app.dock_pairing_page(ui, p),
             Self::Room { layout } => app.wifi_page(ui, p.pid, layout),
@@ -128,6 +132,7 @@ pub(super) struct Page {
     pod_confirm: Option<crate::catalog::ble::pod::Destination>,
     magnetic: magnetic::Editor,
     emote: emote::Editor,
+    switchblade: switchblade::Editor,
     pub(super) oled: oled::Editor,
     // A live read may seed a blank assignment exactly once. Late replies may
     // never replace a selected profile, Key Binds request or in-progress edit.
@@ -344,6 +349,7 @@ impl Page {
         self.report = None;
         self.magnetic = Default::default();
         self.emote = Default::default();
+        self.switchblade = Default::default();
         self.oled = Default::default();
         self.invalidate_live();
         self.memory = Default::default();
@@ -369,6 +375,7 @@ impl Page {
     }
     fn profile_selected(&mut self) {
         self.emote = Default::default();
+        self.switchblade = Default::default();
         self.oled = Default::default();
         self.surfaces = Default::default();
         self.calibration = Default::default();
@@ -762,6 +769,11 @@ impl App {
         );
         let tip = if self.product.section == overview && overview != 0 {
             "Back to device controls".to_string()
+        } else if crate::catalog::switchblade::supported(p.pid) {
+            format!(
+                "Device information · {}\nKeys use local playback. Send images from Display.",
+                p.connection_id()
+            )
         } else {
             format!(
                 "Device information · {}\nRefresh checks live settings. A click or slider release updates the active device.",
@@ -961,6 +973,11 @@ impl App {
             if ui.link(action).clicked() {
                 self.open_catalog_memory(p);
             }
+        } else if crate::catalog::switchblade::supported(p.pid) {
+            caption(
+                ui,
+                "Use Customize to assign the ten dynamic keys. Display sends key icons and trackpad images over USB. Pictures are saved in your local profile and the display has no read-back.",
+            );
         } else if tabs.len() == 1 {
             caption(ui, "This connection supports identification only.");
         } else {
@@ -1756,7 +1773,11 @@ impl App {
     }
     fn input_layout(&mut self, ui: &mut Ui, p: &Product) {
         let width = ui.available_width();
-        self.product_map(ui, p, None);
+        if crate::catalog::switchblade::supported(p.pid) {
+            self.dynamic_keys(ui, p);
+        } else {
+            self.product_map(ui, p, None);
+        }
         let (s, _) = ui.allocate_exact_size(vec2(width, 46.), Sense::hover());
         let layers = function_row::supported(p.model)
             || p.layout().buttons.iter().any(|b| b.layer_editable(p, true));

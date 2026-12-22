@@ -67,8 +67,9 @@ pub struct Tuning {
     pub priority: BTreeMap<priority::Feature, priority::Rule>,
 }
 
-// This board has switch rules addressed to table 1. It does not advertise
-// a profile directory, editable actuation points or additional slots.
+// Reclusa X Mini, products/739/ui/static/js/main.68e930d9.js, sets
+// isOBMDevice to false. The shared middleware provides these switch
+// rules on table 1 without a user profile directory or macro storage.
 pub fn fixed(pid: u16) -> bool {
     pid == 0x2e3
 }

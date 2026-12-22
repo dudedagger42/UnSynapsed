@@ -44,14 +44,25 @@ impl<T: Wire> Lights<T> {
         );
         Ok(())
     }
+    pub(in crate::catalog) fn enabled_rows(&mut self) -> Result<[bool; 3]> {
+        let Value::CoolingLights(cap, fans) = parse(0x72, &self.pipe.exchange(0x72, &[])?)? else {
+            bail!("Missing cooler brightness")
+        };
+        Ok([cap != 0, fans != 0, fans != 0])
+    }
     fn switch(&mut self, which: usize, on: bool) -> Result<()> {
-        let ack = self.pipe.exchange(0x80, &[which as u8, u8::from(on), 0])?;
+        let ack = self.pipe.exchange(0x80, &[which as u8, u8::from(on), 0]);
+        let mut expected = self.owned;
+        expected[which] = on;
+        let read = self.check(expected);
+        if read.is_ok() {
+            self.owned = expected;
+        }
         ensure!(
-            ack[..3] == [0x81, 2, 1],
+            ack?[..3] == [0x81, 2, 1],
             "The cooler declined the lighting change"
         );
-        self.owned[which] = on;
-        self.check(self.owned)
+        read
     }
     pub(in crate::catalog) fn begin(
         &mut self,
@@ -152,6 +163,7 @@ mod tests {
             r[..2].copy_from_slice(&[c + 1, 2]);
             match (c, args) {
                 (0x82, []) => r[2..4].copy_from_slice(&self.flags),
+                (0x72, []) => r[2..4].copy_from_slice(&[0, 74]),
                 (0x80, [i @ 0..=1, v @ 0..=1, 0]) => {
                     if !self.refuse_second || *i == 0 {
                         self.flags[*i as usize] = *v;
@@ -169,6 +181,10 @@ mod tests {
     }
     #[test]
     fn custom_frame_switches_are_guarded_and_released_independently() -> Result<()> {
+        assert_eq!(
+            Lights::new(Mock::default()).enabled_rows()?,
+            [false, true, true]
+        );
         let mut l = Lights::new(Mock::default());
         let rows = [true, false, true];
         let pixels = [0x12, 0x34, 0x56].repeat(54);

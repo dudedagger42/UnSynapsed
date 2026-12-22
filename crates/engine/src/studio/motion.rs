@@ -14,6 +14,8 @@ pub struct Motion {
     /// Origin in thousandths of the device's width and height.
     pub center: [u16; 2],
     pub palette: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub random_color: bool,
     pub density: u8,
     pub gain: u16,
 }
@@ -28,6 +30,7 @@ impl Default for Motion {
             width: 100,
             center: [500; 2],
             palette: false,
+            random_color: false,
             density: 1,
             gain: 100,
         }
@@ -38,6 +41,13 @@ impl Motion {
         self == &Self::default()
     }
     pub(super) fn validate(&self, k: Kind) -> Result<()> {
+        if k == Kind::Reactive {
+            ensure!(
+                self.period
+                    .is_some_and(|ms| REACTIVE_DURATIONS.contains(&ms)),
+                "Select a Reactive duration of 500, 1500 or 2000 ms."
+            );
+        }
         ensure!(
             self.period.is_none_or(|p| (1..=300000).contains(&p))
                 && self.pause <= 60000

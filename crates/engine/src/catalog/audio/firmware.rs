@@ -47,6 +47,15 @@ pub(super) fn allowed(pid: u16, packet: &[u8; 90]) -> bool {
 
 fn version(link: &mut Link, command: u8) -> Result<[u8; 4]> {
     let reply = link.request(0x1f, 0, command, 4, &[])?;
+    // The Nommo V2 Pro also returns a ten-byte composite report. The
+    // Synapse 1370 decoder reads major/minor/internal/reserved at 0..4,
+    // matching versionDevice 1.6.1.0 on the captured unit. The other
+    // six bytes have no confirmed component identity.
+    let reply = if (link.pid, command, reply.len()) == (super::v2::PRO, 0x87, 10) {
+        &reply[..4]
+    } else {
+        reply.as_slice()
+    };
     let value: [u8; 4] = reply
         .try_into()
         .ok()
@@ -134,6 +143,23 @@ mod tests {
             pid,
             io: Box::new(ReadOnly(Box::new(script))),
         }
+    }
+
+    #[test]
+    fn nommo_pro_extended_reply_reports_only_the_main_firmware() {
+        // https://github.com/aderiz/nommo-mac/blob/main/docs/PROTOCOL.md
+        let data = [1, 6, 1, 0, 1, 5, 1, 0, 1, 1];
+        let mut full = link(0x55a, &[([4, 0, 0x87], &data)]);
+        assert_eq!(read(&mut full).unwrap(), [1, 6, 1, 0]);
+        for pid in [0x54a, 0x55c, 0x55e] {
+            assert!(read(&mut link(pid, &[([4, 0, 0x87], &data)])).is_err());
+        }
+        for n in 5..10 {
+            assert!(read(&mut link(0x55a, &[([4, 0, 0x87], &data[..n])])).is_err());
+        }
+        let mut empty = data;
+        empty[..4].fill(0);
+        assert!(read(&mut link(0x55a, &[([4, 0, 0x87], &empty)])).is_err());
     }
 
     #[test]

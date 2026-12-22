@@ -1,0 +1,561 @@
+//! A local game can supply colors, never routes, profile numbers or device
+//! commands. Claims last for one client session. If the user edits lighting,
+//! another controller takes over or validation fails, don't keep retrying.
+use super::*;
+use crate::catalog::{PRODUCTS, nxp, onboard::Request as Memory};
+use crate::chroma::{Feed, Kind, Paint};
+use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Claim {
+    pid: u16,
+    owner: u64,
+    paused: bool,
+}
+
+#[derive(Default)]
+pub(super) struct Games {
+    current: BTreeMap<Output, Claim>,
+    yielded: BTreeSet<(Output, u16, u64)>,
+}
+
+impl Games {
+    pub fn active(&self) -> bool {
+        !self.current.is_empty() || !self.yielded.is_empty()
+    }
+
+    pub(super) fn begin(&mut self, out: Output, pid: u16, owner: u64) -> bool {
+        let next = Claim {
+            pid,
+            owner,
+            paused: false,
+        };
+        self.current.insert(out, next) != Some(next)
+    }
+    pub fn stop(&mut self, out: Output) {
+        if let Some(claim) = self.current.remove(&out) {
+            self.yielded.insert((out, claim.pid, claim.owner));
+        }
+    }
+    pub fn stop_target(&mut self, t: Target) {
+        match t {
+            Target::Mouse => self.stop(Output::Mouse),
+            Target::Dock => self.stop(Output::Dock),
+            Target::V2 => {}
+        }
+    }
+    pub(super) fn pause(&mut self, target: Target) {
+        // Dimming already restored the temporary colors. Keep the owner so
+        // a manual edit while dimmed can still dismiss this game session.
+        for (out, claim) in &mut self.current {
+            if out.dedicated() == Some(target) {
+                claim.paused = true;
+            }
+        }
+    }
+
+    // A failed tick removes just the affected players. Remember which
+    // clients lost control before a wake or a second game can restart them.
+    pub(super) fn interrupted(
+        &mut self,
+        live: &crate::live_effects::LiveEffects,
+        panels: &scenes::Bank,
+    ) {
+        self.current.retain(|&out, claim| {
+            if claim.paused || nxp::known(claim.pid) {
+                return true;
+            }
+            let owner = match out.dedicated() {
+                Some(target) => live.game_owner(target),
+                None => panels.game_owner(out),
+            };
+            if owner == Some(claim.owner) {
+                return true;
+            }
+            self.yielded.insert((out, claim.pid, claim.owner));
+            false
+        });
+    }
+
+    pub fn forget_dedicated(&mut self) {
+        self.current.retain(|out, _| out.dedicated().is_none());
+        self.yielded.retain(|(out, _, _)| out.dedicated().is_none());
+    }
+    pub fn retain(&mut self, pids: &[u16]) {
+        self.current.retain(|_, claim| pids.contains(&claim.pid));
+        self.yielded.retain(|(_, pid, _)| pids.contains(pid));
+    }
+}
+
+impl Session {
+    // A refresh should not grant the game another turn over a manual edit.
+    // Only carry the veto through a fresh snapshot on the existing handle.
+    // A failed read falls back to an ordinary open with no inherited claim.
+    pub(super) fn refresh_game_link(&mut self, prefer: u16) -> Option<Reply> {
+        let link = self.link.as_mut()?;
+        let first = ROUTES.iter().find(|r| prefer == 0 || r.id == prefer)?;
+        if first.id != link.pid
+            || !self
+                .games
+                .yielded
+                .iter()
+                .any(|(out, pid, _)| out.dedicated().is_some() && *pid == first.pid)
+            || link.io.paired_receiver().map(|r| r.0) != self.radios.get(&link.pid).copied()
+        {
+            return None;
+        }
+        let snapshot = link.snapshot(false).ok()?;
+        let route = link.polling_route();
+        if self.observed_slot == Some(snapshot.slot) {
+            // restore() stopped the other layers, including the paired dock.
+            self.games
+                .current
+                .retain(|out, _| out.dedicated().is_none());
+        } else {
+            self.games.forget_dedicated();
+        }
+        self.remember_snapshot(route, &snapshot);
+        Some(Reply::Connected(route.id, Box::new(snapshot)))
+    }
+
+    pub(super) fn pause_games(&mut self) -> Result<()> {
+        self.games = Games::default();
+        self.end_game_lights(&BTreeSet::new())
+    }
+
+    // Drop the temporary layer only on the affected devices. Keep the claim
+    // so the same game won't take them straight back on its next frame.
+    pub(super) fn yield_game_lights(&mut self, job: &Job) -> Result<()> {
+        if self.games.current.is_empty() {
+            return Ok(());
+        }
+        let tokens = matches!(job, Job::StopScene(..)).then(|| self.scene_tokens());
+        let keep = self
+            .games
+            .current
+            .iter()
+            .filter_map(|(&out, claim)| {
+                let pid = claim.pid;
+                let affected = match job {
+                    Job::Scene(g) => g.targets.contains_key(&out),
+                    Job::StopScene(token, single) => {
+                        single.is_none_or(|v| v == out)
+                            && tokens.as_ref().and_then(|v| v.get(&out)) == Some(token)
+                    }
+                    Job::PowerLight(r) => r.pid == pid,
+                    Job::Backlight(r) => r.pid == pid,
+                    Job::LightingRule(r) => r.pid == pid,
+                    Job::QuickLighting(p) => p.pid == pid,
+                    Job::Change(c) => c.pid == pid && c.control.device_lighting(),
+                    Job::Switch(t) => !t.resume_only && !t.mouse && t.pid == pid,
+                    Job::Memory(r) if matches!(r, Memory::Store(_) | Memory::Activate(..)) => {
+                        r.pid() == pid
+                    }
+                    _ => false,
+                };
+                (!affected).then_some(out)
+            })
+            .collect::<BTreeSet<_>>();
+        if keep.len() == self.games.current.len() {
+            return Ok(());
+        }
+        self.games.current.retain(|&out, claim| {
+            if keep.contains(&out) {
+                return true;
+            }
+            self.games.yielded.insert((out, claim.pid, claim.owner));
+            false
+        });
+        self.end_game_lights(&keep)
+    }
+
+    pub(super) fn yield_game_pid(&mut self, pid: u16) -> Result<()> {
+        if !self.games.current.values().any(|claim| claim.pid == pid) {
+            return Ok(());
+        }
+        self.games.current.retain(|&out, claim| {
+            if claim.pid != pid {
+                return true;
+            }
+            self.games.yielded.insert((out, pid, claim.owner));
+            false
+        });
+        self.end_game_lights(&self.games.current.keys().copied().collect())
+    }
+
+    fn end_game_lights(&mut self, keep: &BTreeSet<Output>) -> Result<()> {
+        let panels = self.panels.end_games(keep);
+        let headset = self.headset_lights.end_games(keep);
+        if let Some(link) = self.link.as_mut() {
+            self.live.end_games(link, keep)?;
+        }
+        panels.and(headset)
+    }
+
+    pub(super) fn game_lights(&mut self, feed: &Feed, blocked: &AtomicBool) -> Result<()> {
+        if self.lighting_disabled {
+            return Ok(());
+        }
+        let frames = feed.snapshot();
+        if !frames.active() && !self.games.active() {
+            return Ok(());
+        }
+        self.games
+            .yielded
+            .retain(|&(_, _, owner)| frames.connected(owner));
+        let mut requested: BTreeMap<Output, (u16, &Paint)> = BTreeMap::new();
+        if frames.active() {
+            let power = self.extra.power_status();
+            let adaptive = self.adaptive.status();
+            let mut ambiguous = BTreeSet::new();
+            for &pid in self.usb.iter().chain(self.radios.keys()) {
+                if !scenes::game_candidate(pid)
+                    || power.contains_key(&pid)
+                    || adaptive.contains_key(&pid)
+                {
+                    continue;
+                }
+                #[cfg(windows)]
+                if self.require_app_lighting(pid).is_err() {
+                    continue;
+                }
+                let Some(p) = PRODUCTS.get(&pid) else {
+                    continue;
+                };
+                let out = Output::model(p.model);
+                if out.dedicated().is_some() {
+                    continue;
+                }
+                let Some(paint) = frames.product(p) else {
+                    continue;
+                };
+                if let Some((other, _)) = requested.insert(out, (pid, paint))
+                    && other != pid
+                {
+                    ambiguous.insert(out);
+                }
+            }
+            for out in ambiguous {
+                requested.remove(&out);
+            }
+            if let Some(link) = &self.link
+                && self.observed_slot.is_some()
+            {
+                let r = route(link.pid);
+                for (out, target, kind) in [
+                    (Output::Mouse, Target::Mouse, Kind::Mouse),
+                    (Output::Dock, Target::Dock, Kind::Link),
+                ] {
+                    if target == Target::Dock && r.paired().is_none() {
+                        continue;
+                    }
+                    #[cfg(windows)]
+                    if self.require_app_lighting(r.pid).is_err() {
+                        continue;
+                    }
+                    if let Some(paint) = frames.get(kind) {
+                        requested.insert(out, (r.pid, paint));
+                    }
+                }
+            }
+        }
+        requested
+            .retain(|out, (pid, paint)| !self.games.yielded.contains(&(*out, *pid, paint.owner)));
+        let keep = requested.keys().copied().collect();
+        self.games
+            .current
+            .retain(|out, _| requested.contains_key(out));
+        if blocked.load(Ordering::Acquire) {
+            self.manage_lighting(false);
+            return Ok(());
+        }
+        let ended = self.end_game_lights(&keep);
+        for (out, (pid, paint)) in requested {
+            if blocked.load(Ordering::Acquire) {
+                self.manage_lighting(false);
+                return ended;
+            }
+            let begin = self.games.begin(out, pid, paint.owner);
+            let result = if let Some(target) = out.dedicated() {
+                if self.lighting.overriding(target) {
+                    self.games.pause(target);
+                    continue;
+                }
+                let (Some(link), Some(slot)) = (&mut self.link, self.observed_slot) else {
+                    continue;
+                };
+                self.live.game(link, target, slot, paint, begin)
+            } else if nxp::known(pid) {
+                self.headset_lights.game(pid, paint, begin)
+            } else {
+                self.panels.game(pid, paint, begin, &self.radios)
+            };
+            if let Err(e) = result {
+                self.games.stop(out);
+                feed.warn(paint.owner, format!("{} · {e:#}", out.name()));
+            }
+        }
+        ended
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::chroma::testing::exercise_game;
+
+    #[test]
+    fn chroma_external_edit_survives_failed_frame_or_stop_and_refresh() -> Result<()> {
+        let color = serde_json::json!({"effect":"CHROMA_STATIC","param":{"color":0x123456}});
+        for tick_first in [false, true] {
+            let mut s = Session {
+                link: Some(crate::live_effects::LiveEffects::lit_mock()?),
+                observed_slot: Some(1),
+                ..Default::default()
+            };
+            let link = s.link.as_mut().unwrap();
+            for (out, target, kind) in [
+                (Output::Mouse, Target::Mouse, Kind::Mouse),
+                (Output::Dock, Target::Dock, Kind::Link),
+            ] {
+                let paint = crate::chroma::fixture(kind, color.clone());
+                let begin = s.games.begin(out, DOCK, paint.owner);
+                s.live.game(link, target, 1, &paint, begin)?;
+            }
+            s.live.tick(link, None, &s.lighting)?;
+            let foreign = Light {
+                effect: 1,
+                rgb: [9, 8, 7],
+                ..Light::for_zone(DOCK_ZONE)
+            };
+            let data = crate::device::effect_data(0, DOCK_ZONE, foreign);
+            link.request(BASE, 15, 2, data.len() as u8, &data)?;
+            if tick_first {
+                s.live.invalidate();
+                assert!(s.live.tick(link, None, &s.lighting).is_err());
+                s.games.interrupted(&s.live, &s.panels);
+                assert!(s.games.current.contains_key(&Output::Mouse));
+                assert!(!s.games.current.contains_key(&Output::Dock));
+                s.games.pause(Target::Dock);
+            }
+            s.restore()?;
+            assert!(s.refresh_game_link(DOCK).is_some());
+            assert_eq!(s.games.yielded, BTreeSet::from([(Output::Dock, DOCK, 1)]));
+            let link = s.link.as_mut().unwrap();
+            assert_eq!(link.read_light_raw(DOCK_ZONE, 0)?.0.rgb, foreign.rgb);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn chroma_dim_pause_resumes_only_on_the_same_connection_without_an_edit() {
+        let mut games = Games::default();
+        assert!(games.begin(Output::Mouse, DOCK, 1));
+        assert!(games.begin(Output::Dock, DOCK, 1));
+        games.pause(Target::Mouse);
+        assert!(!games.begin(Output::Dock, DOCK, 1));
+        assert!(games.begin(Output::Mouse, DOCK, 1));
+        assert!(!games.begin(Output::Mouse, DOCK, 1));
+        games.pause(Target::Mouse);
+        games.stop_target(Target::Dock);
+        games.retain(&[]);
+        // A new unit at the same PID must not inherit either claim.
+        games.stop_target(Target::Mouse);
+        assert!(!games.active());
+        assert!(games.begin(Output::Mouse, DOCK, 1));
+        assert!(games.begin(Output::Dock, DOCK, 1));
+    }
+
+    #[test]
+    fn chroma_manual_brightness_during_dim_survives_wake_and_same_link_refresh() {
+        use crate::brightness::{Request, Targets, Turns};
+        let mut link = crate::live_effects::LiveEffects::lit_mock().unwrap();
+        let zone = route(link.pid).model.zones[0].0;
+        let original = link.read_light_raw(zone, 0).unwrap();
+        let saved = link.read_light_raw(zone, 1).unwrap();
+        let mut s = Session {
+            link: Some(link),
+            observed_slot: Some(1),
+            ..Default::default()
+        };
+        let mut edited = None;
+        let mut checked_wake = false;
+        exercise_game(|feed, _| {
+            s.game_lights(feed, &AtomicBool::new(false)).unwrap();
+            let link = s.link.as_mut().unwrap();
+            s.live.tick(link, None, &s.lighting).unwrap();
+            let live = link.read_light_raw(zone, 0).unwrap();
+            if let Some(expected) = edited {
+                assert!(!s.live.animated());
+                assert_eq!(live, expected);
+                checked_wake |= feed.snapshot().get(Kind::Mouse).is_some();
+            } else if feed.snapshot().get(Kind::Mouse).is_some() {
+                assert_eq!(live.0.rgb, [0, 255, 0]);
+                // Simulate the worker's before-dim callback, without polling
+                // desktop input or changing the actual display state.
+                s.live.stop_game(link, Target::Mouse).unwrap();
+                s.games.pause(Target::Mouse);
+                let mut turns = Turns::default();
+                assert!(turns.push(backlight::Action::Up));
+                let report = s.global_brightness(Request {
+                    targets: Targets {
+                        dedicated: Some((DOCK, 1)),
+                        ..Default::default()
+                    },
+                    turns,
+                });
+                assert!(report.errors.is_empty(), "{}", report.message());
+                let changed = s.link.as_mut().unwrap().read_light_raw(zone, 0).unwrap();
+                assert_eq!(changed.0.rgb, original.0.rgb);
+                assert!(changed.1 > original.1);
+                edited = Some(changed);
+                s.restore().unwrap();
+                assert!(s.refresh_game_link(WIRED).is_none());
+                assert!(matches!(
+                    s.refresh_game_link(DOCK),
+                    Some(Reply::Connected(DOCK, _))
+                ));
+            }
+        });
+        assert!(checked_wake && !s.games.active());
+        assert_eq!(
+            s.link.as_mut().unwrap().read_light_raw(zone, 1).unwrap(),
+            saved
+        );
+    }
+
+    #[test]
+    fn chroma_manual_override_survives_a_second_game_and_releases_on_disconnect() {
+        use crate::chroma::testing::{registration, send, with_server};
+        use serde_json::{Value, json};
+        with_server(|feed, port| {
+            let open = |title| {
+                send(
+                    port,
+                    "POST",
+                    "/razer/chromasdk",
+                    &registration(title, "game"),
+                )["sessionid"]
+                    .as_u64()
+                    .unwrap() as u16
+            };
+            let show = |port, color: u32| {
+                assert_eq!(
+                    send(
+                        port,
+                        "PUT",
+                        "/chromasdk/mouse",
+                        &json!({"effect":"CHROMA_STATIC","param":{"color":color}})
+                    )["result"],
+                    0
+                );
+            };
+            let close = |port| {
+                assert_eq!(
+                    send(port, "DELETE", "/chromasdk", &Value::Null)["result"],
+                    0
+                )
+            };
+            let mut l = crate::live_effects::LiveEffects::lit_mock().unwrap();
+            let id = route(l.pid).model.zones[0].0;
+            let original = l.read_light_raw(id, 0).unwrap();
+            let mut s = Session {
+                link: Some(l),
+                observed_slot: Some(1),
+                ..Default::default()
+            };
+            let tick = |s: &mut Session| {
+                s.game_lights(feed, &AtomicBool::new(false)).unwrap();
+                let l = s.link.as_mut().unwrap();
+                s.live.tick(l, None, &s.lighting).unwrap();
+                l.read_light_raw(id, 0).unwrap().0.rgb
+            };
+            let a = open("A");
+            show(a, 0x11);
+            assert_eq!(tick(&mut s), [17, 0, 0]);
+            s.yield_game_pid(DOCK).unwrap();
+            let override_light = Light {
+                effect: 1,
+                rgb: [2, 3, 4],
+                ..original.0
+            };
+            let data = crate::device::effect_data(0, id, override_light);
+            s.link
+                .as_mut()
+                .unwrap()
+                .request(MOUSE, 15, 2, data.len() as u8, &data)
+                .unwrap();
+            show(a, 0x22);
+            assert_eq!(tick(&mut s), override_light.rgb);
+            let b = open("B");
+            show(b, 0x33);
+            assert_eq!(tick(&mut s), [51, 0, 0]);
+            close(b);
+            assert_eq!(tick(&mut s), override_light.rgb);
+            show(a, 0x44);
+            assert_eq!(tick(&mut s), override_light.rgb);
+            close(a);
+            assert_eq!(tick(&mut s), override_light.rgb);
+            assert!(!s.games.active());
+            let a = open("A");
+            show(a, 0x55);
+            assert_eq!(tick(&mut s), [85, 0, 0]);
+            close(a);
+            assert_eq!(tick(&mut s), override_light.rgb);
+        });
+    }
+
+    #[test]
+    fn chroma_respects_manual_priority_and_master_opt_out_across_the_whole_session() {
+        for opt_out in [false, true] {
+            let mut link = crate::live_effects::LiveEffects::lit_mock().unwrap();
+            let zone = route(link.pid).model.zones[0].0;
+            let slot = link.slot().unwrap();
+            let before = link.read_light_raw(zone, 0).unwrap();
+            let saved = link.read_light_raw(zone, slot).unwrap();
+            let mut s = Session {
+                link: Some(link),
+                observed_slot: Some(slot),
+                ..Default::default()
+            };
+            let mut seen = false;
+            exercise_game(|feed, _| {
+                s.game_lights(feed, &AtomicBool::new(false)).unwrap();
+                let link = s.link.as_mut().unwrap();
+                s.live.tick(link, None, &s.lighting).unwrap();
+                if !seen && feed.snapshot().get(Kind::Mouse).is_some() {
+                    seen = true;
+                    assert_eq!(link.read_light_raw(zone, 0).unwrap().0.rgb, [0, 255, 0]);
+                    assert!(s.scene_tokens().is_empty());
+                    s.before_lighting_change(&Job::Inspect(0x522)).unwrap();
+                    s.before_lighting_change(&Job::StopScene(12, None)).unwrap();
+                    assert!(s.live.animated());
+                    if opt_out {
+                        s.manage_lighting(false);
+                    } else {
+                        s.yield_game_pid(route(s.link.as_ref().unwrap().pid).pid)
+                            .unwrap();
+                    }
+                }
+                if seen {
+                    let (current, level) =
+                        s.link.as_mut().unwrap().read_light_raw(zone, 0).unwrap();
+                    assert_eq!(level, before.1);
+                    // The master opt-out relinquishes with no further writes.
+                    if opt_out {
+                        assert_eq!(current.rgb, [0, 255, 0]);
+                    } else {
+                        assert_eq!(current, before.0);
+                    }
+                    assert!(!s.live.animated());
+                }
+            });
+            assert!(seen && !s.games.active());
+            assert_eq!(
+                s.link.as_mut().unwrap().read_light_raw(zone, slot).unwrap(),
+                saved
+            );
+        }
+    }
+}

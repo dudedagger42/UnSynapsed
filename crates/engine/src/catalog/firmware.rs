@@ -51,6 +51,7 @@ pub(super) enum Component {
 enum Direct {
     Cooler,
     Headset,
+    Kraken(u16),
     Camera(u16),
 }
 
@@ -59,6 +60,7 @@ impl Direct {
         match pid {
             hanbo::PID => Some(Self::Cooler),
             sound::MXIC_FIRMWARE_PID => Some(Self::Headset),
+            _ if sound::wired::registered(pid) => Some(Self::Kraken(pid)),
             _ if camera::firmware_supported(pid) => Some(Self::Camera(pid)),
             _ => None,
         }
@@ -68,6 +70,7 @@ impl Direct {
         match self {
             Self::Cooler => hanbo::firmware().map(Component::Device),
             Self::Headset => sound::firmware(),
+            Self::Kraken(pid) => sound::wired::firmware(pid).map(Component::Device),
             Self::Camera(pid) => camera::firmware(pid).map(Component::Device),
         }
     }
@@ -79,27 +82,6 @@ enum Protocol {
     Audio,
     Controller,
     Mixer,
-}
-
-fn mouse_receiver(p: &Product) -> bool {
-    // Radio-only mice have no separate receiver entry. Their published
-    // productId and dongleId match, even though the route is marked Main.
-    p.family == "Mouse"
-        && (p.variant == "Receiver"
-            || matches!(
-                p.pid,
-                0x62 | 0x83
-                    | 0x94
-                    | 0x9a
-                    | 0x9c
-                    | 0xb4
-                    | 0xb8
-                    | 0xb9
-                    | 0xdd
-                    | 0xe0
-                    | 0xb005
-                    | 0xb007
-            ))
 }
 
 // Reuse the catalog's transaction addresses. A receiver can have a
@@ -142,11 +124,11 @@ fn protocol(p: &Product) -> Option<Protocol> {
     };
     // The keyboard modules opt in via hasDockExtended. A mouse's
     // independent receiver, when present, exposes getDockExtendedFirmwareVersion.
-    let receiver = mouse_receiver(p) || matches!(p.pid, 0x2b4 | 0x2d2);
+    let receiver = p.mouse_receiver() || matches!(p.pid, 0x2b4 | 0x2d2);
     Some(Protocol::Standard { tx, receiver })
 }
 
-fn standard(link: &mut Link, tx: u8, command: u8) -> Result<[u8; 4]> {
+pub(super) fn standard(link: &mut Link, tx: u8, command: u8) -> Result<[u8; 4]> {
     let data = link.request(tx, 0, command, 4, &[])?;
     data.try_into().ok().context("Incomplete firmware version")
 }
@@ -206,6 +188,16 @@ fn query(link: &mut Link, protocol: Protocol, via: Option<u16>) -> Result<Instal
     Ok(installed)
 }
 
+/// Use the already opened mouse or dock in a read-only diagnostic. Only
+/// issue its registered standard GETs, with no scan or network lookup.
+pub fn diagnostic_versions(link: &mut Link) -> Installed {
+    let Some(kind @ Protocol::Standard { .. }) = PRODUCTS.get(&link.pid).and_then(protocol) else {
+        return Installed::default();
+    };
+    let via = link.io.paired_receiver().map(|(pid, _)| pid);
+    query(link, kind, via).unwrap_or_default()
+}
+
 impl Target {
     pub fn device_label(self) -> &'static str {
         if audio::firmware::receiver_listing(self.pid) {
@@ -221,7 +213,7 @@ impl Target {
                 || audio::firmware::dongle_supported(self.pid)
                 || PRODUCTS
                     .get(&self.pid)
-                    .is_some_and(|p| p.variant == "Receiver" || mouse_receiver(p)))
+                    .is_some_and(|p| p.variant == "Receiver" || p.mouse_receiver()))
     }
 
     pub fn readable(self) -> bool {
@@ -359,7 +351,7 @@ mod tests {
         let mut count = 0;
         for p in PRODUCTS
             .values()
-            .filter(|p| p.variant == "Main" && mouse_receiver(p))
+            .filter(|p| p.variant == "Main" && p.mouse_receiver())
         {
             let kind = protocol(p).unwrap();
             let Protocol::Standard { tx, receiver: true } = kind else {
@@ -404,6 +396,16 @@ mod tests {
             mixer::PID,
             hanbo::PID,
             sound::MXIC_FIRMWARE_PID,
+            0x520,
+            0x521,
+            0x526,
+            0x527,
+            0x533,
+            0x537,
+            0x549,
+            0x554,
+            0x560,
+            0x56d,
             0xa61,
             0xa64,
             0xa68,

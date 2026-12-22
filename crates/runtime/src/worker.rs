@@ -3,6 +3,7 @@ use crate::catalog::{
     backlight, buttons::live as side_buttons, onboard::actuation, scenes, sensitivity,
 };
 use crate::studio::{Group, Output};
+mod game_lights;
 mod lighting_groups;
 use crate::catalog::polling::{Rule, Status};
 mod catalog_state;
@@ -85,6 +86,10 @@ pub enum Job {
     Oled(Box<crate::catalog::oled::Request>),
     StopOled(u16),
     Emote(Option<crate::catalog::emote::Animation>),
+    Switchblade(
+        crate::catalog::units::Unit,
+        Box<crate::catalog::switchblade::Screens>,
+    ),
     Freyja(crate::catalog::freyja::Request),
     Controller(u16, crate::catalog::gamepad::calibration::Action),
     SampleSurface(crate::catalog::calibration::surfaces::Request),
@@ -157,7 +162,7 @@ pub struct Inventory {
     #[cfg(windows)]
     pub owners: crate::catalog::dynamic_lighting::Owners,
     pub units: Vec<crate::catalog::units::Unit>,
-    pub headsets: BTreeMap<u16, crate::catalog::units::Unit>,
+    pub arrivals: BTreeMap<u16, crate::catalog::units::Unit>,
     pub usb: Vec<u16>,
     pub radios: crate::pairing::radio::Routes,
     pub shared_dock: bool,
@@ -286,6 +291,7 @@ pub enum Reply {
     Oled(u16, bool, Result<crate::catalog::oled::View, String>),
     OledStatus(Vec<u16>),
     Emote(Result<bool, String>),
+    Switchblade(crate::catalog::units::Unit, Result<usize, String>),
     Freyja(Result<&'static str, String>),
     Controller(
         u16,
@@ -344,6 +350,7 @@ impl Delivery {
 }
 
 pub struct Worker {
+    pub chroma: std::sync::Arc<std::sync::OnceLock<crate::chroma::Feed>>,
     tx: Sender<Request>,
     monitor_dpi: std::sync::Arc<std::sync::atomic::AtomicBool>,
     lighting_disabled: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -400,6 +407,8 @@ impl Worker {
         let enabled = monitor_dpi.clone();
         let lighting_disabled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let blocked = lighting_disabled.clone();
+        let chroma = std::sync::Arc::new(std::sync::OnceLock::<crate::chroma::Feed>::new());
+        let events = chroma.clone();
         let handle = thread::spawn(crate::catalog::units::scoped(move || {
             let deliver = |completed, reply| {
                 let _ = res.send(Delivery { completed, reply });
@@ -433,6 +442,7 @@ impl Worker {
             let mut last_oled = Vec::new();
             let mut fan_tick = Instant::now();
             let mut colors = Instant::now();
+            let mut sdk_poll = Instant::now();
             let mut clutch: Option<sensitivity::Clutch> = None;
             let mut side_keys: Option<side_buttons::Active> = None;
             let release = |held: sensitivity::Clutch| {
@@ -535,9 +545,24 @@ impl Worker {
                     deadline
                 };
                 let wake = wake.min(deadline);
-                // A meter-only wake goes back to the top of the loop. It
-                // must not increase polling or frame rates on other devices.
+                // Local input and meter wakes skip USB and lighting work.
+                // They must not increase polling or frame rates on other devices.
+                let wake = if pairing.is_none()
+                    && !blocked.load(std::sync::atomic::Ordering::Acquire)
+                    && let Some(next) = state.panels.sample_keys()
+                {
+                    wake.min(next)
+                } else {
+                    wake
+                };
                 let wake = state.freyja.deadline().map_or(wake, |t| wake.min(t));
+                // Merely enabling the listener doesn't start any USB polling.
+                let watching = pairing.is_none()
+                    && !state.lighting_disabled
+                    && events
+                        .get()
+                        .is_some_and(|s| s.listening() || state.games.active());
+                let wake = if watching { wake.min(sdk_poll) } else { wake };
                 let received = request.recv_timeout(wake.saturating_duration_since(Instant::now()));
                 // Recheck on both queued requests and timer wakes, before
                 // another frame, profile operation or shutdown restoration.
@@ -561,6 +586,21 @@ impl Worker {
                         }
                     }
                 }
+                // Release held keys on focus loss before any potentially slow
+                // game lighting reads. There is no input work in the SDK.
+                if watching
+                    && !state.lighting_disabled
+                    && matches!(received, Err(RecvTimeoutError::Timeout))
+                    && Instant::now() >= sdk_poll
+                    && let Some(feed) = events.get()
+                {
+                    if let Err(e) = state.game_lights(feed, &blocked) {
+                        send(Reply::Error(format!("Could not resume lighting. {e:#}")));
+                    }
+                    state.manage_lighting(!blocked.load(std::sync::atomic::Ordering::Acquire));
+                    sdk_poll = Instant::now()
+                        + Duration::from_millis(if state.games.active() { 80 } else { 250 });
+                }
                 if matches!(received, Err(RecvTimeoutError::Timeout)) && Instant::now() < deadline {
                     continue;
                 }
@@ -583,6 +623,16 @@ impl Worker {
                         })
                 ) {
                     state.end_keymap(&send);
+                    if !matches!(
+                        &received,
+                        Ok(Request {
+                            job: Job::Open(_),
+                            ..
+                        })
+                    ) && let Err(e) = state.pause_games()
+                    {
+                        send(Reply::Error(format!("Could not resume lighting. {e:#}")));
+                    }
                 }
                 if received.is_ok() {
                     state.live.invalidate();
@@ -895,15 +945,26 @@ impl Worker {
                             send(Reply::Error(format!("{e:#}")));
                         }
                         if now >= colors || !state.panels.animated() {
+                            state.manage_lighting(
+                                !blocked.load(std::sync::atomic::Ordering::Acquire),
+                            );
                             if let Err(e) = state.panels.tick() {
+                                state.games.interrupted(&state.live, &state.panels);
                                 send(Reply::Error(format!("{e:#}")));
                             }
                             colors = next_frame(now, Instant::now(), Duration::from_millis(80));
                         }
                         if now >= frame || !state.live.animated() {
+                            state.manage_lighting(
+                                !blocked.load(std::sync::atomic::Ordering::Acquire),
+                            );
                             let mut quiet = FRAME;
                             if let Some(link) = state.link.as_mut() {
-                                match state.live.tick(link, state.power.0, &state.lighting) {
+                                let result = state.live.tick(link, state.power.0, &state.lighting);
+                                if result.is_err() {
+                                    state.games.interrupted(&state.live, &state.panels);
+                                }
+                                match result {
                                     Ok(delay) => quiet = delay,
                                     // Live effects can detect a physical switch
                                     // before the next scheduled refresh.
@@ -952,8 +1013,18 @@ impl Worker {
                             }
                             state.extra.sample_dpi(&send);
                         }
+                        state.manage_lighting(!blocked.load(std::sync::atomic::Ordering::Acquire));
                         if let Some(l) = &mut state.link
-                            && let Err(e) = state.lighting.tick(l)
+                            && let Err(e) = state.lighting.tick(l, |l, target| {
+                                match state.live.stop_game(l, target) {
+                                    Ok(()) => state.games.pause(target),
+                                    Err(e) => {
+                                        state.games.stop_target(target);
+                                        return Err(e);
+                                    }
+                                }
+                                Ok(())
+                            })
                         {
                             send(Reply::LightingStopped(
                                 state.lighting.options(),
@@ -967,6 +1038,7 @@ impl Worker {
         Self {
             tx,
             rx,
+            chroma,
             last_id: 0,
             monitor_dpi,
             lighting_disabled,
@@ -1025,6 +1097,7 @@ fn aborted(job: Job, reason: String) -> Reply {
         Job::StopOled(_) => Reply::Error(reason),
         Job::Oled(r) => Reply::Oled(r.pid, r.edit.is_some(), Err(reason)),
         Job::Emote(_) => Reply::Emote(Err(reason)),
+        Job::Switchblade(unit, _) => Reply::Switchblade(unit, Err(reason)),
         Job::Freyja(_) => Reply::Freyja(Err(reason)),
         Job::Controller(pid, _) => Reply::Controller(pid, Err(reason)),
         Job::SampleSurface(r) => Reply::Surface(r.pid, Err(reason)),
@@ -1048,13 +1121,15 @@ struct Session {
     lighting: crate::lighting::Lighting,
     live: crate::live_effects::LiveEffects,
     panels: scenes::Bank,
+    games: game_lights::Games,
+    headset_lights: crate::catalog::nxp::GameLights,
     adaptive: scenes::adaptive::Rules,
     backlight: backlight::Memory,
     global: crate::brightness::Memory,
     last_scan: Option<Instant>,
     last_presence: Option<Instant>,
     units: Vec<crate::catalog::units::Unit>,
-    headsets: BTreeMap<u16, crate::catalog::units::Unit>,
+    arrivals: BTreeMap<u16, crate::catalog::units::Unit>,
     usb: Vec<u16>,
     #[cfg(target_os = "linux")]
     raptors: crate::catalog::display::Ports,
@@ -1079,6 +1154,7 @@ impl Session {
     fn forget_slot(&mut self) {
         // Do not restore the previous scene or rate into a different profile.
         self.observed_slot = None;
+        self.games.forget_dedicated();
         self.local_profile = None;
         self.rate = None;
         self.policy = None;
@@ -1114,7 +1190,7 @@ impl Session {
         self.last_presence = Some(Instant::now());
         let found = crate::catalog::units::discover()?;
         self.units = found.units;
-        self.headsets = found.headsets;
+        self.arrivals = found.arrivals;
         Ok(self.scan_usb(found.usb))
     }
 
@@ -1133,11 +1209,11 @@ impl Session {
             }
         };
         (self.units != found.units
-            || self.headsets != found.headsets
+            || self.arrivals != found.arrivals
             || self.needs_scan(&found.usb))
         .then(|| {
             self.units = found.units;
-            self.headsets = found.headsets;
+            self.arrivals = found.arrivals;
             Ok(self.scan_usb(found.usb))
         })
     }
@@ -1200,6 +1276,8 @@ impl Session {
         #[cfg(not(windows))]
         let light_ids = &retained;
         self.panels.retain(light_ids.as_slice());
+        self.games.retain(light_ids.as_slice());
+        self.headset_lights.retain(light_ids.as_slice());
         self.adaptive.retain(light_ids.as_slice());
         if self
             .browser
@@ -1272,7 +1350,7 @@ impl Session {
             owners: self.owners.clone(),
             plates,
             units: self.units.clone(),
-            headsets: self.headsets.clone(),
+            arrivals: self.arrivals.clone(),
             usb,
             radios,
             shared_dock,
@@ -1284,7 +1362,9 @@ impl Session {
         if let Some(l) = &mut self.link {
             self.lighting.stop_all(l);
             for target in [Target::Mouse, Target::Dock] {
-                let _ = self.live.stop(l, target);
+                if self.live.stop(l, target).is_err() {
+                    self.games.stop_target(target);
+                }
             }
         }
         if let (Some(l), Some(p), Some(last)) =
@@ -1375,7 +1455,9 @@ impl Session {
             Job::Panel(pid) => {
                 return Ok(Reply::Panel(
                     pid,
-                    scenes::Panel::probe(pid, &self.radios).map_err(|e| format!("{e:#}")),
+                    self.panels
+                        .probe(pid, &self.radios)
+                        .map_err(|e| format!("{e:#}")),
                 ));
             }
             Job::Scene(request) => {
@@ -1475,6 +1557,7 @@ impl Session {
                 } else {
                     Err("Speaker disconnected.".into())
                 };
+                let result = action.finish(self.extra.get(pid), result);
                 return Ok(Reply::SpeakerPreset(pid, result));
             }
             Job::Speakers(action) => {
@@ -1611,7 +1694,7 @@ impl Session {
                 return Ok(Reply::Controls(pid, result));
             }
             Job::HeadsetPresence(unit) => {
-                let result = if self.headsets.get(&unit.pid) == Some(&unit) {
+                let result = if self.arrivals.get(&unit.pid) == Some(&unit) {
                     crate::catalog::units::Scope::Device(unit)
                         .run(|| crate::catalog::audio_presence::online(unit.pid))
                         .map_err(|e| format!("{e:#}"))
@@ -1622,7 +1705,7 @@ impl Session {
             }
             Job::RestoreHeadset(request) => {
                 let unit = request.unit;
-                let result = if self.headsets.get(&unit.pid) == Some(&unit) {
+                let result = if self.arrivals.get(&unit.pid) == Some(&unit) {
                     self.extra
                         .restore_headset(request)
                         .map_err(|e| format!("{e:#}"))
@@ -1654,6 +1737,16 @@ impl Session {
                 return Ok(Reply::Freyja(
                     self.freyja.start(request).map_err(|e| format!("{e:#}")),
                 ));
+            }
+            Job::Switchblade(unit, screens) => {
+                let result = if self.usb.contains(&unit.pid)
+                    && self.arrivals.get(&unit.pid) == Some(&unit)
+                {
+                    screens.show(unit).map_err(|e| format!("{e:#}"))
+                } else {
+                    Err("The Switchblade connection changed. No images sent.".into())
+                };
+                return Ok(Reply::Switchblade(unit, result));
             }
             Job::Emote(clip) => {
                 return Ok(Reply::Emote(
@@ -1729,9 +1822,13 @@ impl Session {
             if let Err(e) = self.restore() {
                 return Ok(Reply::RateStopped(format!("{e:#}")));
             }
+            self.local_profile = None;
+            if let Some(reply) = self.refresh_game_link(prefer) {
+                return Ok(reply);
+            }
+            self.games.forget_dedicated();
             self.link = None;
             self.observed_slot = None;
-            self.local_profile = None;
             let mut err = vec![];
             for route in ROUTES.iter().filter(|r| prefer == 0 || prefer == r.id) {
                 match crate::pairing::radio::dedicated(route.id, &self.radios)
@@ -1774,10 +1871,17 @@ impl Session {
                 // This call runs to completion before Quit or any other job.
                 // Even an interrupted transfer may have changed the active
                 // settings. Force a full read before reusing any cached state.
+                let mut started = false;
                 let result = l
-                    .store_onboard(&review)
+                    .store_onboard(&review, |link| {
+                        self.live.end_games(link, &Default::default())?;
+                        started = true;
+                        Ok(())
+                    })
                     .and_then(|_| l.mouse_key(review.request.slot));
-                self.forget_slot();
+                if started {
+                    self.forget_slot();
+                }
                 review.key = Some(result?);
                 return Ok(Reply::OnboardStored(review));
             }
@@ -1872,6 +1976,7 @@ impl Session {
                     .context("Could not prepare button assignments")?;
                 if matches!(area, Area::Lights | Area::All) {
                     check.verify(l)?;
+                    self.games.stop_target(p.target);
                     self.lighting.stop(l, p.target)?;
                     self.live.stop(l, p.target)?;
                 }

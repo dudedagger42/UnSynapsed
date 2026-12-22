@@ -73,7 +73,9 @@ fn every_local_input_matches_its_model_and_direction() {
             assert!(warnings.is_empty());
             for rule in &rules {
                 let active = match rule.trigger {
-                    Trigger::Special(ref code) => Sample::Keys(std::slice::from_ref(code)),
+                    Trigger::Special(ref code) | Trigger::Dynamic(ref code) => {
+                        Sample::Keys(std::slice::from_ref(code))
+                    }
                     Trigger::Stick(d) => Sample::Dirs([Some(d), None]),
                     Trigger::Keypad(i) => Sample::Button(i, true),
                     Trigger::Cooling(button) => Sample::Cooling(button),
@@ -105,7 +107,7 @@ fn every_local_input_matches_its_model_and_direction() {
             }
         }
     }
-    assert_eq!(count, 259);
+    assert_eq!(count, 279);
 }
 
 #[test]
@@ -152,7 +154,83 @@ fn automatic_playback_covers_each_assignable_local_control() -> Result<()> {
             count += 1;
         }
     }
-    assert_eq!((count, models.len()), (259, 48));
+    assert_eq!((count, models.len()), (279, 50));
+    Ok(())
+}
+
+#[test]
+fn switchblade_keys_are_local_and_do_not_enter_a_device_mode() -> Result<()> {
+    for pid in [0x0114, 0x0116] {
+        let p = &PRODUCTS[&pid];
+        assert_eq!(p.layout().buttons.len(), 10);
+        assert!(inputs::mode_tx(pid).is_none());
+        for i in [-1, 0, 1, 2, 3] {
+            assert_eq!(reports::input_interface(pid, i), i == 1);
+        }
+        for (index, key) in p.layout().buttons.iter().enumerate() {
+            let mut lib = Library::default();
+            lib.products
+                .entry(p.model)
+                .or_default()
+                .entries
+                .get_mut("Default")
+                .unwrap()[0]
+                .insert(
+                    key.id.clone(),
+                    Assignment {
+                        binding: Binding {
+                            value: 4,
+                            ..Default::default()
+                        },
+                        name: None,
+                    },
+                );
+            let mut plan = Automatic::default();
+            plan.record(p, &lib, false, &[&key.id])?;
+            let (rules, errors, _) = selected_rules(p, &lib, false, Some(&plan));
+            let code = 0x50 + index as u8;
+            assert!(errors.is_empty() && rules.len() == 1);
+            assert_eq!(rules[0].trigger, Trigger::Dynamic(code));
+            assert!(key.accepts_macro(p, false));
+            let state = Control::automatic(1);
+            state.select_auto(0, None);
+            let capture = Selection::new(&rules, 1, &state, false)?;
+            assert!(capture.mode.is_none() && capture.wheel.is_none());
+            state.isolated.store(true, Ordering::Release);
+            state.activate_auto();
+            let mut gates = [Gate::default()];
+            let log = Log::default();
+            let mut player = Player::new(&log, 1);
+            let mut sample = |signal, event| {
+                dispatch(&rules, &mut gates, &state, Some(&mut player), signal, event)
+            };
+            sample(Signal::Consumer, Sample::Media(-1))?;
+            sample(Signal::Consumer, Sample::Media(0))?;
+            assert!(log.0.borrow().is_empty());
+            let mut release = [0; 16];
+            release[0] = 4;
+            let mut press = release;
+            press[1] = code;
+            for len in [8, 16] {
+                for report in [&press, &press, &release] {
+                    sample(
+                        Signal::Special,
+                        Sample::Keys(
+                            listener::key_report(listener::DYNAMIC, &report[..len]).unwrap(),
+                        ),
+                    )?;
+                }
+            }
+            assert_eq!(
+                *log.0.borrow(),
+                [(4, true), (4, false), (4, true), (4, false)]
+            );
+            let mut session = wheel_session(rules);
+            session.model = p.model;
+            session.checked = 1;
+            assert!(!session.needs_mode());
+        }
+    }
     Ok(())
 }
 

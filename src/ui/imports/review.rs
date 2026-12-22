@@ -1,0 +1,730 @@
+//! Rebuild the preview from the same parsed input after a reuse decision.
+//! Normal collision handling then sees the final names, even on reimport.
+use super::*;
+use crate::model::reuse::{self, Choices, Match};
+use anyhow::ensure;
+use std::collections::{BTreeMap, BTreeSet};
+
+pub(in crate::ui) enum Data {
+    Macros(synapse::Group),
+    Database {
+        snapshot: synapse::profiles::Snapshot,
+        product: Option<u16>,
+        profiles: bool,
+        macros: bool,
+    },
+    Profiles(Box<crate::profile_file::File>),
+}
+
+impl Data {
+    fn stage(
+        &mut self,
+        dir: Option<&std::path::Path>,
+        model: &Model,
+        before: &Library,
+        choices: &Choices,
+    ) -> Result<(Library, String)> {
+        match self {
+            Self::Macros(group) => synapse::merge_selected(before, group, choices),
+            Self::Database {
+                snapshot,
+                product,
+                profiles,
+                macros,
+            } => snapshot.preview(dir, before, *product, *profiles, *macros, choices),
+            Self::Profiles(file) => file.merge_selected(before, model, choices),
+        }
+    }
+}
+
+struct Original {
+    data: Data,
+    folders: crate::model::folders::Folders,
+    calls: BTreeMap<String, Vec<String>>,
+}
+
+impl Original {
+    fn children(seq: &Sequence) -> impl Iterator<Item = &String> {
+        seq.steps.iter().filter_map(|step| match step {
+            crate::bindings::Step::Macro(name) => Some(name),
+            _ => None,
+        })
+    }
+
+    fn new(data: Data, after: &Library) -> Self {
+        let calls = after
+            .macros
+            .iter()
+            .filter_map(|m| {
+                let children: Vec<_> = Self::children(m).cloned().collect();
+                (!children.is_empty()).then(|| (m.name.clone(), children))
+            })
+            .collect();
+        Self {
+            data,
+            folders: after.folders.clone(),
+            calls,
+        }
+    }
+
+    // A same-name caller can now resolve to its previously saved copy.
+    // Use that name when checking its parents, but keep explicit choices
+    // tied to their source so undoing one still invalidates dependent rows.
+    fn update_calls(&mut self, added: &[Sequence], choices: &Choices) {
+        for seq in added {
+            if let Some(calls) = self.calls.get_mut(&seq.name) {
+                for (child, current) in calls.iter_mut().zip(Self::children(seq)) {
+                    if !choices.0.contains_key(child) {
+                        child.clone_from(current);
+                    }
+                }
+            }
+        }
+    }
+
+    // Reusing a child can make a caller match too. If a later change undoes
+    // that match, reject it here before a tolerant database importer can
+    // treat a bad assignment as just another skipped source row.
+    fn check(&self, choices: &Choices) -> Result<()> {
+        let calls = |name: &str| {
+            self.calls
+                .get(name)
+                .into_iter()
+                .flatten()
+                .map(|n| choices.0.get(n).unwrap_or(n))
+        };
+        for (source, target) in &choices.0 {
+            ensure!(
+                !choices.0.contains_key(target) && calls(source).eq(calls(target)),
+                "The targets of “{source}” and “{target}” no longer match. Keep the caller's name or restore the previous child selection."
+            );
+        }
+        Ok(())
+    }
+}
+
+pub(in crate::ui) struct Change {
+    pub model: &'static Model,
+    pub before: Library,
+    pub after: Library,
+    pub report: String,
+    pub macros_only: bool,
+    original: Option<Box<Original>>,
+    rows: Vec<Match>,
+    choices: Choices,
+    applied: Choices,
+    invalid: Option<String>,
+}
+
+impl Change {
+    pub(in crate::ui) fn database(
+        before: Library,
+        model: &'static Model,
+        dir: &std::path::Path,
+        product: Option<u16>,
+        profiles: bool,
+        macros: bool,
+    ) -> Result<Self> {
+        Self::read(
+            before,
+            model,
+            Data::Database {
+                snapshot: Default::default(),
+                product,
+                profiles,
+                macros,
+            },
+            Some(dir),
+        )
+    }
+
+    pub(in crate::ui) fn read(
+        before: Library,
+        model: &'static Model,
+        mut data: Data,
+        dir: Option<&std::path::Path>,
+    ) -> Result<Self> {
+        let choices = Choices::default();
+        let (after, report) = data.stage(dir, model, &before, &choices)?;
+        let mut rows = reuse::matches(&before, &after);
+        if !rows.is_empty() {
+            references(&before, &after, &mut rows);
+        }
+        let macros_only = matches!(data, Data::Macros(_));
+        let original = (!rows.is_empty()).then(|| Box::new(Original::new(data, &after)));
+        Ok(Self {
+            model,
+            before,
+            after,
+            report,
+            macros_only,
+            original,
+            rows,
+            choices,
+            applied: Choices::default(),
+            invalid: None,
+        })
+    }
+
+    pub(in crate::ui) fn pending(&self) -> bool {
+        self.choices != self.applied
+    }
+
+    pub(in crate::ui) fn can_refresh(&self) -> bool {
+        self.invalid.is_none()
+    }
+
+    pub(in crate::ui) fn refresh(mut self) -> Result<Self> {
+        let original = self.original.as_mut().context("No import to review")?;
+        original.check(&self.choices)?;
+        let (mut after, mut report) =
+            original
+                .data
+                .stage(None, self.model, &self.before, &self.choices)?;
+        for (source, target) in &self.choices.0 {
+            ensure!(
+                !after.macros.iter().any(|m| &m.name == source)
+                    && after.macros.iter().filter(|m| &m.name == target).count() == 1,
+                "Unable to reuse “{target}” for “{source}”. Review the imported names again."
+            );
+            report.push_str(&format!("\nReuse · {source} → {target}"));
+        }
+        let added = &after.macros[self.before.macros.len()..];
+        original.update_calls(added, &self.choices);
+        if !self.choices.0.is_empty() {
+            // Two source entries can now point to one new target. Keep that
+            // target's own delay mode, folder and date, never the alias's.
+            after.folders.clone_from(&self.before.folders);
+            after
+                .folders
+                .import(&original.folders.subset(added), added, None);
+        }
+        let mut available = reuse::matches(&self.before, &after);
+        if !available.is_empty() {
+            references(&self.before, &after, &mut available);
+        }
+        self.rows
+            .retain(|row| self.choices.0.contains_key(&row.incoming));
+        self.rows.extend(available);
+        self.report = report;
+        self.after = after;
+        self.applied = self.choices.clone();
+        Ok(self)
+    }
+
+    pub(in crate::ui) fn show(&mut self, ui: &mut Ui) {
+        if !self.rows.is_empty() {
+            let mut changed = false;
+            ui.strong("Macros with matching actions");
+            caption(
+                ui,
+                "Keep each name or reuse a matching macro. Only imported calls and assignments follow your choice.",
+            );
+            for row in &self.rows {
+                ui.separator();
+                ui.push_id(&row.incoming, |ui| {
+                    let chosen = self.choices.0.get(&row.incoming).cloned();
+                    if ui
+                        .radio(chosen.is_none(), format!("Keep “{}”", row.incoming))
+                        .clicked()
+                    {
+                        changed |= self.choices.0.remove(&row.incoming).is_some();
+                    }
+                    let mut candidates = |ui: &mut Ui| {
+                        for candidate in row.candidates.iter() {
+                            if ui
+                                .radio(
+                                    chosen.as_ref() == Some(candidate),
+                                    format!("Reuse “{candidate}”"),
+                                )
+                                .clicked()
+                            {
+                                self.choices
+                                    .0
+                                    .insert(row.incoming.clone(), candidate.clone());
+                                changed = true;
+                            }
+                        }
+                    };
+                    if row.candidates.len() > 3 {
+                        ComboBox::from_id_salt("reuse")
+                            .selected_text(chosen.as_ref().map_or_else(
+                                || format!("Reuse a matching macro ({})", row.candidates.len()),
+                                |n| format!("Reuse “{n}”"),
+                            ))
+                            .show_ui(ui, candidates);
+                    } else {
+                        candidates(ui);
+                    }
+                    if row.references.is_empty() {
+                        caption(ui, "No imported assignments or calls.");
+                    } else {
+                        for label in &row.references {
+                            caption(ui, label);
+                        }
+                    }
+                });
+            }
+            if changed {
+                self.invalid = self
+                    .original
+                    .as_ref()
+                    .and_then(|src| src.check(&self.choices).err().map(|e| e.to_string()));
+            }
+            ui.separator();
+        }
+        if let Some(error) = &self.invalid {
+            ui.colored_label(Color32::LIGHT_RED, error);
+        } else if self.pending() {
+            ui.label("Update the preview to check the final names and assignments before saving.");
+        } else {
+            ui.add(Label::new(&self.report).wrap());
+        }
+    }
+}
+
+fn references(before: &Library, after: &Library, rows: &mut [Match]) {
+    let mut callers = BTreeMap::<&str, Vec<(&str, usize)>>::new();
+    let mut bindings = BTreeMap::<&str, Vec<String>>::new();
+    let layer = |shift: bool| if shift { "Hypershift" } else { "Standard" };
+    for m in &after.macros[before.macros.len()..] {
+        for (i, step) in m.steps.iter().enumerate() {
+            if let crate::bindings::Step::Macro(name) = step {
+                callers.entry(name).or_default().push((&m.name, i + 1));
+            }
+        }
+    }
+    for p in &after.profiles[before.profiles.len()..] {
+        let device = match p.target {
+            Target::Mouse => WIRED,
+            Target::Dock => DOCK,
+            Target::V2 => crate::model::NAGA_V2,
+        };
+        for (key, name) in p.local_assignments() {
+            let button = ROUTES.iter().find(|r| r.id == device).map_or_else(
+                || format!("Button {}", key & 255),
+                |r| macros::button_label(r.model, key),
+            );
+            bindings.entry(name).or_default().push(format!(
+                "{} · {} · {} · {button}",
+                games::device_name(device),
+                p.name,
+                layer(key >= 256),
+            ));
+        }
+    }
+    for (&id, profiles) in &after.products {
+        for (profile, layers) in &profiles.entries {
+            if before
+                .products
+                .get(&id)
+                .is_some_and(|set| set.entries.contains_key(profile))
+            {
+                continue;
+            }
+            for (i, buttons) in layers.iter().enumerate() {
+                for (key, a) in buttons {
+                    if let Some(name) = a.name.as_deref() {
+                        let label = crate::catalog::PRODUCTS
+                            .get(&id)
+                            .and_then(|p| p.layout().buttons.iter().find(|b| &b.id == key))
+                            .map_or_else(
+                                || key.to_owned(),
+                                |b| format!("{} · {}", b.view, b.label),
+                            );
+                        bindings.entry(name).or_default().push(format!(
+                            "{} · {profile} · {} · {label}",
+                            games::device_name(id),
+                            layer(i == 1)
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    for row in rows {
+        let mut seen = BTreeSet::new();
+        let mut todo = vec![row.incoming.as_str()];
+        while let Some(name) = todo.pop() {
+            if !seen.insert(name) {
+                continue;
+            }
+            if let Some(labels) = bindings.get(name) {
+                for label in labels {
+                    row.references.push(if name == row.incoming {
+                        label.clone()
+                    } else {
+                        format!("{label} · via “{name}”")
+                    });
+                }
+            }
+            for &(parent, index) in callers.get(name).into_iter().flatten() {
+                if name == row.incoming {
+                    row.references
+                        .push(format!("Called by “{parent}” · row {index}"));
+                }
+                todo.push(parent);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bindings::{ActionKind, Binding, Step::*};
+    use crate::product::Assignment;
+    use crate::profile_file::File;
+
+    fn seq(name: &str, steps: Vec<crate::bindings::Step>) -> Sequence {
+        Sequence {
+            name: name.into(),
+            steps,
+        }
+    }
+
+    #[test]
+    fn portable_reuse_lists_each_layer_and_caller_and_keeps_existing_profiles_and_metadata()
+    -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let action = Binding {
+            value: 0,
+            ..Binding::new(ActionKind::MacroRepeat)
+        };
+        let model = route(WIRED).model;
+        let mut source = Library {
+            macros: vec![
+                seq("Copy", vec![Delay(19)]),
+                seq("Parent", vec![Macro("Copy".into()), Delay(31)]),
+            ],
+            profiles: vec![Profile {
+                name: "Game".into(),
+                maps: [(65, action.clone()), (321, action.clone())].into(),
+                macro_names: [(65, "Copy".into()), (321, "Parent".into())].into(),
+                ..Profile::default()
+            }],
+            ..Default::default()
+        };
+        let map = source.products.entry(599).or_default();
+        let mut layers = crate::product::Layers::default();
+        for (i, name) in ["Copy", "Parent"].into_iter().enumerate() {
+            layers[i].insert(
+                "KEY_A".into(),
+                Assignment {
+                    name: Some(name.into()),
+                    binding: action.clone(),
+                },
+            );
+        }
+        map.entries.insert("Game".into(), layers);
+        source.folders.set_delay_mode("Copy", 3);
+        source.folders.created.insert("Copy".into(), 200);
+        let mut before = Library {
+            macros: vec![seq("Saved", vec![Delay(19)])],
+            ..Default::default()
+        };
+        before.folders.set_delay_mode("Saved", 1);
+        before.folders.created.insert("Saved".into(), 100);
+        before.folders.attach("Saved", &["Local".into()]);
+        for pid in [WIRED, 599] {
+            let path = File::library(&source, pid)?.export(dir.path())?;
+            let preview = |lib: &Library| {
+                Change::read(
+                    lib.clone(),
+                    model,
+                    Data::Profiles(Box::new(File::open(&path, None)?)),
+                    None,
+                )
+            };
+            let mut change = preview(&before)?;
+            assert_eq!(change.rows.len(), 1);
+            let row = &change.rows[0];
+            assert_eq!(row.incoming, "Copy");
+            let refs = row.references.join("\n");
+            assert!(
+                refs.contains("Game · Standard") && refs.contains("Game · Hypershift"),
+                "{refs}"
+            );
+            assert!(
+                refs.contains("Called by “Parent” · row 1") && refs.contains("via “Parent”"),
+                "{refs}"
+            );
+            assert_eq!(change.after.macros.len(), 3);
+            change.choices.0.insert("Copy".into(), "Saved".into());
+            let updated = change.refresh()?;
+            let after = updated.after;
+            assert_eq!(after.macros.len(), 2);
+            assert_eq!(after.macros[1].steps, [Macro("Saved".into()), Delay(31)]);
+            assert_eq!(after.folders, before.folders);
+            if pid == WIRED {
+                assert_eq!(after.profiles[0].macro_names[&65], "Saved");
+                assert_eq!(after.profiles[0].macro_names[&321], "Parent");
+                assert_eq!(after.profiles[0].maps, source.profiles[0].maps);
+            } else {
+                let layers = &after.products[&pid].entries["Game"];
+                assert_eq!(layers[0]["KEY_A"].name.as_deref(), Some("Saved"));
+                assert_eq!(layers[1]["KEY_A"].name.as_deref(), Some("Parent"));
+            }
+            let mut repeated = preview(&after)?;
+            repeated.choices.0.insert("Copy".into(), "Saved".into());
+            assert_eq!(repeated.refresh()?.after, after);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn nested_matches_require_the_same_selected_child_and_do_not_follow_a_stale_choice()
+    -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("calls.json");
+        let incoming = [
+            seq("Caller", vec![Macro("Copy".into()), Delay(4)]),
+            seq("Copy", vec![Delay(2)]),
+        ];
+        std::fs::write(&path, serde_json::to_vec(&incoming)?)?;
+        let before = Library {
+            macros: vec![
+                seq("Leaf", vec![Delay(2)]),
+                seq("Existing", vec![Macro("Leaf".into()), Delay(4)]),
+            ],
+            ..Default::default()
+        };
+        let mut change = Input::Macros(vec![path]).read(before.clone(), route(WIRED).model)?;
+        assert_eq!(change.rows.len(), 1);
+        assert_eq!(change.rows[0].incoming, "Copy");
+        change.choices.0.insert("Copy".into(), "Leaf".into());
+        let mut change = change.refresh()?;
+        let row = change.rows.iter().find(|r| r.incoming == "Caller").unwrap();
+        assert_eq!(row.candidates.as_slice(), ["Existing"]);
+        change.choices.0.insert("Caller".into(), "Existing".into());
+        let mut change = change.refresh()?;
+        assert_eq!(change.after, before);
+        change.choices.0.remove("Copy");
+        assert!(change.refresh().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn collapsed_caller_preserves_choices_and_metadata_for_a_literal_numbered_name() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("numbered.json");
+        let before = Library {
+            macros: vec![
+                seq("Leaf", vec![Delay(7)]),
+                seq("Parent", vec![Macro("Leaf".into())]),
+                seq("Saved", vec![Delay(9)]),
+            ],
+            ..Default::default()
+        };
+        let mut incoming = Library {
+            macros: vec![
+                seq("Child", vec![Delay(7)]),
+                seq("Parent", vec![Macro("Child".into())]),
+                seq("Parent (2)", vec![Delay(9)]),
+                seq("Other caller", vec![Macro("Parent (2)".into())]),
+            ],
+            ..Default::default()
+        };
+        for (name, folder, mode) in [("Parent", "Caller", 1), ("Parent (2)", "Literal", 3)] {
+            incoming.folders.attach(name, &[folder.to_owned()]);
+            incoming.folders.set_delay_mode(name, mode);
+            incoming
+                .folders
+                .created
+                .insert(name.into(), u64::from(mode));
+        }
+        std::fs::write(&path, serde_json::to_vec(&incoming)?)?;
+        let read =
+            |lib: &Library| Input::Macros(vec![path.clone()]).read(lib.clone(), route(WIRED).model);
+        let literal = "Parent (2) (2)";
+        let mut change = read(&before)?;
+        let initial = change.after.clone();
+        assert_eq!(initial.folders.entries["Parent (2)"], ["Caller"]);
+        assert_eq!(initial.folders.entries[literal], ["Literal"]);
+        assert!(change.rows.iter().any(|r| r.incoming == literal));
+        change.choices.0.insert("Child".into(), "Leaf".into());
+        let mut change = change.refresh()?;
+        assert_eq!(change.after.macros[3], seq(literal, vec![Delay(9)]));
+        assert_eq!(change.after.macros[4].steps, [Macro(literal.into())]);
+        assert_eq!(change.after.folders.entries[literal], ["Literal"]);
+        assert_eq!(change.after.folders.delay_mode(literal), 3);
+        assert_eq!(change.after.folders.created[literal], 3);
+        assert_eq!(change.after.folders.paths.len(), 1);
+        change.choices.0.insert(literal.into(), "Saved".into());
+        let mut change = change.refresh()?;
+        assert_eq!(change.after.macros.len(), 4);
+        assert_eq!(change.after.macros[3].steps, [Macro("Saved".into())]);
+        assert_eq!(change.after.folders, before.folders);
+        let mut repeated = read(&change.after)?;
+        repeated.choices = change.choices.clone();
+        assert_eq!(repeated.refresh()?.after, change.after);
+        change.choices.0.clear();
+        assert_eq!(change.refresh()?.after, initial);
+        Ok(())
+    }
+
+    #[test]
+    fn a_grandparent_can_reuse_a_match_after_a_same_name_caller_collapses() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("nested.json");
+        let before = Library {
+            macros: vec![
+                seq("Leaf", vec![Delay(7)]),
+                seq("Parent", vec![Macro("Leaf".into())]),
+                seq("Saved", vec![Macro("Parent".into())]),
+            ],
+            ..Default::default()
+        };
+        let incoming = [
+            seq("Child", vec![Delay(7)]),
+            seq("Parent", vec![Macro("Child".into())]),
+            seq("Caller", vec![Macro("Parent".into())]),
+        ];
+        std::fs::write(&path, serde_json::to_vec(&incoming)?)?;
+        let mut change = Input::Macros(vec![path]).read(before.clone(), route(WIRED).model)?;
+        let initial = change.after.clone();
+        assert_eq!(initial.macros[5].steps, [Macro("Parent (2)".into())]);
+        change.choices.0.insert("Child".into(), "Leaf".into());
+        let mut change = change.refresh()?;
+        assert_eq!(change.after.macros[3].steps, [Macro("Parent".into())]);
+        assert!(
+            change
+                .rows
+                .iter()
+                .any(|r| r.incoming == "Caller" && r.candidates.as_slice() == ["Saved"])
+        );
+        change.choices.0.insert("Caller".into(), "Saved".into());
+        let mut change = change.refresh()?;
+        assert_eq!(change.after, before);
+        change.choices.0.clear();
+        assert_eq!(change.refresh()?.after, initial);
+        Ok(())
+    }
+
+    #[test]
+    fn reusing_another_incoming_macro_never_inherits_the_alias_folder_or_delay_mode() -> Result<()>
+    {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("folders.json");
+        let mut incoming = Library {
+            macros: vec![seq("Zed", vec![Delay(2)]), seq("Alias", vec![Delay(2)])],
+            ..Default::default()
+        };
+        for (name, mode) in [("Zed", 1), ("Alias", 3)] {
+            incoming.folders.attach(name, &[name.to_string()]);
+            incoming.folders.set_delay_mode(name, mode);
+            incoming
+                .folders
+                .created
+                .insert(name.to_string(), u64::from(mode));
+        }
+        std::fs::write(&path, serde_json::to_vec(&incoming)?)?;
+        let mut change = Input::Macros(vec![path]).read(Library::default(), route(WIRED).model)?;
+        assert_eq!(change.after, incoming);
+        change.choices.0.insert("Alias".into(), "Zed".into());
+        let mut change = change.refresh()?;
+        assert_eq!(
+            change.after.folders,
+            incoming.folders.subset(&incoming.macros[..1])
+        );
+        change.choices.0.clear();
+        assert_eq!(change.refresh()?.after, incoming);
+        Ok(())
+    }
+
+    #[test]
+    fn offscreen_review_requires_confirmation_and_can_reverse_each_choice_without_rereading()
+    -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("sample.json");
+        std::fs::write(
+            &path,
+            serde_json::to_vec(&[
+                seq("Copy", vec![HorizontalWheel(true)]),
+                seq("Keep me", vec![HorizontalWheel(true)]),
+            ])?,
+        )?;
+        let before = Library {
+            macros: vec![seq("Saved", vec![HorizontalWheel(true)])],
+            ..Default::default()
+        };
+        let Dialog::Working(read, Phase::Reading) =
+            Input::Macros(vec![path.clone()]).start(&before, route(WIRED).model)
+        else {
+            panic!("expected an import worker")
+        };
+        let Transfer::Checked(change) = read.0.recv_timeout(Duration::from_secs(5))?? else {
+            panic!("the worker must stop for confirmation")
+        };
+        std::fs::write(&path, b"source edited")?;
+        let mut dialog = Dialog::Confirm(change);
+        let ctx = Context::default();
+        let frame = |dialog: &mut Dialog, events| {
+            let mut action = Action::Wait;
+            let output = crate::ui::offscreen_frame(
+                &ctx,
+                RawInput {
+                    screen_rect: Some(rect(Pos2::ZERO, 0., 0., 920., 630.)),
+                    events,
+                    ..Default::default()
+                },
+                |ui| action = dialog.body(ui),
+            );
+            (action, output)
+        };
+        let click = |dialog: &mut Dialog, text: &str| {
+            frame(dialog, vec![]);
+            let (_, output) = frame(dialog, vec![]);
+            let pos = output
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    Shape::Text(t) if t.galley.text() == text => {
+                        Some(t.visual_bounding_rect().center())
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("missing {text}"));
+            frame(dialog, vec![Event::PointerMoved(pos)]);
+            let press = |dialog: &mut Dialog, pressed| {
+                frame(
+                    dialog,
+                    vec![Event::PointerButton {
+                        pos,
+                        pressed,
+                        button: PointerButton::Primary,
+                        modifiers: Modifiers::NONE,
+                    }],
+                )
+                .0
+            };
+            press(dialog, true);
+            press(dialog, false)
+        };
+        assert!(matches!(click(&mut dialog, "Import"), Action::SaveFile));
+        click(&mut dialog, "Reuse “Saved”");
+        assert!(matches!(
+            click(&mut dialog, "Update preview"),
+            Action::Refresh
+        ));
+        let Dialog::Confirm(change) = dialog else {
+            unreachable!()
+        };
+        assert!(change.pending());
+        assert_eq!(change.after.macros.len(), 3);
+        let change = change.refresh()?;
+        assert_eq!(change.before, before);
+        assert_eq!(change.after.macros[1].name, "Keep me");
+        assert_eq!(change.after.macros.len(), 2);
+        let mut dialog = Dialog::Confirm(Box::new(change));
+        click(&mut dialog, "Keep “Copy”");
+        let Dialog::Confirm(change) = dialog else {
+            unreachable!()
+        };
+        let original = change.refresh()?;
+        assert_eq!(original.after.macros.len(), 3);
+        assert_eq!(std::fs::read(&path)?, b"source edited");
+        assert_eq!(std::fs::read_dir(dir.path())?.count(), 1);
+        Ok(())
+    }
+}

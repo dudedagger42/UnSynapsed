@@ -15,9 +15,18 @@ struct Fans {
     unsupported: Option<u8>,
     lost_mode: bool,
     shared_mode: bool,
-    delayed: Option<(usize, u8)>,
+    paired: bool,
+    pending_mode: Option<[u8; 2]>,
+    pending_target: Option<u8>,
+    delayed_mode: Option<[[u8; 2]; 2]>,
+    lost_ack: usize,
+    delayed: [Option<u8>; 2],
     slow_speed: bool,
     limits: [u8; 3],
+    limits_after_mode: Option<[u8; 3]>,
+    adapter_after_mode: Option<[u8; 2]>,
+    adapter_after_manual_limits: Option<[u8; 2]>,
+    override_mode: Option<[u8; 2]>,
     levels: [u8; 2],
     ids: [u8; 2],
     writes: Vec<Vec<u8>>,
@@ -38,9 +47,18 @@ impl Default for Fans {
             unsupported: None,
             lost_mode: false,
             shared_mode: false,
-            delayed: None,
+            paired: false,
+            pending_mode: None,
+            pending_target: None,
+            delayed_mode: None,
+            lost_ack: 0,
+            delayed: [None; 2],
             slow_speed: false,
             limits: [29, 40, 51],
+            limits_after_mode: None,
+            adapter_after_mode: None,
+            adapter_after_manual_limits: None,
+            override_mode: None,
             levels: [1, 1],
             ids: [1, 2],
             writes: vec![],
@@ -98,28 +116,69 @@ impl Transport for Ec {
                 r[9..11].copy_from_slice(&ec.ids);
             }
             (13, 129, 3) => {
-                r[10] = if let Some((i, v)) = ec.delayed.take() {
-                    assert_eq!(i, idx);
-                    v
+                r[10] = ec.delayed[idx].take().unwrap_or(ec.speeds[idx]);
+            }
+            (13, 130, 4) => {
+                let observed = if let Some(old) = ec.delayed_mode.take() {
+                    old[idx]
                 } else {
-                    ec.speeds[idx]
+                    ec.mode[idx]
+                };
+                r[10..12].copy_from_slice(&observed);
+            }
+            (13, 131, 12) => {
+                [r[14], r[16], r[18]] = ec.limits;
+                if ec.mode[0][1] == 1
+                    && let Some(rating) = ec.adapter_after_manual_limits.take()
+                {
+                    ec.adapter = rating;
                 }
             }
-            (13, 130, 4) => r[10..12].copy_from_slice(&ec.mode[idx]),
-            (13, 131, 12) => [r[14], r[16], r[18]] = ec.limits,
             (13, 135, 3) => r[10] = ec.levels[idx],
             (13, 136, 3) => r[10] = [32, 37][idx],
+            (13, 2, 4) if ec.paired => {
+                let requested = [b[10], b[11]];
+                if idx == 0 {
+                    ec.pending_mode = Some(requested);
+                } else if ec.pending_mode.take() == Some(requested) {
+                    ec.delayed_mode = Some(ec.mode);
+                    ec.mode.fill(requested);
+                    ec.pending_target = None;
+                }
+            }
             (13, 2, 4) if ec.shared_mode => ec.mode.fill([b[10], b[11]]),
             (13, 2, 4) => ec.mode[idx].copy_from_slice(&b[10..12]),
+            (13, 1, 3) if ec.paired => {
+                assert!(ec.mode.iter().all(|state| state[1] == 1));
+                if idx == 0 {
+                    ec.pending_target = Some(b[10]);
+                } else if let Some(first) = ec.pending_target.take() {
+                    ec.speeds = [first, b[10]];
+                }
+            }
             (13, 1, 3) => {
                 assert_eq!(ec.mode[idx][1], 1);
                 if ec.slow_speed {
-                    ec.delayed = Some((idx, ec.speeds[idx]));
+                    ec.delayed[idx] = Some(ec.speeds[idx]);
                 }
                 ec.speeds[idx] = b[10];
             }
             (13, 7, 3) => ec.levels[idx] = b[10],
             other => panic!("Unexpected transaction {other:?}"),
+        }
+        if (b[6], b[7], idx) == (13, 2, 1) {
+            if let Some(limits) = ec.limits_after_mode.take() {
+                ec.limits = limits;
+            }
+            if let Some(adapter) = ec.adapter_after_mode.take() {
+                ec.adapter = adapter;
+            }
+            if let Some(other) = ec.override_mode.take() {
+                ec.mode.fill(other);
+            }
+        }
+        if b[7] < 128 && ec.lost_ack == ec.writes.len() {
+            bail!("Lost acknowledgement after submission");
         }
         r[0] = if unsupported { 5 } else { 2 };
         r[88] = r[2..88].iter().fold(0, |v, x| v ^ x);
@@ -186,8 +245,8 @@ fn fixed_speed_uses_firmware_limits_and_checks_each_fan() {
         ec.borrow().writes,
         [
             vec![1, 1, 0, 1],
-            vec![1, 1, 40],
             vec![1, 2, 0, 1],
+            vec![1, 1, 40],
             vec![1, 2, 40]
         ]
     );
@@ -226,6 +285,11 @@ fn blade_16_2026_performance_and_manual_speed_respect_the_reported_adapter() -> 
     // the recommended 280 W adapter. Both appear plugged in to Windows.
     ec.borrow_mut().adapter = [7, 17];
     let limited = read_with(&mut link, ac)?;
+    assert!(
+        limited
+            .display()
+            .contains("Adapter 100 W, 280 W recommended")
+    );
     let mut performance = limited;
     performance.select(2);
     assert!(change_with(&mut link, ac, limited, performance).is_err());
@@ -236,6 +300,17 @@ fn blade_16_2026_performance_and_manual_speed_respect_the_reported_adapter() -> 
 
     ec.borrow_mut().adapter = [17, 17];
     let balanced = read_with(&mut link, ac)?;
+    assert!(balanced.adapter_warning().is_none());
+    assert!(
+        balanced
+            .display()
+            .contains("AC · Adapter 280 W, 280 W recommended")
+    );
+    assert!(balanced.display().contains("Range 2900–5100 RPM"));
+    let on_battery = read_with(&mut link, dc)?;
+    assert!(on_battery.display().ends_with(" · Battery"));
+    assert!(!on_battery.display().contains("Adapter"));
+    assert!(!on_battery.display().contains("Range"));
     let mut next = balanced;
     next.select(2);
     change_with(&mut link, ac, balanced, next)?;
@@ -247,8 +322,89 @@ fn blade_16_2026_performance_and_manual_speed_respect_the_reported_adapter() -> 
     assert_eq!(read_with(&mut link, ac)?, manual);
     assert_eq!(ec.borrow().mode, [[2, 1]; 2]);
     assert_eq!(ec.borrow().speeds, [42, 42]);
+    assert!(manual.display().contains("Target 4200 RPM"));
+    assert_eq!(current_rpm(&mut link)?[..2], [3200, 3700]);
     change_with(&mut link, ac, manual, auto)?;
     assert_eq!(read_with(&mut link, ac)?, auto);
+    Ok(())
+}
+
+#[test]
+fn blade_16_power_drop_during_fan_changes_cannot_confirm_a_performance_mode_or_send_speed()
+-> Result<()> {
+    // 07/8C changes from a 280 W adapter to 100 W USB-C. Windows still
+    // reports AC throughout, including after the second 0D/02 reply.
+    for (pid, code) in [(0x29f, 5), (0x2b7, 1), (0x2c6, 2), (0x2e0, 2)] {
+        for manual in [false, true] {
+            let (mut link, ec) = mock();
+            link.pid = pid;
+            ec.borrow_mut().adapter = [17, 17];
+            let old = read_with(&mut link, ac)?;
+            let mut new = old;
+            if manual {
+                new.set_rpm(42);
+                ec.borrow_mut().adapter_after_manual_limits = Some([7, 17]);
+            } else {
+                new.select(code);
+                ec.borrow_mut().adapter_after_mode = Some([7, 17]);
+            }
+            assert!(change_with(&mut link, ac, old, new).is_err(), "{pid:04X}");
+            let state = ec.borrow();
+            assert_eq!(state.adapter, [7, 17]);
+            assert_eq!(state.mode, [[0, 0]; 2]);
+            assert_eq!(state.speeds, [38, 39]);
+            assert!(state.writes.iter().all(|v| v.len() == 4));
+            assert_eq!(state.writes.len(), 4);
+        }
+    }
+    Ok(())
+}
+
+// Synapse product 736 (6737.7e93248f27de95b7bfd0.js) dispatches a mode
+// for each reported ID before the delayed speed calls. The order and
+// payloads below are also recorded in OpenBlade's public RZ09-0581 BIOS
+// 3.01 "performance-performance" and "fan-maximum-5400" traces. A staged
+// commit and a stale first read simulate adverse timing, not a live test.
+#[test]
+fn blade_16_mode_and_manual_targets_wait_for_the_complete_pair() -> Result<()> {
+    let (mut link, ec) = mock();
+    link.pid = 0x02e0;
+    {
+        let mut state = ec.borrow_mut();
+        state.adapter = [17, 17];
+        state.limits = [33, 43, 54];
+        state.paired = true;
+    }
+    let balanced = read_with(&mut link, ac)?;
+    let mut performance = balanced;
+    performance.select(2);
+    change_with(&mut link, ac, balanced, performance)?;
+    let observed = read_with(&mut link, ac)?;
+    assert_eq!(observed.name(), "Performance");
+    let mut restore = observed;
+    restore.select(0);
+    change_with(&mut link, ac, observed, restore)?;
+    let mut fixed = balanced;
+    fixed.set_rpm(54);
+    change_with(&mut link, ac, balanced, fixed)?;
+    assert_eq!(read_with(&mut link, ac)?, fixed);
+    change_with(&mut link, ac, fixed, balanced)?;
+    assert_eq!(read_with(&mut link, ac)?, balanced);
+    assert_eq!(
+        ec.borrow().writes,
+        [
+            vec![1, 1, 2, 0],
+            vec![1, 2, 2, 0],
+            vec![1, 1, 0, 0],
+            vec![1, 2, 0, 0],
+            vec![1, 1, 0, 1],
+            vec![1, 2, 0, 1],
+            vec![1, 1, 54],
+            vec![1, 2, 54],
+            vec![1, 1, 0, 0],
+            vec![1, 2, 0, 0],
+        ]
+    );
     Ok(())
 }
 
@@ -337,13 +493,18 @@ fn shared_mode_and_delayed_speed_are_verified_without_replaying_writes() -> Resu
     ec.borrow_mut().slow_speed = true;
     ec.borrow_mut().negotiating = 2;
     let old = read_with(&mut l, ac)?;
-    assert!(old.adequate);
+    assert!(old.adequate());
     let mut new = old;
     new.set_rpm(44);
     change_with(&mut l, ac, old, new)?;
     assert_eq!(
         ec.borrow().writes,
-        [vec![1, 1, 0, 1], vec![1, 1, 44], vec![1, 2, 44]]
+        [
+            vec![1, 1, 0, 1],
+            vec![1, 2, 0, 1],
+            vec![1, 1, 44],
+            vec![1, 2, 44]
+        ]
     );
     change_with(&mut l, ac, new, old)?;
     let mut rule = session::Rule::new(l, ac, profile::Plan::default(), "Work".into(), old);
@@ -380,7 +541,8 @@ fn a_saved_speed_waits_for_the_new_mode_and_live_bounds() -> Result<()> {
     assert_eq!(plan.next_change(now)?.unwrap().target(), Some(28));
     ec.borrow_mut().negotiating = 10;
     let low = read_with(&mut l, ac)?;
-    assert!(!low.adequate);
+    assert!(!low.adequate());
+    assert!(low.display().contains("Adapter rating unknown"));
     assert!(plan.next_change(low).is_err());
     assert_eq!(ec.borrow().writes.len(), 2);
     Ok(())
@@ -396,9 +558,190 @@ fn rejected_speed_or_mode_restores_fans_individually() {
         assert!(change_with(&mut l, ac, old, v).is_err());
         assert_eq!(read_with(&mut l, ac).unwrap(), old);
         if fail == 3 {
-            assert_eq!(ec.borrow().writes.last().unwrap(), &[1, 1, 0, 0]);
+            assert_eq!(
+                &ec.borrow().writes[3..],
+                [vec![1, 1, 0, 0], vec![1, 2, 0, 0]]
+            );
         }
     }
+}
+
+#[test]
+fn a_lost_fan_ack_never_replays_a_write_and_restores_auto() -> Result<()> {
+    let requested = [
+        vec![1, 1, 0, 1],
+        vec![1, 2, 0, 1],
+        vec![1, 1, 42],
+        vec![1, 2, 42],
+    ];
+    for paired in [false, true] {
+        for lost in 1..=4 {
+            let (mut link, ec) = mock();
+            link.pid = 0x02e0;
+            ec.borrow_mut().paired = paired;
+            ec.borrow_mut().lost_ack = lost;
+            let old = read_with(&mut link, ac)?;
+            let mut manual = old;
+            manual.set_rpm(42);
+            assert!(change_with(&mut link, ac, old, manual).is_err());
+            assert_eq!(read_with(&mut link, ac)?, old, "{paired} {lost}");
+            let state = ec.borrow();
+            assert_eq!(&state.writes[..lost], &requested[..lost]);
+            let restore = &state.writes[lost..];
+            assert!(restore.len() <= 2);
+            for (i, command) in restore.iter().enumerate() {
+                assert_eq!(command, &[1, i as u8 + 1, 0, 0]);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_lost_mode_ack_restores_both_fixed_speeds_after_checking_the_range() -> Result<()> {
+    for mode in [0, 2] {
+        let (mut link, ec) = mock();
+        link.pid = 0x02e0;
+        ec.borrow_mut().mode = [[0, 1]; 2];
+        ec.borrow_mut().paired = true;
+        ec.borrow_mut().lost_ack = 2;
+        let old = read_with(&mut link, ac)?;
+        let mut next = old;
+        next.select(mode);
+        next.set_rpm(0);
+        assert!(change_with(&mut link, ac, old, next).is_err());
+        assert_eq!(read_with(&mut link, ac)?, old);
+        let state = ec.borrow();
+        assert_eq!(
+            &state.writes[..2],
+            [vec![1, 1, mode, 0], vec![1, 2, mode, 0]]
+        );
+        assert_eq!(
+            &state.writes[state.writes.len() - 4..],
+            [
+                vec![1, 1, 0, 1],
+                vec![1, 2, 0, 1],
+                vec![1, 1, 38],
+                vec![1, 2, 39]
+            ]
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn automatic_cooling_stays_in_place_if_rollback_would_exceed_the_new_bounds() -> Result<()> {
+    let (mut link, ec) = mock();
+    link.pid = 0x02e0;
+    ec.borrow_mut().mode = [[0, 1]; 2];
+    ec.borrow_mut().paired = true;
+    ec.borrow_mut().lost_ack = 2;
+    ec.borrow_mut().limits_after_mode = Some([20, 30, 35]);
+    let old = read_with(&mut link, ac)?;
+    let mut automatic = old;
+    automatic.set_rpm(0);
+    let error = change_with(&mut link, ac, old, automatic).unwrap_err();
+    assert!(error.to_string().contains("restoration"));
+    assert!(!read_with(&mut link, ac)?.fixed());
+    assert_eq!(ec.borrow().writes, [vec![1, 1, 0, 0], vec![1, 2, 0, 0]]);
+    Ok(())
+}
+
+#[test]
+fn a_lost_final_speed_ack_restores_the_verified_manual_pair() -> Result<()> {
+    let (mut link, ec) = mock();
+    link.pid = 0x02e0;
+    ec.borrow_mut().mode = [[0, 1]; 2];
+    ec.borrow_mut().paired = true;
+    ec.borrow_mut().lost_ack = 2;
+    let old = read_with(&mut link, ac)?;
+    let mut next = old;
+    next.set_rpm(42);
+    assert!(change_with(&mut link, ac, old, next).is_err());
+    assert_eq!(read_with(&mut link, ac)?, old);
+    assert_eq!(
+        ec.borrow().writes,
+        [
+            vec![1, 1, 42],
+            vec![1, 2, 42],
+            vec![1, 1, 38],
+            vec![1, 2, 39]
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn a_changed_range_adapter_or_mode_blocks_all_manual_targets() -> Result<()> {
+    for change in 0..3 {
+        let (mut link, ec) = mock();
+        link.pid = 0x02e0;
+        match change {
+            0 => ec.borrow_mut().limits_after_mode = Some([22, 30, 38]),
+            1 => ec.borrow_mut().adapter_after_mode = Some([7, 17]),
+            _ => ec.borrow_mut().override_mode = Some([4, 1]),
+        }
+        let old = read_with(&mut link, ac)?;
+        let mut manual = old;
+        manual.set_rpm(42);
+        let result = change_with(&mut link, ac, old, manual).unwrap_err();
+        let state = ec.borrow();
+        assert!(state.writes.iter().all(|v| v.len() == 4));
+        if change == 2 {
+            // A different preset may have been selected in another program.
+            assert_eq!(state.writes.len(), 2);
+            assert_eq!(state.mode, [[4, 1]; 2]);
+            assert!(result.to_string().contains("Could not confirm restoration"));
+        } else {
+            assert_eq!(state.mode, [[0, 0]; 2]);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_curve_sets_distinct_targets_and_releases_the_pair_together() -> Result<()> {
+    let (mut link, ec) = mock();
+    link.pid = 0x02e0;
+    ec.borrow_mut().paired = true;
+    let old = read_with(&mut link, ac)?;
+    let mut rule = session::Rule::new(link, ac, profile::Plan::default(), "Work".into(), old);
+    rule.simulate_curve([42, 45])?;
+    assert_eq!(ec.borrow().speeds, [42, 45]);
+    rule.simulate_curve([42, 47])?;
+    assert_eq!(ec.borrow().speeds, [42, 47]);
+    assert_eq!(&ec.borrow().writes[4..], [vec![1, 1, 42], vec![1, 2, 47]]);
+    rule.simulate_curve([42, 47])?;
+    assert_eq!(ec.borrow().writes.len(), 6);
+    rule.stop()?;
+    let state = ec.borrow();
+    assert_eq!(state.mode, [[0, 0]; 2]);
+    assert_eq!(&state.writes[6..], [vec![1, 1, 0, 0], vec![1, 2, 0, 0]]);
+    Ok(())
+}
+
+#[test]
+fn an_interrupted_curve_hands_back_the_previous_and_new_targets() -> Result<()> {
+    for paired in [true, false] {
+        for lost in 1..=6 {
+            let (mut link, ec) = mock();
+            link.pid = 0x02e0;
+            ec.borrow_mut().paired = paired;
+            ec.borrow_mut().lost_ack = lost;
+            let old = read_with(&mut link, ac)?;
+            let mut rule =
+                session::Rule::new(link, ac, profile::Plan::default(), "Work".into(), old);
+            let result = rule
+                .simulate_curve([42, 45])
+                .and_then(|()| rule.simulate_curve([44, 46]));
+            assert!(result.is_err());
+            assert_eq!(ec.borrow().mode, [[0, 0]; 2], "{paired} {lost}");
+            let writes = ec.borrow().writes.len();
+            rule.stop()?;
+            assert_eq!(ec.borrow().writes.len(), writes);
+        }
+    }
+    Ok(())
 }
 #[test]
 fn declines_an_unknown_fan_an_undersized_adapter_or_a_different_power_source() {
@@ -416,7 +759,8 @@ fn declines_an_unknown_fan_an_undersized_adapter_or_a_different_power_source() {
     ec.borrow_mut().ids = [1, 2];
     ec.borrow_mut().adapter = [17, 15]; // 280W, 310W. Enumeration order is not wattage.
     let old = read_with(&mut l, ac).unwrap();
-    assert!(!old.adequate);
+    assert!(!old.adequate());
+    assert!(old.display().contains("Adapter 280 W, 310 W recommended"));
     let mut v = old;
     v.select(1);
     assert!(change_with(&mut l, ac, old, v).is_err());
@@ -610,7 +954,10 @@ fn blade_16_max_fan_is_read_and_blocks_mode_or_speed_edits() -> Result<()> {
     ec.borrow_mut().power = 0xeb;
     let s = read_with(&mut link, ac)?;
     assert_eq!(s.max_fan, Some(true));
-    assert_eq!(s.display(), "Custom · Max fan · CPU Boost / GPU High");
+    assert_eq!(
+        s.display(),
+        "Custom · Max fan · CPU Boost / GPU High · AC · Adapter 330 W, 250 W recommended"
+    );
     let mut next = s;
     next.select(0);
     assert!(change_with(&mut link, ac, s, next).is_err());
@@ -622,7 +969,10 @@ fn blade_16_max_fan_is_read_and_blocks_mode_or_speed_edits() -> Result<()> {
     ec.borrow_mut().power = 0xe9;
     let s = read_with(&mut link, ac)?;
     assert_eq!(s.max_fan, Some(false));
-    assert_eq!(s.display(), "Custom · Auto · CPU Boost / GPU High");
+    assert_eq!(
+        s.display(),
+        "Custom · Auto · CPU Boost / GPU High · AC · Adapter 330 W, 250 W recommended"
+    );
     // Other laptops do not read the byte at all.
     let (mut other, other_ec) = mock();
     assert_eq!(read_with(&mut other, ac)?.max_fan, None);
@@ -649,7 +999,7 @@ fn max_fan_off_preserves_other_power_controls_and_requires_ac_custom() -> Result
         );
         assert!(
             Setting {
-                adequate: false,
+                adapter: Some([7, 17]),
                 ..old
             }
             .stop_max_fan()

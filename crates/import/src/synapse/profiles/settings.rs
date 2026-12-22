@@ -689,6 +689,13 @@ impl Settings {
         let tracking = self.tracking(&d["calibration"]["smartTracking"]);
         let wheel = &d["scrollWheel"];
         let table = &d["dpiStages"];
+        // The Atheris edits the low-battery LED percentage. Other mice
+        // can have a separate lowBatteryEffects value alongside lowPowerMode.
+        let threshold = if self.model == 0x62 && d.get("lowBatteryEffects").is_some() {
+            &d["lowBatteryEffects"]
+        } else {
+            &d["lowPowerMode"]
+        };
         // The primary profile carries both rates. Never copy one transport's
         // polling rate to another or manufacture a BLE hardware control.
         for product in PRODUCTS.values().filter(|q| {
@@ -698,12 +705,26 @@ impl Settings {
                 && matches!(q.variant, "Main" | "Receiver")
         }) {
             let pid = product.pid;
-            let (rate_key, game_key) = if product.variant == "Receiver" {
-                ("pollingRateWireless", "wireless")
+            // A radio-only mouse can have both fields in the same record.
+            // Older records for its one connection only supplied pollingRate.
+            let rate_key = if product.variant == "Receiver"
+                || product.mouse_receiver() && d.get("pollingRateWireless").is_some()
+            {
+                "pollingRateWireless"
             } else {
-                ("pollingRate", "wired")
+                "pollingRate"
+            };
+            let game_key = if product.mouse_receiver() {
+                "wireless"
+            } else {
+                "wired"
             };
             for &c in &product.controls {
+                // Keep a HyperPolling rate in the local draft. The worker
+                // separately verifies the receiver and firmware before SET.
+                let saved_rate = |hz| {
+                    c.rates_for(pid).contains(&hz) || crate::catalog::polling::saved_rate(pid, hz)
+                };
                 let local_levels = crate::catalog::local_stages(pid);
                 if let Control::Stages { max, .. } | Control::Dpi { max, .. } = c
                     && (matches!(c, Control::Stages { .. }) || local_levels)
@@ -732,7 +753,7 @@ impl Settings {
                     && let Some(rate) = d["inGamePollingRate"].get(game_key)
                 {
                     if let Ok(rate) = num::<u16>(rate)
-                        && c.rates_for(pid).contains(&rate)
+                        && saved_rate(rate)
                     {
                         self.local.insert(
                             crate::catalog::polling::preference(pid),
@@ -835,7 +856,7 @@ impl Settings {
                     {
                         num::<u16>(&d[rate_key])
                             .ok()
-                            .filter(|v| c.rates_for(pid).contains(v))
+                            .filter(|v| saved_rate(*v))
                             .map(Setting::Polling)
                     }
                     Control::Sleep(_) if !d["powerSavingValue"].is_null() => {
@@ -869,12 +890,10 @@ impl Settings {
                             .filter(|n| (1..=3).contains(n))
                             .map(Setting::Indicator)
                     }
-                    Control::Threshold(_) if !d["lowPowerMode"].is_null() => {
-                        num::<u16>(&d["lowPowerMode"])
-                            .ok()
-                            .and_then(|n| crate::catalog::threshold_raw(pid, n))
-                            .map(Setting::Threshold)
-                    }
+                    Control::Threshold(_) if !threshold.is_null() => num::<u16>(threshold)
+                        .ok()
+                        .and_then(|n| crate::catalog::threshold_raw(pid, n))
+                        .map(Setting::Threshold),
                     _ => continue,
                 };
                 if let Some(value) = next {

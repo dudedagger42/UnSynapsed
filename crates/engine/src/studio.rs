@@ -2,6 +2,8 @@
 //! same timeline. No HID requests or configuration I/O occur in this module.
 mod layers;
 mod motion;
+mod reactive;
+pub use reactive::{Press, REACTIVE_DURATIONS};
 pub mod quick;
 use motion::Motion;
 pub mod exchange;
@@ -76,6 +78,7 @@ pub enum Kind {
     Spectrum,
     Wave,
     Wheel,
+    Reactive,
     Ripple,
     Starlight,
     Fire,
@@ -84,13 +87,14 @@ pub enum Kind {
     Audio,
 }
 impl Kind {
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 13] = [
         Self::Gradient,
         Self::Static,
         Self::Breathing,
         Self::Spectrum,
         Self::Wave,
         Self::Wheel,
+        Self::Reactive,
         Self::Ripple,
         Self::Starlight,
         Self::Fire,
@@ -106,6 +110,7 @@ impl Kind {
             Self::Spectrum => "Spectrum",
             Self::Wave => "Wave",
             Self::Wheel => "Wheel",
+            Self::Reactive => "Reactive",
             Self::Ripple => "Ripple",
             Self::Starlight => "Starlight",
             Self::Fire => "Fire",
@@ -155,14 +160,23 @@ impl Layer {
             target: None,
             pixels: None,
             angle: 0,
-            motion: Default::default(),
+            motion: if kind == Kind::Reactive {
+                Motion {
+                    period: Some(1500),
+                    ..Default::default()
+                }
+            } else {
+                Motion::default()
+            },
             opacity: 100,
             blend: Blend::Normal,
             mask: Default::default(),
             start: 0,
             end,
             reverse: false,
-            stops: if kind == Kind::Fire {
+            stops: if kind == Kind::Reactive {
+                BTreeMap::from([(0, [0, 255, 0]), (1000, [0, 255, 0])])
+            } else if kind == Kind::Fire {
                 BTreeMap::from([
                     (0, [215, 32, 0]),
                     (500, [255, 170, 8]),
@@ -180,7 +194,7 @@ impl Layer {
     pub fn enabled(&self) -> bool {
         self.visible && self.folder.as_ref().is_none_or(|f| f.visible)
     }
-    fn contains(&self, zone: u8) -> bool {
+    pub fn contains(&self, zone: u8) -> bool {
         self.enabled() && (self.mask.is_empty() || self.mask.contains(&zone))
     }
     pub fn gradient(&self, t: u16) -> Rgb {
@@ -208,7 +222,9 @@ impl Layer {
             ..Default::default()
         };
         let result = match self.kind {
-            Kind::Static => self.gradient(0),
+            // The timeline strip shows the configured color. Actual playback
+            // requires a key press or the device's own Reactive effect.
+            Kind::Static | Kind::Reactive => self.gradient(0),
             Kind::Gradient => g,
             Kind::Breathing => lerp([0; 3], g, 0.5 - 0.5 * wave.cos()),
             Kind::Spectrum => self.spectrum(p),
@@ -361,6 +377,17 @@ impl Timeline {
         cell: &layout::Cell,
         peak: f32,
     ) -> Result<Rgb> {
+        self.pixel_with_press(ms, zone, layout, cell, peak, None)
+    }
+    pub fn pixel_with_press(
+        &self,
+        ms: u32,
+        zone: u8,
+        layout: &layout::Layout,
+        cell: &layout::Cell,
+        peak: f32,
+        press: Option<Press>,
+    ) -> Result<Rgb> {
         let now = ms % self.length.max(1);
         let [x, y, _, _] = cell.bounds;
 
@@ -372,6 +399,12 @@ impl Timeline {
                     .as_ref()
                     .is_some_and(|s| !s.cells.contains(&cell.id))
             {
+                continue;
+            }
+            if l.kind == Kind::Reactive {
+                if let Some(press) = press {
+                    rgb = l.react(rgb, press, now, self.length);
+                }
                 continue;
             }
             let Some(elapsed) = l.progress(now) else {
@@ -443,7 +476,11 @@ impl Timeline {
         let now = ms % self.length.max(1);
         let mut rgb = [0; 3];
         for l in self.layers.iter().rev() {
-            if l.pixels.is_some() || !l.contains(id) || !(l.start..l.end).contains(&now) {
+            if l.kind == Kind::Reactive
+                || l.pixels.is_some()
+                || !l.contains(id)
+                || !(l.start..l.end).contains(&now)
+            {
                 continue;
             }
             let Some(elapsed) = l.progress(now) else {
@@ -486,7 +523,11 @@ impl Program {
             Self::Preset(l) => {
                 Light::available(l.effect, dock) && l.level <= 100 && (1..=3).contains(&l.speed)
             }
-            Self::Layers(t) => t.validate().is_ok() && (!self.audio() || crate::meter::AVAILABLE),
+            Self::Layers(t) => {
+                t.validate().is_ok()
+                    && (!self.audio() || crate::meter::AVAILABLE)
+                    && (!t.reactive() || (!dock && t.native_reactive().is_some()))
+            }
         }
     }
 }

@@ -266,6 +266,13 @@ impl App {
                 ui,
                 "A linked program can recall a device preset. Closing it restores the previous preset unless you changed it.",
             );
+        } else if field == audio::Output
+            && p.controls.contains(&crate::catalog::Control::PlaybackEq)
+        {
+            caption(
+                ui,
+                "Linked EQ runs in the local audio monitor. It leaves the speaker’s saved curve untouched.",
+            );
         }
     }
 }

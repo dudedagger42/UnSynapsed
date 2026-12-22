@@ -40,6 +40,48 @@ fn static_color_backfills_only_matching_settings() {
 }
 
 #[test]
+fn hyperpolling_imports_preserve_wireless_rates_without_unlocking_the_bundled_receiver() {
+    let data = json!({
+        "pollingRate":500, "pollingRateWireless":8000,
+        "inGamePollingRate":{"wired":1000, "wireless":4000}
+    });
+    for pid in [0xb7, 0xb8, 0xcd, 0xd7, 0xb00b] {
+        let p = &PRODUCTS[&pid];
+        let imported = Settings::read(p, &data);
+        assert_eq!(
+            imported.connections[&pid]["Polling"],
+            Setting::Polling(8000)
+        );
+        if p.model != pid {
+            assert_eq!(
+                imported.connections[&p.model]["Polling"],
+                Setting::Polling(500)
+            );
+        }
+        if p.switching() {
+            assert_eq!(
+                imported.local[&crate::catalog::polling::preference(pid)],
+                Preference::Number(4000)
+            );
+        }
+        let standard = p.controls.iter().find(|c| c.label() == "Polling").unwrap();
+        assert!(!standard.rates_for(pid).contains(&8000));
+        assert!(!crate::catalog::saved::compatible(
+            pid,
+            Setting::Polling(8000),
+            Setting::Polling(1000),
+            *standard
+        ));
+    }
+    let legacy = Settings::read(&PRODUCTS[&0xb8], &json!({"pollingRate":500}));
+    assert_eq!(legacy.connections[&0xb8]["Polling"], Setting::Polling(500));
+    let invalid = json!({"pollingRate":8000,"pollingRateWireless":250});
+    let skipped = Settings::read(&PRODUCTS[&0xb6], &invalid);
+    assert_eq!(skipped.skipped, 2);
+    assert!(skipped.connections.is_empty());
+}
+
+#[test]
 fn two_transports_keep_distinct_polling_and_share_the_active_stage() {
     let profile = example();
     let imported = Settings::read(&PRODUCTS[&RECEIVER], &profile);
@@ -285,7 +327,8 @@ fn mixed_dpi_axes_and_high_thresholds_survive_profile_merge() {
 #[test]
 fn every_mouse_import_is_limited_to_registered_transports_and_controls() {
     let mut scanned = 0;
-    let data = example();
+    let mut data = example();
+    data["lowBatteryEffects"] = json!(7);
     for p in PRODUCTS
         .values()
         .filter(|p| p.family == "Mouse" && p.variant == "Main" && !p.dedicated())
@@ -293,6 +336,27 @@ fn every_mouse_import_is_limited_to_registered_transports_and_controls() {
         scanned += 1;
         let settings = Settings::read(p, &data);
         let mut profiles = Profiles::default();
+        for connection in PRODUCTS.values().filter(|q| {
+            q.model == p.model
+                && q.controls
+                    .iter()
+                    .any(|c| matches!(c, Control::Threshold(_)))
+        }) {
+            let pid = connection.pid;
+            let expected = match crate::catalog::power::threshold_grid(pid) {
+                Some((3, 10, 1)) => Some(&Setting::Threshold(18)),
+                Some((5, 100, 5)) => Some(&Setting::Threshold(39)),
+                _ => None,
+            };
+            assert_eq!(
+                settings
+                    .connections
+                    .get(&pid)
+                    .and_then(|s| s.get("Low battery threshold")),
+                expected,
+                "{pid:04X}"
+            );
+        }
         for (&pid, map) in &settings.connections {
             let connection = &PRODUCTS[&pid];
             assert_eq!(connection.model, p.model);
@@ -314,6 +378,70 @@ fn every_mouse_import_is_limited_to_registered_transports_and_controls() {
 }
 
 #[test]
+fn shared_low_power_mode_follows_the_device_and_preserves_profile_overrides() {
+    use crate::synapse::profiles::fixtures::doc;
+
+    // Product 170 keeps a 30% critical level on the device record and
+    // a separate 5% lighting effect in the factory profile.
+    let mouse = &PRODUCTS[&0xab];
+    let mut docs = vec![
+        json!({"path":"/a/devices/170/profiles/","common":{"itemsMap":{"a":true,"b":true,"c":true}}}),
+        doc(
+            "/a/devices/170/profiles/a",
+            json!({"guid":"a","name":"Shared","lowBatteryEffects":5}),
+        ),
+        doc(
+            "/a/devices/170/profiles/b",
+            json!({"guid":"b","name":"Override","lowPowerMode":5}),
+        ),
+        doc(
+            "/a/devices/170/profiles/c",
+            json!({"guid":"c","name":"Invalid","lowPowerMode":31}),
+        ),
+        doc(
+            "/b/devices/170/main.json",
+            json!({"productId":170,"lowPowerMode":100}),
+        ),
+        doc(
+            "/a/devices/170/main.json",
+            json!({"productId":170,"lowPowerMode":30,"powerSavingValue":2}),
+        ),
+    ];
+    let key = "Low battery threshold";
+    let (lib, _) = convert_buttons(mouse, &Library::default(), &docs, &[]).unwrap();
+    let saved = &lib.products[&0xaa].settings;
+    for pid in [0xaa, 0xab] {
+        assert_eq!(saved["Shared"][&pid][key], Setting::Threshold(77));
+        assert_eq!(saved["Override"][&pid][key], Setting::Threshold(13));
+        assert!(!saved["Invalid"][&pid].contains_key(key));
+        assert_eq!(
+            saved["Shared"][&pid]["Sleep after inactivity"],
+            Setting::Sleep(120)
+        );
+    }
+    assert!(!saved["Shared"].contains_key(&0xac));
+    assert_eq!(convert_buttons(mouse, &lib, &docs, &[]).unwrap().0, lib);
+
+    // A changed device default must not overwrite a local profile.
+    *docs.last_mut().unwrap() = doc(
+        "/a/devices/170/main.json",
+        json!({"productId":170,"lowPowerMode":100,"powerSavingValue":2}),
+    );
+    let (changed, _) = convert_buttons(mouse, &lib, &docs, &[]).unwrap();
+    let after = &changed.products[&0xaa].settings;
+    assert_eq!(after["Shared"], saved["Shared"]);
+    assert_eq!(after["Shared (2)"][&0xab][key], Setting::Threshold(255));
+
+    // A mismatched root and another account must not supply a threshold.
+    *docs.last_mut().unwrap() = doc(
+        "/a/devices/170/main.json",
+        json!({"productId":204,"lowPowerMode":80}),
+    );
+    let (other, _) = convert_buttons(mouse, &Library::default(), &docs, &[]).unwrap();
+    assert!(!other.products[&0xaa].settings.contains_key("Shared"));
+}
+
+#[test]
 fn pro_click_and_atheris_use_their_own_power_and_polling_units() {
     let data = json!({"powerSavingValue":30,"pollingRate":250,"pollingRateWireless":500});
     let pro = Settings::read(&PRODUCTS[&0xc7], &data);
@@ -331,6 +459,12 @@ fn pro_click_and_atheris_use_their_own_power_and_polling_units() {
         Setting::Threshold(8)
     );
     assert_eq!(atheris.connections[&0x62]["Polling"], Setting::Polling(250));
+    let data = json!({"lowPowerMode":30,"lowBatteryEffects":7});
+    let atheris = Settings::read(&PRODUCTS[&0x62], &data);
+    assert_eq!(
+        atheris.connections[&0x62]["Low battery threshold"],
+        Setting::Threshold(18)
+    );
 }
 
 #[test]

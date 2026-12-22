@@ -38,6 +38,8 @@ pub(super) struct Navigation {
     pub primary: Vec<u16>,
     pub cards: Vec<Card>,
     pub lighting_request: Option<bool>,
+    pub game_lighting: bool,
+    pub game_request: Option<bool>,
     next: Option<Destination>,
 }
 impl Navigation {
@@ -72,7 +74,7 @@ impl App {
             return;
         }
         if self.game_keys.blocks.is_some()
-            || self.surround.is_some()
+            || self.routing_audio()
             || self.freyja.active()
             || self.mixer.session.is_some()
         {
@@ -141,6 +143,7 @@ impl App {
 }
 
 pub(crate) struct Window {
+    chroma: crate::chroma::Host,
     primary: Scope,
     main: Box<App>,
     peers: BTreeMap<Unit, Box<App>>,
@@ -152,7 +155,10 @@ impl Window {
     pub(crate) fn create(make: impl FnOnce() -> App) -> Self {
         let primary = Scope::primary();
         let main = primary.run(|| Box::new(make()));
+        let chroma = crate::chroma::Host::default();
+        let _ = main.worker.chroma.set(chroma.feed());
         Self {
+            chroma,
             primary,
             main,
             peers: Default::default(),
@@ -168,6 +174,11 @@ impl Window {
         }
     }
     fn synchronize(&mut self, ctx: &Context) {
+        let game_lighting = self.main.game_lighting_enabled();
+        self.main.devices.game_lighting = game_lighting;
+        if !cfg!(test) {
+            self.chroma.set(game_lighting);
+        }
         let units = &self.main.hardware.units;
         let active = self.active;
         self.peers
@@ -181,10 +192,13 @@ impl Window {
             let next = 1 + self.numbers.keys().filter(|k| k.pid == unit.pid).count();
             let number = *self.numbers.entry(unit.persistent()).or_insert(next);
             let app = self.peers.entry(unit).or_insert_with(|| {
-                Scope::Device(unit)
-                    .run(|| App::secondary(ctx, self.main.artwork.clone(), unit, number))
+                let app = Scope::Device(unit)
+                    .run(|| App::secondary(ctx, self.main.artwork.clone(), unit, number));
+                let _ = app.worker.chroma.set(self.chroma.feed());
+                app
             });
             app.set_lighting_management(!self.main.hardware.lighting_disabled);
+            app.devices.game_lighting = game_lighting;
             if Some(unit) != active {
                 Scope::Device(unit).run(|| app.background(ctx));
             }
@@ -319,7 +333,7 @@ impl eframe::App for Window {
         self.tick(ctx);
     }
     fn ui(&mut self, root: &mut Ui, frame: &mut eframe::Frame) {
-        let (next, lighting, tabs) = self.foreground(|a| {
+        let (next, lighting, games, tabs) = self.foreground(|a| {
             if let Some((unit, _)) = a.devices.current {
                 root.push_id(unit, |ui| a.ui(ui, frame));
             } else {
@@ -328,6 +342,7 @@ impl eframe::App for Window {
             (
                 a.devices.next.take(),
                 a.devices.lighting_request.take(),
+                a.devices.game_request.take(),
                 a.desk.tabs.take_changes(),
             )
         });
@@ -353,6 +368,13 @@ impl eframe::App for Window {
                 }
             } else if self.active.is_some() {
                 self.foreground(|app| app.info("Could not save the device lighting preference."));
+            }
+            root.ctx().request_repaint();
+        }
+        if let Some(enabled) = games {
+            if !self.primary.run(|| self.main.save_game_lighting(enabled)) && self.active.is_some()
+            {
+                self.foreground(|app| app.info("Could not save the game lighting preference."));
             }
             root.ctx().request_repaint();
         }

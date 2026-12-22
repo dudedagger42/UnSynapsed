@@ -17,11 +17,7 @@ impl Desktop {
     pub(super) fn open() -> Result<Self> {
         let display = std::env::var("DISPLAY").unwrap_or_default();
         ensure!(
-            foreground::x11::local_display(
-                &display,
-                std::env::var("XDG_SESSION_TYPE").ok().as_deref(),
-                std::env::var_os("WAYLAND_DISPLAY").is_some()
-            ),
+            foreground::x11::local_display(&display),
             "Choose a local X11 desktop to use desktop shortcuts."
         );
         let (conn, n) = x11rb::connect(Some(&format!("unix/{display}")))?;

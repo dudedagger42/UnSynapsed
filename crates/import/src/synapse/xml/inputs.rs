@@ -1,16 +1,25 @@
 //! Synapse 3 migration records carry set-1 scan codes in Makecode. The
 //! version 4 editor stores virtual keys there and has a separate ScanCode.
 use super::{Node, Step, child, text};
-use crate::{
-    bindings::keycodes::scan,
-    synapse::{editor_rows, multimedia},
-};
+use crate::synapse::{editor_rows, multimedia};
 use anyhow::{Context, Result, bail, ensure};
 
 pub(super) struct Format {
     pub legacy: bool,
     pub sequence: bool,
+    pub uncertain_keys: bool,
     explicit_v4: bool,
+}
+
+// The Windows set-1 codes for F13 through F23 are contiguous. F24 is
+// separate. A bare Makecode 118 could also be a virtual F7, so only use
+// this interpretation when the XML format or ScanCode confirms it.
+fn scan(code: i64, extended: bool) -> Result<u8> {
+    match (code, extended) {
+        (0x64..=0x6e, false) => Ok(104 + (code - 0x64) as u8),
+        (0x76, false) => Ok(115),
+        _ => crate::bindings::keycodes::scan(code, extended),
+    }
 }
 
 impl Format {
@@ -26,31 +35,31 @@ impl Format {
         let mut tap = false;
         let mut extended_release = false;
         let mut movement = false;
+        let mut ambiguous = false;
         // Unversioned exports from other editors may contain virtual keys.
         // Change the interpretation only with evidence of the old schema.
         for e in list.children().filter(|e| e.is_element()) {
             let kind = child(e, "Type").and_then(|n| n.text()).map(str::trim);
             current |= kind == Some("actionBar")
-                || child(e, "ScanCode").is_some()
-                || child(e, "flag").is_some();
+                || text(e, "ScanCode").is_some()
+                || text(e, "flag").is_some();
             migration |= child(e, "MouseMovement").is_some()
                 || (kind != Some("0") && child(e, "Delay").is_some());
             movement |= kind == Some("3");
             if matches!(kind, Some("1" | "2")) {
                 // A one-key recording may have no delay or extension tag.
                 // Use the scan table when a virtual key would be invalid.
-                let scan_only = version.is_none()
+                if version.is_none()
                     && !current
                     && !migration
-                    && text(e, "Makecode")
-                        .and_then(|s| s.parse::<u16>().ok())
-                        .is_some_and(|code| {
-                            multimedia::vk(code).is_none()
-                                && editor_rows::virtual_usage(code, false, false).is_err()
-                                && scan(i64::from(code), false).is_ok()
-                        });
-                migration |= scan_only
-                    || text(e, "IsExtended").is_some()
+                    && let Some(code) = text(e, "Makecode").and_then(|s| s.parse::<u16>().ok())
+                    && let Ok(usage) = scan(i64::from(code), false)
+                {
+                    let vk = editor_rows::virtual_usage(code, false, false).ok();
+                    migration |= multimedia::vk(code).is_none() && vk.is_none();
+                    ambiguous |= vk != Some(usage);
+                }
+                migration |= text(e, "IsExtended").is_some()
                     || matches!(text(e, "MouseButton"), Some("45" | "46"));
                 tap |= text(e, "State") == Some("2");
                 extended_release |= text(e, "State") == Some("3");
@@ -61,6 +70,7 @@ impl Format {
         // command. Version 4 uses bit 1 for extended keys instead.
         Ok(Self {
             legacy,
+            uncertain_keys: version.is_none() && !current && !legacy && ambiguous,
             sequence: sequence || legacy && tap && !extended_release && !movement,
             explicit_v4: version == Some("4"),
         })
@@ -137,6 +147,99 @@ mod tests {
     use super::super::decode;
     use super::*;
     use crate::bindings::MacroPart;
+
+    #[test]
+    fn old_function_keys_use_set_one_only_with_scan_evidence() -> Result<()> {
+        // The 2020 export identifies F24 as Makecode 118, with IsExtended
+        // on another event. Use a separate synthetic sequence here.
+        // https://insider.razer.com/systems-14/fn-key-other-key-customization-14869
+        for (usage, code) in (104..=115).zip((0x64..=0x6e).chain([0x76])) {
+            #[cfg(windows)]
+            assert_eq!(unsynapsed_base::keycodes::code(usage), Some(code));
+            let doc = format!(
+                r#"<Macro><Name>Example</Name><MacroEvents>
+              <MacroEvent><Type>1</Type><KeyEvent><Makecode>{code}</Makecode></KeyEvent></MacroEvent>
+              <MacroEvent><Type>1</Type><KeyEvent><Makecode>{code}</Makecode><State>1</State></KeyEvent></MacroEvent>
+              <MacroEvent><Type>1</Type><KeyEvent><Makecode>29</Makecode><IsExtended>true</IsExtended></KeyEvent></MacroEvent>
+              <MacroEvent><Type>1</Type><KeyEvent><Makecode>29</Makecode><State>1</State><IsExtended>true</IsExtended></KeyEvent></MacroEvent>
+            </MacroEvents></Macro>"#
+            );
+            assert_eq!(
+                decode(doc.as_bytes())?[0].steps,
+                [
+                    Step::Down(usage),
+                    Step::Up(usage),
+                    Step::Down(228),
+                    Step::Up(228)
+                ]
+            );
+        }
+        let unmarked = br#"<Macro><Name>Ambiguous</Name><MacroEvents>
+          <MacroEvent><Type>1</Type><KeyEvent><Makecode>118</Makecode></KeyEvent></MacroEvent>
+          <MacroEvent><Type>1</Type><KeyEvent><Makecode>118</Makecode><State>1</State></KeyEvent></MacroEvent>
+        </MacroEvents></Macro>"#;
+        let record = super::super::parse(unmarked)?.remove(0);
+        assert!(record.uncertain_keys);
+        assert_eq!(record.steps, [Step::Down(64), Step::Up(64)]);
+        assert!(scan(0x6f, false).is_err());
+        assert!(scan(0x76, true).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn versionless_xml_uses_the_complete_record_and_warns_on_an_ambiguous_single_key() -> Result<()>
+    {
+        // Structure checked against the public 2024 exports at
+        // https://gist.github.com/myl7/085db70b12a75e8973ce3ae082c1365a .
+        // Synthetic names, identifiers, actions and timings throughout.
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("legacy.XML");
+        let doc = r#"<?xml version="1.0" encoding="utf-8"?>
+          <Macro xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:xsd="http://www.w3.org/2001/XMLSchema">
+            <Name>Example</Name><Guid>example</Guid>
+            <MacroEvents>
+              <MacroEvent><Type>1</Type><KeyEvent><Makecode>65</Makecode></KeyEvent></MacroEvent>
+              <MacroEvent><Type>2</Type><MouseEvent><MouseButton>3</MouseButton><State>0</State></MouseEvent></MacroEvent>
+              <MacroEvent><Type>2</Type><Delay>27</Delay><MouseEvent><MouseButton>3</MouseButton><State>1</State></MouseEvent></MacroEvent>
+              <MacroEvent><Type>1</Type><Delay>35</Delay><KeyEvent><Makecode>65</Makecode><State>1</State></KeyEvent></MacroEvent>
+            </MacroEvents>
+            <IsFolder>false</IsFolder><FolderGuid>folder</FolderGuid>
+          </Macro>"#;
+        std::fs::write(&path, doc)?;
+        for input in [&path, &dir.path().to_owned()] {
+            let group = crate::synapse::read_group(std::slice::from_ref(input))?;
+            assert!(group.warnings.is_empty());
+            assert_eq!(
+                group.drafts[0].steps,
+                [
+                    Step::Down(64),
+                    Step::Buttons(4),
+                    Step::Delay(27),
+                    Step::Buttons(0),
+                    Step::Delay(35),
+                    Step::Up(64),
+                ]
+            );
+        }
+        let short = r#"<Macro><Name>Key</Name><MacroEvents>
+          <MacroEvent><Type>1</Type><KeyEvent><Makecode>65</Makecode></KeyEvent></MacroEvent>
+          <MacroEvent><Type>1</Type><KeyEvent><Makecode>65</Makecode><State>1</State></KeyEvent></MacroEvent>
+        </MacroEvents></Macro>"#;
+        std::fs::write(&path, short)?;
+        let group = crate::synapse::read_group(std::slice::from_ref(&path))?;
+        assert_eq!(group.drafts[0].steps, [Step::Down(4), Step::Up(4)]);
+        assert_eq!(group.warnings.len(), 1);
+        assert!(group.warnings[0].contains("virtual keys"));
+        let current = short.replace(
+            "<KeyEvent>",
+            "<KeyEvent><ScanCode>29</ScanCode><flag>2</flag>",
+        );
+        std::fs::write(&path, current)?;
+        let group = crate::synapse::read_group(&[path])?;
+        assert!(group.warnings.is_empty());
+        assert_eq!(group.drafts[0].steps, [Step::Down(228), Step::Up(228)]);
+        Ok(())
+    }
 
     #[test]
     fn old_makecode_and_horizontal_wheel_use_migration_ids() -> Result<()> {

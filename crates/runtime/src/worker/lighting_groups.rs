@@ -9,6 +9,7 @@ impl Job {
             | Self::Scene(_)
             | Self::QuickLighting(_)
             | Self::Emote(Some(_))
+            | Self::Switchblade(..)
             | Self::ReviewOnboard(_)
             | Self::StoreOnboard(_)
             | Self::Edit(_, _, Area::Lights | Area::All, ..)
@@ -30,6 +31,8 @@ impl Session {
             self.lighting = Default::default();
             self.live = Default::default();
             self.panels.relinquish();
+            self.games = Default::default();
+            self.headset_lights.relinquish();
             self.adaptive = Default::default();
             self.global = Default::default();
             self.backlight = Default::default();
@@ -115,6 +118,7 @@ impl Session {
             Job::Backlight(r) => self.require_app_lighting(r.pid)?,
             Job::LightingRule(r) if r.target.is_some() => self.require_app_lighting(r.pid)?,
             Job::Emote(Some(_)) => self.require_app_lighting(crate::catalog::emote::PID)?,
+            Job::Switchblade(unit, _) => self.require_app_lighting(unit.pid)?,
             Job::QuickLighting(plan) => self.require_app_lighting(plan.pid)?,
             Job::Change(c) if c.control == Control::CoolingLights => {
                 self.require_app_lighting(c.pid)?
@@ -135,6 +139,7 @@ impl Session {
             }
             _ => {}
         }
+        self.yield_game_lights(job)?;
         let pid = match job {
             Job::PowerLight(r) if r.action != crate::catalog::system::follow::Action::Stop => {
                 self.adaptive.stop(Some(r.pid), &mut self.panels)?;
@@ -179,6 +184,7 @@ impl Session {
         let mut rows = editor.read_via(pid, &self.radios)?;
         self.adaptive.overlay(pid, editor, &mut rows);
         self.panels.overlay(pid, editor, &mut rows);
+        self.headset_lights.overlay(pid, editor, &mut rows);
         self.extra.overlay_audio(pid, &mut rows);
         Ok(rows)
     }
@@ -200,7 +206,7 @@ impl Session {
             .filter(|pid| self.owners.get(pid) != Some(&Owner::Windows))
             .collect()
     }
-    fn require_app_lighting(&self, pid: u16) -> Result<()> {
+    pub(super) fn require_app_lighting(&self, pid: u16) -> Result<()> {
         anyhow::ensure!(
             self.owners.get(&pid) != Some(&Owner::Windows),
             "Windows Dynamic Lighting is selected. Switch to UnSynapsed in Settings → UnSynapsed → Device lighting."
@@ -213,6 +219,7 @@ impl Session {
             "Refresh the device before switching lighting control."
         );
         let owner = dynamic_lighting::switch(pid, expected, || {
+            self.yield_game_pid(pid)?;
             self.extra.stop_power(pid)?;
             self.adaptive.stop(Some(pid), &mut self.panels)?;
             self.panels.stop(None, None, Some(pid))
@@ -249,6 +256,8 @@ impl Session {
                     l.verify()?;
                     let slot = l.slot()?;
                     ensure!(slot == expected, "Active mouse profile changed");
+                    self.games.stop_target(target);
+                    self.live.stop_game(l, target)?;
                     let scope = Scope {
                         pid: connection.pid,
                         slot: Some(slot),
@@ -286,6 +295,7 @@ impl Session {
                 );
                 #[cfg(windows)]
                 self.require_app_lighting(pid)?;
+                self.yield_game_pid(pid)?;
                 self.adaptive.brightness(
                     &mut self.panels,
                     &self.radios,

@@ -142,6 +142,16 @@ impl Link {
             l.alt = number(b, 9)?;
             l.effect = 6
         }
+        if slot == 0 {
+            // The editor groups several wave speeds and clamps reactive
+            // timings. A live effect must be restorable without rounding.
+            // Ignore only the unused padding of a fixed-size response.
+            ensure!(
+                b.starts_with(&effect_data(0, b[1], l)),
+                "Cannot preserve the exact live effect on zone {}",
+                b[1]
+            );
+        }
         Ok(Effect::Known(l))
     }
 

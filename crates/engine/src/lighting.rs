@@ -184,7 +184,7 @@ impl Lighting {
     pub fn overriding(&self, target: Target) -> bool {
         self.active
             .get(&target)
-            .is_some_and(|rule| rule.zones.values().any(|z| z.base != z.last))
+            .is_some_and(|rule| rule.scale != 100 || rule.zones.values().any(|z| z.base != z.last))
     }
     pub fn options(&self) -> BTreeMap<Target, LightOptions> {
         self.active
@@ -263,11 +263,22 @@ impl Lighting {
             zones,
         }))
     }
-    pub fn tick(&mut self, l: &mut Link) -> Result<()> {
+    pub fn tick(
+        &mut self,
+        l: &mut Link,
+        before_dim: impl FnMut(&mut Link, Target) -> Result<()>,
+    ) -> Result<()> {
         if self.active.is_empty() {
             return Ok(());
         }
-        let a = activity::sample();
+        self.update(l, activity::sample(), before_dim)
+    }
+    fn update(
+        &mut self,
+        l: &mut Link,
+        a: Activity,
+        mut before_dim: impl FnMut(&mut Link, Target) -> Result<()>,
+    ) -> Result<()> {
         if self.pointer.is_some() && a.pointer.is_some() && a.pointer != self.pointer {
             self.moved = Some(Instant::now());
         }
@@ -282,6 +293,12 @@ impl Lighting {
                 self.stop(l, target)?;
                 anyhow::bail!("Display status is unavailable in this desktop session");
             }
+            // Return the game's temporary color before changing brightness.
+            // Otherwise the ownership check on exit would see our own dim
+            // as another controller taking over and strand the game color.
+            if percent != 100 && r.scale == 100 {
+                before_dim(l, target)?;
+            }
             if let Err(e) = r.change(l, percent) {
                 let _ = self.stop(l, target);
                 return Err(e).context("Lighting stopped. Check the current brightness");
@@ -294,6 +311,54 @@ impl Lighting {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn chroma_exit_during_display_sleep_returns_the_original_color_and_raw_level() -> Result<()> {
+        use crate::chroma::{Kind, fixture};
+        use crate::live_effects::LiveEffects;
+        let mut link = LiveEffects::lit_mock()?;
+        let before = link.read_light_raw(DOCK_ZONE, 0)?;
+        let mut live = LiveEffects::default();
+        let mut lighting = Lighting::default();
+        lighting.active.insert(
+            Target::Dock,
+            Rule {
+                scale: 100,
+                slot: 1,
+                options: LightOptions {
+                    display: true,
+                    ..Default::default()
+                },
+                zones: [(
+                    DOCK_ZONE,
+                    Zone {
+                        base: before.1,
+                        last: before.1,
+                    },
+                )]
+                .into(),
+            },
+        );
+        let paint = fixture(
+            Kind::Link,
+            serde_json::json!({"effect":"CHROMA_STATIC","param":{"color":0x123456}}),
+        );
+        live.game(&mut link, Target::Dock, 1, &paint, true)?;
+        live.tick(&mut link, None, &lighting)?;
+        assert_ne!(link.read_light_raw(DOCK_ZONE, 0)?.0.rgb, before.0.rgb);
+        for off in [true, true, false] {
+            let state = Activity {
+                display_off: Some(off),
+                ..Default::default()
+            };
+            lighting.update(&mut link, state, |l, t| live.stop_game(l, t))?;
+            assert!(!live.animated());
+            assert_eq!(lighting.overriding(Target::Dock), off);
+            let (light, raw) = link.read_light_raw(DOCK_ZONE, 0)?;
+            assert_eq!(light.rgb, before.0.rgb);
+            assert_eq!(raw, if off { 0 } else { before.1 });
+        }
+        Ok(())
+    }
     #[test]
     fn overrides_restore_raw_levels_and_yield_to_other_controllers() {
         let mut link = crate::simulation::mock(false);

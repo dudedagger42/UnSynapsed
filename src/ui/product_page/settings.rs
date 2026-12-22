@@ -7,6 +7,10 @@ use crate::{
 };
 use std::collections::BTreeMap;
 mod adaptive;
+#[cfg(target_os = "linux")]
+mod app_audio;
+#[cfg(target_os = "linux")]
+pub(crate) use app_audio::app_audio_routes;
 mod boss;
 mod display;
 mod equalizer;
@@ -687,6 +691,16 @@ impl App {
         else {
             return;
         };
+        let slot = self.active_catalog_slot(p.pid).unwrap_or(0);
+        let active = self
+            .hardware
+            .polling
+            .get(&p.pid)
+            .and_then(|rows| rows.iter().find(|row| row.slot == slot || row.slot == 0))
+            .copied();
+        if c.profile_polling_slot().is_some() && active.is_none() {
+            return;
+        }
         let limit = self.hardware.rate_limit(p.pid);
         let saved_key = crate::catalog::polling::preference(p.pid);
         let legacy = key("Performance", "Polling Rate", "Full-Screen Polling Rate");
@@ -697,7 +711,11 @@ impl App {
             _ => None,
         };
         let initial = match reading {
-            Some((_, Ok(Value::Polling(hz)), _)) => Some(*hz),
+            Some((_, Ok(Value::Polling(hz)), _))
+                if *hz <= limit && c.rates_for(p.pid).contains(hz) =>
+            {
+                Some(*hz)
+            }
             _ => None,
         };
         ui.add_space(12.);
@@ -718,13 +736,7 @@ impl App {
                 }
             }
         });
-        let slot = self.active_catalog_slot(p.pid).unwrap_or(0);
-        if let Some(status) = self
-            .hardware
-            .polling
-            .get(&p.pid)
-            .and_then(|rows| rows.iter().find(|row| row.slot == slot || row.slot == 0))
-        {
+        if let Some(status) = active {
             caption(ui, status.label());
             if primary(ui, "Stop switching", self.pending.is_none()) {
                 self.send(Job::StopRate(p.pid, status.slot));
@@ -954,7 +966,7 @@ impl App {
             return;
         }
         if instructions::handles(p.model, section, g.name) {
-            self.device_instructions(ui, p.model, g.name);
+            self.device_instructions(ui, p, g.name);
             return;
         }
         if g.name == "In-Call Audio Mix" {
@@ -1051,7 +1063,10 @@ impl App {
                 }
                 return;
             }
-            if g.name == "Brightness" && p.pid == crate::catalog::hanbo::PID {
+            if g.name == "Brightness"
+                && (p.pid == crate::catalog::hanbo::PID
+                    || crate::catalog::speakers::v2::lighting(p.pid))
+            {
                 self.product_controls(ui, p.pid, Some((section, g.name)));
                 return;
             }
@@ -1335,7 +1350,13 @@ impl App {
                     ui.label(&self.hardware.message);
                     ui.add_space(6.);
                 }
-                if crate::catalog::scenes::candidate(p.pid) && section == "Lighting" && p.pid != crate::catalog::hanbo::PID {
+                #[cfg(target_os = "linux")]
+                if !preview && self.hardware.selected == Some(p.pid) && self.hardware.connected.contains(&p.pid) {
+                    self.app_audio_card(ui, p, section, &form);
+                }
+                if crate::catalog::scenes::candidate(p.pid) && section == "Lighting"
+                    && p.pid != crate::catalog::hanbo::PID && !crate::catalog::speakers::v2::lighting(p.pid)
+                {
                     self.quick_lighting_apply(ui, p.pid, &mut form);
                     ui.add_space(12.);
                 }
@@ -1405,6 +1426,64 @@ mod tests {
                 .profile_values(&prefs)
                 .any(|(_, v)| matches!(v, Value::Effect(..)))
         );
+    }
+
+    #[test]
+    fn tournament_controller_keeps_sidetone_and_system_playback_separate_from_lighting() {
+        use crate::catalog::{
+            Value,
+            kraken::INLINE,
+            levels::{Flow, binding},
+            valkyrie::SIDE,
+        };
+        let app = App::workspace(&Context::default());
+        let p = &PRODUCTS[&INLINE];
+        let playback = binding(p, Flow::Playback).unwrap();
+        assert!(instructions::handles(p.model, playback.tab, playback.group));
+        assert!(
+            groups(&app, p, playback.tab)
+                .iter()
+                .any(|g| g.name == playback.group)
+        );
+        let mic = groups(&app, p, "Mic");
+        let monitor = mic.iter().find(|card| card.hardware == Some(SIDE)).unwrap();
+        assert!(monitor.fields.is_empty());
+        assert_eq!(monitor.model_fields.len(), 2);
+        assert!(groups(&app, p, "Lighting").is_empty());
+        let mut prefs = Preferences::from([
+            (
+                key("Lighting", "Effects", "Quick Effect"),
+                Preference::Choice("Static".into()),
+            ),
+            (
+                key("Lighting", "Effects", "Color"),
+                Preference::Color([2, 3, 4]),
+            ),
+            (key("Mic", SIDE, SIDE), Preference::Number(50)),
+        ]);
+        assert!(p.profile_values(&prefs).next().is_none());
+        for (enabled, level) in [(true, 8), (false, 0)] {
+            prefs.insert(key("Mic", SIDE, "Enabled"), Preference::Toggle(enabled));
+            assert!(
+                p.profile_values(&prefs)
+                    .eq([("Sidetone level", Value::MonitorLevel(level))])
+            );
+        }
+    }
+
+    #[test]
+    fn tournament_controller_instructions_fit_without_a_connected_device() {
+        let ctx = Context::default();
+        let mut app = App::workspace(&ctx);
+        let p = &PRODUCTS[&crate::catalog::kraken::INLINE];
+        for width in [220., 300., 405., 550.] {
+            crate::ui::offscreen_frame(&ctx, RawInput::default(), |ui| {
+                ui.set_width(width);
+                app.device_instructions(ui, p, "Volume Level");
+                assert!(ui.min_rect().width() <= width + 1.);
+            });
+            assert!(app.pending.is_none());
+        }
     }
 
     #[test]

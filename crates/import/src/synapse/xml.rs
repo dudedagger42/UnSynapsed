@@ -14,6 +14,7 @@ pub(super) struct Record {
     pub(super) name: String,
     guid: Option<String>,
     pub(super) delay_mode: u8,
+    pub(super) uncertain_keys: bool,
     steps: Vec<Step>,
 }
 
@@ -228,6 +229,7 @@ fn parse_at(bytes: &[u8], canvas: impl FnOnce() -> Canvas) -> Result<Vec<Record>
         out.push(Record {
             name: name.to_owned(),
             guid,
+            uncertain_keys: format.uncertain_keys,
             delay_mode: child(m, "DelaySetting")
                 .and_then(|v| v.text()?.trim().parse::<u8>().ok())
                 .filter(|n| *n <= 3)

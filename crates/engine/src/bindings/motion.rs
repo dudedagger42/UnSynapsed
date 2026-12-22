@@ -148,9 +148,12 @@ impl super::Sequence {
     /// An older import may have stored the same points as separate
     /// cursor/delay rows. Reuse that entry and all its existing bindings.
     pub fn same_import(&self, other: &Self) -> bool {
-        if self.name != other.name {
-            return false;
-        }
+        self.name == other.name && self.same_actions(other)
+    }
+
+    /// Compare editor actions, including exact waits and verified call names.
+    /// Encoding would flatten loops and reject valid desktop-only actions.
+    pub fn same_actions(&self, other: &Self) -> bool {
         fn events(s: &[Step]) -> impl Iterator<Item = Step> + '_ {
             s.iter().flat_map(|step| {
                 let path = if let Step::Path(path) = step {

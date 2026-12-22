@@ -47,7 +47,11 @@ impl Field {
         }
     }
     pub fn native(self, p: &Product) -> bool {
-        self.available(p.model) && p.controls.contains(&self.control())
+        // Linked games can only use reversible selectors. The Nommo V2
+        // family saves EQ changes and the X can erase the custom bands.
+        self.available(p.model)
+            && p.controls.contains(&self.control())
+            && !(self == Output && super::speakers::v2::supported(p.pid))
     }
     pub fn choices(self, p: &Product) -> Vec<Mode> {
         if !self.available(p.model) {

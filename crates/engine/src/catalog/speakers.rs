@@ -6,6 +6,7 @@ use anyhow::{Result, bail, ensure};
 
 pub mod nommo;
 pub mod presets;
+pub mod v2;
 const TX: u8 = 0x1f;
 const CUSTOM: u8 = 16;
 

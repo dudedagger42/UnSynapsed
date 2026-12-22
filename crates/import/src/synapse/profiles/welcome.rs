@@ -19,10 +19,20 @@ pub(super) fn stage(
     lib: &Library,
     profiles: bool,
     macros: bool,
+    read: impl FnMut(&str, &mut Vec<String>) -> Result<Vec<Value>>,
+) -> Result<(Library, String)> {
+    stage_selected(lib, profiles, macros, &Default::default(), read)
+}
+
+pub(super) fn stage_selected(
+    lib: &Library,
+    profiles: bool,
+    macros: bool,
+    choices: &reuse::Choices,
     mut read: impl FnMut(&str, &mut Vec<String>) -> Result<Vec<Value>>,
 ) -> Result<(Library, String)> {
     ensure!(profiles || macros, "Select profiles or macros to import");
-    let mut batch = Batch::new(lib);
+    let mut batch = Batch::new(lib, choices);
     let mut load = |store: &str, category: &str, warnings: &mut Vec<String>| {
         match read(store, warnings) {
             // Setup can still offer the other category for review. A profile-only
@@ -122,6 +132,7 @@ pub(super) fn stage(
             ));
         }
     }
+    batch.session.verify()?;
     batch.place_new_macros(lib, |warnings| read("editorProfiles", warnings));
     let notes = records::summary(&batch.warnings);
     ensure!(
@@ -135,7 +146,14 @@ pub(super) fn stage(
         ));
     }
     if !batch.renamed.is_empty() {
-        summary.push("Name conflicts kept separate".into());
+        summary.push(
+            if choices.0.is_empty() {
+                "Name conflicts kept separate"
+            } else {
+                "Imported names and reused macros"
+            }
+            .into(),
+        );
         summary.extend(batch.renamed);
     }
     Ok((batch.out, format!("{}{notes}", summary.join("\n"))))
@@ -157,10 +175,20 @@ fn named_macros(batch: &mut Batch, records: &[Value]) -> usize {
             continue;
         };
         let imported = match record["guid"].as_str() {
-            Some(id) if !id.is_empty() && counts[id] == 1 => {
-                resolve_macro(id, records, &mut batch.names, &mut batch.out)
-            }
-            _ => actions::import_macro(record, records, &mut batch.names, &mut batch.out),
+            Some(id) if !id.is_empty() && counts[id] == 1 => resolve_macro(
+                id,
+                records,
+                &mut batch.names,
+                &mut batch.out,
+                &mut batch.session,
+            ),
+            _ => actions::import_macro(
+                record,
+                records,
+                &mut batch.names,
+                &mut batch.out,
+                &mut batch.session,
+            ),
         };
         match imported {
             Ok(local) => {
@@ -324,6 +352,134 @@ mod tests {
     }
 
     #[test]
+    fn reuse_precedes_nested_guid_and_both_profile_layer_collision_checks() -> Result<()> {
+        use crate::bindings::{Sequence, Step::*};
+        let before = Library {
+            macros: vec![
+                Sequence {
+                    name: "Leaf".into(),
+                    steps: vec![Delay(7)],
+                },
+                Sequence {
+                    name: "Saved".into(),
+                    steps: vec![Delay(42)],
+                },
+            ],
+            ..Default::default()
+        };
+        let mut docs = vec![];
+        let mut profile = example();
+        let shift = &mut profile["sidePanelMappings"]["12ButtonSide"][1];
+        *shift = json!({"inputID":"KEY_1","isHyperShift":true,"outputType":"macroGroup",
+                       "macroGroup":{"guid":"child","macroPlaybackOption":"Once"}});
+        for pid in [WIRED, 167] {
+            docs.extend(source(pid, profile.clone()));
+        }
+        let records = vec![
+            json!({"name":"Parent","guid":"g","appEngine":{"events":[
+                {"type":"macro","flag":0,"guid":"child"}
+            ]}}),
+            sequence("child", "Leaf", 42),
+        ];
+        let mut snapshot = Snapshot::default();
+        for (name, rows) in [
+            ("nodes", docs),
+            ("macros", records),
+            ("editorProfiles", vec![]),
+        ] {
+            snapshot.stores.insert(
+                name.to_owned(),
+                Store {
+                    rows: Ok(rows),
+                    warnings: vec![],
+                },
+            );
+        }
+        let choices = reuse::Choices([("Leaf (2)".into(), "Saved".into())].into());
+        for (product, all) in [(None, true), (None, false), (Some(167), false)] {
+            let mut run = |lib: &Library, policy: &reuse::Choices| {
+                snapshot
+                    .preview(None, lib, product, true, all, policy)
+                    .map(|r| r.0)
+            };
+            let kept = run(&before, &Default::default())?;
+            assert_eq!(kept.macros.len(), 4);
+            let rows = reuse::matches(&before, &kept);
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].incoming, "Leaf (2)");
+            assert_eq!(rows[0].candidates.as_slice(), ["Saved"]);
+            let after = run(&before, &choices)?;
+            assert_eq!(&after.macros[..2], before.macros);
+            assert_eq!(after.macros.len(), 3);
+            assert_eq!(after.macros[2].steps, [Macro("Saved".into())]);
+            let layers = &after.products[&167].entries["First"];
+            assert_eq!(layers[0]["side-3-KEY_2"].name.as_deref(), Some("Parent"));
+            assert_eq!(layers[1]["side-3-KEY_1"].name.as_deref(), Some("Saved"));
+            if product.is_none() {
+                assert_eq!(after.profiles[0].macro_names[&65], "Parent");
+                assert_eq!(after.profiles[0].macro_names[&320], "Saved");
+            } else {
+                assert!(after.profiles.is_empty());
+            }
+            assert_eq!(run(&after, &choices)?, after);
+            assert_eq!(run(&kept, &Default::default())?, kept);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn choosing_one_guid_never_consumes_another_with_the_same_source_name() -> Result<()> {
+        use crate::bindings::{Sequence, Step::*};
+        let before = Library {
+            macros: vec![Sequence {
+                name: "Saved".into(),
+                steps: vec![Delay(14)],
+            }],
+            ..Default::default()
+        };
+        let mut docs = vec![];
+        let mut profile = example();
+        profile["sidePanelMappings"]["12ButtonSide"][1] = json!({
+            "inputID":"KEY_1","isHyperShift":true,"outputType":"macroGroup",
+            "macroGroup":{"guid":"other","macroPlaybackOption":"Once"}
+        });
+        for pid in [WIRED, 167] {
+            docs.extend(source(pid, profile.clone()));
+        }
+        let mut records = vec![sequence("g", "Shared", 14), sequence("other", "Shared", 31)];
+        for all in [true, false] {
+            for _ in 0..2 {
+                records.reverse();
+                let run = |lib: &Library, choices: &reuse::Choices| {
+                    stage_selected(lib, true, all, choices, |store, _| {
+                        Ok(match store {
+                            "nodes" => docs.clone(),
+                            "macros" => records.clone(),
+                            _ => vec![],
+                        })
+                    })
+                    .map(|v| v.0)
+                };
+                let default = run(&before, &Default::default())?;
+                let rows = reuse::matches(&before, &default);
+                assert_eq!(rows.len(), 1);
+                let selected = reuse::Choices([(rows[0].incoming.clone(), "Saved".into())].into());
+                let result = run(&before, &selected)?;
+                assert_eq!(result.macros.len(), 2);
+                assert_eq!(result.macros[1].steps, [Delay(31)]);
+                let preserved = &result.macros[1].name;
+                assert_eq!(result.profiles[0].macro_names[&65], "Saved");
+                assert_eq!(&result.profiles[0].macro_names[&320], preserved);
+                let layers = &result.products[&167].entries["First"];
+                assert_eq!(layers[0]["side-3-KEY_2"].name.as_deref(), Some("Saved"));
+                assert_eq!(layers[1]["side-3-KEY_1"].name.as_ref(), Some(preserved));
+                assert_eq!(run(&result, &selected)?, result);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn profile_first_keeps_dates_and_folders_for_only_new_referenced_macros() -> Result<()> {
         let product = &PRODUCTS[&167];
         let docs = source(product.model, example());
@@ -352,9 +508,15 @@ mod tests {
         let (mut first, _) = stage(&lib, true, false, read)?;
         assert_eq!(
             first,
-            stage_buttons(product, &lib, &docs, &rows, Vec::new(), |_| Ok(
-                folders.clone()
-            ))?
+            stage_buttons(
+                product,
+                &lib,
+                &docs,
+                &rows,
+                Vec::new(),
+                &Default::default(),
+                |_| Ok(folders.clone())
+            )?
             .0
         );
         assert_eq!(
@@ -393,7 +555,7 @@ mod tests {
                 {"type":"macro","flag":0,"guid":"a"}
             ]}}),
         ];
-        assert!(resolve_macro("a", &rows, &mut names, &mut out).is_err());
+        assert!(resolve_macro("a", &rows, &mut names, &mut out, &mut Default::default()).is_err());
         assert!(out.macros.is_empty());
         assert!(names.is_empty());
     }

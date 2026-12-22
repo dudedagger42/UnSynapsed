@@ -1,7 +1,7 @@
 //! A Pod EQ shortcut belongs to a specific USB speaker endpoint. Only
 //! products with a separate, verified bank selector are eligible.
 use super::{Control, Curve, Link, Result, Value, ensure};
-use crate::catalog::{PRODUCTS, levels::outputs};
+use crate::catalog::{PRODUCTS, Session, game_audio, levels::outputs};
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
 
@@ -43,7 +43,7 @@ impl Bank {
 pub fn banks(pid: u16) -> &'static [Bank] {
     use Bank::*;
     match pid {
-        0x570 | 0x5a2 | 0xf66 => &[Game, Movie, Music, Custom],
+        super::v2::PRO | 0x570 | 0x5a2 | 0xf66 => &[Game, Movie, Music, Custom],
         0x5ab | 0x5ad => &[Default, Game, Movie, Music, Custom],
         _ => &[],
     }
@@ -75,12 +75,18 @@ impl Choice {
     }
     fn next(self, pid: u16, from: u8) -> Option<Bank> {
         let presets = banks(pid);
-        let current = presets.iter().position(|p| p.index() == from)?;
-        Some(match self {
-            Self::Up => presets[(current + presets.len() - 1) % presets.len()],
-            Self::Down => presets[(current + 1) % presets.len()],
-            Self::Specific(bank) => *presets.iter().find(|&&b| b == bank)?,
-        })
+        let current = presets.iter().position(|p| p.index() == from);
+        match self {
+            Self::Up => Some(presets[(current? + presets.len() - 1) % presets.len()]),
+            Self::Down => Some(presets[(current? + 1) % presets.len()]),
+            Self::Specific(bank) => {
+                // The Pro can report Default, but has no verified selector
+                // or cycle position for it. An explicit recall can leave it.
+                let known =
+                    current.is_some() || (pid == super::v2::PRO && from == Bank::Default.index());
+                (known && presets.contains(&bank)).then_some(bank)
+            }
+        }
     }
 }
 
@@ -115,6 +121,21 @@ impl Action {
         );
         self.switch(&mut link)
     }
+    // A shortcut uses its own link. Keep the matching editor's EQ in sync
+    // with the verified readback, revoking only that control on failure.
+    pub fn finish(
+        self,
+        editor: &mut Session,
+        result: Result<Value, String>,
+    ) -> Result<Value, String> {
+        let report = game_audio::Report {
+            pid: self.target.pid,
+            control: Control::PlaybackEq,
+            result,
+        };
+        report.refresh(editor);
+        report.result
+    }
     pub(in crate::catalog) fn switch(self, link: &mut Link) -> Result<Value> {
         ensure!(
             self.valid() && self.target.pid == link.pid,
@@ -124,6 +145,7 @@ impl Action {
         let current = c.read(link)?;
         let index = |v| match v {
             Value::SpeakerEq(curve) => Some(curve.preset()),
+            Value::NommoEq(eq) => Some(eq.preset.index()),
             Value::BandEq(b) => Some(b.index),
             _ => None,
         };
@@ -147,6 +169,10 @@ impl Action {
                 b.index = next.index();
                 Value::BandEq(b.selection())
             }
+            Value::NommoEq(mut eq) if link.pid == super::v2::PRO => {
+                eq.preset = next;
+                Value::NommoEq(eq)
+            }
             _ => anyhow::bail!("Unknown speaker equalizer."),
         };
         c.change(link, current, value)?;
@@ -164,7 +190,7 @@ mod tests {
     use super::*;
     #[test]
     fn preset_order_uses_menu_order_and_excludes_unsupported_default() {
-        for pid in [0x570, 0x5a2, 0xf66, 0x5ab, 0x5ad] {
+        for pid in [super::super::v2::PRO, 0x570, 0x5a2, 0xf66, 0x5ab, 0x5ad] {
             assert!(PRODUCTS[&pid].controls.contains(&Control::PlaybackEq));
             assert_eq!(Choice::Down.next(pid, 1), Some(Bank::Movie));
             assert_eq!(Choice::Up.next(pid, 2), Some(Bank::Movie));
@@ -174,6 +200,21 @@ mod tests {
             assert!(Choice::Down.next(pid, 255).is_none());
         }
         assert!(Choice::Specific(Bank::Default).next(0x570, 1).is_none());
-        assert!(Choice::Up.next(0x55a, 1).is_none());
+        for pid in [0x55b, 0x55c, 0x55d, 0x55e] {
+            assert!(Choice::Up.next(pid, 1).is_none());
+        }
+    }
+    #[test]
+    fn pro_default_is_only_a_starting_point_for_explicit_recall() {
+        let pid = super::super::v2::PRO;
+        let from = Bank::Default.index();
+        for &bank in banks(pid) {
+            assert_eq!(Choice::Specific(bank).next(pid, from), Some(bank));
+            assert_eq!(Choice::Specific(bank).next(pid, 255), None);
+        }
+        for choice in [Choice::Up, Choice::Down, Choice::Specific(Bank::Default)] {
+            assert_eq!(choice.next(pid, from), None);
+        }
+        assert_eq!(Choice::Specific(Bank::Music).next(0x570, from), None);
     }
 }

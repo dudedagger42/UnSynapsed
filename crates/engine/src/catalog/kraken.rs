@@ -1,25 +1,43 @@
-//! USB Kraken lighting uses output/input reports, not the 90-byte feature
-//! report protocol. Wire formats and supported PIDs are documented here:
+//! Kraken lighting and the Tournament Edition USB controller use paired
+//! output and input reports. Lighting register references:
 //! https://github.com/openrazer/openrazer/blob/master/driver/razerkraken_driver.h
 //! https://github.com/openrazer/openrazer/blob/master/driver/razerkraken_driver.c
-//! Edits only touch RAM. The TE USB controller has a separate monitor level.
+//! For 1532:0520, Synapse product 1312 selects AudioKrakenTE (interface 5).
+//! Its get/setSidetoneVolume use a single RAM byte at 0x1277. The physical
+//! controller's THX indicator is separate from decorative headset lighting.
+//! https://apps.razer.com/synapse/products/1312/mw/AudioKrakenTE.ff11f2fdb12390a3ddd9.js
+//! https://github.com/openrazer/openrazer/issues/2472 (USB and HID descriptors)
+//! https://github.com/openrazer/openrazer/issues/836#issuecomment-877762693 (interface 5)
+//! https://github.com/openrazer/openrazer/issues/836#issuecomment-887771574 (0..=16)
 use super::{Change, Control, Value};
 use anyhow::{Context, Result, bail, ensure};
 
-#[derive(Clone, Copy)]
-pub(super) struct Layout {
-    mode: u16,
-    pub(super) rgb: Option<u16>,
+pub const INLINE: u16 = 0x0520;
+const MONITOR: Control = Control::Sidetone(super::sidetone::Field::Inline);
+const MIC_LEVEL: u16 = 0x1277;
+
+pub(super) fn route(pid: u16) -> Option<(i32, Control)> {
+    if pid == INLINE {
+        return Some((5, MONITOR));
+    }
+    let rgb = layout(pid)?.rgb.is_some();
+    Some((3, Control::Kraken { rgb }))
 }
 
-pub(super) fn layout(pid: u16) -> Result<Layout> {
+#[derive(Clone, Copy)]
+struct Layout {
+    mode: u16,
+    rgb: Option<u16>,
+}
+
+fn layout(pid: u16) -> Option<Layout> {
     let (mode, rgb) = match pid {
         0x0501 | 0x0506 => (0x1008, None),
         0x0504 => (0x1008, Some(0x15de)),
-        0x0510 | 0x0520 | 0x0527 | 0x0560 => (0x172d, Some(0x1741)),
-        _ => bail!("No headset lighting protocol for {pid:04X}"),
+        0x0510 | 0x0527 | 0x0560 => (0x172d, Some(0x1741)),
+        _ => return None,
     };
-    Ok(Layout { mode, rgb })
+    Some(Layout { mode, rgb })
 }
 
 trait Reports {
@@ -41,8 +59,9 @@ fn settle(data: &[u8; 37]) {
 #[cfg(not(target_os = "macos"))]
 impl Reports for hidapi::HidDevice {
     fn output(&mut self, data: &[u8; 37]) -> Result<()> {
-        self.send_output_report(data)?;
+        let sent = self.send_output_report(data);
         settle(data);
+        sent?;
         Ok(())
     }
     fn input(&mut self, data: &mut [u8; 34], timeout: i32) -> Result<usize> {
@@ -53,9 +72,9 @@ impl Reports for hidapi::HidDevice {
 #[cfg(target_os = "macos")]
 impl Reports for crate::mac::Headset {
     fn output(&mut self, data: &[u8; 37]) -> Result<()> {
-        self.send(data)?;
+        let sent = self.send(data);
         settle(data);
-        Ok(())
+        sent
     }
     fn input(&mut self, data: &mut [u8; 34], timeout: i32) -> Result<usize> {
         self.receive(data, timeout)
@@ -200,12 +219,16 @@ fn read<const N: usize>(io: &mut dyn Reports, address: u16) -> Result<[u8; N]> {
     Ok(data[1..=N].try_into()?)
 }
 
-fn write(io: &mut dyn Reports, address: u16, bytes: &[u8]) -> Result<()> {
-    idle(io)?;
+fn write_request(address: u16, bytes: &[u8]) -> [u8; 37] {
     let mut report = request(address, bytes.len() as u8);
     report[1] = 0x40;
     report[5..5 + bytes.len()].copy_from_slice(bytes);
-    io.output(&report)
+    report
+}
+
+fn write(io: &mut dyn Reports, address: u16, bytes: &[u8]) -> Result<()> {
+    idle(io)?;
+    io.output(&write_request(address, bytes))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -252,116 +275,86 @@ impl Layout {
 pub(super) struct Session {
     pub(super) pid: u16,
     io: Box<dyn Reports>,
-    initial: Option<State>,
-    monitor: Option<u8>,
+    initial: Option<Reading>,
 }
 
-#[cfg(not(target_os = "macos"))]
-fn open_reports(pid: u16) -> Result<Box<dyn Reports>> {
-    let api = hidapi::HidApi::new()?;
-    let mut devices = api
-        .device_list()
-        .filter(|d| crate::catalog::units::hid(d))
-        .filter(|d| d.vendor_id() == 0x1532 && d.product_id() == pid && d.interface_number() == 3);
-    let d = devices
-        .next()
-        .context("No matching USB headset interface")?;
-    ensure!(
-        devices.all(|other| cfg!(target_os = "linux") && d.path() == other.path()),
-        "Multiple matching headset interfaces. Connect only one device of this type"
-    );
-    Ok(Box::new(crate::catalog::units::open_hid(d, &api)?))
+#[derive(Clone, Copy)]
+enum Reading {
+    Lighting(State),
+    Monitor(u8),
 }
 
-pub const INLINE: u16 = 0x520;
-pub const MONITOR: Control = Control::Sidetone(super::sidetone::Field::Inline);
-const MIC_LEVEL: u16 = 0x1277;
-
-// The inline controller has one 0..=16 RAM register. Muting it and
-// restoring the previous level is one operation, never a system mute.
+// Volume zero turns off monitoring without muting the microphone.
 fn sidetone(io: &mut dyn Reports) -> Result<u8> {
     let [level] = read(io, MIC_LEVEL)?;
     ensure!(
         level <= 16 && read::<1>(io, MIC_LEVEL)? == [level],
         "Unexpected or changing microphone monitor level"
     );
+    idle(io)?;
     Ok(level)
 }
 pub(super) fn open(pid: u16) -> Result<(Session, super::Readings)> {
-    let layout = layout(pid)?;
+    let (interface, _) = route(pid).context("Unknown Kraken interface")?;
     #[cfg(not(target_os = "macos"))]
-    let io = open_reports(pid)?;
+    let io = Box::new(super::audio::open_usb(pid, interface)?);
     #[cfg(target_os = "macos")]
-    let io = Box::new(crate::mac::Headset::open(pid)?);
-    snapshot(pid, layout, io)
+    let io = Box::new(crate::mac::Headset::open(pid, interface)?);
+    snapshot(pid, io)
 }
-fn snapshot(
-    pid: u16,
-    layout: Layout,
-    mut io: Box<dyn Reports>,
-) -> Result<(Session, super::Readings)> {
-    let mut rows = vec![];
-    let monitor = if pid == INLINE {
+fn snapshot(pid: u16, mut io: Box<dyn Reports>) -> Result<(Session, super::Readings)> {
+    let (_, control) = route(pid).context("Unknown Kraken interface")?;
+    let (initial, value) = if pid == INLINE {
         let level = sidetone(&mut *io).context("Read the USB audio controller's sidetone")?;
-        rows.push((MONITOR, Ok(Value::MonitorLevel(level))));
-        Some(level)
-    } else {
-        None
-    };
-    let light = layout.snapshot(&mut *io);
-    let initial = light.as_ref().ok().copied();
-    rows.insert(
-        0,
         (
-            Control::Kraken {
-                rgb: layout.rgb.is_some(),
-            },
-            light
-                .and_then(|v| layout.value(v))
-                .map_err(|e| format!("{e:#}")),
-        ),
-    );
+            Some(Reading::Monitor(level)),
+            Ok(Value::MonitorLevel(level)),
+        )
+    } else {
+        let layout = layout(pid).context("No headset lighting on this connection")?;
+        let light = layout.snapshot(&mut *io);
+        (
+            light.as_ref().ok().copied().map(Reading::Lighting),
+            light.and_then(|v| layout.value(v)),
+        )
+    };
     Ok((
-        Session {
-            pid,
-            io,
-            initial,
-            monitor,
-        },
-        rows,
+        Session { pid, io, initial },
+        vec![(control, value.map_err(|e| format!("{e:#}")))],
     ))
 }
 
 impl Session {
-    fn change_monitor(mut self, change: Change) -> Result<()> {
-        let Some(start) = self.monitor else {
-            bail!("Read microphone monitoring first")
-        };
+    fn change_monitor(mut self, start: u8, change: Change) -> Result<()> {
         let Value::MonitorLevel(next @ 0..=16) = change.next else {
             bail!("Unsupported sidetone level")
         };
         ensure!(
             self.pid == INLINE
                 && change.pid == self.pid
+                && change.control == MONITOR
                 && change.previous == Value::MonitorLevel(start)
                 && start != next
                 && sidetone(&mut *self.io)? == start,
             "Microphone monitoring changed. Refresh the device."
         );
-        write(&mut *self.io, MIC_LEVEL, &[next])
-            .context("Sidetone may have changed. Refresh the audio controller.")?;
-        ensure!(
-            sidetone(&mut *self.io)? == next,
-            "The controller did not confirm the requested sidetone."
-        );
+        let io = &mut *self.io;
+        // A failed transfer may have reached the controller. Read back on
+        // the same handle before reporting success or failure. Never resend.
+        let sent = io.output(&write_request(MIC_LEVEL, &[next]));
+        let actual = sidetone(io).context("Sidetone may have changed. Refresh the controller.")?;
+        if actual != next {
+            sent.context("Sidetone write failed. Refresh the controller.")?;
+            bail!("The controller did not confirm the requested sidetone.");
+        }
         Ok(())
     }
     pub(super) fn apply(mut self, change: Change) -> Result<()> {
-        if change.control == MONITOR {
-            return self.change_monitor(change);
-        }
-        let initial = self.initial.context("Read headset lighting again")?;
-        let layout = layout(self.pid)?;
+        let initial = match self.initial.context("Read headset controls again")? {
+            Reading::Monitor(level) => return self.change_monitor(level, change),
+            Reading::Lighting(state) => state,
+        };
+        let layout = layout(self.pid).context("No headset lighting on this connection")?;
         let control = Control::Kraken {
             rgb: layout.rgb.is_some(),
         };
@@ -417,7 +410,10 @@ impl Session {
 mod tests {
     use super::mailbox::{Framing, Inbox};
     use super::*;
-    use std::{cell::RefCell, rc::Rc};
+    use std::{
+        cell::{Cell, RefCell},
+        rc::Rc,
+    };
 
     #[test]
     fn unnumbered_oled_input_does_not_relax_the_numbered_report_checks() {
@@ -520,7 +516,6 @@ mod tests {
         mode: u16,
         rgb: Option<u16>,
         current: State,
-        monitor: u8,
         writes: Writes,
         pending: Option<[u8; 33]>,
         ignore_writes: bool,
@@ -533,16 +528,13 @@ mod tests {
             assert_eq!(data[0], 4);
             assert!(data[5 + length..].iter().all(|v| *v == 0));
             let is_mode = address == self.mode;
-            let is_monitor = address == MIC_LEVEL;
-            assert!(is_mode || is_monitor || Some(address) == self.rgb);
+            assert!(is_mode || Some(address) == self.rgb);
             match data[1] {
                 0 => {
-                    assert_eq!(length, if is_mode || is_monitor { 1 } else { 4 });
+                    assert_eq!(length, if is_mode { 1 } else { 4 });
                     let mut reply = [0; 33];
                     reply[0] = 5;
-                    if is_monitor {
-                        reply[1] = self.monitor;
-                    } else if is_mode {
+                    if is_mode {
                         reply[1] = self.current.mode;
                     } else {
                         reply[1..5].copy_from_slice(&self.current.colour);
@@ -550,12 +542,10 @@ mod tests {
                     self.pending = Some(reply);
                 }
                 0x40 => {
-                    assert_eq!(length, if is_mode || is_monitor { 1 } else { 3 });
+                    assert_eq!(length, if is_mode { 1 } else { 3 });
                     self.writes.borrow_mut().push(data[..5 + length].to_vec());
                     if !self.ignore_writes {
-                        if is_monitor {
-                            self.monitor = data[5];
-                        } else if is_mode {
+                        if is_mode {
                             self.current.mode = data[5];
                         } else {
                             self.current.colour[..3].copy_from_slice(&data[5..8]);
@@ -580,12 +570,12 @@ mod tests {
         let (mode, rgb) = match pid {
             0x501 | 0x506 => (0x1008, None),
             0x504 => (0x1008, Some(0x15de)),
-            _ => (0x172d, Some(0x1741)),
+            0x510 | 0x527 | 0x560 => (0x172d, Some(0x1741)),
+            _ => panic!("No lighting on this model"),
         };
         Device {
             mode,
             rgb,
-            monitor: 0,
             current: State {
                 mode: 0,
                 colour: if rgb.is_some() {
@@ -606,12 +596,11 @@ mod tests {
             rgb: device.rgb.is_some(),
         };
         assert_eq!(super::super::PRODUCTS[&pid].controls[0], control);
-        let previous = layout(pid)?.value(initial)?;
+        let previous = layout(pid).unwrap().value(initial)?;
         Session {
             pid,
             io: Box::new(device),
-            initial: Some(initial),
-            monitor: None,
+            initial: Some(Reading::Lighting(initial)),
         }
         .apply(Change {
             pid,
@@ -621,14 +610,74 @@ mod tests {
         })
     }
 
+    #[derive(Default, Clone)]
+    struct Inline {
+        level: Rc<Cell<u8>>,
+        writes: Writes,
+        reads: Rc<Cell<usize>>,
+        pending: Option<u8>,
+        ignore: bool,
+        lost_ack: bool,
+    }
+    impl Reports for Inline {
+        fn output(&mut self, data: &[u8; 37]) -> Result<()> {
+            assert!(self.pending.is_none());
+            assert!(data[6..].iter().all(|&v| v == 0));
+            match data[..6] {
+                [4, 0, 1, 0x12, 0x77, 0] => {
+                    self.reads.set(self.reads.get() + 1);
+                    self.pending = Some(self.level.get());
+                }
+                [4, 0x40, 1, 0x12, 0x77, level @ 0..=16] => {
+                    self.writes.borrow_mut().push(data[..6].to_vec());
+                    if !self.ignore {
+                        self.level.set(level);
+                    }
+                    ensure!(!self.lost_ack, "USB timeout");
+                }
+                _ => panic!("Unexpected TE request {data:?}"),
+            }
+            Ok(())
+        }
+        fn input(&mut self, data: &mut [u8; 34], timeout: i32) -> Result<usize> {
+            if let Some(level) = self.pending.take() {
+                data[..2].copy_from_slice(&[5, level]);
+                return Ok(33);
+            }
+            assert_eq!(timeout, 0);
+            Ok(0)
+        }
+    }
+
     #[test]
-    fn inline_monitor_only_writes_one_verified_ram_byte() -> Result<()> {
+    fn tournament_edition_routes_only_the_usb_controller_monitor() {
         let p = &super::super::PRODUCTS[&INLINE];
-        assert!(p.controls.contains(&MONITOR));
+        assert_eq!(p.connection_id(), "USB 1532:0520");
+        assert!(p.name.contains("Kraken Tournament Edition 2019"));
+        assert!(p.name.contains("USB Audio Controller"));
+        for alias in [
+            "kraken te",
+            "razer usb audio controller",
+            "rz04-0205",
+            "game/chat balance",
+        ] {
+            assert!(p.matches_setting(alias));
+        }
+        assert_eq!(p.interface, Some(5));
+        assert_eq!(p.controls, [MONITOR]);
+        assert!(layout(INLINE).is_none());
+        assert!(!p.tabs().contains(&"Lighting"));
+        assert!(p.tabs().contains(&"Mic"));
+        assert_eq!(MONITOR.tab_for(INLINE), "Mic");
+        assert_eq!(p.model, INLINE);
         for raw in 0..=16 {
             use super::super::sidetone::{display, raw as level};
             assert_eq!(level(INLINE, display(INLINE, raw)), Some(raw));
         }
+    }
+
+    #[test]
+    fn inline_monitor_only_writes_one_verified_ram_byte() -> Result<()> {
         for (old, requested, ignored, ok) in [
             (8, 0, false, true),
             (0, 16, false, true),
@@ -637,17 +686,15 @@ mod tests {
             (8, 8, false, false),
             (8, 10, true, false),
         ] {
-            let mut device = setup(INLINE);
-            device.monitor = if old == 0 { 0 } else { 8 };
-            device.ignore_writes = ignored;
-            let log = device.writes.clone();
-            let (session, rows) = snapshot(INLINE, layout(INLINE)?, Box::new(device))?;
-            assert_eq!(rows.len(), 2);
-            assert_eq!(rows[1].0, MONITOR);
-            assert_eq!(
-                rows[1].1,
-                Ok(Value::MonitorLevel(if old == 0 { 0 } else { 8 }))
-            );
+            let device = Inline {
+                ignore: ignored,
+                ..Default::default()
+            };
+            let before = if old == 0 { 0 } else { 8 };
+            device.level.set(before);
+            let (session, rows) = snapshot(INLINE, Box::new(device.clone()))?;
+            assert_eq!(rows, [(MONITOR, Ok(Value::MonitorLevel(before)))]);
+            assert!(device.writes.borrow().is_empty());
             let change = Change {
                 pid: INLINE,
                 control: MONITOR,
@@ -656,20 +703,132 @@ mod tests {
             };
             assert_eq!(session.apply(change).is_ok(), ok);
             if ok || ignored {
-                assert_eq!(*log.borrow(), [[4, 64, 1, 0x12, 0x77, requested]]);
+                assert_eq!(*device.writes.borrow(), [[4, 64, 1, 0x12, 0x77, requested]]);
+                assert_eq!(device.reads.get(), 6);
             } else {
-                assert!(log.borrow().is_empty());
+                assert!(device.writes.borrow().is_empty());
             }
         }
-        let mut dev = setup(INLINE);
-        dev.monitor = 17;
-        assert!(snapshot(INLINE, layout(INLINE)?, Box::new(dev)).is_err());
+        let dev = Inline::default();
+        dev.level.set(17);
+        assert!(snapshot(INLINE, Box::new(dev)).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn inline_monitor_rechecks_identity_control_and_live_baseline() -> Result<()> {
+        let change = Change {
+            pid: INLINE,
+            control: MONITOR,
+            previous: Value::MonitorLevel(0),
+            next: Value::MonitorLevel(8),
+        };
+        let device = Inline::default();
+        for invalid in [
+            Change {
+                pid: 0x527,
+                ..change
+            },
+            Change {
+                control: Control::Kraken { rgb: true },
+                ..change
+            },
+            Change {
+                next: Value::Toggle(true),
+                ..change
+            },
+        ] {
+            let (session, _) = snapshot(INLINE, Box::new(device.clone()))?;
+            assert!(session.apply(invalid).is_err());
+        }
+        let (session, _) = snapshot(INLINE, Box::new(device.clone()))?;
+        device.level.set(9);
+        assert!(session.apply(change).is_err());
+        assert!(device.writes.borrow().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn inline_monitor_rejects_malformed_changing_and_pending_input() {
+        struct Reply {
+            requests: usize,
+            length: usize,
+            id: u8,
+            level: u8,
+        }
+        impl Reports for Reply {
+            fn output(&mut self, data: &[u8; 37]) -> Result<()> {
+                assert_eq!(data[..5], [4, 0, 1, 0x12, 0x77]);
+                self.requests += 1;
+                Ok(())
+            }
+            fn input(&mut self, data: &mut [u8; 34], timeout: i32) -> Result<usize> {
+                if timeout == 0 {
+                    return Ok(0);
+                }
+                if self.requests == 1 {
+                    data[..2].copy_from_slice(&[5, 8]);
+                    return Ok(33);
+                }
+                data[..2].copy_from_slice(&[self.id, self.level]);
+                Ok(self.length)
+            }
+        }
+        for (length, id, level) in [(33, 8, 8), (0, 5, 8), (32, 5, 8), (34, 5, 8), (33, 5, 9)] {
+            let reply = Reply {
+                requests: 0,
+                length,
+                id,
+                level,
+            };
+            assert!(snapshot(INLINE, Box::new(reply)).is_err());
+        }
+        let stale = Inline {
+            pending: Some(8),
+            ..Default::default()
+        };
+        assert!(snapshot(INLINE, Box::new(stale.clone())).is_err());
+        assert_eq!(stale.reads.get(), 0);
+        assert!(stale.writes.borrow().is_empty());
+    }
+
+    #[test]
+    fn lost_monitor_ack_requires_a_fresh_read_and_never_repeats_the_write() -> Result<()> {
+        for ignore in [true, false] {
+            let device = Inline {
+                ignore,
+                lost_ack: true,
+                ..Default::default()
+            };
+            device.level.set(12);
+            let (session, _) = snapshot(INLINE, Box::new(device.clone()))?;
+            let change = Change {
+                pid: INLINE,
+                control: MONITOR,
+                previous: Value::MonitorLevel(12),
+                next: Value::MonitorLevel(5),
+            };
+            assert_eq!(session.apply(change).is_ok(), !ignore);
+            assert_eq!(device.writes.borrow().len(), 1);
+            assert_eq!(device.reads.get(), 6);
+            if !ignore {
+                let (fresh, _) = snapshot(INLINE, Box::new(device.clone()))?;
+                fresh.apply(Change {
+                    previous: change.next,
+                    next: change.previous,
+                    ..change
+                })?;
+                assert_eq!(device.level.get(), 12);
+                assert_eq!(device.writes.borrow().len(), 2);
+                assert_eq!(device.reads.get(), 12);
+            }
+        }
         Ok(())
     }
 
     #[test]
     fn headset_protocol_uses_only_the_listed_led_addresses() {
-        assert!(layout(0x519).is_err());
+        assert!(layout(0x519).is_none());
         for pid in [0x501, 0x506] {
             let dev = setup(pid);
             let writes = dev.writes.clone();
@@ -677,7 +836,7 @@ mod tests {
             assert_eq!(*writes.borrow(), [[4, 0x40, 1, 0x10, 8, 1]]);
             assert!(apply(pid, setup(pid), Value::Effect(1, [12; 3])).is_err());
         }
-        for pid in [0x504, 0x510, 0x520, 0x527, 0x560] {
+        for pid in [0x504, 0x510, 0x527, 0x560] {
             for (id, bits) in [(1, 1), (2, 0x0b), (3, 5)] {
                 let dev = setup(pid);
                 let writes = dev.writes.clone();
@@ -705,8 +864,7 @@ mod tests {
             Some(super::super::SpecialSession::Kraken(Session {
                 pid,
                 io: Box::new(dev),
-                initial: Some(initial),
-                monitor: None,
+                initial: Some(Reading::Lighting(initial)),
             })),
             None,
         );

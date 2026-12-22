@@ -2,6 +2,34 @@ use super::{
     dsp::{Sink, Tap},
     *,
 };
+
+#[test]
+fn audio_workers_resolve_endpoints_for_the_selected_usb_unit() {
+    use crate::catalog::units::{Scope, Unit, selected};
+
+    let (route, _) = route();
+    let mut workers = [b"left".as_slice(), b"right".as_slice()].map(|port| {
+        let unit = Unit::new(route.pid, port, 1);
+        Scope::Device(unit).run(|| {
+            Session::spawn(
+                route,
+                "test".into(),
+                Mix::default(),
+                Mode::Live,
+                move |_| {
+                    assert_eq!(selected(), Some(unit));
+                    Ok(())
+                },
+            )
+            .unwrap()
+        })
+    });
+    assert_eq!(selected(), None);
+    for worker in &mut workers {
+        worker.handle.take().unwrap().join().unwrap().unwrap();
+    }
+}
+
 fn route() -> (Route, outputs::Endpoints) {
     (
         Route {

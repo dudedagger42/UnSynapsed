@@ -25,10 +25,7 @@ pub(super) fn read(io: &mut dyn Reports) -> Result<Value> {
     io.output(&data)?;
     let b = io.input(150)?;
     ensure!(
-        (b.len() == 33 || (cfg!(windows) && b.len() > 33 && b[33..].iter().all(|v| *v == 0)))
-            && b[0..2] == [65, 129]
-            && b[2] <= 1
-            && b[3] == 1,
+        matches!(b.len(), 13 | 15 | 33) && b[0..2] == [65, 129] && b[2] <= 1 && b[3] == 1,
         "Unexpected headset lighting reply"
     );
     let flag = if b[4] == 2 { b[5] } else { 0 };

@@ -36,10 +36,15 @@ pub fn supported(pid: u16) -> bool {
 }
 pub fn route(pid: u16, input: &Channel, output: outputs::Key) -> Route {
     Route {
-        pid,
-        front: None,
         rear: Some(output),
+        ..input_route(pid, input)
+    }
+}
+pub fn input_route(pid: u16, input: &Channel) -> Route {
+    Route {
+        pid,
         source: Some(outputs::key(&input.id)),
+        ..Route::default()
     }
 }
 pub(super) fn ready(r: Route, list: &outputs::List) -> bool {
@@ -55,7 +60,7 @@ pub(super) fn ready(r: Route, list: &outputs::List) -> bool {
 pub(super) struct Input {
     pub name: String,
     #[cfg(target_os = "linux")]
-    pub index: u32,
+    pub index: Option<u32>,
 }
 fn choose(r: Route, inputs: Vec<Channel>) -> Result<Channel> {
     let mut selected = inputs
@@ -68,27 +73,36 @@ fn choose(r: Route, inputs: Vec<Channel>) -> Result<Channel> {
 }
 pub(super) fn resolve(r: Route) -> Result<Input> {
     let ch = choose(r, backend::list(r.pid, Flow::Capture)?)?;
+    input(&ch.id)
+}
+fn input(channel: &str) -> Result<Input> {
     #[cfg(windows)]
-    let name = ch.id.rsplit_once('|').map(|(_, id)| id);
+    let name = channel.rsplit_once('|').map(|(_, id)| id);
     #[cfg(target_os = "macos")]
-    let name = ch.id.split_once(':').map(|(_, uid)| uid);
+    let name = channel.split_once(':').map(|(_, uid)| uid);
     #[cfg(target_os = "linux")]
     let (index, name) = {
-        let (prefix, order) = ch.id.rsplit_once(':').context("Invalid channel list")?;
+        let (prefix, order) = channel.rsplit_once(':').context("Invalid channel list")?;
         ensure!(!order.is_empty(), "Missing microphone channels");
         let (prefix, id) = prefix.rsplit_once(':').context("Invalid source")?;
         ensure!(
             id.starts_with("alsa_input.") && !id.ends_with(".monitor"),
             "Choose a hardware microphone."
         );
-        (
-            prefix
-                .rsplit_once(':')
-                .context("Invalid source index")?
-                .1
-                .parse::<u32>()?,
-            Some(id),
-        )
+        // The native PipeWire backend's final number is an object serial,
+        // not a Pulse source index. Resolve that exact source by name.
+        let index = if prefix.starts_with("pipewire:") {
+            None
+        } else {
+            Some(
+                prefix
+                    .rsplit_once(':')
+                    .context("Invalid source index")?
+                    .1
+                    .parse::<u32>()?,
+            )
+        };
+        (index, Some(id))
     };
     let name = name
         .filter(|s| !s.is_empty())
@@ -103,6 +117,23 @@ pub(super) fn resolve(r: Route) -> Result<Input> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pipewire_serial_cannot_be_used_as_a_pulse_source_index() -> Result<()> {
+        let pulse = input("/sys/devices/usb:2:15:alsa_input.usb-Razer.mono:mono")?;
+        let native = input(
+            r#"pipewire:/sys/devices/usb:2:48:7254893010:alsa_input.usb-Razer.mono:["MONO"]"#,
+        )?;
+        assert_eq!(pulse.name, native.name);
+        assert_eq!(pulse.index, Some(15));
+        assert_eq!(native.index, None);
+        assert!(input("pipewire:usb:2:3:4:alsa_output.usb-Razer.monitor:mono").is_err());
+        assert!(input("pipewire:usb:2:3:4:alsa_input.usb-Razer.monitor:mono").is_err());
+        assert!(input("usb:2:3:virtual.input:mono").is_err());
+        Ok(())
+    }
+
     #[test]
     fn microphone_must_be_selected_unique_unmuted_and_still_connected() {
         let ch = Channel {

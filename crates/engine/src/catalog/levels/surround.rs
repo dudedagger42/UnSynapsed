@@ -307,17 +307,26 @@ impl Session {
             mode != Mode::Live || route.source.is_some() || mix.delay >= 0,
             "A negative offset needs an independent source for the front speakers."
         );
+        Self::spawn(route, profile, mix, mode, move |bus| {
+            let devices = route.resolve(&backend::endpoints(super::Flow::Playback)?, mode)?;
+            if bus.stopped() {
+                return Ok(());
+            }
+            play(devices, bus, mode)
+        })
+    }
+    fn spawn(
+        route: Route,
+        profile: String,
+        mix: Mix,
+        mode: Mode,
+        run: impl FnOnce(Shared) -> Result<()> + Send + 'static,
+    ) -> Result<Self> {
         let shared = Shared::new(mix);
         let bus = shared.clone();
         let handle = thread::Builder::new()
-            .name("speaker-playback".into())
-            .spawn(move || {
-                let devices = route.resolve(&backend::endpoints(super::Flow::Playback)?, mode)?;
-                if bus.stopped() {
-                    return Ok(());
-                }
-                play(devices, bus, mode)
-            })?;
+            .name("audio-processing".into())
+            .spawn(crate::catalog::units::scoped(move || run(bus)))?;
         Ok(Self {
             route,
             mode,

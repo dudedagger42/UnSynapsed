@@ -63,7 +63,7 @@ pub(super) fn read(docs: &[Value], pid: u16, warnings: &mut Vec<String>) -> Vec<
             warnings.push(format!("Skipped {pid:04X} · missing profile index"));
             continue;
         };
-        // Device-wide calibration and sound settings live in main.json
+        // Device-wide calibration, power and sound settings live in main.json
         // beside profiles/. Per-profile values always take precedence.
         let path = format!("{device}main.json");
         let shared = docs
@@ -102,6 +102,8 @@ pub(super) fn read(docs: &[Value], pid: u16, warnings: &mut Vec<String>) -> Vec<
                             "calibration",
                             "powerSaving",
                             "powerSavingValue",
+                            "lowPowerMode",
+                            "lowBatteryEffects",
                             "dimLighting",
                             "configurableVoicePrompt",
                             "audioVoicePromptControl",

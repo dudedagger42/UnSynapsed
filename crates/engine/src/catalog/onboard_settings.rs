@@ -9,6 +9,31 @@ use std::collections::BTreeMap;
 const ALL_LEVELS: &str = "Lighting brightness";
 const ALL_EFFECTS: &str = "Quick effect";
 
+// Trinity's rzDevice25.getBrightness resolves "all regions" through 0F/80
+// before 0F/84. Region 0 is the SET destination. Check every LED in Razer's
+// DeviceManifest_103_0, since a single level must never mask distinct values.
+fn trinity_brightness(l: &mut Link, slot: u8) -> Result<Value> {
+    let tx = 0x1f;
+    let data = l.request(tx, 15, 0x80, 80, &[])?;
+    let mut zones = super::region_records(&data)?
+        .chunks_exact(5)
+        .filter(|row| *row != [0; 5])
+        .map(|row| row[0])
+        .collect::<Vec<_>>();
+    zones.sort_unstable();
+    ensure!(zones == [1, 4, 17], "Unexpected Trinity lighting regions");
+    let mut common = None;
+    for zone in zones {
+        let level = Control::Zone { tx, zone }.read_at(l, slot)?;
+        ensure!(
+            common.is_none_or(|v| v == level),
+            "Wheel, logo and side brightness differ. Check the individual zones"
+        );
+        common = Some(level);
+    }
+    common.context("No Trinity brightness reading")
+}
+
 // Imported unified lighting lives in preference fields. Preserve the user's
 // more specific edits and expand unified requests only after reading the
 // actual decorative regions and checking their effect masks.
@@ -111,6 +136,17 @@ impl Control {
     // Ordinary edits use the selected physical profile. Legacy LED, live
     // and device-global selectors have separate meanings and stay untouched.
     pub(super) fn edit_slot(self, l: &mut Link) -> Result<u8> {
+        if let Self::FastPolling {
+            query: super::polling::Query::Profile { slot, receiver },
+            ..
+        } = self
+        {
+            ensure!(
+                l.io.paired_receiver() == receiver && onboard::active(l)? == slot,
+                "Active polling profile changed. Read controls again"
+            );
+            return Ok(slot);
+        }
         if matches!(self, Self::FastPolling { .. }) && super::polling::profile_keyboard(l.pid) {
             return Ok(onboard::baseline(l)?.unwrap_or(1));
         }
@@ -185,16 +221,16 @@ impl Control {
                 stages::decode_slot(&stages::fetch_slot(l, tx, slot)?, max, slot)
             }
             Self::ProfilePolling(p) => p.read_slot(l, slot),
-            Self::FastPolling { tx, .. } => {
-                // Paired receivers and keyboards reserve a second byte
-                // for the returned divisor. Keep legacy direct requests.
-                let len = if l.io.paired_receiver().is_some() {
-                    2
-                } else {
-                    super::polling::request_size(l.pid)
-                };
-                let [id, code] = l.request(tx, 0, 0xc0, len, &[slot])?[..] else {
-                    bail!("Invalid polling response")
+            Self::FastPolling { tx, query, .. } => {
+                let len = query.size(l, slot)?;
+                // The mouse handles both GETs. On 0091/00C3 only the saved
+                // SET uses the distinct FF address in store_tx.
+                let reply = l.request(tx, 0, 0xc0, len, &[slot])?;
+                let [id, code] = reply[..] else {
+                    bail!(
+                        "Polling selector {slot} returned {} bytes, expected 2",
+                        reply.len()
+                    )
                 };
                 ensure!(
                     id == slot && code.is_power_of_two(),
@@ -202,13 +238,16 @@ impl Control {
                 );
                 let hz = 8000 / u16::from(code);
                 ensure!(
-                    self.rates_for(l.pid).contains(&hz)
-                        || l.io.paired_receiver().is_some()
-                            && super::polling::saved_rate(l.pid, hz),
+                    self.rates_for(l.pid).contains(&hz) || super::polling::saved_rate(l.pid, hz),
                     "Unsupported polling rate"
                 );
                 Ok(Value::Polling(hz))
             }
+            Self::Brightness {
+                tx: 0x3f,
+                extended: true,
+                zone: 0,
+            } if l.pid == 0x67 => trinity_brightness(l, slot),
             Self::Brightness {
                 tx,
                 extended: true,
@@ -308,19 +347,7 @@ impl Control {
             }
             (Self::Stages { tx, max }, _) => stages::update(l, tx, max, slot, before, target)?,
             (Self::ProfilePolling(p), Value::Polling(hz)) => p.write_slot(l, slot, hz)?,
-            (Self::FastPolling { tx, store_tx, .. }, Value::Polling(hz)) => {
-                ensure!(
-                    super::polling::fits_link(l, hz),
-                    "This receiver cannot use {hz} Hz"
-                );
-                l.request(
-                    store_tx.unwrap_or(tx),
-                    0,
-                    0x40,
-                    2,
-                    &[slot, (8000 / hz) as u8],
-                )?;
-            }
+            (Self::FastPolling { .. }, Value::Polling(hz)) => self.set_fast(l, slot, hz)?,
             (
                 Self::Brightness {
                     tx,
@@ -332,6 +359,11 @@ impl Control {
             ) => {
                 if matches!(self, Self::Zone { .. }) {
                     ensure!(regions(l, tx)?.contains(&self), "Lighting zone changed");
+                } else if l.pid == 0x67 && zone == 0 {
+                    ensure!(
+                        tx == 0x3f && trinity_brightness(l, slot)? == before,
+                        "Trinity lighting changed. Read the profile again"
+                    );
                 }
                 l.request(tx, 15, 4, 3, &[slot, zone, raw])?;
             }
@@ -568,6 +600,14 @@ pub fn review(l: &mut Link, slot: u8, settings: &BTreeMap<String, Value>) -> Res
         });
         plan.included
             .push(format!("{} · {}", control.label(), target.display()));
+    }
+    if l.pid == 0x67
+        && let Some(master) = lights.get(&0)
+    {
+        ensure!(
+            lights.values().all(|level| level == master),
+            "Choose either matching brightness or individual Trinity zone levels"
+        );
     }
     // A master brightness command may replace all individual zone values.
     // Set it first and verify all of the requested zones at the end. The

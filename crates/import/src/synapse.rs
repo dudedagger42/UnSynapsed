@@ -70,6 +70,9 @@ pub fn read_group(paths: &[PathBuf]) -> Result<Group> {
     }
     for record in &xml {
         folders.set_delay_mode(&record.name, record.delay_mode);
+        if record.uncertain_keys {
+            warnings.push(format!("“{}” has versionless XML key codes that can mean different keys. These rows use virtual keys. Check them in the editor before assigning.", record.name));
+        }
     }
     record_delays(&mut folders, &engine);
     out.extend(xml::resolve(xml)?);
@@ -200,6 +203,14 @@ fn convert(records: &[Value]) -> Result<Vec<Sequence>> {
 /// Stage all changes on a copy, and only replace the editor state after an
 /// atomic save and read-back. Reimporting identical macros is a no-op.
 pub fn merge_preview(lib: &Library, group: Group) -> Result<(Library, String)> {
+    merge_selected(lib, &group, &Default::default())
+}
+
+pub fn merge_selected(
+    lib: &Library,
+    group: &Group,
+    choices: &crate::model::reuse::Choices,
+) -> Result<(Library, String)> {
     let Group {
         drafts: seqs,
         folders,
@@ -208,17 +219,28 @@ pub fn merge_preview(lib: &Library, group: Group) -> Result<(Library, String)> {
     let mut next = lib.clone();
     let n = seqs.len();
     let steps: usize = seqs.iter().map(|s| s.steps.len()).sum();
-    let names = next.merge_group(&seqs)?;
+    let names = next.merge_group(seqs, choices)?;
     let new = &next.macros[lib.macros.len()..];
     let added = new.len();
-    next.folders.import(&folders, new, Some(&names));
+    next.folders.import(folders, new, Some(&names));
     let mut report = format!(
-        "{n} macros · {steps} steps · {added} added · {} already saved. Mouse unchanged.",
+        "{n} macros · {steps} steps · {added} added · {} already saved or reused. Device unchanged.",
         n - added
     );
+    for seq in seqs {
+        let inactive = seq
+            .steps
+            .iter()
+            .filter(|s| matches!(s, Step::LegacyMacro(_)))
+            .count();
+        if inactive > 0 {
+            let label = if inactive == 1 { "call" } else { "calls" };
+            report.push_str(&format!("\n“{}” has {inactive} inactive macro {label}. Select each target in the editor to confirm it.", seq.name));
+        }
+    }
     for note in warnings {
         report.push('\n');
-        report.push_str(&note);
+        report.push_str(note);
     }
     Ok((next, report))
 }

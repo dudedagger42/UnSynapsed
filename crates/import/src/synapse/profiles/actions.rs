@@ -257,6 +257,7 @@ pub(super) fn resolve_macro(
     macros: &[Value],
     names: &mut BTreeMap<String, String>,
     out: &mut Library,
+    session: &mut reuse::Session,
 ) -> Result<String> {
     if let Some(local) = names.get(guid) {
         return Ok(local.clone());
@@ -264,7 +265,7 @@ pub(super) fn resolve_macro(
     let mut matches = macros.iter().filter(|entry| entry["guid"] == guid);
     let record = matches.next().context("Missing macro")?;
     ensure!(matches.next().is_none(), "Ambiguous macro GUID");
-    let local = import_macro(record, macros, names, out)?;
+    let local = import_macro(record, macros, names, out, session)?;
     names.insert(guid.into(), local.clone());
     Ok(local)
 }
@@ -276,6 +277,7 @@ pub(super) fn import_macro(
     macros: &[Value],
     names: &mut BTreeMap<String, String>,
     out: &mut Library,
+    session: &mut reuse::Session,
 ) -> Result<String> {
     let mut todo = vec![record];
     let mut visited = std::collections::BTreeSet::new();
@@ -322,7 +324,7 @@ pub(super) fn import_macro(
         drafts.push(seq);
     }
     let first = out.macros.len();
-    let local = out.merge_group(&drafts)?;
+    let local = out.merge_session(&drafts, session)?;
     out.folders
         .import(&modes, &out.macros[first..], Some(&local));
     for (id, original) in children {
@@ -361,10 +363,11 @@ pub(super) fn assignment(
     macros: &[Value],
     names: &mut BTreeMap<String, String>,
     out: &mut Library,
+    session: &mut reuse::Session,
 ) -> Result<Assignment> {
     let mut item = action(row)?;
     if let Some(guid) = item.name.as_mut() {
-        *guid = resolve_macro(guid, macros, names, out)?;
+        *guid = resolve_macro(guid, macros, names, out, session)?;
         check_playback(&row["macroGroup"], guid, out)?;
     }
     Ok(item)

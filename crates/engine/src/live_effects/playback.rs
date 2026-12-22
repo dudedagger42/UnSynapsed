@@ -150,6 +150,45 @@ mod tests {
     use super::*;
     use crate::studio::{Kind, Layer, Timeline};
     #[test]
+    fn game_overlays_leave_saved_profile_and_raw_brightness_alone_and_restore_independently()
+    -> Result<()> {
+        use crate::chroma::{Kind as Device, fixture};
+        use crate::studio::Output;
+        let mut link = LiveEffects::lit_mock()?;
+        let slot = link.slot()?;
+        let zone = route(link.pid).model.zones[0].0;
+        let mouse = link.read_light_raw(zone, 0)?;
+        let dock = link.read_light_raw(DOCK_ZONE, 0)?;
+        let saved = link.read_light_raw(zone, slot)?;
+        let mut live = LiveEffects::default();
+        let body = serde_json::json!({"effect":"CHROMA_STATIC","param":{"color":0x123456}});
+        for (target, device) in [(Target::Mouse, Device::Mouse), (Target::Dock, Device::Link)] {
+            live.game(
+                &mut link,
+                target,
+                slot,
+                &fixture(device, body.clone()),
+                true,
+            )?;
+        }
+        live.tick(&mut link, None, &Default::default())?;
+        assert!(live.tokens().is_empty());
+        for (id, raw) in [(zone, mouse.1), (DOCK_ZONE, dock.1)] {
+            let (actual, level) = link.read_light_raw(id, 0)?;
+            assert_eq!(actual.rgb, [0x56, 0x34, 0x12]);
+            assert_eq!(level, raw);
+        }
+        assert_eq!(link.read_light_raw(zone, slot)?, saved);
+        live.end_games(&mut link, &[Output::Dock].into())?;
+        assert_eq!(link.read_light_raw(zone, 0)?, mouse);
+        assert_eq!(link.read_light_raw(DOCK_ZONE, 0)?.0.rgb, [0x56, 0x34, 0x12]);
+        live.end_games(&mut link, &Default::default())?;
+        assert_eq!(link.read_light_raw(DOCK_ZONE, 0)?, dock);
+        assert_eq!(link.read_light_raw(zone, slot)?, saved);
+        assert!(!live.animated());
+        Ok(())
+    }
+    #[test]
     fn synchronized_scene_only_changes_live_colors_and_stale_stop_is_harmless() {
         let mut l = crate::simulation::mock(false);
         let mut live = LiveEffects::default();
