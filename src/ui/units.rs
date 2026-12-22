@@ -115,6 +115,7 @@ impl App {
         self.poll_headsets(ctx);
         self.poll_controls(ctx);
         self.poll_panels(ctx);
+        self.release_scenes();
         self.poll_playback(ctx);
     }
 

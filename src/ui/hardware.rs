@@ -806,7 +806,7 @@ impl App {
             return;
         }
         if crate::catalog::room_lights::supported(pid) {
-            caption(ui, "Gamer Room   ·   Local Wi-Fi");
+            caption(ui, "Studio   ·   Local Wi-Fi");
             if primary(ui, "Add WiFi Device", true) {
                 self.wifi.open = true;
             }

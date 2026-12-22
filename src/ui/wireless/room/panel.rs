@@ -184,7 +184,7 @@ impl Editor<'_> {
             if usable == 0 {
                 caption(
                     ui,
-                    "In Gamer Room, save a Studio effect with layers set to all devices.",
+                    "In Studio, save an effect with layers set to all devices.",
                 );
             }
         } else if let Some(effects) = self.controls.effects {

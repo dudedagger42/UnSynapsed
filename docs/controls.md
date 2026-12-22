@@ -14,7 +14,7 @@ Use [Devices & Modules](guide.md#device-support) to choose a specific connection
 
 For RGB effects sent directly by compatible games, enable [game lighting](guide.md#game-lighting). To design your own scene, use the timeline.
 
-1. Open **Gamer Room**. Use **Design offline** to search for a device layout, or select a connected device.
+1. Open the **Studio** tab. Use **Design offline** to search for a device layout, or select a connected device.
 2. Choose **New timeline** and **Add Effect**. Select the zones on the canvas. Drag the playhead to adjust timing and add colors. Reorder layers to change which effects appear on top.
 3. Use **Play preview** to check the result. **Save** keeps the timeline locally. **Save as copy** preserves the original.
 4. For hardware playback, choose the supported destination and start playback. Use **Stop** before handing lighting to another controller. A saved scene or offline layout alone does not establish hardware support.

@@ -153,8 +153,8 @@ impl App {
     pub(in crate::ui) fn light_header(&mut self, ui: &mut Ui, o: Pos2, pid: u16) {
         let mut select = child(ui, rect(o, 16., 86., 273., 33.), "select-light");
         if pid == 0x301 {
-            if command(&mut select, "Gamer Room").clicked() {
-                self.go(Screen::GamerRoom)
+            if command(&mut select, "Wi-Fi lights").clicked() {
+                self.open_wifi_lights();
             }
             return;
         }
@@ -184,8 +184,8 @@ impl App {
                     self.wifi.open = true;
                     ui.close();
                 }
-                if command(ui, "Gamer Room").clicked() {
-                    self.go(Screen::GamerRoom);
+                if command(ui, "Wi-Fi lights").clicked() {
+                    self.open_wifi_lights();
                     ui.close();
                 }
             });
@@ -195,7 +195,7 @@ impl App {
     }
     pub(in crate::ui) fn wifi_support(&mut self, ui: &mut Ui, pid: u16) {
         card(ui, |ui| {
-            heading(ui, "Gamer Room");
+            heading(ui, "Wi-Fi lights");
             caption(
                 ui,
                 "Choose a saved light to read its settings, or add one on your local network.",

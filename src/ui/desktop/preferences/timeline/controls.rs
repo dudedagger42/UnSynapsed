@@ -132,6 +132,7 @@ impl App {
         self.desk.prefs.studio.changed(&self.desk.prefs.data)
     }
     pub(in crate::ui) fn open_studio(&mut self, target: Output) {
+        self.desk.prefs.lights = false;
         self.go(Screen::GamerRoom);
         let dirty = self.studio_dirty();
         let editor = &mut self.desk.prefs.studio;

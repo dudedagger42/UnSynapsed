@@ -15,7 +15,7 @@ const DESTINATIONS: &[(Screen, &str)] = &[
     (Screen::Macro, "Macro"),
     (Screen::Games, "Linked Games"),
     (Screen::Settings, "Settings"),
-    (Screen::GamerRoom, "Gamer Room"),
+    (Screen::GamerRoom, "Studio"),
     (Screen::Profiles, "Profiles"),
     (Screen::Customize, "Mouse buttons"),
     (Screen::Lighting, "Mouse lighting"),
@@ -234,6 +234,8 @@ pub(super) struct State {
     name: String,
     delete: bool,
     studio: timeline::Editor,
+    /// Show Wi-Fi lights and quick scenes instead of the Studio.
+    lights: bool,
     skipped: std::collections::BTreeSet<&'static str>,
 }
 
@@ -1011,10 +1013,11 @@ impl App {
                 if command(ui, "Connection status").clicked() {
                     self.go(Screen::General);
                 }
-                if command(ui, "Gamer Room").clicked() {
+                if command(ui, "Studio").clicked() {
+                    self.desk.prefs.lights = false;
                     self.go(Screen::GamerRoom);
                 }
-                if !self.desk.tabs.closed.is_empty() && command(ui, "Restore closed tabs").clicked() {
+                if !self.desk.tabs.closed.is_empty() && command(ui, "Show all tabs").clicked() {
                     self.desk.tabs.restore_all();
                 }
             });
@@ -1180,8 +1183,28 @@ impl App {
         });
     }
 
+    pub(in crate::ui) fn open_wifi_lights(&mut self) {
+        self.desk.prefs.lights = true;
+        self.go(Screen::GamerRoom);
+    }
+    pub(super) fn studio_header(&mut self, ui: &mut Ui, o: Pos2, w: f32) {
+        let mut x = (w - 220.) / 2.;
+        for (lights, title, width) in [(false, "STUDIO", 80.), (true, "WI-FI LIGHTS", 120.)] {
+            let current = self.desk.prefs.lights == lights;
+            if tab(ui, rect(o, x, 87., width, 28.), title, current) {
+                self.desk.prefs.lights = lights;
+            }
+            x += width + 20.;
+        }
+    }
     pub(super) fn gamer_room(&mut self, ui: &mut Ui) {
-        self.studio_editor(ui);
+        if self.desk.prefs.lights {
+            self.room_lights(ui);
+        } else {
+            self.studio_editor(ui);
+        }
+    }
+    fn room_lights(&mut self, ui: &mut Ui) {
         card(ui, |ui| {
             heading(ui, "Wi-Fi lights");
             ui.horizontal_wrapped(|ui| {
@@ -1660,6 +1683,7 @@ mod tests {
                 })
                 .collect::<Vec<_>>()
         };
+        app.desk.prefs.lights = true;
         let scenes = room(&mut app);
         assert!(scenes.iter().any(|s| s == "LIGHTING SCENES"));
         assert!(!scenes.iter().any(|s| s == "SYNC LIGHTING"));

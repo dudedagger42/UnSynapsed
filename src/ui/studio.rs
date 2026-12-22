@@ -44,6 +44,8 @@ pub(super) struct State {
     paused: BTreeMap<Output, Run>,
     pending: Option<Pending>,
     requested: BTreeMap<Output, Link>,
+    /// Scenes to stop as soon as the worker is free, one at a time.
+    release: BTreeSet<u64>,
 }
 impl State {
     fn running(&self, t: Output) -> Option<(u64, &Run)> {
@@ -327,6 +329,33 @@ impl App {
             self.studio.pending = Some(Pending::Stop(id, only));
         }
     }
+    /// Lighting that was started by hand, not by a game.
+    pub(super) fn studio_live(&self) -> bool {
+        self.studio.current.values().any(|r| !r.game)
+    }
+    pub(super) fn stop_studio(&mut self) {
+        let s = &mut self.studio;
+        // A linked game must not bring stopped lighting back when it ends.
+        s.paused.clear();
+        let manual = s.current.iter().filter(|(_, r)| !r.game);
+        s.release.extend(manual.map(|(&id, _)| id));
+        if let Some(Pending::Start(id, run)) = &s.pending
+            && !run.game
+        {
+            s.release.insert(*id);
+        }
+        self.release_scenes();
+    }
+    pub(super) fn release_scenes(&mut self) {
+        if self.stopped || self.pending.is_some() || self.studio.pending.is_some() {
+            return;
+        }
+        let s = &mut self.studio;
+        s.release.retain(|id| s.current.contains_key(id));
+        if let Some(&id) = s.release.first() {
+            self.stop_scene(id, None);
+        }
+    }
     pub(super) fn scene_result(&mut self, result: Result<(), String>) {
         let Some(op) = self.studio.pending.take() else {
             return;
@@ -564,6 +593,31 @@ mod tests {
             game,
             start: Instant::now(),
         }
+    }
+    #[test]
+    fn stop_covers_every_scene_started_by_hand_but_no_game() {
+        let mut app = App::workspace(&Context::default());
+        assert!(!app.studio_live());
+        let two = [Output::Mouse, Output::Product(0xc0)];
+        app.studio.started(1, run("One", &two, false));
+        app.studio.started(2, run("Linked", &[Output::Mouse], true));
+        assert!(app.studio.paused.contains_key(&Output::Mouse));
+        // Another scene is on its way to the devices when Stop is pressed.
+        let next = run("Two", &[Output::Dock], false);
+        app.studio.pending = Some(Pending::Start(3, next));
+        app.stop_studio();
+        assert_eq!(app.studio.release, BTreeSet::from([1, 3]));
+        assert!(app.studio.paused.is_empty());
+        app.scene_result(Ok(()));
+        assert!(app.studio_live());
+        for id in [1, 3] {
+            app.studio.pending = Some(Pending::Stop(id, None));
+            app.scene_result(Ok(()));
+        }
+        assert!(!app.studio_live());
+        assert_eq!(app.studio.running(Output::Mouse).unwrap().0, 2);
+        app.release_scenes();
+        assert!(app.studio.release.is_empty() && app.studio.pending.is_none());
     }
     #[test]
     fn game_can_pause_one_target_but_a_manual_change_cancels_restore() {
