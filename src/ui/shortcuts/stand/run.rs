@@ -62,12 +62,7 @@ impl App {
         let g = self.game_links().get(id)?;
         (!g.removed && crate::programs::same_path(file, g.program.as_deref()?)).then_some(g)
     }
-    fn stand_macro(
-        &mut self,
-        ctx: &Context,
-        window: &Window,
-        source: Option<(&str, [u8; 32])>,
-    ) -> Result<()> {
+    fn stand_macro(&mut self, window: &Window, source: Option<(&str, [u8; 32])>) -> Result<()> {
         ensure!(window.focused(), "The active window changed.");
         ensure!(
             self.shortcuts.playing.is_none(),
@@ -103,7 +98,7 @@ impl App {
                 method: Playback::Once,
             },
             &self.shortcuts.writer,
-            &wake(ctx),
+            &self.wake,
         )?);
         Ok(())
     }
@@ -139,10 +134,10 @@ impl App {
                     target.matches_program(game),
                     "The linked game is not in front. Pause skipped."
                 );
-                self.stand_macro(ctx, target, None)?;
+                self.stand_macro(target, None)?;
             }
             Action::Macro(name, revision) => {
-                self.stand_macro(ctx, window()?, Some((&name, revision)))?
+                self.stand_macro(window()?, Some((&name, revision)))?
             }
             Action::Shortcut(chord, id) => {
                 let d = self
@@ -154,7 +149,7 @@ impl App {
                         name,
                         revision,
                         method: Playback::Once,
-                    } => self.stand_macro(ctx, window()?, Some((&name, revision)))?,
+                    } => self.stand_macro(window()?, Some((&name, revision)))?,
                     other => {
                         if matches!(other, Destination::Macro { .. } | Destination::Text(_)) {
                             window()?;

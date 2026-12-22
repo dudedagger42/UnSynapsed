@@ -78,7 +78,7 @@ impl Plan {
     pub fn handles(&self, b: &Input) -> bool {
         self.keys.iter().any(|k| k.input == b.id)
     }
-    pub fn len(&self) -> usize {
+    pub fn key_count(&self) -> usize {
         self.keys.len()
     }
     pub fn labels(&self) -> Vec<String> {

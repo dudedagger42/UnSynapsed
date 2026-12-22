@@ -530,6 +530,28 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn idle_polling_tracks_the_last_enabled_game() {
+        let mut games = Games::from([("game.exe".into(), Game::default())]);
+        let (tx, rx) = mpsc::channel();
+        let mut monitor = Monitor {
+            next: Some(Instant::now() + Duration::from_secs(60)),
+            watch: BTreeSet::from(["game.exe".into()]),
+            pending: Some(rx),
+            ..Default::default()
+        };
+        let wake = Wake::default();
+        monitor.poll(&wake, &games);
+        assert_eq!(monitor.interval(), Some(Duration::from_millis(600)));
+        tx.send(Some(monitor.watch.clone())).unwrap();
+        monitor.poll(&wake, &games);
+        assert_eq!(monitor.running, ["game.exe"]);
+        games.get_mut("game.exe").unwrap().removed = true;
+        monitor.poll(&wake, &games);
+        assert!(monitor.running.is_empty());
+        assert_eq!(monitor.interval(), None);
+    }
+
+    #[test]
     fn launch_order_survives_alt_tab_and_ends_only_after_confirmed_exit() {
         let a = "one".to_string();
         let b = "two".to_string();

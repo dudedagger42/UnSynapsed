@@ -213,7 +213,7 @@ fn toggle(_: Pad) -> Result<()> {
 
 pub(super) fn set_pad(before: Pad, after: Pad) -> Result<()> {
     ensure!(
-        !cfg!(any(test, feature = "test-support")) && before != after && pad()? == before,
+        !crate::TEST_SUPPORT && before != after && pad()? == before,
         "Read the trackpad first"
     );
     toggle(after)?;

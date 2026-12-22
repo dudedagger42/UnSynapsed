@@ -33,7 +33,7 @@ Exit the app from the tray before `--read-controls`, `--check-device`, `--status
 
 ## Find the right layer
 
-The workspace has the app at the root and five crates under `crates/`. Each crate may only use the ones below it: the app, then `import`, `runtime` and `wifi`, then `engine`, then `base`. The [guide](docs/guide.md) lists what each one holds.
+The app at the root owns the UI. Keep `import`, `runtime` and `wifi` independent of each other. They share `engine` and `base`. Only the app depends on egui. The [guide](docs/guide.md#building) lists the crates.
 
 | Area | Start here |
 | --- | --- |
@@ -64,14 +64,16 @@ The workspace has the app at the root and five crates under `crates/`. Each crat
 
 ## Run the checks
 
-Use the Rust version pinned in [CI](.github/workflows/ci.yml) and the [platform prerequisites](docs/guide.md#building). From the repository root, fetch missing dependencies once with `cargo fetch --locked`. Start with a focused test such as `cargo test --locked --offline worker::preflight_tests`. While you work, `cargo test --locked --offline -p unsynapsed-runtime` tests one crate. Then run the full checks, which cover every crate.
+Use the Rust version pinned in [CI](.github/workflows/ci.yml) and the [platform prerequisites](docs/guide.md#building). From the repository root, fetch missing dependencies once with `cargo fetch --locked`. Start with a focused test such as `cargo test --locked --offline -p unsynapsed-runtime worker::preflight_tests`. Then check the whole workspace, including the normal app without test features.
 
 ```sh
 cargo fmt --all -- --check
 cargo clippy --locked --offline --all-targets -- -D warnings
 cargo test --locked --offline
+cargo check --locked --offline --config profile.dev.package.unsynapsed.debug-assertions=false
 ```
 
+- Only enable `test-support` in dev-dependencies. For hardware guards use `unsynapsed_engine::TEST_SUPPORT` (`crate::TEST_SUPPORT` inside the engine). Dependencies do not inherit the caller's `cfg(test)`.
 - Add regression tests beside the fix. Use `crates/engine/src/simulation.rs` or a nearby mock to assert exact bytes. Cover malformed replies, lost acknowledgments and stale state. See `crates/runtime/src/worker/preflight_tests.rs` for examples that assert **zero writes** on rejection.
 - Keep platform code behind `cfg`. Check affected platforms, window sizes and display scales. The desktop build works without the [optional Windows driver](drivers/windows/README.md).
 

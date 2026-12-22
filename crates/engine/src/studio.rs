@@ -54,7 +54,7 @@ fn lerp(a: Rgb, b: Rgb, t: f32) -> Rgb {
         (a[i] as f32 + (b[i] as f32 - a[i] as f32) * t.clamp(0., 1.)).round() as u8
     })
 }
-pub fn rainbow(phase: f32) -> Rgb {
+pub(crate) fn rainbow(phase: f32) -> Rgb {
     const HUES: [Rgb; 7] = [
         [255, 0, 0],
         [255, 255, 0],

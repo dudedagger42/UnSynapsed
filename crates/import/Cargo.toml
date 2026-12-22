@@ -13,11 +13,7 @@ doctest = false
 # See the same feature in unsynapsed-engine.
 test-support = ["unsynapsed-engine/test-support"]
 
-[lints]
-workspace = true
-
 [dependencies]
-unsynapsed-base.workspace = true
 unsynapsed-engine.workspace = true
 anyhow.workspace = true
 base64.workspace = true
@@ -34,5 +30,9 @@ tempfile.workspace = true
 [target.'cfg(target_os = "windows")'.dependencies]
 windows-sys.workspace = true
 
+[target.'cfg(not(windows))'.dependencies]
+unsynapsed-base.workspace = true
+
 [dev-dependencies]
+unsynapsed-base.workspace = true
 unsynapsed-engine = { workspace = true, features = ["test-support"] }

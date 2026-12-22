@@ -197,7 +197,12 @@ impl Link {
         Ok(p)
     }
 
-    pub fn store_profile_settings(&mut self, slot: u8, active: u8, p: &Profile) -> Result<()> {
+    pub(crate) fn store_profile_settings(
+        &mut self,
+        slot: u8,
+        active: u8,
+        p: &Profile,
+    ) -> Result<()> {
         ensure!((1..=5).contains(&slot), "Invalid onboard slot");
         let dest = Destination { slot, active };
         let new = Settings::desired(self.polling_route(), p)?;

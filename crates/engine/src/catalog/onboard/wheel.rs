@@ -6,13 +6,13 @@ const MOUSE: u32 = 0x0001_0002;
 const WHEEL: u32 = 0x0001_0038;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Layout {
+pub(crate) enum Layout {
     Consumer(usize),
     Relative,
 }
 
 impl Layout {
-    pub fn decode(&self, report: &[u8]) -> Option<i8> {
+    pub(crate) fn decode(&self, report: &[u8]) -> Option<i8> {
         match *self {
             Self::Consumer(len) => {
                 // The Windows HID API reconstructs descriptors from preparsed
@@ -48,14 +48,14 @@ impl Layout {
     }
 }
 
-pub fn consumer(desc: &[u8]) -> Option<Layout> {
+pub(crate) fn consumer(desc: &[u8]) -> Option<Layout> {
     match input_bits(desc, MEDIA_ID, CONSUMER, false)?.0 {
         bits @ (16 | 120 | 168 | 376) => Some(Layout::Consumer(1 + bits / 8)),
         _ => None,
     }
 }
 
-pub fn relative(desc: &[u8]) -> Option<Layout> {
+pub(crate) fn relative(desc: &[u8]) -> Option<Layout> {
     (input_bits(desc, 0, MOUSE, false)?.0 == 64).then_some(Layout::Relative)
 }
 
@@ -63,13 +63,13 @@ pub fn relative(desc: &[u8]) -> Option<Layout> {
 /// keyboard wheel, without any additional application collections. A
 /// vendor byte at the same offset as AC Pan must never create a scroll.
 #[cfg(any(target_os = "macos", test))]
-pub fn dedicated(desc: &[u8]) -> Option<bool> {
+pub(crate) fn dedicated(desc: &[u8]) -> Option<bool> {
     let (bits, pan) = input_bits(desc, 0, MOUSE, true)?;
     (bits == 64).then_some(pan)
 }
 
 #[cfg(any(target_os = "macos", test))]
-pub fn rotation(data: &[u8], pan: bool) -> Option<(i8, i8)> {
+pub(crate) fn rotation(data: &[u8], pan: bool) -> Option<(i8, i8)> {
     // Never turn pointer traffic into a shortcut or replay vendor bytes.
     let &[0, _, horizontal, vertical, 0, 0, 0, 0] = data else {
         return None;

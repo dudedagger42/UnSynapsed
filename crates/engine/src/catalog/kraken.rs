@@ -1,14 +1,14 @@
 //! Kraken lighting and the Tournament Edition USB controller use paired
 //! output and input reports. Lighting register references:
-//! https://github.com/openrazer/openrazer/blob/master/driver/razerkraken_driver.h
-//! https://github.com/openrazer/openrazer/blob/master/driver/razerkraken_driver.c
+//! <https://github.com/openrazer/openrazer/blob/master/driver/razerkraken_driver.h>
+//! <https://github.com/openrazer/openrazer/blob/master/driver/razerkraken_driver.c>
 //! For 1532:0520, Synapse product 1312 selects AudioKrakenTE (interface 5).
 //! Its get/setSidetoneVolume use a single RAM byte at 0x1277. The physical
 //! controller's THX indicator is separate from decorative headset lighting.
-//! https://apps.razer.com/synapse/products/1312/mw/AudioKrakenTE.ff11f2fdb12390a3ddd9.js
-//! https://github.com/openrazer/openrazer/issues/2472 (USB and HID descriptors)
-//! https://github.com/openrazer/openrazer/issues/836#issuecomment-877762693 (interface 5)
-//! https://github.com/openrazer/openrazer/issues/836#issuecomment-887771574 (0..=16)
+//! <https://apps.razer.com/synapse/products/1312/mw/AudioKrakenTE.ff11f2fdb12390a3ddd9.js>
+//! <https://github.com/openrazer/openrazer/issues/2472> (USB and HID descriptors)
+//! <https://github.com/openrazer/openrazer/issues/836#issuecomment-877762693> (interface 5)
+//! <https://github.com/openrazer/openrazer/issues/836#issuecomment-887771574> (0..=16)
 use super::{Change, Control, Value};
 use anyhow::{Context, Result, bail, ensure};
 
@@ -84,7 +84,7 @@ impl Reports for crate::mac::Headset {
 // IOHID input reports are asynchronous. Keep exactly one pending reply:
 // extra reports cannot be associated with a request and invalidate the session.
 #[cfg(any(target_os = "macos", test))]
-pub mod mailbox {
+pub(crate) mod mailbox {
     use anyhow::{Result, bail};
     use std::{
         cell::Cell,
@@ -99,28 +99,28 @@ pub mod mailbox {
         Closed,
     }
     #[derive(Clone, Copy)]
-    pub enum Framing {
+    pub(crate) enum Framing {
         Legacy,
         Numbered,
         Oled,
     }
-    pub struct Inbox {
+    pub(crate) struct Inbox {
         sender: usize,
         framing: Framing,
         state: Cell<State>,
     }
     impl Inbox {
-        pub fn new(sender: usize, framing: Framing) -> Self {
+        pub(crate) fn new(sender: usize, framing: Framing) -> Self {
             Self {
                 sender,
                 framing,
                 state: Cell::new(State::Empty),
             }
         }
-        pub fn close(&self) {
+        pub(crate) fn close(&self) {
             self.state.set(State::Closed);
         }
-        pub fn accept(&self, sender: usize, result: i32, kind: u32, id: u32, bytes: &[u8]) {
+        pub(crate) fn accept(&self, sender: usize, result: i32, kind: u32, id: u32, bytes: &[u8]) {
             if matches!(self.state.get(), State::Closed) {
                 return;
             }
@@ -143,7 +143,7 @@ pub mod mailbox {
             self.state.set(next);
         }
 
-        pub fn receive(
+        pub(crate) fn receive(
             &self,
             data: &mut [u8],
             timeout: i32,

@@ -48,7 +48,7 @@ impl State {
 }
 
 impl App {
-    pub(super) fn play_link(&mut self, ctx: &Context, request: Request) {
+    pub(super) fn play_link(&mut self, request: Request) {
         if let Some(active) = &self.shortcuts.playing {
             if request.method != Playback::Queue {
                 self.shortcuts.cancel_playback();
@@ -69,9 +69,9 @@ impl App {
                 return;
             }
         }
-        self.start_item(ctx, request, None);
+        self.start_item(request, None);
     }
-    fn start_item(&mut self, ctx: &Context, r: Request, target: Option<&Target>) {
+    fn start_item(&mut self, r: Request, target: Option<&Target>) {
         let next = self
             .shortcuts
             .sequences
@@ -97,7 +97,7 @@ impl App {
             },
             &self.shortcuts.writer,
             next,
-            &wake(ctx),
+            &self.wake,
         ) {
             Ok(session) => self.shortcuts.playing = Some(session),
             Err(e) => {
@@ -175,7 +175,7 @@ impl App {
                 if !self.shortcuts.queue.0.is_empty() {
                     let links = self.global_links().to_vec();
                     if let Some(r) = self.shortcuts.queue.pop(Instant::now(), &links) {
-                        self.start_item(ctx, r, Some(&s.target));
+                        self.start_item(r, Some(&s.target));
                     }
                 }
             }

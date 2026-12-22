@@ -4,7 +4,7 @@ use super::*;
 use crate::product::{Assignment, Preference, Profiles};
 
 impl App {
-    pub(super) fn start_combination(&mut self, ctx: &Context, trigger: Chord, c: Combined) {
+    pub(super) fn start_combination(&mut self, trigger: Chord, c: Combined) {
         self.shortcuts.cancel_playback();
         let start = || -> anyhow::Result<_> {
             let sequence = c.sequence()?;
@@ -30,7 +30,7 @@ impl App {
                 },
                 &self.shortcuts.writer,
                 0,
-                &wake(ctx),
+                &self.wake,
             )?;
             session.combined = Some(c);
             Ok(session)

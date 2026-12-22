@@ -326,7 +326,7 @@ impl App {
             .unwrap_or(modes[0])
     }
 
-    fn save_wheel(&mut self, ctx: &Context, p: &Product, preview: Preview) -> bool {
+    fn save_wheel(&mut self, p: &Product, preview: Preview) -> bool {
         let mut library = self.library.clone();
         let profiles = library.products.entry(p.model).or_default();
         let layer = &mut profiles.entries.get_mut(&profiles.selected).unwrap()[0];
@@ -350,7 +350,7 @@ impl App {
                 );
             }
         }
-        if !self.commit_new_links(ctx, preview.links, Some(library)) {
+        if !self.commit_new_links(preview.links, Some(library)) {
             return false;
         }
         if local.is_empty() {
@@ -522,7 +522,7 @@ impl App {
         );
         if self.desk.changes.requested(save, ready, false)
             && let Ok(plan) = result
-            && self.save_wheel(ui.ctx(), p, plan)
+            && self.save_wheel(p, plan)
         {
             self.desk.changes.saved = true;
             return true;

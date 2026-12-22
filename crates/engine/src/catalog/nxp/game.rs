@@ -1,7 +1,7 @@
 //! Kraken V3 Pro only. Synapse's setChromaFrameLightingEngine uses
 //! setChromaEffect(8, [left RGB, right RGB]) on the attached NXP child.
 //! Its setter sends extension 8C and its getter decodes 8D at bytes 14..23.
-//! https://apps.razer.com/synapse/products/1325/mw/AudioNXPDevice.251982d47b333d499bbf.js
+//! <https://apps.razer.com/synapse/products/1325/mw/AudioNXPDevice.251982d47b333d499bbf.js>
 use super::*;
 use crate::{
     catalog::{Session as Editor, SpecialSession},

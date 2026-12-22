@@ -1,6 +1,6 @@
 //! Match the BSD callout node to its USB parent. Use the IORegistry entry
 //! ID to reject a new attachment that reuses a path during discovery.
-//! https://developer.apple.com/documentation/iokit/communicating_with_a_modem_on_a_serial_port
+//! <https://developer.apple.com/documentation/iokit/communicating_with_a_modem_on_a_serial_port>
 use super::{
     CFGetTypeID, IOObjectRelease, IORegistryEntryCreateCFProperty, IORegistryEntryGetParentEntry,
     Owned, Ref, cf_string, number,
@@ -110,7 +110,7 @@ impl Object {
 
 /// Resolve the exact Core Audio engine UID back to the USB host device.
 /// Display names and the order of Core Audio's device list are unstable.
-pub fn audio_parent(uid: &str) -> Option<Unit> {
+pub(crate) fn audio_parent(uid: &str) -> Option<Unit> {
     let mut engines = enumerate_class(c"IOAudioEngine", |entry| {
         let label = entry.property(c"IOAudioEngineGlobalUniqueID")?;
         let mut name = [0; 1024];

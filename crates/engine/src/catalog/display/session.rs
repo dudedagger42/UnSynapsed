@@ -2,7 +2,7 @@ use super::*;
 #[cfg(any(windows, target_os = "linux"))]
 use platform::Endpoint;
 
-pub struct Session {
+pub(crate) struct Session {
     pub pid: u16,
     #[cfg(any(windows, target_os = "linux"))]
     target: Endpoint,
@@ -42,7 +42,7 @@ fn target(pid: u16) -> Result<Endpoint> {
     Ok(first)
 }
 
-pub fn open(pid: u16) -> Result<(Session, Readings)> {
+pub(crate) fn open(pid: u16) -> Result<(Session, Readings)> {
     ensure!(supported(pid), "Unsupported monitor");
     #[cfg(any(windows, target_os = "linux"))]
     {
@@ -110,7 +110,7 @@ pub fn open(pid: u16) -> Result<(Session, Readings)> {
 }
 
 impl Session {
-    pub fn apply(self, c: Change) -> Result<()> {
+    pub(crate) fn apply(self, c: Change) -> Result<()> {
         ensure!(
             self.pid == c.pid && supported(c.pid),
             "Different monitor selected"

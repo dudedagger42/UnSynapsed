@@ -188,7 +188,7 @@ impl Frame {
 }
 
 // Only these volatile, idempotent packets may be resent on an explicit BUSY.
-pub fn retry_busy(pid: u16, cmd: &[u8; 90]) -> bool {
+pub(crate) fn retry_busy(pid: u16, cmd: &[u8; 90]) -> bool {
     pid == 0x02b7
         && cmd[1] == 0xff
         && matches!(

@@ -68,7 +68,7 @@ fn focused_app() -> Option<Owned> {
     }
 }
 
-pub fn focused_bounds() -> Option<[i32; 4]> {
+pub(crate) fn focused_bounds() -> Option<[i32; 4]> {
     // CGPoint and CGSize each consist of two CGFloat values on 64-bit macOS.
     #[repr(C)]
     #[derive(Default)]
@@ -108,7 +108,7 @@ pub fn active_pid() -> Option<i32> {
     external_pid(&focused_app()?)
 }
 
-pub fn active_window() -> Option<u64> {
+pub(crate) fn active_window() -> Option<u64> {
     // SAFETY: owned AX objects remain alive throughout the query.
     unsafe {
         let app = focused_app()?;

@@ -676,7 +676,7 @@ impl App {
                 self.scan = Some(id);
                 self.hardware.message = "Checking USB devices…".into();
             }
-            Err(()) => self.worker_stopped(),
+            Err(_) => self.worker_stopped(),
         }
     }
     pub(super) fn hardware_page(&mut self, ui: &mut Ui) {

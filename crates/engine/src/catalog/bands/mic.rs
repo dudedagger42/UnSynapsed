@@ -9,7 +9,7 @@ use super::{
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 
-pub fn airoha(pid: u16) -> bool {
+pub(crate) fn airoha(pid: u16) -> bool {
     matches!(pid, 0x592 | 0x593)
 }
 fn fixed_presets(pid: u16) -> bool {
@@ -123,7 +123,7 @@ fn request(pid: u16, p: &[u8; 90]) -> Result<&[u8]> {
     );
     Ok(&p[8..8 + n])
 }
-pub fn validate_v4(pid: u16, p: &[u8; 90]) -> Result<()> {
+pub(crate) fn validate_v4(pid: u16, p: &[u8; 90]) -> Result<()> {
     let data = request(pid, p)?;
     let valid = match (p[7], data) {
         (128, [1, 2, 0]) | (129, [1, 2]) | (0, [1, 2, 0, 32..=35]) => true,

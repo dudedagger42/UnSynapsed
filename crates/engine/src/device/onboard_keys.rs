@@ -38,7 +38,7 @@ impl Link {
     }
 
     /// Read-only review. A revision needs a fresh slot even if its name exists.
-    pub fn review_profile_keys(
+    pub(crate) fn review_profile_keys(
         &mut self,
         destination: u8,
         p: &Profile,
@@ -55,7 +55,7 @@ impl Link {
 
     /// Recheck the approved upload list here too. A macro that existed at
     /// review time may have disappeared before this slot's turn.
-    pub fn store_profile_keys(
+    pub(crate) fn store_profile_keys(
         &mut self,
         slot: u8,
         active: u8,

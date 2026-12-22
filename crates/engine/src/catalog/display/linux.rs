@@ -212,7 +212,7 @@ fn selected(wanted: Option<&std::ffi::OsStr>, actual: Option<&std::ffi::OsStr>) 
 
 // A stand's USB topology and a panel's DRM connector are independent.
 // Never pair by enumeration order or substitute another port after unplug.
-pub fn selected_stand(pid: u16, path: &std::ffi::CStr) -> bool {
+pub(crate) fn selected_stand(pid: u16, path: &std::ffi::CStr) -> bool {
     let desktop =
         TARGET.with_borrow(|t| t.as_ref().filter(|_| pid == FAST).map(|(t, _)| t.clone()));
     if desktop.as_ref().is_some_and(|t| !t.current()) {
@@ -269,7 +269,7 @@ pub(super) fn all_displays() -> Result<Vec<Endpoint>> {
 
 // The desktop backend still works when the DDC adapter is unavailable.
 // Return the exact output identity. Never substitute another monitor.
-pub fn active_monitor(pid: u16) -> Result<(String, [u8; 128])> {
+pub(crate) fn active_monitor(pid: u16) -> Result<(String, [u8; 128])> {
     let mut candidates = displays()?
         .into_iter()
         .filter(|d| series(d.product) == Some(pid));

@@ -25,7 +25,7 @@ struct Devices {
     runtime: Option<Runtime>,
 }
 thread_local! {static DEVICES:RefCell<Devices>=RefCell::new(Devices::default());}
-pub fn known_units() -> Vec<Unit> {
+pub(crate) fn known_units() -> Vec<Unit> {
     DEVICES.with_borrow_mut(|known| {
         known.entries.retain(|_, (_, dev)| {
             dev.ConnectionStatus()

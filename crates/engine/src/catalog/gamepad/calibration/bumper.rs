@@ -13,7 +13,7 @@ pub struct Listener(Arc<AtomicBool>);
 impl Listener {
     pub fn start(pid: u16) -> Option<Self> {
         super::spec(pid)?;
-        if cfg!(any(test, feature = "test-support")) {
+        if crate::TEST_SUPPORT {
             return None;
         }
         let state = Arc::new(AtomicBool::new(false));

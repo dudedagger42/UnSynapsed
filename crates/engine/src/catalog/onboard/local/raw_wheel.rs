@@ -144,7 +144,7 @@ fn matching_path(path: &str, pid: u16) -> bool {
         && !instance.is_empty()
 }
 
-pub fn mouse_paths() -> Result<Vec<(HANDLE, String)>> {
+pub(crate) fn mouse_paths() -> Result<Vec<(HANDLE, String)>> {
     let mut count = 0;
     let size = size_of::<RAWINPUTDEVICELIST>() as u32;
     let rc = unsafe { GetRawInputDeviceList(null_mut(), &mut count, size) };

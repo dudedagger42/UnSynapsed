@@ -5,7 +5,7 @@ use crate::product::{Input, Preference, Profiles, preference_key};
 
 /// A verified software mode does not imply profile storage. Older USB
 /// keyboards use their own transaction IDs and never acquire memory slots.
-pub fn mode_tx(pid: u16) -> Option<u8> {
+pub(crate) fn mode_tx(pid: u16) -> Option<u8> {
     let p = super::PRODUCTS.get(&pid)?;
     if p.bluetooth || p.interface.is_none() {
         return None;
@@ -153,7 +153,7 @@ pub fn direction_key() -> String {
 pub fn stick_preference(p: &Product, set: &Profiles) -> Option<bool> {
     stick_preference_for(p, set, &set.selected)
 }
-pub fn stick_preference_for(p: &Product, set: &Profiles, name: &str) -> Option<bool> {
+pub(crate) fn stick_preference_for(p: &Product, set: &Profiles, name: &str) -> Option<bool> {
     if p.family != "Keypad" {
         return None;
     }

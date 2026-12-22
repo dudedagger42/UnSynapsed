@@ -59,7 +59,7 @@ pub fn legacy_macro_key(model: u16, id: &str) -> Option<u8> {
     let usage = 104 + (n - b'1');
     supports_key(usage).then_some(usage)
 }
-pub fn keyboard_input(model: u16, id: &str) -> Option<u8> {
+pub(crate) fn keyboard_input(model: u16, id: &str) -> Option<u8> {
     legacy_macro_key(model, id).or_else(|| keyboard_source(&defaults::binding(model, id, false)?))
 }
 pub fn usage(p: &Product, b: &Input) -> Option<u8> {

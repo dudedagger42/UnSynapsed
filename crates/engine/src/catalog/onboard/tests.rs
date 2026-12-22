@@ -19,6 +19,7 @@ fn table_matches_the_complete_model_catalog() {
         }
     }
 }
+#[cfg(test)]
 use crate::bindings::SLOTS;
 
 #[test]

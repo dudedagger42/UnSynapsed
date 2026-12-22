@@ -3,7 +3,7 @@
 
 // The legacy mice and lighting accessories can share interface zero with
 // configuration traffic. Still require the exact DKM input descriptor.
-pub fn input_interface(pid: u16, interface: i32) -> bool {
+pub(crate) fn input_interface(pid: u16, interface: i32) -> bool {
     if crate::catalog::switchblade::supported(pid) {
         return interface == 1;
     }
@@ -82,7 +82,7 @@ fn snapshot_len(bytes: u32) -> bool {
     matches!(bytes, 15 | 21 | 47)
 }
 
-pub fn accepts_descriptor(desc: &[u8]) -> bool {
+pub(crate) fn accepts_descriptor(desc: &[u8]) -> bool {
     accepts_snapshot(desc, DKM, snapshot_len)
 }
 
