@@ -662,7 +662,9 @@ impl App {
             ComboBox::from_id_salt(("profile", p.model))
                 .width(229.)
                 .truncate()
-                .selected_text(if self.catalog_preview(p.pid) {
+                .selected_text(if self.live_catalog_profile(p.pid) {
+                    format!("{} · Local", profiles.selected)
+                } else if self.catalog_preview(p.pid) {
                     format!("{} · Preview", profiles.selected)
                 } else if let Some(id) = active
                     && profiles.onboard.get(&id) == Some(&profiles.selected)
@@ -675,8 +677,16 @@ impl App {
                 .show_ui(&mut menu, |ui| {
                     for name in profiles.entries.keys() {
                         let label = match self.catalog_profile_slot(p, name) {
-                            Some(id) if Some(id) == active => format!("{name}   • Active"),
+                            Some(id)
+                                if Some(id) == active
+                                    && !self.switching.local.contains_key(&p.pid) =>
+                            {
+                                format!("{name}   • Active")
+                            }
                             Some(id) => format!("{name}   · Slot {id}"),
+                            None if self.switching.local.get(&p.pid) == Some(name) => {
+                                format!("{name}   • Active")
+                            }
                             None => name.clone(),
                         };
                         if ui
@@ -2325,7 +2335,8 @@ impl App {
             .filter(|(t, _)| inspected && connected && Some(*t) == target);
         let mut save = None;
         let mut write = None;
-        let preview = self.catalog_preview(p.pid);
+        let local_profile = self.live_catalog_profile(p.pid);
+        let preview = self.catalog_preview(p.pid) && !local_profile;
         if current || preview || target.is_none() {
             self.product.initial_read = false;
         }
@@ -2471,7 +2482,8 @@ impl App {
                 action.encode().is_ok() && defaults::allows_extra(p, &input.id, layer == 1, action)
             };
             let playback = sequence.map(|s| s.playable(&app.library.macros)).transpose();
-            let live = baseline.filter(|_| !preview && playback.is_ok());
+            let live = baseline.filter(|(_, old)| !preview && playback.is_ok()
+                && (!local_profile || old[0] != 22 && action.kind != ActionKind::Perfect180));
             let busy = connected && target.is_some() && (app.pending.is_some() || read.is_some());
             footer.horizontal(|ui| {
                 let label = if live.is_some() { "SAVE" } else { "SAVE LOCALLY" };
@@ -2849,7 +2861,7 @@ mod tests {
     }
 
     #[test]
-    fn choosing_a_local_side_plate_reviews_changes_and_rejects_a_late_plate_swap() {
+    fn local_profile_activation_rejects_a_late_plate_swap() {
         let mut app = App::workspace(&Context::default());
         let p = &PRODUCTS[&0xa7];
         app.hardware.connected.push(p.pid);
@@ -2866,19 +2878,44 @@ mod tests {
             },
         );
         profiles.entries.insert("Game".into(), keys);
-        app.select_catalog_profile(p, "Game");
-        let Some(Job::LiveButtons(request)) = app.confirmation.take() else {
-            panic!("The mouse needs a live mapping review")
+        let request = crate::catalog::buttons::live::Request {
+            plan: crate::catalog::buttons::live::Plan::manual(
+                p,
+                profiles,
+                "Game",
+                Some(6),
+                None,
+                &[],
+                false,
+            )
+            .unwrap()
+            .unwrap(),
+            focus: None,
         };
         assert!(request.focus.is_none());
         assert_eq!(request.plan.selection(), Some("Game"));
         assert_eq!(request.plan.len(), 1);
         assert_eq!(app.library.products[&p.model].selected, previous);
+        let pending = request.plan.clone();
         app.hardware.plates.insert(p.pid, 12);
         app.send(Job::LiveButtons(request));
         assert!(app.pending.is_none());
         assert!(app.desk.message.is_some());
         assert_eq!(app.library.products[&p.model].selected, previous);
+        app.hardware.plates.insert(p.pid, 6);
+        app.library
+            .products
+            .get_mut(&p.model)
+            .unwrap()
+            .entries
+            .get_mut("Game")
+            .unwrap()[0]
+            .clear();
+        app.desk.message = None;
+        app.live_buttons_applied(pending);
+        assert!(app.desk.message.is_some());
+        assert_eq!(app.library.products[&p.model].selected, previous);
+        assert!(!app.live_catalog_profile(p.pid));
     }
     #[test]
     fn explicit_local_editing_does_not_require_saving_any_slots() {

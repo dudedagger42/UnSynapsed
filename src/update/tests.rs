@@ -76,10 +76,9 @@ fn offer(sample: &Fixture) -> Result<Option<Offer>> {
 #[test]
 fn packaged_update_source_includes_a_valid_pinned_key() {
     let (repo, key) = source().expect("check the repository and release/public-key.hex");
-    assert_eq!(
-        RELEASES,
-        format!("https://github.com/{repo}/releases/latest")
-    );
+    let url = repository_url().unwrap();
+    assert_eq!(url, format!("https://github.com/{repo}"));
+    assert!(crate::launcher::Launch::approve(url, true).is_ok());
     assert_eq!(
         hex(&key),
         include_str!("../../release/public-key.hex").trim()

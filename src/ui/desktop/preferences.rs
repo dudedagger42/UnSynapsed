@@ -957,7 +957,9 @@ impl App {
                 "Progress indicators and hardware confirmations always appear.",
             );
         });
-        self.update_card(left);
+        if let Some(url) = self.updates.card(left) {
+            self.open_website(url.into());
+        }
         self.firmware_card(left);
         card(left, |ui| {
             heading(ui, "Device controls");

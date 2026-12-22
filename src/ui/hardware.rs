@@ -4,6 +4,7 @@ use super::*;
 use crate::catalog::{
     power,
     saved::{compatible, setting_key, starting_value},
+    sensitivity::selected_dpi,
 };
 mod camera;
 mod cooling;
@@ -1470,19 +1471,6 @@ fn options_changed(ui: &Ui, before: &StageOptions, after: &StageOptions) -> bool
 fn has_stage_options(pid: u16, v: Value) -> bool {
     matches!(v, Value::Stages { .. })
         || crate::catalog::local_stages(pid) && matches!(v, Value::Dpi(..))
-}
-
-pub(super) fn selected_dpi(value: Value) -> Option<Value> {
-    match value {
-        Value::Stages { active, count, dpi }
-            if (1..=5).contains(&count) && (1..=count).contains(&active) =>
-        {
-            let [x, y] = dpi[usize::from(active - 1)];
-            Some(Value::Dpi(x, y))
-        }
-        Value::Dpi(..) => Some(value),
-        _ => None,
-    }
 }
 
 impl Browser {

@@ -23,6 +23,36 @@ fn connected() -> App {
 }
 
 #[test]
+fn selecting_dock_lighting_keeps_the_previous_editor_until_verified() {
+    let mut app = connected();
+    let previous = app.desk.dock.clone();
+    let mut next = previous.clone();
+    next.name = "Evening".into();
+    next.lights.get_mut(&DOCK_ZONE).unwrap().level = 42;
+    app.library.profiles.push(next.clone());
+    let original = app.library.clone();
+    app.choose_profile_item(Target::Dock, Some(0), false);
+    assert!(
+        matches!(app.confirmation.take(), Some(Job::Apply(Section::Lights, p, _)) if *p == next)
+    );
+    assert!(app.pending.is_none());
+    assert_eq!(app.desk.dock, previous);
+    assert_eq!(app.library, original);
+    app.dock_activated(next.clone());
+    assert!(app.desk.message.is_some());
+    assert_eq!(app.desk.dock, previous);
+    assert!(!app.switching.local.contains_key(&DOCK));
+    app.library.selected.insert(Target::Dock, next.name.clone());
+    app.snap
+        .profile
+        .lights
+        .insert(DOCK_ZONE, next.lights[&DOCK_ZONE]);
+    app.dock_activated(next.clone());
+    assert_eq!(app.switching.local.get(&DOCK), Some(&next.name));
+    assert_eq!(app.desk.dock, next);
+}
+
+#[test]
 fn firmware_switch_replaces_only_the_mouse_editor_and_checks_the_slot_identity() {
     let mut app = connected();
     for (slot, name, value) in [(1, "Desk", 4), (2, "Game", 8)] {

@@ -75,33 +75,37 @@ impl State {
         }
         None
     }
-}
 
-impl App {
-    pub(super) fn update_card(&mut self, left: &mut Ui) {
+    pub(super) fn card(&mut self, left: &mut Ui) -> Option<&'static str> {
+        let mut open = None;
         card(left, |ui| {
             heading(ui, "Updates");
             ui.horizontal_wrapped(|ui| {
                 ui.label(format!("UnSynapsed {}", update::CURRENT));
                 ui.add_space(8.);
-                let busy = self.updates.incoming.is_some();
+                let busy = self.incoming.is_some();
                 if primary(ui, "Check for updates", update::enabled() && !busy) {
-                    self.updates
-                        .run(ui.ctx(), |_| update::check().map(Event::Checked));
+                    self.run(ui.ctx(), |_| update::check().map(Event::Checked));
                 }
-                if busy && !self.updates.modal() {
+                if let Some(url) = update::repository_url()
+                    && command(ui, "View repository").on_hover_text(url).clicked()
+                {
+                    open = Some(url);
+                }
+                if busy && !self.modal() {
                     ui.spinner();
                     caption(ui, "Checking GitHub…");
-                } else if update::enabled() {
-                    self.website_link(ui, "View releases", update::RELEASES.into());
                 }
             });
-            if !self.updates.status.is_empty() {
-                caption(ui, &self.updates.status);
+            if !self.status.is_empty() {
+                caption(ui, &self.status);
             }
         });
+        open
     }
+}
 
+impl App {
     fn restart_blocker(&self) -> Option<&'static str> {
         if self.dirty() || self.recorder.is_some() {
             Some("Save or discard your macro changes before installing.")
@@ -202,6 +206,61 @@ impl App {
                     })
                     .map(Event::Ready)
             });
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use eframe::egui;
+
+    #[test]
+    fn repository_click_targets_the_project_even_while_checking_for_updates() {
+        for (width, busy) in [(395., false), (395., true), (690., false), (690., true)] {
+            let ctx = Context::default();
+            let (_tx, rx) = mpsc::channel();
+            let mut updates = State {
+                incoming: busy.then_some(rx),
+                ..Default::default()
+            };
+            let mut opened = vec![];
+            let mut frame = |events| {
+                offscreen_frame(
+                    &ctx,
+                    RawInput {
+                        screen_rect: Some(rect(Pos2::ZERO, 0., 0., width, 260.)),
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| opened.extend(updates.card(ui)),
+                )
+            };
+            let pos = frame(vec![])
+                .shapes
+                .into_iter()
+                .find_map(|shape| match shape.shape {
+                    Shape::Text(t) if t.galley.text() == "View repository" => {
+                        Some(t.pos + t.galley.size() * 0.5)
+                    }
+                    _ => None,
+                })
+                .expect("Clickable repository link");
+            frame(vec![egui::Event::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                frame(vec![egui::Event::PointerButton {
+                    pos,
+                    pressed,
+                    button: PointerButton::Primary,
+                    modifiers: Modifiers::NONE,
+                }]);
+            }
+            assert_eq!(
+                opened,
+                ["https://github.com/remesis/UnSynapsed"],
+                "width={width} busy={busy} pos={pos:?}"
+            );
+            assert_eq!(updates.incoming.is_some(), busy);
         }
     }
 }

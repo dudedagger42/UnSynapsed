@@ -89,7 +89,7 @@ impl Signals {
         self.show();
     }
     pub fn choose(&self, item: Item) {
-        let open = item.key.is_none();
+        let open = item.action == super::Action::Open;
         self.state().chosen = Some(item);
         if open {
             self.show();
@@ -152,6 +152,9 @@ impl Tray {
     }
     pub(crate) fn take_item(&self) -> Option<Item> {
         self.actions.state().chosen.take()
+    }
+    pub(crate) fn show(&self) {
+        self.actions.show();
     }
     pub(crate) fn set_items(&self, items: Vec<Item>) {
         if *self.items.borrow() == items {

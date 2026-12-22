@@ -148,7 +148,7 @@ On the Naga V3 Pro, the [lockable ring finger button](https://www.razer.com/gami
 
 ### Storing profiles on the device
 
-Open a supported device and choose the memory chip beside its profile menu. The chip reads the device and shows which slot is active. On a supported connection, selecting a linked profile in the menu requests a switch to that slot. Selecting an unlinked profile opens its local settings. A one-slot model can remember a configuration but cannot cycle.
+Open a supported device and choose the memory chip beside its profile menu to see the active slot. Select a linked profile to switch to that slot. Selecting an unlinked profile loads its local settings and activates compatible live controls. A one-slot model can remember a configuration but cannot cycle.
 
 To copy an existing profile to a file, choose **Export…** beside an occupied slot or **Export slot** in the dedicated mouse editor. Review the settings, assigned macros and any skipped items, then pick a folder for the `.unsynapsed` file. This reads the slot without activating it or creating a local profile. Use USB or a supported receiver. A file contains the portable settings the device exposes, so keep the original until you’ve checked the import.
 
@@ -200,6 +200,10 @@ Playback and testing can temporarily switch a whole device into software mode an
 - **Linux** needs device access and permission to use `/dev/uinput` for output. Dedicated wheel and keypad inputs also need exclusive access to the corresponding `/dev/input/event*` nodes.
 - **macOS** requires separate USB interfaces for wheel or keypad interception. Allow Input Monitoring and Accessibility if prompted.
 
+### Snap Tap
+
+On supported keyboards, look for **Snap Tap** in **Customize** or **Actuation**. Last input priority gives the second key priority while both keys are held. Release it to resume the first. Some models have a fixed A/D pair. Others let you choose the keys. If the panel asks for a game, choose one under **Local key playback** and keep UnSynapsed running.
+
 ### Windows input support
 
 Synapse can stay closed. Import and back up anything you want to keep before uninstalling it. Onboard profiles, stored macros and ordinary device settings work independently of the optional input filter.
@@ -233,7 +237,7 @@ Choose **On mouse** to edit the active onboard slot, including one created in Sy
 
 The profile menu shows **Active** or a slot number beside a linked name. Select the name to switch to that slot. Use **Preview without switching** to keep edits on this computer. Use **Onboard profiles** to review a full profile write.
 
-On supported mice with numbered side buttons, choosing a local profile with no linked slot opens a review of compatible **Standard** assignments for the attached plate. Confirm to change only the listed live buttons. The mouse keeps its saved slots. Macro uploads and Hypershift assignments use their separate controls.
+Choose a local profile in the device menu or the [tray](#opening-the-app-and-using-the-tray) to activate compatible live mouse buttons and DPI. UnSynapsed checks both **Standard** and **Hypershift**, including the attached side plate. The mouse keeps its stored profiles and DPI stages. If the dedicated mouse editor needs a new onboard macro, it asks before uploading. Cancel to leave the active profile unchanged.
 
 ## Importing and recovering local data
 
@@ -288,7 +292,7 @@ In the dedicated mouse and dock editors, clicks and slider releases save the cha
 
 When connected, UnSynapsed sends edits for the active profile to the device. If the device rejects a change, the local profile keeps the edit. Open a button to see the last assignment read from the mouse. **Use current mouse setting** removes its local override. The profile switching action [cycles onboard slots](#switching-profiles-with-both-apps-closed).
 
-Selecting a profile loads its saved values into the editor. Loading and refreshing never write settings to hardware. **… → Apply full profile** asks for confirmation before writing all loaded settings.
+To inspect a profile without activating it, choose **Preview without switching**. Refreshing the device also leaves it unchanged. To replace the whole set of mouse settings, choose **… → Write all settings** and review the confirmation. If a different profile owns the active slot, use **Onboard profiles** to review the destination first.
 
 To import just one catalog model, use **… → Import Razer profiles** on its device page. The Naga V2 Pro importer handles connection-specific DPI and polling, sleep, battery thresholds, supported lighting, both tracking modes, wheel stages, custom haptic curves and scroll options. Choose **Scrolling** and read the wheel before applying a draft. Browser detection uses a local Windows rule and a list of applications. The lighting editor can apply static, single-color breathing and spectrum effects to the live logo and backlight after confirmation. Other settings can remain local. Inspect the device page and the import report before replacing your controller.
 
@@ -402,7 +406,7 @@ On mice with custom surface calibration, choose your own mat under **Calibration
 
 Automatic edits require a known lighting zone. To replace an unknown effect, use **… → Replace mouse lighting** or apply the dock lighting profile and confirm the replacement. Failed reads, malformed data and mismatched zones block that write. Full-profile writes and temporary live effects require a recognized effect. Static settings for Off, Spectrum and Wave accept complete unused color entries. Temporary effects require a restorable live scene. Animation leaves 75–100 ms after a frame for other work and skips missed frames. It checks the active profile and reads the zone before each change. Other device commands invalidate cached identity checks.
 
-- **Gamer Room** saves named lighting scenes. Load a scene into the editor. Confirm **Replace mouse lighting** for the mouse or **Apply full profile** on the dock page.
+- **Gamer Room** saves named lighting scenes. Load a scene into the editor. Confirm **Replace mouse lighting** for the mouse or **Write dock lighting** on the dock page.
 - **Lighting** can turn off V3 or dock lighting when the display goes off or the session is idle. Smart Dimming uses the mouse setting if it can be read and verified. The local fallback responds to movement on any pointing device and restores brightness after three seconds of inactivity. Host effects require the app to remain open. Battery Level, Fire and Tidal approximate the effect using one live color per zone. Audio response uses the Windows output level meter. After a disconnect or error, recheck the device.
 - The lighting rules use Windows session status, macOS CoreGraphics or a local X11 desktop with the required extensions. Wayland lacks this monitoring path. The app does not store pointer activity.
 - **Calibration** on the V3 and wired or receiver V2 offers low, medium or high tracking, or asymmetric lift-off (2–26) and landing (1–25). Dragging one past the other moves both. On the V2, read controls and load the saved value to review a migrated profile. Switching to asymmetric tracking requires a readable prior sensor configuration. The calibration confirmation checks the original sensor value before writing and verifies the result. These commands are experimental and can persist. A full V3 profile applies calibration only when the profile includes it. The confirmation lists this change.
@@ -516,6 +520,8 @@ The Sidewinder logo, interface icons and [device artwork](../assets/devices/READ
 
 ### Opening the app and using the tray
 
+Open the tray menu and choose a device to see its profiles. Choosing a linked name switches to its onboard slot. **Local** uses compatible live controls or approved local playback. A local profile can include settings that only the editor can load. The window stays hidden for ordinary switches and opens if you need to confirm a write or resolve an error.
+
 Opening another copy with the same local data directory brings back the existing window. Only one instance of UnSynapsed can manage the devices at a time. This also applies across portable folders. Quit other device controllers before changing settings. They do not share UnSynapsed’s lock.
 
 On Windows, **X** and **Alt+F4** hide the window when the tray icon is available. Click the icon or right-click and choose **Show Window** to return. Right-click and choose **Exit** to stop UnSynapsed. Closing the window during a recording stops capture and keeps the draft open. Exiting prompts you to save unsaved macro changes.
@@ -553,7 +559,7 @@ If Razer lists an updater guide, confirm the exact model and connection on that 
 
 ### Manual updates
 
-**Settings → UnSynapsed → Updates → View releases** opens the latest release in your browser. Exit the app, including the Windows tray process, before replacing a portable installation. Profiles and macros are stored separately.
+**Settings → UnSynapsed → Updates → View repository** opens the [project on GitHub](https://github.com/remesis/UnSynapsed) in your default browser. For a manual download, choose [Releases](https://github.com/remesis/UnSynapsed/releases). Exit the app, including the Windows tray process, before replacing a portable installation. Profiles and macros are stored separately.
 
 **Check for updates** contacts GitHub only when you click it. The request does not send your installed version, hardware details, profiles or macros. UnSynapsed compares versions locally and verifies the signed manifest before offering an update. **Not now** dismisses the prompt without downloading an executable.
 

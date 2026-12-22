@@ -332,6 +332,186 @@ fn local_assignment(key: u16) -> Box<Assignment> {
 }
 
 #[test]
+fn local_activation_uses_live_selectors_without_rewriting_settings_or_a_slot() -> Result<()> {
+    for pid in [WIRED, DONGLE, DOCK] {
+        let mut link = crate::simulation::mock_with_inventory();
+        link.pid = pid;
+        let (mut session, writes) = recording_session(link);
+        let mut p = Profile {
+            sleep: 480,
+            low: 10,
+            mode: 1,
+            ..Default::default()
+        };
+        p.stages[p.active] = [2600, 2650];
+        p.maps
+            .insert(52, Binding::from_report(&[1, 1, 104, 0, 0, 0, 0]).unwrap());
+        let name = p.name.clone();
+        let library = Library {
+            profiles: vec![p],
+            ..Default::default()
+        };
+        let activate = || profiles::Local::prepare(pid, Slot::named(1, "Default"), &library, &name);
+        let stored = session.link.as_mut().unwrap().key(1, 52)?;
+        let Reply::Activated(_, snapshot, _) =
+            session.dispatch(Job::Activate(Box::new(activate()?), false))?
+        else {
+            panic!("Local profile didn't activate");
+        };
+        assert_eq!(snapshot.slot, 1);
+        assert_eq!(snapshot.dpi, [2600, 2650]);
+        assert_eq!(snapshot.bindings[&52], [1, 1, 104, 0, 0, 0, 0]);
+        assert_eq!(session.link.as_mut().unwrap().key(1, 52)?, stored);
+        assert_eq!(*writes.borrow(), [[4, 5], [2, 12]]);
+        writes.borrow_mut().clear();
+        session.dispatch(Job::Activate(Box::new(activate()?), false))?;
+        assert!(
+            writes.borrow().is_empty(),
+            "Re-selecting a matching profile wrote again"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn activation_defers_missing_macros_then_reuses_exact_onboard_events() -> Result<()> {
+    let (mut session, writes) = recording_session(crate::simulation::mock_with_inventory());
+    let assignment = local_assignment(65);
+    let mut p = Profile::default();
+    p.maps.insert(65, assignment.binding);
+    p.macro_names.insert(65, assignment.name.unwrap());
+    let library = Library {
+        profiles: vec![p],
+        macros: vec![assignment.local.unwrap()],
+        ..Default::default()
+    };
+    let request = || {
+        profiles::Local::prepare(
+            DOCK,
+            Slot::named(1, "Default"),
+            &library,
+            &library.profiles[0].name,
+        )
+    };
+    let Reply::ActivationUpload(ticket) =
+        session.dispatch(Job::Activate(Box::new(request()?), false))?
+    else {
+        panic!("Missing macro did not ask for approval");
+    };
+    let mut stale = request()?;
+    stale.from.id = 2;
+    assert!(
+        session
+            .dispatch(Job::Activate(Box::new(stale), true))
+            .is_err()
+    );
+    let mut wrong = request()?;
+    wrong.pid = WIRED;
+    assert!(
+        session
+            .dispatch(Job::Activate(Box::new(wrong), true))
+            .is_err()
+    );
+    assert!(writes.borrow().is_empty());
+    let Reply::Activated(_, s, _) = session.dispatch(Job::Activate(ticket, true))? else {
+        panic!("Approved profile did not activate");
+    };
+    assert_eq!(s.ids, [1]);
+    assert_eq!(s.bindings[&65][0..4], [3, 3, 0, 1]);
+    assert_eq!(library.profiles[0].maps[&65].value, 0);
+    writes.borrow_mut().clear();
+    assert!(matches!(
+        session.dispatch(Job::Activate(Box::new(request()?), false))?,
+        Reply::Activated(..)
+    ));
+    assert!(writes.borrow().is_empty());
+    Ok(())
+}
+
+#[test]
+fn local_profiles_release_omitted_buttons_and_only_the_dpi_they_still_own() -> Result<()> {
+    let (mut session, writes) = recording_session(crate::simulation::mock_with_inventory());
+    let before = session.link.as_mut().unwrap().snapshot(true)?;
+    let from = before.active_key().unwrap();
+    let choose = |keys: &[u16], dpi| {
+        let mut profile = Profile::default();
+        profile.stages[profile.active] = [dpi; 2];
+        for &key in keys {
+            profile
+                .maps
+                .insert(key, Binding::new(ActionKind::DoubleClick));
+        }
+        Job::Activate(
+            Box::new(profiles::Local {
+                pid: DOCK,
+                from: from.clone(),
+                profile,
+                macros: vec![],
+            }),
+            false,
+        )
+    };
+    session.dispatch(choose(&[64, 65], 2600))?;
+    let Reply::Activated(_, second, _) = session.dispatch(choose(&[65], 1600))? else {
+        panic!()
+    };
+    assert_eq!(second.bindings[&64], before.bindings[&64]);
+    assert_ne!(second.bindings[&65], before.bindings[&65]);
+    assert_eq!(second.dpi, [1600; 2]);
+    let link = session.link.as_mut().unwrap();
+    let state = session.local_profile.take().unwrap();
+    state.release(link, &from)?;
+    let after = link.snapshot(true)?;
+    assert_eq!((after.dpi, &after.bindings), (before.dpi, &before.bindings));
+    assert!(
+        writes
+            .borrow()
+            .iter()
+            .all(|w| matches!(w, [4, 5] | [2, 12]))
+    );
+
+    session.dispatch(choose(&[64], 2600))?;
+    let link = session.link.as_mut().unwrap();
+    link.set(2, 12, 10, &[0, 64, 0, 1, 1, 105, 0, 0, 0, 0])?;
+    sensitivity::LiveDpi::apply(link, 1, [2200; 2])?;
+    writes.borrow_mut().clear();
+    session
+        .local_profile
+        .as_ref()
+        .unwrap()
+        .release(link, &from)?;
+    assert!(writes.borrow().is_empty());
+    session.forget_slot();
+    assert!(session.local_profile.is_none());
+    Ok(())
+}
+
+#[test]
+fn failed_local_switch_restores_live_dpi_and_previously_changed_buttons() -> Result<()> {
+    let (mut session, _) = recording_session(crate::simulation::mock(true));
+    let before = session.link.as_mut().unwrap().snapshot(true)?;
+    let mut p = Profile::default();
+    for key in [64, 65] {
+        p.maps.insert(key, Binding::new(ActionKind::DoubleClick));
+    }
+    let ticket = profiles::Local {
+        pid: DOCK,
+        from: before.active_key().unwrap(),
+        profile: p,
+        macros: vec![],
+    };
+    assert!(
+        session
+            .dispatch(Job::Activate(Box::new(ticket), false))
+            .is_err()
+    );
+    let after = session.link.as_mut().unwrap().snapshot(true)?;
+    assert_eq!(after.dpi, before.dpi);
+    assert_eq!(after.bindings, before.bindings);
+    Ok(())
+}
+
+#[test]
 fn single_button_save_confirms_only_a_new_upload_and_reuses_verified_events() {
     let (mut session, writes) = recording_session(crate::simulation::mock_with_inventory());
     let assign = |a| Job::Assign(a, false);

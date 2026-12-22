@@ -188,6 +188,14 @@ impl App {
             self.desk.more = false;
         }
     }
+    // eframe's optional URL opener is disabled in this build. Use the
+    // same checked OS launcher as App Shortcuts and surface any failure.
+    pub(super) fn open_website(&mut self, url: String) {
+        if let Err(e) = crate::launcher::Launch::Website(url).open() {
+            self.info(format!("Could not open the browser. {e}"));
+        }
+    }
+
     pub(super) fn info(&mut self, s: impl Into<String>) {
         self.desk.message = Some(s.into());
     }
@@ -605,13 +613,13 @@ impl App {
                 .symbol(ui, "help", o + vec2(w - 21., 101.), 20.);
             if hit(ui, rect(o, w - 32., 90., 22., 22.), "help").clicked() {
                 let help = if group == Workspace::Dock {
-                    "Selecting a dock profile loads its lighting. Change a control to save that setting or use … → Apply full profile for all the lighting settings."
+                    "Choose a dock profile to review its lighting before writing it. Change a single control to save just that setting."
+                } else if self.live_mouse() && self.mouse_preview() {
+                    "Local buttons and DPI are active. Other edits stay on this computer to protect the current onboard slot. Use the memory icon to review a full write."
                 } else if self.mouse_preview() {
-                    "Preview keeps changes on this computer. Select a linked profile to activate its onboard slot. Use the memory icon to review what is stored on the mouse."
-                } else if !self.library.onboard.is_empty() {
-                    "Choosing a linked profile switches its onboard slot when connected. Choose Preview without switching to edit a local copy. Use the memory icon to review stored settings."
+                    "Preview keeps changes on this computer. Choose a profile from the main list to activate it."
                 } else {
-                    "Choose a profile to edit it. Changes to individual settings save as you edit. Use … → Apply full profile to review and write the complete profile."
+                    "Choose a local profile to activate its buttons and DPI or a linked profile to switch onboard slots. Choose Preview without switching to edit a local copy. Use the memory icon to review stored settings."
                 };
                 self.info(
                     [help, &self.msg, &self.notice]

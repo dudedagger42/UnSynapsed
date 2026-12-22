@@ -1,10 +1,25 @@
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Action {
+    Open,
+    Stored(crate::model::Slot),
+    Local(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Item {
     pub device: String,
     pub pid: u16,
+    pub unit: Option<crate::catalog::units::Unit>,
+    pub connection: u16,
     pub title: String,
-    pub key: Option<crate::model::Slot>,
+    pub action: Action,
     pub checked: bool,
+}
+
+impl Item {
+    pub fn same_device(&self, other: &Self) -> bool {
+        (self.unit, self.pid, self.connection) == (other.unit, other.pid, other.connection)
+    }
 }
 
 #[cfg(windows)]

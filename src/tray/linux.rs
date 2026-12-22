@@ -64,13 +64,13 @@ impl ksni::Tray for Indicator {
             }
             .into(),
         ];
-        for group in self.entries.chunk_by(|a, b| a.pid == b.pid) {
+        for group in self.entries.chunk_by(Item::same_device) {
             let mut submenu = vec![];
             for row in group {
                 let item = row.clone();
                 let action = Box::new(move |s: &mut Self| s.actions.choose(item.clone()));
                 let label = text(&row.title);
-                if row.key.is_some() {
+                if row.action != super::Action::Open {
                     submenu.push(
                         CheckmarkItem {
                             label,

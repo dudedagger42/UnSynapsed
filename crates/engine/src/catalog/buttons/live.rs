@@ -1,22 +1,51 @@
-//! Physical side buttons may emit arbitrary actions, including nothing. Address
-//! the switch in the live bank instead of filtering a guessed keyboard usage.
+//! Manual profile selection addresses physical switches and DPI in the live
+//! bank. Focused games own only the Standard side keys approved for that link.
 use super::{Target, mouse_inventory, physical};
 use crate::{
-    bindings::{ActionKind, Binding},
-    catalog::{PRODUCTS, Product, onboard},
+    bindings::{ActionKind, Binding, Sequence, key_action},
+    catalog::{PRODUCTS, Product, onboard, sensitivity},
     link::Link,
-    model::MOUSE,
+    model::{MOUSE, Slot},
     pairing::radio,
     product::{Input, Layers, Profiles, defaults},
 };
 use anyhow::{Context, Result, bail, ensure};
+use std::collections::BTreeMap;
+mod manual;
+pub use manual::Applied;
+
+fn side_plate(pid: u16, id: u8) -> Option<u8> {
+    if !matches!(pid, 0x67 | 0x8f | 0x90 | 0xa7 | 0xa8) {
+        return None;
+    }
+    match id {
+        4 | 5 => Some(2),
+        64..=75 => Some(12),
+        80..=86 if pid == 0x67 => Some(7),
+        80..=85 => Some(6),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(untagged)]
+enum Output {
+    // Keep the original serialized bytes for existing linked-game approvals.
+    Encoded([u8; 7]),
+    Macro {
+        binding: Binding,
+        sequence: Sequence,
+    },
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 struct Key {
     id: u8,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    shift: bool,
     input: String,
     label: String,
-    action: [u8; 7],
+    action: Output,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
@@ -25,9 +54,19 @@ pub struct Plan {
     plate: Option<u8>,
     keys: Vec<Key>,
     manual: Option<(String, Option<u8>)>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expected_key: Option<Slot>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dpi: Option<[u16; 2]>,
 }
 
 impl Plan {
+    pub fn available(p: &Product) -> bool {
+        p.family == "Mouse"
+            && !p.dedicated()
+            && (super::mouse_dpi(p).is_some()
+                || sensitivity::Sensor::new(p.pid).is_some_and(|s| s.model == p.model))
+    }
     pub fn covers(p: &Product, b: &Input) -> bool {
         !p.dedicated()
             && p.family == "Mouse"
@@ -49,7 +88,7 @@ impl Plan {
         self.manual.as_ref().map(|(s, _)| s.as_str())
     }
     pub fn for_profile(p: &Product, layers: &Layers, plate: Option<u8>) -> Result<Option<Self>> {
-        Self::build(p, layers, plate, None)
+        Self::build(p, layers, plate, None, None)
     }
     pub fn manual(
         p: &Product,
@@ -57,85 +96,151 @@ impl Plan {
         name: &str,
         plate: Option<u8>,
         slot: Option<u8>,
+        macros: &[Sequence],
+        replacing: bool,
     ) -> Result<Option<Self>> {
         let layers = profiles
             .entries
             .get(name)
             .context("This profile no longer exists")?;
-        let mut plan = Self::build(p, layers, plate, profiles.entries.get(&profiles.selected))?;
+        if !Self::available(p) {
+            return Ok(None);
+        }
+        let dpi = sensitivity::profile_dpi(profiles, name, p.pid).filter(|&pair| {
+            sensitivity::Sensor::new(p.pid)
+                .is_some_and(|s| s.model == p.model && s.accepts(sensitivity::Action::Clutch(pair)))
+        });
+        let mut plan = Self::build(p, layers, plate, Some(macros), dpi)?;
+        if plan.is_none() && replacing {
+            plan = Some(Self::empty(p.pid));
+        }
         if let Some(plan) = &mut plan {
             plan.manual = Some((name.into(), slot));
         }
         Ok(plan)
     }
+    fn empty(pid: u16) -> Self {
+        Self {
+            pid,
+            plate: None,
+            keys: vec![],
+            manual: None,
+            expected_key: None,
+            dpi: None,
+        }
+    }
     fn build(
         p: &Product,
         layers: &Layers,
         plate: Option<u8>,
-        previous: Option<&Layers>,
+        macros: Option<&[Sequence]>,
+        dpi: Option<[u16; 2]>,
     ) -> Result<Option<Self>> {
-        if super::mouse_dpi(p).is_none() || !p.layout().buttons.iter().any(|b| Self::covers(p, b)) {
+        let manual = macros.is_some();
+        if !manual
+            && (super::mouse_dpi(p).is_none()
+                || !p.layout().buttons.iter().any(|b| Self::covers(p, b)))
+        {
             return Ok(None);
         }
-        let removable = matches!(p.pid, 0x67 | 0x8f | 0x90 | 0xa7 | 0xa8);
         let mut keys = Vec::new();
         for b in &p.layout().buttons {
-            if !Self::covers(p, b) || !b.layer_editable(p, false) {
+            if !manual && !Self::covers(p, b) || onboard::inputs::route(p, b).is_some() {
                 continue;
             }
-            let Some(id) = physical(p, &b.input, &b.view) else {
+            let Some(id) = physical(p, &b.input, &b.view).filter(|&id| id != 1) else {
                 continue;
             };
-            if removable
-                && !matches!(
-                    (id, plate),
-                    (64..=75, Some(12)) | (80..=85, Some(6)) | (80..=86, Some(7))
-                )
-            {
+            if side_plate(p.pid, id).is_some_and(|count| Some(count) != plate) {
                 continue;
             }
-            let previous_key = previous.and_then(|old| old[0].get(&b.id));
-            let default = defaults::binding(p.model, &b.id, false);
-            let Some(binding) = layers[0]
-                .get(&b.id)
-                .map(|a| &a.binding)
-                .or_else(|| default.as_ref().filter(|_| previous_key.is_some()))
-            else {
-                continue;
-            };
-            // Software-only actions and local macro IDs cannot be copied to
-            // the device. Macro uploads have their own review and verification.
-            if !matches!(
-                binding.kind,
-                ActionKind::Shortcut
-                    | ActionKind::Mouse
-                    | ActionKind::Media
-                    | ActionKind::Disabled
-                    | ActionKind::DoubleClick
-                    | ActionKind::TurboKey
-                    | ActionKind::TurboMouse
-            ) || !defaults::allows_extra(p, &b.id, false, binding)
-            {
-                continue;
+            for (layer, assignments) in layers.iter().enumerate().take(if manual { 2 } else { 1 }) {
+                let shift = layer == 1;
+                if !b.layer_editable(p, shift) {
+                    continue;
+                }
+                let Some(assignment) = assignments.get(&b.id) else {
+                    continue;
+                };
+                let binding = &assignment.binding;
+                let sequence = if let Some(macros) = macros
+                    && binding.kind.is_macro()
+                    && binding.kind != ActionKind::MacroQueue
+                    && b.accepts_macro(p, shift)
+                    && !b.requires_macro_shortcut(p)
+                    && onboard::spec(p.pid).is_some_and(|s| s.allows_macro_bindings())
+                {
+                    let name = assignment.name.as_ref().context("Missing macro name")?;
+                    let seq = macros
+                        .iter()
+                        .find(|m| m.name == *name)
+                        .with_context(|| format!("Missing local macro “{name}”"))?;
+                    Some(seq.playable(macros)?.into_owned())
+                } else {
+                    None
+                };
+                let shared = matches!(
+                    binding.kind,
+                    ActionKind::Shortcut
+                        | ActionKind::Mouse
+                        | ActionKind::Media
+                        | ActionKind::Disabled
+                        | ActionKind::DoubleClick
+                        | ActionKind::TurboKey
+                        | ActionKind::TurboMouse
+                );
+                let profile_only = manual
+                    && matches!(
+                        binding.kind,
+                        ActionKind::Dpi
+                            | ActionKind::DpiStage
+                            | ActionKind::Profile
+                            | ActionKind::ProfileSlot
+                            | ActionKind::HyperShift
+                            | ActionKind::WheelMode
+                            | ActionKind::ScrollStage
+                    );
+                if !(shared || profile_only || sequence.is_some())
+                    || !defaults::allows_extra(p, &b.id, shift, binding)
+                {
+                    continue;
+                }
+                // The ID is resolved from a verified name and body on the
+                // current mouse before any button is touched.
+                let (action, output) = if let Some(sequence) = sequence {
+                    let name = sequence.name.clone();
+                    (
+                        Output::Macro {
+                            binding: binding.clone(),
+                            sequence,
+                        },
+                        name,
+                    )
+                } else {
+                    let bytes = binding.encode()?;
+                    (
+                        Output::Encoded(bytes),
+                        crate::bindings::describe(&bytes, |id| id.to_string()),
+                    )
+                };
+                ensure!(
+                    !keys.iter().any(|k: &Key| k.id == id && k.shift == shift),
+                    "Duplicate mouse button"
+                );
+                keys.push(Key {
+                    id,
+                    shift,
+                    input: b.id.clone(),
+                    label: format!("{} → {output}", b.label),
+                    action,
+                });
             }
-            let action = binding.encode()?;
-            ensure!(
-                !keys.iter().any(|k: &Key| k.id == id),
-                "Duplicate side button"
-            );
-            let output = crate::bindings::describe(&action, |_| unreachable!());
-            keys.push(Key {
-                id,
-                input: b.id.clone(),
-                label: format!("{} → {output}", b.label),
-                action,
-            });
         }
-        Ok((!keys.is_empty()).then_some(Self {
-            pid: p.pid,
-            plate: plate.filter(|_| removable),
+        Ok((!keys.is_empty() || dpi.is_some()).then_some(Self {
+            plate: keys.iter().find_map(|key| side_plate(p.pid, key.id)),
             keys,
-            manual: None,
+            dpi,
+            ..Self::empty(p.pid)
         }))
     }
 }
@@ -148,23 +253,46 @@ pub struct Request {
     pub plan: Plan,
     pub focus: Option<Focus>,
 }
+#[derive(Clone, Copy)]
 struct Change {
     target: Target,
     old: [u8; 7],
     new: [u8; 7],
-}
-fn matches_action(a: [u8; 7], b: [u8; 7]) -> bool {
-    a[0] == b[0] && a[2..] == b[2..]
+    original_macro: Option<[u8; 32]>,
 }
 impl Change {
+    fn capture(link: &mut Link, target: Target, old: [u8; 7], new: [u8; 7]) -> Result<Self> {
+        let original_macro = if ActionKind::from_report(&old).is_some_and(ActionKind::is_macro) {
+            Some(link.macro_stamp(u16::from_be_bytes([old[2], old[3]]))?)
+        } else {
+            None
+        };
+        Ok(Self {
+            target,
+            old,
+            new,
+            original_macro,
+        })
+    }
+    fn check_original(&self, link: &mut Link) -> Result<()> {
+        if let Some(expected) = self.original_macro {
+            let id = u16::from_be_bytes([self.old[2], self.old[3]]);
+            ensure!(
+                link.macro_ids()?.contains(&id) && link.macro_stamp(id)? == expected,
+                "Original macro for button {} is missing or changed",
+                self.target.id
+            );
+        }
+        Ok(())
+    }
     fn put(&self, link: &mut Link, value: [u8; 7]) -> Result<()> {
         let mut args = [0; 10];
         args[..3].copy_from_slice(&self.target.address());
         args[3..].copy_from_slice(&value);
         link.set(2, 12, 80, &args)?;
         ensure!(
-            matches_action(self.target.read(link)?, value),
-            "The mouse did not confirm side button {}",
+            key_action(self.target.read(link)?) == key_action(value),
+            "The mouse did not confirm button {}",
             self.target.id
         );
         Ok(())
@@ -174,6 +302,7 @@ impl Change {
 pub struct Active {
     link: Link,
     slot: Option<u8>,
+    key: Option<Slot>,
     plate: Option<u8>,
     driver: bool,
     focus: Option<Focus>,
@@ -201,11 +330,15 @@ impl Active {
             .is_none_or(|(target, lease)| lease.upgrade().is_some() && target.focused())
     }
     fn guard(&mut self) -> Result<()> {
-        onboard::guard(&mut self.link, self.slot)?;
-        ensure!(
-            onboard::driver_mode(&mut self.link, MOUSE)? == self.driver,
-            "Device mode changed"
-        );
+        let driver = if let Some(key) = &self.key {
+            let (current, driver) = onboard::active_key(&mut self.link, key.id)?;
+            ensure!(current == *key, "The active profile was replaced");
+            driver
+        } else {
+            onboard::guard(&mut self.link, self.slot)?;
+            onboard::driver_mode(&mut self.link, MOUSE)?
+        };
+        ensure!(driver == self.driver, "Device mode changed");
         if let Some(count) = self.plate {
             ensure!(
                 crate::wheel::plate(&mut self.link)? == count,
@@ -216,14 +349,16 @@ impl Active {
     }
     fn undo(&mut self, change: &Change) -> Result<()> {
         self.guard()?;
+        change.check_original(&mut self.link)?;
         let now = change.target.read(&mut self.link)?;
-        if now == change.old {
+        if key_action(now) == key_action(change.old) {
             return Ok(());
         }
         ensure!(
-            matches_action(now, change.new),
+            key_action(now) == key_action(change.new),
             "The assignment changed outside UnSynapsed"
         );
+        self.guard()?;
         change.put(&mut self.link, change.old)
     }
     pub fn restore(mut self) -> Result<()> {
@@ -235,90 +370,148 @@ impl Active {
         }
         ensure!(
             failures.is_empty(),
-            "Could not verify restoration of side buttons {}",
+            "Could not verify restoration of buttons {}",
             failures.join(", ")
         );
         Ok(())
     }
-    fn write(&mut self, keys: Vec<Key>) -> Result<()> {
+    fn write(&mut self, keys: Vec<Key>, previous: &[Change]) -> Result<Vec<Change>> {
         self.guard()?;
         let ids = mouse_inventory(&mut self.link, MOUSE)?;
         let mut changes = vec![];
-        for key in keys {
+        let mut owned = vec![];
+        let mut matched = BTreeMap::new();
+        for key in &keys {
             ensure!(
                 ids.contains(&key.id),
-                "Side button {} is unavailable",
+                "Mouse button {} is unavailable",
                 key.id
             );
             let target = Target {
                 pid: self.link.pid,
                 id: key.id,
-                shift: false,
+                shift: key.shift,
+            };
+            let new = match &key.action {
+                Output::Encoded(bytes) => *bytes,
+                Output::Macro { binding, sequence } => {
+                    let id = if let Some(&id) = matched.get(&sequence.name) {
+                        id
+                    } else {
+                        let id = super::onboard(&mut self.link, sequence)?
+                        .with_context(|| format!("“{}” needs an onboard copy. Save its button in Customize to review the upload.", sequence.name))?;
+                        matched.insert(&sequence.name, id);
+                        id
+                    };
+                    Binding {
+                        value: id,
+                        ..binding.clone()
+                    }
+                    .encode()?
+                }
             };
             let old = target.read(&mut self.link)?;
-            if !matches_action(old, key.action) {
+            let mut initial = previous
+                .iter()
+                .find(|c| c.target == target && key_action(c.new) == key_action(old))
+                .copied();
+            if key_action(old) != key_action(new) {
                 ensure!(
                     Binding::from_report(&old).is_some() && old[0] != 22,
                     "Cannot safely restore {}",
                     key.label
                 );
-                changes.push(Change {
-                    target,
-                    old,
-                    new: key.action,
-                });
+                let change = Change::capture(&mut self.link, target, old, new)?;
+                changes.push(change);
+                initial.get_or_insert(change);
+            }
+            if self.focus.is_none()
+                && let Some(initial) = initial
+                && key_action(initial.old) != key_action(new)
+            {
+                owned.push(Change { new, ..initial });
+            }
+        }
+        for prior in previous {
+            let target = prior.target;
+            if !ids.contains(&target.id)
+                || keys
+                    .iter()
+                    .any(|k| (k.id, k.shift) == (target.id, target.shift))
+            {
+                continue;
+            }
+            let now = target.read(&mut self.link)?;
+            if key_action(now) == key_action(prior.new) {
+                prior.check_original(&mut self.link)?;
+                changes.push(Change::capture(&mut self.link, target, now, prior.old)?);
             }
         }
         for change in changes {
             ensure!(
                 change.target.read(&mut self.link)? == change.old,
-                "The side button changed"
+                "The mouse button changed"
             );
             self.guard()?;
             if !self.current() {
-                return Ok(());
+                break;
             }
             // Keep the original even on a lost acknowledgement. Restoration
             // is allowed only after reading back the exact attempted action.
             self.changed.push(change);
-            let c = self.changed.last().unwrap();
-            c.put(&mut self.link, c.new)?;
+            change.put(&mut self.link, change.new)?;
         }
-        self.guard()
+        self.guard()?;
+        Ok(owned)
     }
 }
 impl Request {
-    pub fn apply(self, routes: &radio::Routes) -> Result<Option<Active>> {
+    pub fn apply(
+        self,
+        routes: &radio::Routes,
+        profiles: &mut BTreeMap<u16, Applied>,
+    ) -> Result<Option<Active>> {
         let link = radio::controls(self.plan.pid, routes)?;
-        self.apply_on(link)
+        self.apply_on(link, profiles)
     }
-    fn apply_on(self, mut link: Link) -> Result<Option<Active>> {
+    pub(super) fn apply_on(
+        self,
+        mut link: Link,
+        profiles: &mut BTreeMap<u16, Applied>,
+    ) -> Result<Option<Active>> {
         let Self { plan, focus } = self;
         let p = PRODUCTS.get(&link.pid).context("Unknown mouse")?;
         ensure!(
             link.pid == plan.pid
-                && super::mouse_dpi(p).is_some()
+                && Plan::available(p)
+                && (super::mouse_dpi(p).is_some() || plan.keys.is_empty())
                 && plan.manual.is_some() != focus.is_some(),
             "Wrong mouse or request"
         );
         let slot = onboard::baseline(&mut link)?;
-        if let Some((_, Some(expected))) = plan.manual {
-            ensure!(slot == Some(expected), "The active mouse profile changed");
+        if let Some((_, expected)) = &plan.manual {
+            ensure!(
+                expected.is_none() || slot == *expected,
+                "The active mouse profile changed"
+            );
+            let pid = plan.pid;
+            let state = Applied::select(link, slot, plan, profiles.get(&pid))?;
+            profiles.insert(pid, state);
+            return Ok(None);
         }
         let driver = onboard::driver_mode(&mut link, MOUSE)?;
         let mut live = Active {
             link,
             slot,
+            key: None,
             plate: plan.plate,
             driver,
             focus,
             changed: vec![],
         };
-        if !live.current() {
-            live.release_focus()?;
-            return Ok(None);
-        }
-        if let Err(error) = live.write(plan.keys) {
+        if live.current()
+            && let Err(error) = live.write(plan.keys, &[])
+        {
             if let Err(restore) = live.restore() {
                 bail!("{error:#}. {restore:#}")
             }
@@ -328,148 +521,9 @@ impl Request {
             live.release_focus()?;
             return Ok(None);
         }
-        Ok(live.focus.is_some().then_some(live))
+        Ok(Some(live))
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::{link::Transport, product::Assignment};
-    use std::{cell::RefCell, rc::Rc};
-
-    const TWO: [u8; 7] = [2, 1, 0, 31, 0, 0, 0];
-    const FOUR: [u8; 7] = [2, 2, 0, 33, 0, 0, 0];
-    struct State {
-        values: [[u8; 7]; 2],
-        writes: Vec<u8>,
-        slot: u8,
-        plate: u8,
-        lose_ack: bool,
-    }
-    struct Mouse(Rc<RefCell<State>>, [u8; 90]);
-    impl Transport for Mouse {
-        fn send(&mut self, b: &[u8; 90]) -> Result<()> {
-            let mut state = self.0.borrow_mut();
-            let data = match (b[6], b[7]) {
-                (0, 0x84) => vec![0, 0],
-                (0, 0xb9) => vec![state.plate],
-                (5, 0x84) => vec![state.slot],
-                (2, 0x84) => vec![2, 81, 82],
-                (2, 0x8c | 0x0c) => {
-                    assert_eq!((b[5], b[8], b[10]), (80, 0, 0));
-                    let i = usize::from(b[9] - 81);
-                    if b[7] == 12 {
-                        state.values[i] = b[11..18].try_into()?;
-                        state.writes.push(b[9]);
-                        if state.lose_ack && i == 1 {
-                            state.lose_ack = false;
-                            bail!("Missing acknowledgment")
-                        }
-                        vec![]
-                    } else {
-                        [b[8..11].to_vec(), state.values[i].to_vec()].concat()
-                    }
-                }
-                _ => panic!("unexpected request"),
-            };
-            let r = &mut self.1;
-            *r = [0; 90];
-            r[0] = 2;
-            r[1] = MOUSE;
-            r[5] = data.len() as u8;
-            r[6..8].copy_from_slice(&b[6..8]);
-            r[8..8 + data.len()].copy_from_slice(&data);
-            r[88] = r[2..88].iter().fold(0, |a, b| a ^ b);
-            Ok(())
-        }
-        fn recv(&mut self) -> Result<[u8; 90]> {
-            Ok(self.1)
-        }
-    }
-    fn mouse() -> (Link, Rc<RefCell<State>>) {
-        let state = Rc::new(RefCell::new(State {
-            values: [TWO, [0; 7]],
-            writes: vec![],
-            slot: 1,
-            plate: 4,
-            lose_ack: false,
-        }));
-        (
-            Link {
-                pid: 0xa7,
-                io: Box::new(Mouse(state.clone(), [0; 90])),
-            },
-            state,
-        )
-    }
-    fn request() -> Result<Request> {
-        let mut set = Profiles::default();
-        let mut keys = Layers::default();
-        for id in ["side-2-KEY_2", "side-2-KEY_3"] {
-            keys[0].insert(
-                id.into(),
-                Assignment {
-                    binding: Binding::from_report(&FOUR).unwrap(),
-                    name: None,
-                },
-            );
-        }
-        set.entries.insert("Game".into(), keys);
-        let plan = Plan::manual(&PRODUCTS[&0xa7], &set, "Game", Some(6), Some(1))?.unwrap();
-        assert_eq!(plan.len(), 2);
-        Ok(Request { plan, focus: None })
-    }
-    #[test]
-    fn live_bank_changes_even_disabled_keys_without_a_stored_write() -> Result<()> {
-        let (link, device) = mouse();
-        assert!(request()?.apply_on(link)?.is_none());
-        assert_eq!(device.borrow().values, [FOUR, FOUR]);
-        assert_eq!(device.borrow().writes.len(), 2);
-        Ok(())
-    }
-    #[test]
-    fn wrong_slot_plate_or_unknown_assignment_abort_before_writing() -> Result<()> {
-        for test in 0..3 {
-            let (link, device) = mouse();
-            match test {
-                0 => device.borrow_mut().slot = 2,
-                1 => device.borrow_mut().plate = 3,
-                _ => device.borrow_mut().values[1] = [255, 0, 0, 0, 0, 0, 0],
-            }
-            assert!(request()?.apply_on(link).is_err());
-            assert!(device.borrow().writes.is_empty());
-        }
-        Ok(())
-    }
-    #[test]
-    fn lost_ack_restores_the_observed_changes_in_reverse_order() -> Result<()> {
-        let (link, device) = mouse();
-        device.borrow_mut().lose_ack = true;
-        assert!(request()?.apply_on(link).is_err());
-        let state = device.borrow();
-        assert_eq!(state.values, [TWO, [0; 7]]);
-        assert_eq!(state.writes.len(), 4);
-        assert_eq!(state.writes[0], state.writes[3]);
-        assert_eq!(state.writes[1], state.writes[2]);
-        Ok(())
-    }
-    #[test]
-    fn restore_leaves_an_external_edit_intact() -> Result<()> {
-        let (link, device) = mouse();
-        let mut active = Active {
-            link,
-            slot: Some(1),
-            plate: Some(6),
-            driver: false,
-            focus: None,
-            changed: vec![],
-        };
-        active.write(request()?.plan.keys)?;
-        let external = [2, 2, 0, 30, 0, 0, 0];
-        device.borrow_mut().values[1] = external;
-        assert!(active.restore().is_err());
-        assert_eq!(device.borrow().values, [TWO, external]);
-        Ok(())
-    }
-}
+mod tests;

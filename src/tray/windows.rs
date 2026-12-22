@@ -119,6 +119,11 @@ impl Tray {
     pub(crate) fn take_item(&self) -> Option<Item> {
         self.0.chosen.take()
     }
+    pub(crate) fn show(&self) {
+        if !self.0.hwnd.is_null() {
+            self.0.show();
+        }
+    }
     pub(crate) fn take_exit(&self) -> bool {
         self.0.exit.replace(false)
     }
@@ -173,7 +178,7 @@ impl State {
             id if id >= DEVICE => {
                 if let Some(item) = items.get((id - DEVICE) as usize) {
                     self.chosen.replace(Some(item.clone()));
-                    if item.key.is_none() {
+                    if item.action == super::Action::Open {
                         self.show();
                     }
                     self.ctx.request_repaint();
@@ -214,7 +219,7 @@ impl Menu {
 
     fn devices(&self, items: &[Item]) {
         let mut offset = 0;
-        for (pos, group) in (1..).zip(items.chunk_by(|a, b| a.pid == b.pid)) {
+        for (pos, group) in (1..).zip(items.chunk_by(Item::same_device)) {
             // The top-level menu owns each inserted submenu. No application
             // data or Rust pointers are passed to the nested native loop.
             unsafe {
@@ -459,9 +464,11 @@ mod tests {
         let menu = Menu::new().unwrap();
         let row = Item {
             pid: 1,
+            unit: None,
+            connection: 1,
             device: "Mouse".into(),
             title: "Work & Play".into(),
-            key: Some(crate::model::Slot::named(1, "Default")),
+            action: crate::tray::Action::Stored(crate::model::Slot::named(1, "Default")),
             checked: true,
         };
         menu.devices(&[row]);

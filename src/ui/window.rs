@@ -155,7 +155,6 @@ impl App {
     }
 
     pub(super) fn poll_tray(&mut self, ctx: &Context) {
-        self.tray_choices();
         if self.tray.as_ref().is_some_and(crate::tray::Tray::take_exit) {
             self.exit_after_io = true;
         }

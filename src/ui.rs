@@ -315,31 +315,17 @@ impl App {
         }
     }
     fn send(&mut self, job: Job) {
-        if let Job::LiveButtons(request) = &job {
-            let plan = &request.plan;
-            let p = &crate::catalog::PRODUCTS[&plan.pid];
-            if !self.hardware.connected.contains(&plan.pid)
-                || self
-                    .library
-                    .products
-                    .get(&p.model)
-                    .and_then(|profiles| {
-                        crate::catalog::buttons::live::Plan::manual(
-                            p,
-                            profiles,
-                            plan.selection()?,
-                            self.hardware.plates.get(&plan.pid).copied(),
-                            self.active_catalog_slot(plan.pid),
-                        )
-                        .ok()
-                        .flatten()
-                    })
-                    .as_ref()
-                    != Some(plan)
-            {
-                self.info("The profile or mouse changed. Select the profile again.");
-                return;
-            }
+        if let Job::Activate(ticket, _) = &job
+            && (self.pending.is_some() || !self.current_activation(ticket))
+        {
+            self.info("The mouse, profile or macro changed. Select the profile again.");
+            return;
+        }
+        if let Job::LiveButtons(request) = &job
+            && (self.pending.is_some() || !self.current_plan(&request.plan))
+        {
+            self.info("The profile or mouse changed. Select the profile again.");
+            return;
         }
         if self.hardware.lighting_disabled && job.writes_lighting() {
             if matches!(
@@ -360,7 +346,11 @@ impl App {
             && (matches!(&job, Job::Tracking(..))
                 || matches!(&job, Job::Apply(_, profile, _) | Job::Edit(_,_,_,profile,_) if profile.target == Target::Mouse))
         {
-            self.info("This is a local preview. Select the profile to activate it or use Onboard profiles to review a save.");
+            self.info(if self.live_mouse() {
+                "Local buttons and DPI are active. Use Onboard profiles to review changes to the stored settings."
+            } else {
+                "This is a local preview. Select the profile to activate it or use Onboard profiles to review a save."
+            });
             return;
         }
         if let Job::Button(t, Some(edit)) = &job
@@ -493,11 +483,22 @@ impl App {
             }
         }
         let headset_edit = self.headset_edit(&job);
+        let dock_write = match &job {
+            Job::Apply(Section::Lights, p, _)
+                if p.target == Target::Dock
+                    && !Profile::reserved_name(&p.name)
+                    && self.library.profiles.contains(p) =>
+            {
+                Some(p.clone())
+            }
+            _ => None,
+        };
         let Ok(id) = self.worker.submit(job) else {
             self.worker_stopped();
             return;
         };
         self.headsets.edit = headset_edit;
+        self.switching.dock_write = dock_write;
         self.pending = Some(id);
         if sampling {
             return;
@@ -579,6 +580,8 @@ impl App {
         }
     }
     fn connect_editor(&mut self, pid: u16, snapshot: Snapshot, library: anyhow::Result<Library>) {
+        self.switching.local.remove(&WIRED);
+        self.switching.local.remove(&DOCK);
         self.clear_onboard();
         self.writes = Default::default();
         let model = route(pid).model;
@@ -605,6 +608,7 @@ impl App {
     }
 
     fn disconnect_mouse(&mut self) {
+        self.switching.local.remove(&WIRED);
         self.notices.disconnected(self.pid);
         self.clear_onboard();
         self.switching.disconnect(self.pid);
@@ -617,6 +621,7 @@ impl App {
             self.confirmation.as_ref(),
             Some(
                 Job::Assign(..)
+                    | Job::Activate(..)
                     | Job::Tracking(..)
                     | Job::Apply(..)
                     | Job::Upload(..)
@@ -678,6 +683,10 @@ impl App {
                 }
             };
             let completed = event.finish(&mut self.pending);
+            let tray_request = event.finish(&mut self.switching.tray_request);
+            let dock_write = completed
+                .then(|| self.switching.dock_write.take())
+                .flatten();
             if completed && let Some(edit) = self.headsets.edit.take() {
                 self.confirm_headset_edit(edit, &event.reply);
             }
@@ -776,9 +785,25 @@ impl App {
                     self.hardware.queue_read(pid);
                 }
                 Reply::LiveButtons(result) => match result {
-                    Ok(plan) => self.live_buttons_applied(plan),
+                    Ok(plan) if completed || plan.selection().is_none() => {
+                        self.live_buttons_applied(plan)
+                    }
+                    Ok(_) => {}
                     Err(e) => self.info(e),
                 },
+                Reply::ActivationUpload(request) => {
+                    if completed && self.current_activation(&request) && self.confirmation.is_none()
+                    {
+                        self.confirmation = Some(Job::Activate(request, true));
+                    } else {
+                        self.info("The profile changed. Select it again to review macro uploads.");
+                    }
+                }
+                Reply::Activated(request, s, keys) => {
+                    if completed {
+                        self.activated_mouse(*request, *s, keys);
+                    }
+                }
                 Reply::Sensitivity(result) => match result {
                     Ok(change) => {
                         self.notify_dpi(change.pid, change.slot, change.dpi);
@@ -1143,6 +1168,9 @@ impl App {
                     s.previous_names = Library::remember_labels(route(self.pid).model, &s.names)
                         .unwrap_or_default();
                     self.refresh_settings(*s, keys);
+                    if let Some(profile) = dock_write {
+                        self.dock_activated(*profile);
+                    }
                     self.msg = if self.snap.unavailable.is_empty() {
                         msg
                     } else {
@@ -1209,6 +1237,9 @@ impl App {
                     self.snap.hz = hz;
                     self.notice = status
                 }
+            }
+            if tray_request {
+                self.show_tray_prompt();
             }
         }
     }
@@ -1474,7 +1505,7 @@ impl App {
                 assignment::MouseTarget::Local(name) => ("SAVE", format!("Save to “{name}” on this computer only.")),
                 assignment::MouseTarget::Stale => ("SAVE", "Reopen this assignment or return to the original slot.".into()),
                 assignment::MouseTarget::Current => match self.assignment_profile() {
-                    Some(name) if self.mouse_preview() || !self.online => {
+                    Some(name) if self.mouse_preview() && !self.live_mouse() || !self.online => {
                         ("SAVE", format!("Save this button locally to “{name}”."))
                     }
                     Some(name) => (
@@ -1931,11 +1962,15 @@ impl eframe::App for App {
         self.wireless_dialogs(root.ctx());
         if let Some(job) = &self.confirmation {
             let message = match job {
-                Job::LiveButtons(request) => format!(
-                    "Use the following Standard side buttons from {} on {}?\n\n{}\n\nThis updates the live button mappings only. Other actions and settings stay as they are. Saved onboard profiles are unchanged.",
-                    request.plan.selection().unwrap_or_default(),
-                    crate::catalog::PRODUCTS[&request.plan.pid].name,
-                    request.plan.labels().join("\n")
+                Job::Activate(ticket, true) => format!(
+                    "“{}” needs macros that aren't on the mouse. Upload missing macros to onboard memory and activate the live buttons and DPI?\n\nCheck for exact matches and keep existing copies. New uploads use onboard storage.\n\n{}",
+                    ticket.profile.name,
+                    ticket
+                        .macros
+                        .iter()
+                        .map(|m| format!("• {}", m.name))
+                        .collect::<Vec<_>>()
+                        .join("\n")
                 ),
                 Job::Wheel(pid, Some(edit)) => format!(
                     "Apply the {} wheel settings to 1532:{pid:04X}?\n\n{} → {} · {} enabled stages\nAcceleration {} · Browser detection {}\n\n{}These experimental settings may persist. If a transfer fails, earlier writes may remain.{}",
@@ -2155,10 +2190,7 @@ impl eframe::App for App {
                 Job::Apply(section, p, local) => {
                     let name = self.profile_label(Target::Mouse);
                     let mut message = if p.target == Target::Dock {
-                        format!(
-                            "Write all lighting settings from “{}” to the dock?",
-                            self.profile_label(Target::Dock)
-                        )
+                        format!("Write all lighting settings from “{}” to the dock?", p.name)
                     } else if *section == Section::Lights {
                         "Replace the lighting for all listed mouse zones? This can overwrite effects created by another application.".to_owned()
                     } else if *section == Section::Keys {

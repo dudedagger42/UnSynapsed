@@ -9,8 +9,8 @@ mod catalog_state;
 use crate::{
     bindings::*,
     device::{
-        Area, DeleteTicket, EditTarget, Fields, MacroResolution, OnboardRequest, OnboardReview,
-        Polling, Snapshot,
+        Area, DeleteTicket, EditTarget, Fields, LocalState, MacroResolution, OnboardRequest,
+        OnboardReview, Polling, Snapshot,
     },
     foreground, input_mode,
     link::Link,
@@ -97,6 +97,7 @@ pub enum Job {
     StoreOnboard(Box<OnboardReview>),
     ReadKeys(BTreeMap<u16, String>),
     Assign(Box<Assignment>, bool),
+    Activate(Box<profiles::Local>, bool),
     Edit(u16, EditTarget, Area, Box<Profile>, Fields),
     Apply(Area, Box<Profile>, Vec<Sequence>),
     Upload(Sequence, Option<u16>),
@@ -218,6 +219,8 @@ pub enum Reply {
     GamePresets(Vec<crate::catalog::game_audio::Report>),
     Sensitivity(Result<sensitivity::Change, String>),
     LiveButtons(Result<side_buttons::Plan, String>),
+    ActivationUpload(Box<profiles::Local>),
+    Activated(Box<profiles::Local>, Box<Snapshot>, KeyRead),
     CalibrateKeys(u16, Result<actuation::magnetic::Reply, String>),
     Actuation(u16, Result<Box<actuation::Snapshot>, String>),
     GlobalBrightness(crate::brightness::Report),
@@ -684,10 +687,10 @@ impl Worker {
                                     || state.radios.contains_key(&plan.pid),
                                 "Reconnect the mouse and select the profile again"
                             );
-                            side_keys = request.apply(&state.radios)?;
+                            side_keys = request.apply(&state.radios, &mut state.extra.local)?;
                             Ok(plan)
                         })()
-                        .map_err(|e| format!("Side button mapping failed. {e:#}"));
+                        .map_err(|e| format!("Live mouse profile failed. {e:#}"));
                         finish(id, Reply::LiveButtons(result));
                     }
                     Ok(Request {
@@ -806,6 +809,7 @@ impl Worker {
                         let explicit_write = matches!(
                             job,
                             Job::Assign(..)
+                                | Job::Activate(..)
                                 | Job::Edit(..)
                                 | Job::Apply(..)
                                 | Job::StoreOnboard(_)
@@ -1063,6 +1067,7 @@ struct Session {
     // The dock's polling selector stays at zero across physical switches.
     // Track the active profile independently of the current polling rate.
     observed_slot: Option<u8>,
+    local_profile: Option<LocalState>,
     policy: Option<Profile>,
     last_power: Option<Instant>,
     power: (Option<u8>, bool),
@@ -1074,6 +1079,7 @@ impl Session {
     fn forget_slot(&mut self) {
         // Do not restore the previous scene or rate into a different profile.
         self.observed_slot = None;
+        self.local_profile = None;
         self.rate = None;
         self.policy = None;
         self.lighting = Default::default();
@@ -1452,14 +1458,15 @@ impl Session {
                 return self.select_map(pid, slot, action, trigger);
             }
             Job::Memory(request) => {
+                use crate::catalog::onboard::Response;
                 let pid = request.pid();
-                return Ok(Reply::Memory(
-                    pid,
-                    self.extra
-                        .get(pid)
-                        .memory(&self.radios, request)
-                        .map_err(|e| format!("{e:#}")),
-                ));
+                let result = self.extra.get(pid).memory(&self.radios, request);
+                if matches!(&result, Ok(Response::Switched(_)))
+                    || matches!(&result, Ok(Response::Stored(inv, _, slot, _)) if *slot == inv.active)
+                {
+                    self.extra.local.remove(&pid);
+                }
+                return Ok(Reply::Memory(pid, result.map_err(|e| format!("{e:#}"))));
             }
             Job::SpeakerPreset(action) => {
                 let pid = action.target.pid;
@@ -1553,12 +1560,17 @@ impl Session {
                     }
                 }
                 let write = edit.is_some();
+                let result = match edit {
+                    Some(edit) if let Some(mut local) = self.extra.local.remove(&target.pid) => {
+                        let result = local.edit(self.extra.get(target.pid), target, edit);
+                        self.extra.local.insert(target.pid, local);
+                        result
+                    }
+                    edit => self.extra.get(target.pid).button(target, edit),
+                };
                 return Ok(Reply::Button(
                     target,
-                    self.extra
-                        .get(target.pid)
-                        .button(target, edit)
-                        .map_err(|e| format!("{e:#}")),
+                    result.map_err(|e| format!("{e:#}")),
                     write,
                 ));
             }
@@ -1719,6 +1731,7 @@ impl Session {
             }
             self.link = None;
             self.observed_slot = None;
+            self.local_profile = None;
             let mut err = vec![];
             for route in ROUTES.iter().filter(|r| prefer == 0 || prefer == r.id) {
                 match crate::pairing::radio::dedicated(route.id, &self.radios)
@@ -1736,6 +1749,7 @@ impl Session {
         }
         let l = self.link.as_mut().context("Connect the mouse first")?;
         let mut keys = KeyRead::Unchanged;
+        let mut activation = None;
         let mut scan = None;
         let mut uploaded = None;
         // Edits use the same verify, commit and read-back path as explicit
@@ -1776,6 +1790,18 @@ impl Session {
                 scan = Some(wanted);
                 "Button scan complete".to_owned()
             }
+            Job::Activate(request, allow_upload) => {
+                anyhow::ensure!(
+                    self.observed_slot == Some(request.from.id),
+                    "Onboard profile changed. Refresh the mouse before switching."
+                );
+                let Some(applied) = request.apply(l, allow_upload, &mut self.local_profile)? else {
+                    return Ok(Reply::ActivationUpload(request));
+                };
+                activation = Some(request);
+                keys = applied;
+                String::new()
+            }
             Job::Assign(request, allow_upload) => {
                 anyhow::ensure!(
                     self.observed_slot == Some(request.target.slot()),
@@ -1784,6 +1810,12 @@ impl Session {
                 let Some(binding) = request.apply(l, allow_upload)? else {
                     return Ok(Reply::AssignmentUpload(request));
                 };
+                if matches!(request.target, EditTarget::Live(_))
+                    && let Some(local) = &mut self.local_profile
+                    && binding.kind != ActionKind::SavedSetting
+                {
+                    local.assigned(request.key, binding.encode()?);
+                }
                 keys = KeyRead::Assigned {
                     key: request.key,
                     binding,
@@ -1940,6 +1972,13 @@ impl Session {
         self.rate = observed;
         self.power = (s.battery, s.charging);
         self.overlay_policy(&mut s);
+        if let Some(request) = activation {
+            anyhow::ensure!(
+                s.active_key().as_ref() == Some(&request.from),
+                "Onboard profile changed during activation. Refresh the mouse."
+            );
+            return Ok(Reply::Activated(request, Box::new(s), keys));
+        }
         Ok(Reply::Updated(Box::new(s), message, uploaded, keys))
     }
 

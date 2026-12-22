@@ -227,6 +227,16 @@ impl Window {
             }
             Destination::Primary(pid) => (None, pid),
         };
+        self.focus_workspace(next);
+        self.foreground(|app| {
+            if let Some(pid) = pid {
+                app.open_product(pid)
+            } else {
+                app.go(Screen::Dashboard)
+            }
+        });
+    }
+    fn focus_workspace(&mut self, next: Option<Unit>) {
         if next != self.active {
             if let Some(old) = self.active {
                 self.main.swap_window(self.peers.get_mut(&old).unwrap());
@@ -236,11 +246,55 @@ impl Window {
             }
             self.active = next;
         }
-        self.foreground(|app| {
-            if let Some(pid) = pid {
-                app.open_product(pid)
+    }
+    fn tray_choice(&mut self, item: crate::tray::Item) {
+        if item.unit.is_some_and(|unit| {
+            !self.main.hardware.units.contains(&unit) || !self.peers.contains_key(&unit)
+        }) {
+            self.foreground(|a| a.info("This device disconnected. Reopen the tray menu."));
+            return;
+        }
+        if item.unit != self.active {
+            let dest = if let Some(unit) = item.unit {
+                Destination::Device(unit, item.pid)
             } else {
-                app.go(Screen::Dashboard)
+                Destination::Primary(Some(item.pid))
+            };
+            if !self.foreground(|app| {
+                app.change_device(dest);
+                app.devices.next.take() == Some(dest)
+            }) {
+                return;
+            }
+            self.focus_workspace(item.unit);
+        }
+        self.foreground(|app| app.choose_tray_item(item));
+    }
+    fn tray_choices(&mut self) {
+        if let Some(item) =
+            self.foreground(|a| a.tray.as_ref().and_then(crate::tray::Tray::take_item))
+        {
+            self.tray_choice(item);
+            self.foreground(|a| a.show_tray_prompt());
+        }
+        if self.foreground(|a| {
+            a.tray.is_none()
+                || a.switching
+                    .last_menu
+                    .is_some_and(|t| t.elapsed() < Duration::from_millis(500))
+        }) {
+            return;
+        }
+        let mut items = self.primary.run(|| self.main.tray_items());
+        for (&unit, app) in &self.peers {
+            if self.main.hardware.units.contains(&unit) {
+                items.extend(Scope::Device(unit).run(|| app.tray_items()));
+            }
+        }
+        self.foreground(|a| {
+            a.switching.last_menu = Some(std::time::Instant::now());
+            if let Some(tray) = &a.tray {
+                tray.set_items(items);
             }
         });
     }
@@ -254,6 +308,9 @@ impl Window {
             a.closing
         });
         self.synchronize(ctx);
+        if !closing {
+            self.tray_choices();
+        }
         closing
     }
 }
@@ -321,6 +378,44 @@ mod tests {
         assert!(app.assignment_pending() && app.desk.changes.asking());
         assert!(app.devices.next.is_none());
     }
+    #[test]
+    fn tray_selection_is_scoped_to_the_exact_unit_and_arrival() {
+        use crate::tray::Action;
+        let ctx = Context::default();
+        let mut window = Window::create(|| App::workspace(&ctx));
+        let pid = 0xc4;
+        let first = Unit::new(pid, b"left", 1);
+        let second = Unit::new(pid, b"right", 2);
+        for (i, unit) in [first, second].into_iter().enumerate() {
+            let mut app = Box::new(App::with_art(&ctx, window.main.artwork.clone()));
+            app.devices.current = Some((unit, i + 1));
+            app.hardware.discovered(Ok(vec![pid]));
+            app.library
+                .products
+                .entry(PRODUCTS[&pid].model)
+                .or_default();
+            window.peers.insert(unit, app);
+        }
+        window.main.hardware.units = vec![first, second];
+        let choice = |unit| {
+            window.peers[&unit]
+                .tray_items()
+                .into_iter()
+                .find(|i| matches!(i.action, Action::Local(_)))
+                .unwrap()
+        };
+        let (a, b) = (choice(first), choice(second));
+        assert!(!a.same_device(&b));
+        window.tray_choice(b);
+        assert_eq!(window.active, Some(second));
+        assert!(window.peers[&second].live_catalog_profile(pid));
+        assert!(!window.peers[&first].live_catalog_profile(pid));
+        window.main.hardware.units[0] = Unit::new(pid, b"left", 3);
+        window.tray_choice(a);
+        assert_eq!(window.active, Some(second));
+        assert!(window.peers[&second].desk.message.is_some());
+    }
+
     #[test]
     fn switching_cards_keeps_two_editors_and_ignores_a_removed_destination() {
         let ctx = Context::default();

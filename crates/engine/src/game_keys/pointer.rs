@@ -36,8 +36,8 @@ impl Button {
             "Button5" => Self::Forward,
             "ScrollUp" => Self::Up,
             "ScrollDown" => Self::Down,
-            "RepeatScrollLeft" => Self::LeftTilt,
-            "RepeatScrollRight" => Self::RightTilt,
+            "RepeatScrollLeft" | "ScrollLeft" => Self::LeftTilt,
+            "RepeatScrollRight" | "ScrollRight" => Self::RightTilt,
             _ => return None,
         })
     }

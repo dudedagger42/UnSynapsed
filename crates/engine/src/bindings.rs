@@ -15,6 +15,13 @@ pub mod parts;
 pub mod playback;
 pub mod switch;
 
+/// Some firmware echoes a different payload length on reads. Compare the
+/// action type and all five data bytes. Keep the raw report for rollback.
+pub fn key_action(mut report: [u8; 7]) -> [u8; 7] {
+    report[1] = 0;
+    report
+}
+
 /// These discriminants are the stable numeric IDs used by saved profiles.
 /// They are independent of the device action codes in HID reports.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -183,8 +190,8 @@ pub const MICE: &[(u16, &str)] = &[
     (5, "Forward"),
     (9, "Wheel up"),
     (10, "Wheel down"),
-    (104, "Tilt left"),
-    (105, "Tilt right"),
+    (104, "Scroll left"),
+    (105, "Scroll right"),
 ];
 pub const MEDIA: &[(u16, &str)] = &[
     (0xe2, "Mute"),
@@ -395,7 +402,7 @@ impl Binding {
     /// Some firmware does not echo the payload length consistently.
     pub fn from_report(report: &[u8; 7]) -> Option<Self> {
         use ActionKind::*;
-        let [_, _, x, y, z, a, b] = *report;
+        let [_, _, x, y, z, a, _] = *report;
         let kind = ActionKind::from_report(report)?;
         let mut out = Self::new(kind);
         let rate = |hi, lo| {
@@ -434,7 +441,7 @@ impl Binding {
             SavedSetting | LocalKeymap | MacroQueue => return None,
         }
         let encoded = out.encode().ok()?;
-        (encoded[0] == report[0] && encoded[2..] == [x, y, z, a, b]).then_some(out)
+        (key_action(encoded) == key_action(*report)).then_some(out)
     }
 
     pub fn encode(&self) -> Result<[u8; 7]> {

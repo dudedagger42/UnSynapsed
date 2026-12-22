@@ -130,8 +130,17 @@ fn input_for<'a>(p: &'a Product, row: &Value, panel: Option<&str>) -> Option<(us
             None
         }
     });
+    // The mouse middleware drops "Repeat" from the physical tilt switch
+    // in some profiles. It still matters on the output (single vs turbo).
+    let alias = match (p.family, id) {
+        ("Mouse", "ScrollLeft") => Some("RepeatScrollLeft"),
+        ("Mouse", "ScrollRight") => Some("RepeatScrollRight"),
+        ("Mouse", "RepeatScrollLeft") => Some("ScrollLeft"),
+        ("Mouse", "RepeatScrollRight") => Some("ScrollRight"),
+        _ => None,
+    };
     let mut candidates = buttons.iter().filter(|b| {
-        b.input == id
+        (b.input == id || Some(b.input.as_str()) == alias)
             && panel.is_none_or(|panel| {
                 b.view.starts_with("Side view ")
                     && panel
@@ -948,6 +957,76 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn tilt_switch_aliases_are_scoped_to_editable_mouse_inputs() {
+        let mut checked = 0;
+        for p in crate::catalog::PRODUCTS.values() {
+            for b in &p.layout().buttons {
+                let id = b.input.trim_start_matches("Repeat");
+                if !matches!(id, "ScrollLeft" | "ScrollRight") {
+                    continue;
+                }
+                for shift in [false, true] {
+                    let row = json!({"inputID":format!("Repeat{id}"),"isHyperShift":shift});
+                    if p.family != "Mouse" {
+                        if b.input == id {
+                            assert_eq!(input_for(p, &row, None), None);
+                        }
+                        continue;
+                    }
+                    let plain = json!({"inputID":id,"isHyperShift":shift});
+                    let expected = b
+                        .layer_editable(p, shift)
+                        .then_some((shift as usize, b.id.as_str()));
+                    assert_eq!(input_for(p, &row, None), expected, "{:04X}", p.pid);
+                    assert_eq!(input_for(p, &plain, None), expected, "{:04X}", p.pid);
+                    assert!(input_for(p, &plain, Some("12ButtonSide")).is_none());
+                    checked += 1;
+                }
+            }
+        }
+        assert!(checked > 0);
+    }
+
+    #[test]
+    fn horizontal_scroll_import_preserves_direction_and_repeat() -> Result<()> {
+        let mut data = example();
+        data["sidePanelMappings"] = json!({});
+        data["mappings"] = json!([
+            {"inputID":"ScrollLeft","outputType":"mouseGroup","mouseGroup":{"mouseAssignment":"ScrollLeft"}},
+            {"inputID":"RepeatScrollRight","outputType":"mouseGroup","mouseGroup":{"mouseAssignment":"ScrollRight"}},
+            {"inputID":"ScrollLeft","isHyperShift":true,"outputType":"mouseGroup","mouseGroup":{"mouseAssignment":"RepeatScrollRight"}},
+            {"inputID":"ScrollButton","outputType":"mouseGroup","mouseGroup":{"mouseAssignment":"RepeatScrollLeft"}}
+        ]);
+        let docs = [
+            json!({"path":"/account/devices/143/profiles/","common":{"itemsMap":{"id":true}}}),
+            doc("/account/devices/143/profiles/id", data.clone()),
+        ];
+        let p = &crate::catalog::PRODUCTS[&0x8f];
+        let (library, _) = convert_buttons(p, &Library::default(), &docs, &[])?;
+        let layers = &library.products[&p.model].entries["First"];
+        let dedicated = parse(&data, Target::Mouse)?;
+        for (layer, switch, expected) in [
+            (0, 52, [1, 1, 104, 0, 0, 0, 0]),
+            (0, 53, [1, 1, 105, 0, 0, 0, 0]),
+            (1, 52, [14, 3, 105, 0, 142, 0, 0]),
+            (0, 3, [14, 3, 104, 0, 142, 0, 0]),
+        ] {
+            let b = p
+                .layout()
+                .buttons
+                .iter()
+                .find(|b| crate::catalog::buttons::physical(p, &b.input, &b.view) == Some(switch))
+                .unwrap();
+            assert_eq!(layers[layer][&b.id].binding.encode()?, expected);
+            assert_eq!(
+                dedicated.maps[&(u16::from(switch) + 256 * layer as u16)].encode()?,
+                expected
+            );
+        }
+        Ok(())
     }
 
     #[test]

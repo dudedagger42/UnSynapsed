@@ -124,11 +124,9 @@ impl App {
         }
     }
 
-    pub(super) fn website_link(&mut self, ui: &mut Ui, title: &str, url: String) {
-        if ui.link(title).on_hover_text(&url).clicked()
-            && let Err(e) = crate::launcher::Launch::Website(url).open()
-        {
-            self.info(format!("Could not open the browser. {e}"));
+    fn website_link(&mut self, ui: &mut Ui, title: &str, url: String) {
+        if ui.link(title).on_hover_text(&url).clicked() {
+            self.open_website(url);
         }
     }
 

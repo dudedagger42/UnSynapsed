@@ -2,7 +2,7 @@
 //! The model layout identifies the switch. Only a live device can authorize it.
 use super::{Control, PRODUCTS, Product, Session, Value};
 use crate::{
-    bindings::{ActionKind, Binding, Sequence},
+    bindings::{ActionKind, Binding, Sequence, key_action},
     link::Link,
     model::MOUSE,
 };
@@ -335,7 +335,7 @@ impl Session {
             super::onboard::guard(link, self.2)?;
             return target.turn_write(link, old, next);
         }
-        if old == next {
+        if key_action(old) == key_action(next) {
             return Ok(old);
         }
         let mut args = [0; 10];
@@ -349,7 +349,10 @@ impl Session {
         let actual = target
             .read(link)
             .context("Could not verify the new assignment")?;
-        ensure!(actual == next, "Mouse did not confirm the new assignment");
+        ensure!(
+            key_action(actual) == key_action(next),
+            "Mouse did not confirm the new assignment"
+        );
         Ok(actual)
     }
 }
@@ -377,8 +380,10 @@ mod tests {
         Missing,
         LostAck,
         Ignored,
+        LengthEcho,
     }
     struct Mouse {
+        target: Target,
         writes: Rc<Cell<u8>>,
         action: [u8; 7],
         reply: [u8; 90],
@@ -389,16 +394,21 @@ mod tests {
         fn send(&mut self, cmd: &[u8; 90]) -> Result<()> {
             assert_eq!(cmd[1], MOUSE);
             let bytes = match (cmd[6], cmd[7]) {
+                (0, 0x84) => vec![0, 0],
                 (5, 0x84) => vec![1],
                 (2, 0x84) => match self.mode {
                     Response::Truncated => vec![3, 1, 64],
                     Response::Missing => vec![2, 1, 65],
-                    _ => vec![3, 1, 64, 65],
+                    _ => vec![3, 1, self.target.id, 65],
                 },
                 (2, 0x8c) => {
-                    assert_eq!(cmd[8..11], [0, 64, 1]);
+                    assert_eq!(cmd[5], 80);
+                    assert_eq!(cmd[8..11], self.target.address());
                     self.reads += 1;
-                    let mut data = vec![0, 64, u8::from(self.mode != Response::BadLayer)];
+                    let mut data = self.target.address().to_vec();
+                    if self.mode == Response::BadLayer {
+                        data[2] ^= 1;
+                    }
                     if self.mode == Response::Changed && self.reads == 2 {
                         self.action[3] += 1;
                     }
@@ -406,15 +416,22 @@ mod tests {
                     data
                 }
                 (2, 0x0c) => {
-                    assert_eq!(cmd[8..11], [0, 64, 1]);
+                    assert_eq!(cmd[8..11], self.target.address());
                     assert_eq!(cmd[5], 80);
                     assert!(self.reads >= 2);
+                    if cmd[11] == 3 {
+                        assert_eq!(&cmd[13..15], &[0, 7], "use the matched macro ID");
+                    }
                     self.writes.set(self.writes.get() + 1);
                     if self.mode == Response::LostAck {
                         bail!("Lost acknowledgment");
                     }
                     if self.mode != Response::Ignored {
                         self.action = cmd[11..18].try_into()?;
+                        if self.mode == Response::LengthEcho {
+                            assert_eq!(self.action[1], 1);
+                            self.action[1] = 2;
+                        }
                     }
                     vec![]
                 }
@@ -445,8 +462,12 @@ mod tests {
         }
     }
     fn session(mode: Response) -> (Session, Rc<Cell<u8>>) {
+        for_target(TARGET, mode)
+    }
+    fn for_target(target: Target, mode: Response) -> (Session, Rc<Cell<u8>>) {
         let writes = Rc::new(Cell::new(0));
         let mouse = Mouse {
+            target,
             writes: writes.clone(),
             action: ORIGINAL,
             reply: [0; 90],
@@ -454,10 +475,10 @@ mod tests {
             mode,
         };
         let link = Link {
-            pid: PID,
+            pid: target.pid,
             io: Box::new(mouse),
         };
-        let dpi = mouse_dpi(&PRODUCTS[&PID]).unwrap();
+        let dpi = mouse_dpi(&PRODUCTS[&target.pid]).unwrap();
         (
             Session(
                 Some((link, vec![(dpi, Value::Dpi(800, 800))])),
@@ -590,6 +611,34 @@ mod tests {
     }
 
     #[test]
+    fn horizontal_scroll_writes_the_switch_and_verifies_the_direction_on_both_routes() -> Result<()>
+    {
+        for pid in [0x8f, 0x90] {
+            for (id, value) in [(52, 104), (53, 105), (3, 104)] {
+                let target = Target {
+                    pid,
+                    id,
+                    shift: false,
+                };
+                let (mut session, writes) = for_target(target, Response::LengthEcho);
+                let mut edit = key();
+                edit.binding = Binding {
+                    value,
+                    ..Binding::new(ActionKind::Mouse)
+                };
+                let actual = session.button(target, Some(edit))?;
+                assert_eq!(actual, [1, 2, value as u8, 0, 0, 0, 0]);
+                let mut same = key();
+                same.old = actual;
+                same.binding = Binding::from_report(&actual).unwrap();
+                session.button(target, Some(same))?;
+                assert_eq!(writes.get(), 1);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn one_write_and_no_blind_retries() {
         let (mut s, writes) = session(Response::Normal);
         assert_eq!(s.button(TARGET, None).unwrap(), ORIGINAL);
@@ -653,6 +702,53 @@ mod tests {
         s.0.as_mut().unwrap().1.clear();
         assert!(s.button(TARGET, Some(key())).is_err());
         assert_eq!(writes.get(), 0);
+    }
+
+    #[test]
+    fn live_profile_only_binds_a_verified_macro_copy() -> Result<()> {
+        use crate::product::{Assignment, Layers, Profiles};
+        use std::collections::BTreeMap;
+        let target = Target {
+            pid: 0x8f,
+            id: 52,
+            shift: false,
+        };
+        let p = &PRODUCTS[&target.pid];
+        let input = p
+            .layout()
+            .buttons
+            .iter()
+            .find(|b| b.input == "RepeatScrollLeft")
+            .unwrap();
+        let mut set = Profiles::default();
+        let mut layers = Layers::default();
+        layers[0].insert(
+            input.id.clone(),
+            Assignment {
+                binding: Binding::new(ActionKind::MacroRepeat),
+                name: Some("Heal".into()),
+            },
+        );
+        set.entries.insert("Work".into(), layers);
+        for key in [5, 4] {
+            let macros = [Sequence {
+                name: "Heal".into(),
+                steps: vec![Step::Down(key), Step::Up(key)],
+            }];
+            let plan =
+                live::Plan::manual(p, &set, "Work", Some(12), Some(1), &macros, false)?.unwrap();
+            let (session, writes) = for_target(target, Response::Normal);
+            let link = session.0.unwrap().0;
+            let result = live::Request { plan, focus: None }.apply_on(link, &mut BTreeMap::new());
+            if key == 5 {
+                assert!(result.err().unwrap().to_string().contains("onboard copy"));
+                assert_eq!(writes.get(), 0);
+            } else {
+                result?;
+                assert_eq!(writes.get(), 1);
+            }
+        }
+        Ok(())
     }
 
     #[test]

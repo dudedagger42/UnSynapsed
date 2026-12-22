@@ -60,12 +60,6 @@ impl VerifiedKeys {
     }
 }
 
-fn same_action(a: &[u8; 7], b: &[u8; 7]) -> bool {
-    // Some firmware echoes an incorrect payload length. Match write_key's
-    // verification, including the action type, modifiers and repeat count.
-    a[0] == b[0] && a[2..] == b[2..]
-}
-
 fn wheel(p: &Profile) -> (u8, u8, u8, u8, bool, bool) {
     let free = p.enabled & 2 != 0;
     (
@@ -111,7 +105,7 @@ impl App {
             }
             expected
                 .encode()
-                .is_ok_and(|data| same_action(&data, actual))
+                .is_ok_and(|data| key_action(data) == key_action(*actual))
         });
         p.macro_names.retain(|key, _| p.maps.contains_key(key));
     }
@@ -180,7 +174,7 @@ impl App {
                 .verified_keys
                 .saved
                 .get(&key)
-                .is_some_and(|b| same_action(b, actual));
+                .is_some_and(|b| key_action(*b) == key_action(*actual));
         }
         let mut expected = binding.clone();
         if binding.kind.is_macro() {
@@ -208,7 +202,9 @@ impl App {
                 expected.value = id;
             }
         }
-        expected.encode().is_ok_and(|b| same_action(&b, actual))
+        expected
+            .encode()
+            .is_ok_and(|b| key_action(b) == key_action(*actual))
     }
 
     pub(super) fn needs_apply(&self, section: Section) -> bool {

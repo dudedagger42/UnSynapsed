@@ -11,6 +11,7 @@ pub(super) struct Devices {
     other: Editor,
     pub screens: BTreeMap<u16, system::screen::Service>,
     linked: BTreeMap<u16, Editor>,
+    pub(super) local: BTreeMap<u16, side_buttons::Applied>,
     policies: BTreeMap<(u16, u8), Guarded>,
     turns: Vec<crate::catalog::turn::Switch>,
     latency: BTreeMap<u16, Latency>,
@@ -152,6 +153,7 @@ impl Devices {
     }
     pub fn forget_removed(&mut self, connected: &[u16]) {
         self.presets.retain(connected);
+        self.local.retain(|pid, _| connected.contains(pid));
         self.linked.retain(|pid, _| connected.contains(pid));
         self.gaming.retain(|pid, _| connected.contains(pid));
         self.latency.retain(|pid, _| connected.contains(pid));
@@ -412,6 +414,7 @@ impl Devices {
         }
         for session in self.linked.values_mut() {
             if let Some((pid, slot)) = session.physical_switch() {
+                self.local.remove(&pid);
                 self.gaming.remove(&pid);
                 send(Reply::CatalogSlot(pid, slot, session.observed_key()));
             }
