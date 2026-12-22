@@ -9,6 +9,10 @@ publish = false
 [lib]
 doctest = false
 
+[lints.clippy]
+# Not a published library: `len` here counts things that are never tested for empty.
+len_without_is_empty = "allow"
+
 [features]
 # Lets tests of the crates above use the device simulator and keeps them off
 # this computer's hardware. Never enable it outside dev-dependencies.
