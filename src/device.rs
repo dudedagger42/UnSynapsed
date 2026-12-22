@@ -46,6 +46,40 @@ impl fmt::Display for Unavailable {
 }
 
 impl Snapshot {
+    pub(crate) fn editor(&self, target: Target) -> Profile {
+        let mut p = self.profile.clone();
+        p.target = target;
+        p.name = "On mouse".into();
+        p.lights.retain(|id, _| *id != 15);
+        if target == Target::Dock {
+            p = Profile {
+                target,
+                name: "On dock".into(),
+                ..Default::default()
+            };
+            if let Some(l) = self.profile.lights.get(&15) {
+                p.lights.insert(15, *l);
+            }
+        }
+        p.options = self.light_options(target);
+        p
+    }
+
+    pub(crate) fn light_options(&self, target: Target) -> LightOptions {
+        let mut options = self.rules.get(&target).cloned().unwrap_or(LightOptions {
+            minutes: 1,
+            percent: 1,
+            ..Default::default()
+        });
+        if target == Target::Mouse
+            && let Some((enabled, value)) = self.native_dim
+        {
+            options.dim = enabled;
+            options.percent = value;
+        }
+        options
+    }
+
     pub(crate) fn active_key(&self) -> Option<Slot> {
         match self.slot {
             0 => None,

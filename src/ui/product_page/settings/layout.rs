@@ -13,27 +13,25 @@ enum Column {
     Wide,
     Center,
 }
-impl Plan {
-    fn place(&self, name: &str) -> Option<(Column, usize)> {
-        [
-            (Column::Wide, &self.wide),
-            (Column::Center, &self.center),
-            (Column::Left, &self.left),
-            (Column::Right, &self.right),
-        ]
-        .into_iter()
-        .find_map(|(c, names)| {
-            names
-                .iter()
-                .position(|s| group_name(s).eq_ignore_ascii_case(group_name(name)))
-                .map(|index| (c, index))
-        })
-    }
-    pub(super) fn with_switch(&self, name: &str) -> bool {
-        self.switches
+fn place(plan: &Plan, name: &str) -> Option<(Column, usize)> {
+    [
+        (Column::Wide, &plan.wide),
+        (Column::Center, &plan.center),
+        (Column::Left, &plan.left),
+        (Column::Right, &plan.right),
+    ]
+    .into_iter()
+    .find_map(|(c, names)| {
+        names
             .iter()
-            .any(|s| group_name(s).eq_ignore_ascii_case(group_name(name)))
-    }
+            .position(|s| group_name(s).eq_ignore_ascii_case(group_name(name)))
+            .map(|index| (c, index))
+    })
+}
+pub(super) fn with_switch(plan: &Plan, name: &str) -> bool {
+    plan.switches
+        .iter()
+        .any(|s| group_name(s).eq_ignore_ascii_case(group_name(name)))
 }
 fn actions(name: &str) -> &'static [Pane] {
     use Pane::*;
@@ -101,7 +99,7 @@ pub(super) fn supplement(p: &Product, section: &str, groups: &mut Vec<Group>) {
 }
 pub(super) fn has_pane(model: u16, section: &str, name: &str) -> bool {
     !actions(name).is_empty()
-        && (plan(model, section).is_some_and(|plan| plan.place(name).is_some())
+        && (plan(model, section).is_some_and(|plan| place(plan, name).is_some())
             || screens::laptop_rate(model) == Some(name))
 }
 fn title(name: &str) -> &str {
@@ -259,7 +257,7 @@ impl<'a> Columns<'a> {
         let mut result = Self::default();
         let mut ranked = groups
             .iter()
-            .map(|g| (reference.and_then(|layout| layout.place(g.name)), g))
+            .map(|g| (reference.and_then(|layout| place(layout, g.name)), g))
             .collect::<Vec<_>>();
         ranked.sort_by_key(|(order, _)| order.map_or(usize::MAX, |(_, i)| i));
         for (placement, g) in ranked {
@@ -302,13 +300,16 @@ mod tests {
                     data.tab
                 );
                 for s in &data.switches {
-                    assert!(data.place(s).is_some());
+                    assert!(place(data, s).is_some());
                 }
             }
         }
         let mouse = plan(190, "Performance").unwrap();
-        assert_eq!(mouse.place("Wired Polling Rate"), Some((Column::Right, 0)));
-        assert_eq!(mouse.place("Sensitivity Matcher"), Some((Column::Right, 1)));
+        assert_eq!(place(mouse, "Wired Polling Rate"), Some((Column::Right, 0)));
+        assert_eq!(
+            place(mouse, "Sensitivity Matcher"),
+            Some((Column::Right, 1))
+        );
         let mut inputs = vec![];
         for name in ["Snap Tap", "Gaming Mode", "Keyboard Properties", "Extra"] {
             inputs.push(Group {
@@ -328,9 +329,9 @@ mod tests {
             ["Keyboard Properties", "Extra"]
         );
         let desktop = plan(190, "Performance").unwrap();
-        assert_eq!(desktop.place("Mouse Properties"), Some((Column::Left, 1)));
+        assert_eq!(place(desktop, "Mouse Properties"), Some((Column::Left, 1)));
         assert_eq!(
-            desktop.place("Sensitivity Matcher"),
+            place(desktop, "Sensitivity Matcher"),
             Some((Column::Right, 1))
         );
         assert!(has_pane(719, "Customize", "Input Settings"));

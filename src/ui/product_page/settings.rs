@@ -936,7 +936,7 @@ impl App {
         }
         if g.name == "Snap Tap"
             && crate::game_keys::section(p) == Some(section)
-            && layout::plan(p.model, section).is_some_and(|l| l.with_switch(g.name))
+            && layout::plan(p.model, section).is_some_and(|l| layout::with_switch(l, g.name))
         {
             self.local_pairs(ui, p, section, form);
             return;
