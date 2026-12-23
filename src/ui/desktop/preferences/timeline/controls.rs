@@ -459,6 +459,14 @@ mod tests {
         app.update_scene("Studio".into(), app.studio_program());
         assert!(app.starting().is_none() && app.confirmation.is_none());
 
+        // Right after a replug the button says why nothing starts.
+        app.hardware.arrivals.clear();
+        app.send_studio(false);
+        assert!(!app.asking() && app.starting().is_none());
+        let shown = app.desk.message.take().unwrap_or_default();
+        assert!(shown.contains("Refresh the device"), "{shown}");
+        app.hardware.arrivals.insert(PID, unit(1));
+
         // The button asks. Nothing is sent before the answer.
         app.send_studio(false);
         assert!(app.asking());

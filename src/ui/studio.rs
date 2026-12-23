@@ -624,6 +624,7 @@ impl App {
         });
         let mut panels = BTreeMap::new();
         let mut changed = Vec::new();
+        let mut unknown = false;
         for &target in run.targets.keys() {
             let panel = if let Output::Product(model) = target {
                 self.prepared_panel(model).map(|panel| (model, panel))
@@ -638,6 +639,7 @@ impl App {
             // A preview or a question belongs to the exact connection it was
             // made for. A device that was replugged since is left out.
             let current = pid.and_then(|pid| Some((pid, self.hardware.arrival(pid)?)));
+            unknown |= current.is_none();
             match current {
                 Some(at) if *run.routes.entry(target).or_insert(at) == at => {
                     panels.extend(panel);
@@ -652,6 +654,9 @@ impl App {
         }
         run.routes.retain(|t, _| run.targets.contains_key(t));
         if run.targets.is_empty() {
+            if unknown {
+                self.info("Refresh the device before starting a scene.");
+            }
             return None;
         }
         self.studio.token = self.studio.token.wrapping_add(1).max(1);
