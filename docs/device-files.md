@@ -1,20 +1,17 @@
 # Device files (proposal)
 
-One readable file per device, such as [the Blade 16](../devices/models/blade-16-2023.toml). It brings together what is now spread over several tables, so that adding or fixing a device will mostly mean editing one file.
+The [four example files](../devices/models) collect a model’s capabilities and connection limits in one place. They are test fixtures. The app and website still use the existing catalog. Keep both representations in sync while evaluating the format.
 
-- **Protocol code stays shared.** Commands and their checks remain in Rust, used by all devices. A file only picks a protocol and fills in its values.
-- **Each connection can differ.** One file covers cable, receiver, docks and Bluetooth. A feature can be missing, have another status or use other settings on each. The [Basilisk V3 Pro](../devices/models/basilisk-v3-pro.toml) polls at 1000 Hz with the cable or its own receiver, and at 4000 Hz or more over a dock.
+Run `cargo test --locked -p unsynapsed-engine catalog::device_files` to compare the table rows, supported pairings, polling limits and connection-specific controls. The tests run without hardware.
 
-**The app doesn't use these files yet.** It still reads the tables in [`devices/`](../devices). For now, four files show the format, and tests check that they say exactly what the tables say. Until the app switches over, change the table and the file together.
-
-Some facts about these devices are still only in Rust, such as the Blade's charge limit, or the 1000 Hz limit of a dock that two devices share. The files don't show those yet.
+The [Basilisk V3 Pro](../devices/models/basilisk-v3-pro.toml) illustrates why connections matter. Its cable and stock receiver support up to 1,000 Hz. An eligible dock can support 4,000 Hz or 8,000 Hz depending on firmware. Shared Rust code enforces additional limits, including the cap when two devices share a dock.
 
 ## Rules
 
-- **A file chooses, the code does.** It holds the values a protocol needs, such as a mode number, and has no field for a command. A device that needs a new protocol needs code first.
-- **Unknown words are errors.** A misspelled field, protocol or light fails the tests. Other text, such as a stored action, is compared with the tables.
-- **Files are part of the build.** They will be checked and built into the app. Editing a file next to an installed app changes nothing.
-- **One file per model**, with all its connections. File names are for people. The model ID is what counts.
+- **Keep protocol code in Rust.** The file selects an implemented protocol and supplies values such as the mode number. It cannot define commands.
+- **Validate each field.** Tests reject unknown fields, protocols and lights. Stored action identifiers must agree with the registry.
+- **Use the source tree.** Editing a file next to an installed app has no effect.
+- **Use one file per model.** The model ID identifies it across connections, regardless of the file name.
 
 ## Sections
 
@@ -24,12 +21,14 @@ Some facts about these devices are still only in Rust, such as the Blade's charg
 | `[connections]` | `built_in`, `cable`, `receiver`, `dock`, `hyperflux` or `bluetooth`, see below |
 | `[features]` | Mouse, keyboard and power controls that the device has |
 | `[lighting]` | `chroma` for colors and effects, `brightness`, `logo`, `map` for single LEDs or zones, and `windows_lighting` if Windows can take over. `layouts` are keyboard layout numbers. |
-| `[memory]` | Onboard profiles: protocol, number of profiles, and what can be stored. `rz25` is the code's name for the common Razer protocol. `source` says where the facts came from, `mw` being Razer's own device manifests. |
+| `[memory]` | Onboard protocol, slot count and storable actions. `rz25` names the common Razer protocol. A `source` of `mw` refers to the Razer device manifests. |
 | `[cooling]` | Laptop performance modes, on which power they work, whether they offer a fan speed (`set_rpm`) or CPU and GPU levels (`set_levels`), and reference fan speeds |
 | `[quirks]` | Named exceptions that the code knows, such as the Max Fan switch of some Blades |
 | `[[tests]]` | Who tried what, on which connection, and what happened |
 
-IDs are hexadecimal text, as in the tables. The `transaction_id` is a number in each Razer report that says which part of the device answers. Features use the one of their connection unless they name another. `memory` always names its own. Some features, such as Gaming Mode, have a fixed one in the code, so they have no such field. Where Windows numbers interfaces differently, write `interface = { windows = 2, other = 1 }`.
+IDs are hexadecimal text, as in the tables. The `transaction_id` identifies the endpoint for a Razer report. Features inherit their connection's ID unless they name another. The code sets fixed addresses for some features, such as Gaming Mode. Where Windows numbers interfaces differently, write `interface = { windows = 2, other = 1 }`.
+
+`memory.transaction_id` is the base ID from [onboard.tsv](../devices/onboard.tsv). The [profile router](../crates/engine/src/catalog/onboard.rs) adds the receiver bit for wireless RZ25 keyboards. For example, the BlackWidow uses `00` on the cable and `80` through its receiver. The profile count includes the active slot. Each of the three examples with memory has four additional slots. Keep the action identifiers from the memory registry so capability comparisons stay exact.
 
 ## Connections
 
@@ -41,11 +40,13 @@ IDs are hexadecimal text, as in the tables. The `transaction_id` is a number in 
 | `hyperflux` | The HyperFlux V2 mat, which has other limits than the docks |
 | `bluetooth` | Bluetooth |
 
-Each has the `id` that the device uses there. With an `interface` it can be controlled, without one it is only identified. A dock has its own interface, so `dock` and `hyperflux` don't name one.
+Each entry names its connection ID. A direct connection without an `interface` is identification only. For `dock` and `hyperflux`, the paired receiver supplies the interface.
 
-**A value can be the same everywhere or given for each connection**, for example `max = 30000` or `max = { cable = 1000, receiver = 1000, dock = 4000, hyperflux = 1000 }`. This works for `status`, `protocol`, `max`, `lights` and `transaction_id`. The tests fail if a needed connection is missing, or if one is named that doesn't have the feature. Profile polling has no `max`. Only a `transaction_id` can be left out, and then the connection's own one is used. LED layouts, memory and cooling describe the device itself, so apart from their status they have one value.
+Use a single value when all supported connections share it, or supply separate values by connection. This applies to `status`, `protocol`, `max`, `lights` and `transaction_id`. For example, the Basilisk file uses `max = 30000` for DPI and `max = { dock = 4000 }` for fast polling. Profile polling takes no `max`. An omitted `transaction_id` inherits the connection’s ID.
 
-A feature that one connection doesn't have gets the status `none` there:
+Tests check for missing or unexpected connections. LED layouts, memory and cooling share device-wide values and can have separate statuses by connection.
+
+Use `none` for a feature that a connection lacks. For example, the following entry lists support for Windows lighting only on the cable and stock receiver.
 
 ```toml
 [lighting.windows_lighting]
@@ -56,25 +57,29 @@ status = { cable = "known", receiver = "known", dock = "none", hyperflux = "none
 
 ## Status
 
-Every feature has one for each connection:
+Record a status for every feature on each connection.
 
-| Status | Meaning | In the app, later |
-| --- | --- | --- |
-| `confirmed` | Someone saw it work on this model and connection. | Works normally |
-| `known` | A real source documents it for this model. Nobody has shown that it works. | Works, labeled "not tested yet" |
-| `broken` | Someone saw it fail on this model and connection. | Labeled as not working |
-| `guess` | Assumed from a similar device. | Labeled as unsupported, never sent |
-| `none` | This connection doesn't have the feature. | Not shown |
+| Status | Evidence for this connection |
+| --- | --- |
+| `confirmed` | Someone observed the tested operation working. Check the app, OS and method in the record. |
+| `known` | The tables or protocol code document support. A working change remains unverified. |
+| `broken` | A comparable test failed. The existing implementation stays visible in the table comparison. |
+| `guess` | An assumption. Excluded from the comparison's generated controls. |
+| `none` | The connection lacks this feature. |
 
-A test record names the features it `covers`, the `connection`, the person (`by`), the `app`, its `os`, the `date`, and `how` they checked. Add the `firmware` version if you know it. The `result` is one of:
+For `known`, the checked references are [catalog.tsv](../devices/catalog.tsv), [onboard.tsv](../devices/onboard.tsv), [leds.tsv](../devices/leds.tsv), [cooling.tsv](../devices/cooling.tsv) and the shared [pairing](../crates/engine/src/pairing.rs), [polling](../crates/engine/src/catalog/polling.rs), [power](../crates/engine/src/catalog/power.rs) and [Windows lighting](../crates/engine/src/catalog/dynamic_lighting.rs) rules. Cite the underlying evidence when adding a capability. A file alone never authorizes a hardware command.
 
-- `works`: they used it and saw or read back the result.
-- `reads`: they only read it. That doesn't confirm that it can be changed.
-- `fails`: it didn't work.
+A test record names the features it `covers`, the `connection`, the person (`by`), the `app`, its `os`, the `date`, and `how` they checked. Add the `firmware` version if you know it. Choose the `result` that describes the test.
+
+- Use `works` when the tester saw the change or confirmed it by reading it back.
+- Use `reads` for a read-only test. A successful read leaves writes unverified.
+- Use `fails` when the operation failed.
 
 A test with another app counts if that app does the same as this file says. If it did something else, say what in `differs`. The record is then a hint for the next person and doesn't change the status.
 
-The tests check that `confirmed` and `broken` agree with the newest record for that connection. They can't tell `known` from `guess`, so a reviewer has to.
+For a paired test, add the exact receiver ID, such as `through = "00A4"`. A group of receivers earns `confirmed` only after each passes. A failure on any member flags the group as `broken`. Each receiver uses its latest comparable result. A failure wins a tie on the same date. Direct tests omit `through`.
+
+The [Lazer observations](https://github.com/dudedagger42/lazer) cover a live DPI change on the Basilisk receiver. They give no evidence for its stored slots or dock paths. On the Blade, [PR #8](https://github.com/remesis/UnSynapsed/pull/8) verified reading two lighting zones. [PR #9](https://github.com/remesis/UnSynapsed/pull/9) verified reading the Max fan override. Neither tested writes in UnSynapsed.
 
 ## What stays in shared tables
 
@@ -83,7 +88,7 @@ The tests check that `confirmed` and `broken` agree with the newest record for t
 | LED positions (`leds.tsv`) | Generated numbers, up to 14 KB for one of these keyboards. Several models share maps. The file lists the layouts it has. |
 | Key positions (`layouts.json`) | Generated, 11 to 16 KB per keyboard |
 | Default assignments (`defaults.tsv`) | Shared by groups of models. Copying them out would turn 55 KB into about 260 KB. |
-| Settings pages (`panels.json`) | Describes the interface, not the protocol |
+| Settings pages (`panels.json`) | Shared interface definitions |
 | Fan curves (`fan-curves.tsv`) | None of these four devices has one |
 
 The code finds these by model ID.

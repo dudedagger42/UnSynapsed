@@ -8,7 +8,9 @@ kind = "Laptop"
 built_in = { id = "029F", interface = { windows = 2, other = 1 }, transaction_id = "1F" }
 
 [lighting]
-chroma = { status = "broken" } # see the first test below
+# UnSynapsed PR #8 verified the two zone reads. The external static-effect
+# failure below says nothing about sending other effects or changing the logo.
+chroma = { status = "known" }
 brightness = { status = "known", protocol = "blade" }
 logo = { status = "known", protocol = "blade" }
 map = { status = "known", layouts = [1, 3, 4, 6, 7, 8, 9, 12, 16] }
@@ -66,6 +68,7 @@ app = "Lazer"
 os = "Windows"
 date = "2026-12-20"
 how = "Built-in static effect in red was acknowledged, but nothing lit up"
+differs = "Only one effect was tried in Lazer. The zone and command used by UnSynapsed were not verified."
 
 [[tests]]
 covers = ["lighting.map"]

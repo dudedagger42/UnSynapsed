@@ -1,6 +1,6 @@
 //! A proposed format with one file per device, see `docs/device-files.md`.
-//! Only tests read it. The app still uses the tables, and these tests prove
-//! that each file says exactly what the tables say about its model.
+//! Only tests read it. Compare the files with the tables and the shared
+//! connection rules without opening hardware or enabling a protocol.
 use super::*;
 use serde::{Deserialize, Deserializer, de::DeserializeOwned};
 use std::{
@@ -30,7 +30,7 @@ struct Device {
 }
 
 /// Four uppercase hexadecimal digits, as in the tables.
-#[derive(Deserialize, Clone, Copy, PartialEq, Debug)]
+#[derive(Deserialize, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 #[serde(try_from = "String")]
 struct Id(u16);
 impl TryFrom<String> for Id {
@@ -282,7 +282,7 @@ enum LogoProtocol {
 #[serde(deny_unknown_fields)]
 struct Map {
     status: Statuses,
-    layouts: BTreeSet<u8>,
+    layouts: Vec<u8>,
 }
 
 #[derive(Deserialize)]
@@ -367,6 +367,8 @@ struct Quirks {
 struct Record {
     covers: Vec<String>,
     connection: Via,
+    /// A successful test on one paired receiver cannot verify the others.
+    through: Option<Id>,
     result: Outcome,
     by: String,
     app: String,
@@ -442,11 +444,26 @@ impl Device {
             .collect()
     }
 
-    /// Whether a connection has a feature.
+    /// Whether the existing code implements the feature. A broken control
+    /// still has a table entry. A guess can never supply one.
     fn offers(&self, name: &str, via: Via) -> bool {
         let statuses = self.statuses();
         let status = statuses.get(name).and_then(|s| s.on(via));
-        self.live().contains(&via) && status.is_some_and(|s| *s != Status::None)
+        self.live().contains(&via)
+            && matches!(
+                status,
+                Some(Status::Known | Status::Confirmed | Status::Broken)
+            )
+    }
+
+    /// A shared maximum applies to fast links only. The same device may
+    /// use profile polling or have no controls on another connection.
+    fn fast_limit(&self, via: Via) -> Option<u16> {
+        let p = self.features.polling.as_ref()?;
+        if !self.offers("features.polling", via) || *p.protocol.on(via)? != PollingProtocol::Fast {
+            return None;
+        }
+        p.max.as_ref()?.on(via).copied()
     }
 
     /// Values given per connection must fit the connections with the feature.
@@ -489,6 +506,13 @@ impl Device {
         if let Some(dpi) = &f.dpi {
             dpi.max.check("dpi max", &on("features.dpi"), true)?;
         }
+        if let Some(map) = &l.map {
+            ensure!(
+                !map.layouts.is_empty()
+                    && map.layouts.iter().collect::<BTreeSet<_>>().len() == map.layouts.len(),
+                "List each LED layout exactly once"
+            );
+        }
         if let Some(b) = &l.brightness {
             let on = on("lighting.brightness");
             b.protocol.check("brightness protocol", &on, true)?;
@@ -511,6 +535,10 @@ impl Device {
                 max.check("polling max", &fast, true)?;
             }
             for (via, newer) in &p.newer_firmware {
+                ensure!(
+                    newer.from != [0; 4] && newer.from != [255; 4],
+                    "Invalid polling firmware threshold"
+                );
                 let max = p.max.as_ref().and_then(|m| m.on(*via));
                 ensure!(
                     fast.contains(via) && max.is_some_and(|max| newer.max > *max),
@@ -522,11 +550,14 @@ impl Device {
     }
 
     /// What the newest test of a feature shows. A failure wins on one day.
-    fn shown(&self, name: &str, via: Via) -> Option<Status> {
+    fn shown(&self, name: &str, via: Via, through: Option<Id>) -> Option<Status> {
         self.tests
             .iter()
             .filter(|r| {
-                r.connection == via && r.differs.is_none() && r.covers.iter().any(|n| n == name)
+                r.connection == via
+                    && r.through == through
+                    && r.differs.is_none()
+                    && r.covers.iter().any(|n| n == name)
             })
             .filter_map(|r| match r.result {
                 Outcome::Works => Some((&r.date, false)),
@@ -543,12 +574,30 @@ impl Device {
             })
     }
 
+    /// Grouped receivers need positive evidence for each path. Any verified
+    /// failure prevents advertising the whole group as working.
+    fn evidence(&self, name: &str, via: Via, c: &Connection) -> Option<Status> {
+        if !via.paired() {
+            return self.shown(name, via, None);
+        }
+        let mut confirmed = true;
+        for &receiver in &c.through {
+            match self.shown(name, via, Some(receiver)) {
+                Some(Status::Broken) => return Some(Status::Broken),
+                Some(Status::Confirmed) => (),
+                _ => confirmed = false,
+            }
+        }
+        confirmed.then_some(Status::Confirmed)
+    }
+
     fn check(&self) -> Result<()> {
         ensure!(self.format == 1, "Unknown format {}", self.format);
         ensure!(
             self.connections.all().any(|(_, c)| c.id == self.model),
             "No connection has the model's own ID"
         );
+        let mut paired = BTreeSet::new();
         for (via, c) in self.connections.all() {
             ensure!(
                 c.interface.is_some() || via.paired() || c.transaction_id.is_none(),
@@ -564,6 +613,10 @@ impl Device {
                 "Only a dock names what it goes through, and it uses the receiver's ID"
             );
             ensure!(
+                c.through.iter().all(|id| paired.insert(*id)),
+                "List each paired receiver once"
+            );
+            ensure!(
                 via == Via::Bluetooth || (via == Via::BuiltIn) == (self.kind == "Laptop"),
                 "Laptops are built_in, other devices are not"
             );
@@ -573,9 +626,26 @@ impl Device {
                 (m.protocol == MemoryProtocol::None) == m.status.is_none(),
                 "Onboard memory needs a status, unless there is none"
             );
+            if m.protocol == MemoryProtocol::None {
+                ensure!(
+                    m.profiles == 0
+                        && m.transaction_id.is_none()
+                        && m.actions.is_empty()
+                        && m.switching.is_empty(),
+                    "A device without onboard memory cannot declare slots or actions"
+                );
+            } else {
+                ensure!(
+                    (1..=8).contains(&m.profiles) && m.transaction_id.is_some(),
+                    "Onboard memory needs a transaction ID and a valid slot count"
+                );
+            }
             ensure!(
-                !m.actions.iter().any(|a| a.is_empty() || a.contains(',')),
-                "List each action on its own"
+                !m.actions
+                    .iter()
+                    .any(|a| a.trim().is_empty() || a.contains(','))
+                    && m.actions.iter().collect::<BTreeSet<_>>().len() == m.actions.len(),
+                "List each action on its own and only once"
             );
         }
         let (live, statuses) = (self.live(), self.statuses());
@@ -583,6 +653,18 @@ impl Device {
             ensure!(
                 live.contains(&r.connection),
                 "A test names a connection without controls"
+            );
+            let (_, c) = self
+                .connections
+                .all()
+                .find(|(via, _)| *via == r.connection)
+                .context("Missing test connection")?;
+            ensure!(
+                match r.through {
+                    Some(id) => c.through.contains(&id),
+                    None => !r.connection.paired(),
+                },
+                "A paired test must name its receiver in through. Direct tests have none."
             );
             ensure!(is_date(&r.date), "Write a date as 2026-12-31");
             ensure!(
@@ -596,16 +678,19 @@ impl Device {
             );
             for name in &r.covers {
                 ensure!(
-                    statuses.contains_key(name.as_str()),
-                    "A test covers {name}, which this device does not have"
+                    statuses
+                        .get(name.as_str())
+                        .and_then(|s| s.on(r.connection))
+                        .is_some_and(|s| *s != Status::None),
+                    "A test covers {name}, which this connection does not have"
                 );
             }
         }
         for (name, status) in statuses {
             status.check(name, &live, true)?;
-            for &via in &live {
+            for (via, c) in self.connections.all().filter(|(v, _)| live.contains(v)) {
                 let status = *status.on(via).context("Missing status")?;
-                let shown = self.shown(name, via);
+                let shown = self.evidence(name, via, c);
                 ensure!(
                     match status {
                         Status::Confirmed | Status::Broken => shown == Some(status),
@@ -645,6 +730,14 @@ impl Device {
             Some(Interface::Same(n)) => n.to_string(),
             Some(Interface::Split(s)) => format!("{}/{}", s.other, s.windows),
         };
+        let controls = self.controls(via, c, None)?;
+        Ok(format!("{start}\t{interface}\t{controls}\t{}", self.name))
+    }
+
+    /// A dock routes the same controls as the receiver, with specific
+    /// overrides in the shared protocols. Compare all columns, including
+    /// controls which aren't printed separately in the catalog.
+    fn controls(&self, via: Via, c: &Connection, master: Option<u16>) -> Result<String> {
         let tx = |own: &Option<Per<Transaction>>| -> Result<String> {
             let id = own.as_ref().and_then(|own| own.on(via));
             let id = id.copied().or(c.transaction_id);
@@ -704,8 +797,12 @@ impl Device {
             ensure!(lights.len() <= 1, "Only mice have several lights");
             (0, lights.pop().unwrap_or("-".into()))
         };
-        let polling = match &f.polling {
-            Some(p) if offers("features.polling") => {
+        let polling = match (
+            master.and_then(|id| polling::paired_mouse(c.id.0, id, false, None)),
+            &f.polling,
+        ) {
+            (Some(Control::FastPolling { tx, max, .. }), _) => format!("{tx:02X}/{max}"),
+            (None, Some(p)) if offers("features.polling") => {
                 let tx = tx(&p.transaction_id)?;
                 match p.protocol.on(via).context("No polling protocol")? {
                     PollingProtocol::Profile => format!("P{tx}"),
@@ -716,7 +813,7 @@ impl Device {
                             .connections
                             .all()
                             .filter(|(_, other)| other.id == c.id)
-                            .filter_map(|(via, _)| p.max.as_ref()?.on(via))
+                            .filter_map(|(via, _)| self.fast_limit(via))
                             .max()
                             .context("No polling maximum")?;
                         format!("{tx}/{max}")
@@ -741,7 +838,25 @@ impl Device {
                 &f.low_battery_warning,
             ),
         ] {
-            options.extend(plain(name, feature)?.map(|tx| format!("{option}={tx}")));
+            let Some(mut address) = plain(name, feature)? else {
+                continue;
+            };
+            if option == "threshold"
+                && let Some(dock) = master
+            {
+                let link = Link {
+                    pid: c.id.0,
+                    io: Box::new(Paired(dock)),
+                };
+                let (get, set) =
+                    power::threshold_transactions(&link, u8::from_str_radix(&address, 16)?)?;
+                ensure!(
+                    get == set,
+                    "Separate read and write addresses need their own fields"
+                );
+                address = format!("{get:02X}");
+            }
+            options.push(format!("{option}={address}"));
         }
         if offers("features.wheel") {
             options.push("scroll".into());
@@ -751,12 +866,26 @@ impl Device {
             options.push("-".into());
         }
         Ok(format!(
-            "{start}\t{interface}\t{max}\t{primary}\t{polling}\t{}\t{}\t{}\t{}",
+            "{max}\t{primary}\t{polling}\t{}\t{}\t{}",
             plain("features.battery", &f.battery)?.unwrap_or("-".into()),
             plain("lighting.chroma", &l.chroma)?.unwrap_or("-".into()),
             options.join(","),
-            self.name
         ))
+    }
+
+    fn check_paired(&self, via: Via, c: &Connection, dock: u16) -> Result<()> {
+        let receiver = self
+            .connections
+            .receiver
+            .as_ref()
+            .context("Missing receiver")?;
+        let expected = self.controls(Via::Receiver, receiver, Some(dock))?;
+        let actual = self.controls(via, c, None)?;
+        ensure!(
+            expected == actual,
+            "{via:?} via {dock:04X} has {actual:?}, expected {expected:?}"
+        );
+        Ok(())
     }
 
     /// The line of `onboard.tsv` for this model.
@@ -839,33 +968,63 @@ impl Device {
 }
 
 fn is_date(s: &str) -> bool {
-    let parts = s.split('-').collect::<Vec<_>>();
-    let [year, month, day] = parts[..] else {
-        return false;
-    };
-    let within = |s: &str, len, range: std::ops::RangeInclusive<u16>| {
-        s.len() == len
-            && s.bytes().all(|b| b.is_ascii_digit())
-            && s.parse().is_ok_and(|n| range.contains(&n))
-    };
-    within(year, 4, 2020..=2099) && within(month, 2, 1..=12) && within(day, 2, 1..=31)
+    s.len() == 10
+        && s.parse::<toml::value::Datetime>().is_ok_and(|value| {
+            value
+                .date
+                .is_some_and(|date| (2020..=2099).contains(&date.year))
+                && value.time.is_none()
+        })
 }
 
-fn files() -> Vec<(String, Device)> {
-    let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../devices/models");
-    let mut files = std::fs::read_dir(folder)
-        .unwrap()
-        .map(|entry| {
-            let path = entry.unwrap().path();
-            let name = path.file_name().unwrap().to_str().unwrap().to_owned();
-            assert!(name.ends_with(".toml"), "{name} is not a device file");
-            let text = std::fs::read_to_string(&path).unwrap();
-            let device = Device::parse(&text).unwrap_or_else(|e| panic!("{name}: {e:#}"));
-            (name, device)
-        })
-        .collect::<Vec<_>>();
-    files.sort_by(|a, b| a.0.cmp(&b.0));
+struct ModelFile {
+    name: String,
+    text: String,
+    device: Device,
+}
+
+// Read each file once, including the fixtures for the rejection tests.
+// The model ID is stable even if a contributor renames a file.
+static FILES: LazyLock<BTreeMap<Id, ModelFile>> = LazyLock::new(|| {
+    // A cross-built test binary can run on a host where the build-time
+    // absolute path does not exist. Honor the test runner's crate path.
+    let root =
+        std::env::var_os("CARGO_MANIFEST_DIR").unwrap_or_else(|| env!("CARGO_MANIFEST_DIR").into());
+    let folder = Path::new(&root).join("../../devices/models");
+    assert!(
+        folder.symlink_metadata().is_ok_and(|m| m.is_dir()),
+        "Missing device model directory {}",
+        folder.display()
+    );
+    let mut files = BTreeMap::new();
+    for entry in std::fs::read_dir(folder).unwrap() {
+        let entry = entry.unwrap();
+        let name = entry.file_name().into_string().unwrap();
+        assert!(
+            entry.file_type().unwrap().is_file(),
+            "{name} is not a regular file"
+        );
+        assert!(name.ends_with(".toml"), "{name} is not a device file");
+        let text = std::fs::read_to_string(entry.path()).unwrap();
+        let device = Device::parse(&text).unwrap_or_else(|e| panic!("{name}: {e:#}"));
+        let id = device.model;
+        let file = ModelFile { name, text, device };
+        if let Some(other) = files.insert(id, file) {
+            panic!(
+                "{} and {} describe the same model",
+                other.name, files[&id].name
+            );
+        }
+    }
     files
+});
+
+fn files() -> impl Iterator<Item = (&'static str, &'static Device)> {
+    FILES.values().map(|f| (f.name.as_str(), &f.device))
+}
+
+fn fixture(id: u16) -> &'static str {
+    &FILES[&Id(id)].text
 }
 
 /// Every line of a table whose column holds this ID.
@@ -880,14 +1039,10 @@ fn lines(table: &str, column: usize, id: Id) -> Vec<String> {
 
 #[test]
 fn device_files_say_exactly_what_the_tables_say() {
-    let files = files();
-    let models = files
-        .iter()
-        .map(|(_, d)| d.model.0)
-        .collect::<BTreeSet<_>>();
-    assert_eq!(models.len(), files.len(), "Two files describe one model");
-    assert!(models.is_superset(&[0xaa, 0x226, 0x29f, 0x2d7].into()));
-    for (name, d) in files {
+    for id in [0xaa, 0x226, 0x29f, 0x2d7] {
+        assert!(FILES.contains_key(&Id(id)), "Missing example {id:04X}");
+    }
+    for (name, d) in files() {
         let table = include_str!("../../../../devices/catalog.tsv");
         assert_eq!(d.catalog().unwrap(), lines(table, 1, d.model), "{name}");
         let table = include_str!("../../../../devices/onboard.tsv");
@@ -905,7 +1060,11 @@ fn device_files_match_the_led_maps_and_shared_data() {
         let layouts = crate::studio::layout::variants(id).map(|(layout, _)| layout);
         assert_eq!(
             layouts.collect::<BTreeSet<_>>(),
-            d.lighting.map.map(|m| m.layouts).unwrap_or_default(),
+            d.lighting
+                .map
+                .as_ref()
+                .map(|m| m.layouts.iter().copied().collect())
+                .unwrap_or_default(),
             "{name}"
         );
         // Key positions, default assignments and settings pages stay in the
@@ -957,12 +1116,23 @@ impl crate::link::Transport for Paired {
 /// differs between them is in code, and the files must agree with that.
 #[test]
 fn device_files_match_the_code_on_every_connection() {
-    let mut docks = 0;
     for (name, d) in files() {
         let polling = d.features.polling.as_ref();
         for (via, c) in d.connections.all() {
             let id = c.id.0;
             let at = format!("{name} {via:?}");
+            assert_eq!(d.offers("memory", via), onboard::spec(id).is_some(), "{at}");
+            assert_eq!(
+                d.offers("cooling", via),
+                !system::cooling::modes(id).is_empty(),
+                "{at}"
+            );
+            assert_eq!(
+                d.offers("lighting.map", via),
+                PRODUCTS[&id].interface.is_some()
+                    && crate::studio::layout::variants(d.model.0).next().is_some(),
+                "{at}"
+            );
             // Windows can only take over the lighting of a direct connection.
             assert_eq!(
                 d.offers("lighting.windows_lighting", via),
@@ -989,7 +1159,7 @@ fn device_files_match_the_code_on_every_connection() {
                     }
                     _ => None,
                 };
-                let file = polling.and_then(|p| p.max.as_ref()?.on(via)).copied();
+                let file = d.fast_limit(via);
                 assert_eq!(rate(with(None)), file, "{at}");
                 assert_eq!(
                     with(None).is_some(),
@@ -1005,22 +1175,9 @@ fn device_files_match_the_code_on_every_connection() {
                         assert_eq!(rate(with(Some(newer.from))), Some(newer.max), "{at}");
                     }
                 }
-                let Some(dock) = dock else { continue };
-                docks += 1;
-                let own = &d.features.low_battery_warning;
-                if let Some(own) = own.as_ref().and_then(|f| f.transaction_id.as_ref()) {
-                    let link = Link {
-                        pid: id,
-                        io: Box::new(Paired(dock)),
-                    };
-                    let direct = d.connections.receiver.as_ref().map(|_| Via::Receiver);
-                    let direct = own.on(direct.unwrap()).unwrap().0;
-                    let expected = own.on(via).or(c.transaction_id.as_ref()).unwrap().0;
-                    assert_eq!(
-                        power::threshold_transactions(&link, direct).unwrap(),
-                        (expected, expected),
-                        "{at}"
-                    );
+                if let Some(dock) = dock {
+                    d.check_paired(via, c, dock)
+                        .unwrap_or_else(|e| panic!("{name}: {e:#}"));
                 }
             }
         }
@@ -1039,12 +1196,11 @@ fn device_files_match_the_code_on_every_connection() {
             assert_eq!(listed(&d.connections.hyperflux), mats, "{name}");
         }
     }
-    assert_eq!(docks, 6, "The mouse has four docks and the keyboard two");
 }
 
 #[test]
 fn a_connection_can_lack_a_feature_or_have_its_own_settings() {
-    let mouse = include_str!("../../../../devices/models/basilisk-v3-pro.toml");
+    let mouse = fixture(0xaa);
     let edit = |from: &str, to: &str| {
         assert!(mouse.contains(from), "{from}");
         Device::parse(&mouse.replacen(from, to, 1)).map(|d| d.catalog().unwrap())
@@ -1066,13 +1222,21 @@ fn a_connection_can_lack_a_feature_or_have_its_own_settings() {
     assert_eq!(columns(&rows[1])[5], "20000");
     let error = edit("max = 30000", "max = { cable = 30000 }").unwrap_err();
     assert!(error.to_string().contains("dpi max names"), "{error}");
+    let d = Device::parse(&mouse.replace("max = { dock = 4000 }", "max = 4000")).unwrap();
+    assert_eq!(d.fast_limit(Via::Dock), Some(4000));
+    assert_eq!(d.fast_limit(Via::Receiver), None);
+    assert_eq!(d.fast_limit(Via::Bluetooth), None);
+    assert_eq!(
+        d.catalog().unwrap(),
+        lines(include_str!("../../../../devices/catalog.tsv"), 1, d.model)
+    );
 }
 
 #[test]
 fn device_files_with_mistakes_are_refused() {
-    let mouse = include_str!("../../../../devices/models/basilisk-v3-pro.toml");
-    let laptop = include_str!("../../../../devices/models/blade-16-2023.toml");
-    let keyboard = include_str!("../../../../devices/models/huntsman-elite.toml");
+    let mouse = fixture(0xaa);
+    let laptop = fixture(0x29f);
+    let keyboard = fixture(0x226);
     let dpi = r#"["features.dpi"]"#;
     for (good, from, to, message) in [
         (mouse, "max = 30000", "maximum = 30000", "unknown field"),
@@ -1122,7 +1286,7 @@ fn device_files_with_mistakes_are_refused() {
             mouse,
             r#"receiver = "confirmed""#,
             r#"receiver = "none""#,
-            "Some(Confirmed)",
+            "this connection does not have",
         ),
         (
             mouse,
@@ -1138,9 +1302,9 @@ fn device_files_with_mistakes_are_refused() {
         ),
         (
             laptop,
-            r#"status = "broken""#,
             r#"status = "known""#,
-            "Some(Broken)",
+            r#"status = "broken""#,
+            "show None",
         ),
         (
             mouse,
@@ -1151,6 +1315,47 @@ fn device_files_with_mistakes_are_refused() {
         (mouse, dpi, r#"["features.game_mode"]"#, "does not have"),
         (mouse, dpi, "[]", "what it covers"),
         (mouse, "2026-12-20", "2026-20-12", "Write a date"),
+        (mouse, "2026-12-20", "2026-02-29", "Write a date"),
+        (mouse, "2026-12-20", "2026-04-31", "Write a date"),
+        (
+            mouse,
+            "from = [2, 0, 2, 0]",
+            "from = [0, 0, 0, 0]",
+            "firmware threshold",
+        ),
+        (
+            mouse,
+            "from = [2, 0, 2, 0]",
+            "from = [255, 255, 255, 255]",
+            "firmware threshold",
+        ),
+        (mouse, "layouts = [0]", "layouts = [0, 0]", "LED layout"),
+        (
+            mouse,
+            r#"["00CF"]"#,
+            r#"["00CF", "00CF"]"#,
+            "paired receiver once",
+        ),
+        (mouse, r#"["00CF"]"#, r#"["00F1"]"#, "paired receiver once"),
+        (mouse, "profiles = 5", "profiles = 0", "slot count"),
+        (
+            mouse,
+            r#"connection = "receiver""#,
+            "connection = \"dock\"",
+            "name its receiver",
+        ),
+        (
+            mouse,
+            r#"connection = "receiver""#,
+            "connection = \"receiver\"\nthrough = \"00F1\"",
+            "Direct tests",
+        ),
+        (
+            mouse,
+            r#"connection = "receiver""#,
+            "connection = \"dock\"\nthrough = \"00CF\"",
+            "name its receiver",
+        ),
     ] {
         assert!(good.contains(from), "{from}");
         let error = match Device::parse(&good.replacen(from, to, 1)) {
@@ -1159,4 +1364,78 @@ fn device_files_with_mistakes_are_refused() {
         };
         assert!(error.contains(message), "{to}: {error}");
     }
+}
+
+#[test]
+fn a_dock_cannot_invent_controls_or_change_their_addresses() -> Result<()> {
+    let mouse = fixture(0xaa);
+    for (from, to) in [
+        (
+            "max = 30000",
+            "max = { cable = 30000, receiver = 30000, dock = 20000, hyperflux = 30000 }",
+        ),
+        (
+            r#"battery = { status = "known" }"#,
+            r#"battery = { status = { cable = "known", receiver = "known", dock = "none", hyperflux = "known" } }"#,
+        ),
+        (
+            r#"wheel = { status = "known" }"#,
+            r#"wheel = { status = { cable = "known", receiver = "known", dock = "guess", hyperflux = "known" } }"#,
+        ),
+        (
+            r#"lights = ["all", "logo", "wheel"]"#,
+            r#"lights = ["all", "logo", "wheel"], transaction_id = { dock = "FF" }"#,
+        ),
+        (
+            r#"max = { dock = 4000 }"#,
+            "max = { dock = 4000 }\ntransaction_id = { dock = \"3F\" }",
+        ),
+        (r#"receiver = "FF""#, r#"receiver = "FF", dock = "FF""#),
+    ] {
+        let d = Device::parse(&mouse.replacen(from, to, 1))?;
+        let dock = d.connections.dock.as_ref().unwrap();
+        assert!(
+            d.check_paired(Via::Dock, dock, 0xf1).is_err(),
+            "Accepted {to}"
+        );
+        let mat = d.connections.hyperflux.as_ref().unwrap();
+        d.check_paired(Via::Hyperflux, mat, 0xcf)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn evidence_tracks_the_physical_receiver_and_the_tested_control() -> Result<()> {
+    let mouse = fixture(0xaa);
+    let record = |through: &str, result: &str| {
+        format!(
+            r#"
+[[tests]]
+covers = ["features.dpi"]
+connection = "dock"
+through = "{through}"
+result = "{result}"
+by = "tester"
+app = "UnSynapsed"
+os = "Windows"
+date = "2024-02-29"
+how = "Compared both live axes"
+"#
+        )
+    };
+    let one = format!("{mouse}{}", record("00A4", "works"));
+    Device::parse(&one)?;
+    let confirmed = one.replacen(r#"dock = "known""#, r#"dock = "confirmed""#, 1);
+    assert!(Device::parse(&confirmed).is_err());
+    let all = confirmed + &record("00F1", "works") + &record("00B3", "works");
+    Device::parse(&all)?;
+    // A later read cannot prove that a write succeeded. A same-day
+    // conflicting result still has to be recorded as a failure.
+    let later_read = record("00A4", "reads").replace("2024-02-29", "2024-03-01");
+    let conflict = all + &record("00A4", "fails") + &later_read;
+    assert!(Device::parse(&conflict).is_err());
+    Device::parse(&conflict.replacen(r#"dock = "confirmed""#, r#"dock = "broken""#, 1))?;
+    let unsupported = record("00A4", "reads").replace("features.dpi", "lighting.windows_lighting");
+    assert!(Device::parse(&format!("{mouse}{unsupported}")).is_err());
+    Ok(())
 }
