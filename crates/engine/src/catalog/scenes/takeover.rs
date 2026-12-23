@@ -169,7 +169,7 @@ fn an_unreadable_or_custom_stored_effect_is_never_replaced_by_a_guess() -> Resul
 
 #[test]
 fn the_diagnostic_reads_only_and_names_the_takeover() {
-    for (grid, expected) in [([6, 18], "Individual lights"), ([6, 22], "6 x 22")] {
+    for (grid, expected) in [([6, 22], "Individual lights"), ([6, 17], "6 x 17")] {
         let state = keyboard(Some(STORED.into()));
         state.borrow_mut().grid = grid;
         let mut l = link(0x2d7, &state);
@@ -273,7 +273,7 @@ fn our_own_scene_is_not_foreign_and_a_replacement_keeps_the_first_restore_value(
 
 #[test]
 fn both_grid_orders_match_and_another_grid_explains_why_frames_are_off() -> Result<()> {
-    for grid in [[6, 18], [18, 6]] {
+    for grid in [[6, 18], [18, 6], [6, 22]] {
         let state = keyboard(None);
         state.borrow_mut().grid = grid;
         let panel = Panel::capture(&mut link(0x2d7, &state), &Default::default())?.0;
@@ -281,15 +281,23 @@ fn both_grid_orders_match_and_another_grid_explains_why_frames_are_off() -> Resu
         assert_eq!(panel.frames_blocked(), None);
     }
     let state = keyboard(None);
-    state.borrow_mut().grid = [6, 22];
+    state.borrow_mut().grid = [6, 17];
     let panel = Panel::capture(&mut link(0x2d7, &state), &Default::default())?.0;
     assert_eq!(panel.lighting_map(), Some((1, false)));
-    assert!(panel.frames_blocked().unwrap().contains("6 x 22"));
+    assert!(panel.frames_blocked().unwrap().contains("6 x 17"));
     let huntsman = crate::studio::layout::variants(0x226)
         .map(|(_, m)| m)
         .find(|m| (m.rows, m.cols) == (9, 23))
         .unwrap();
     assert!(matrix::dimensions(0x226, huntsman, [12, 23]));
     assert!(!matrix::dimensions(0x227, huntsman, [12, 23]));
+    let small = crate::studio::layout::find(0x2d7, 1).unwrap();
+    assert!(matrix::dimensions(0x2d5, small, [6, 22]));
+    assert!(!matrix::dimensions(0x2d4, small, [6, 22]));
+    // Every light is inside both the sent rows and the reported grid.
+    for (_, map) in crate::studio::layout::variants(0x2d7) {
+        let mut leds = map.cells.iter().flat_map(|c| &c.leds);
+        assert!(leds.all(|&at| at / 32 < 6 && at % 32 < 18));
+    }
     Ok(())
 }

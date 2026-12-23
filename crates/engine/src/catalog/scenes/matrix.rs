@@ -80,6 +80,9 @@ pub(super) fn dimensions(pid: u16, layout: &Layout, reported: [u8; 2]) -> bool {
         || reported == [cols, rows]
         // The Huntsman Elite has room for 12 rows. Its lights use the first nine.
         || (pid == 0x226 && reported == [12, 23] && (rows, cols) == (9, 23))
+        // A real BlackWidow V4 Tenkeyless has room for 22 columns, like the
+        // full-size models. Its lights use the first 18.
+        || (matches!(pid, 0x2d5 | 0x2d7) && reported == [6, 22] && (rows, cols) == (6, 18))
 }
 
 fn verify(l: &mut Link, tx: u8, zones: &BTreeMap<u8, Region>, layout: &Layout) -> Result<()> {

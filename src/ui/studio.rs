@@ -298,8 +298,24 @@ impl App {
             Output::Mouse | Output::Dock => Some((0, false, None)),
         }
     }
+    /// A dongle stays connected while its device runs on the cable, and then
+    /// it cannot reach the device. So the cable goes first where it works.
+    fn lighting_connection(&self, model: u16) -> Option<u16> {
+        self.hardware
+            .connected
+            .iter()
+            .copied()
+            .find(|pid| {
+                PRODUCTS
+                    .get(pid)
+                    .is_some_and(|p| p.model == model && p.variant == "Main" && !p.dedicated())
+                    && scenes::candidate(*pid)
+                    && !matches!(self.studio.panels.get(pid), Some(Err(_)))
+            })
+            .or_else(|| self.hardware.profile_connection(model))
+    }
     fn panel(&self, model: u16) -> Option<&Panel> {
-        let pid = self.hardware.profile_connection(model)?;
+        let pid = self.lighting_connection(model)?;
         self.studio
             .panels
             .get(&pid)?
@@ -564,7 +580,7 @@ impl App {
         let Output::Product(model) = t else {
             return None;
         };
-        let pid = self.hardware.profile_connection(model)?;
+        let pid = self.lighting_connection(model)?;
         if self.hardware.lighting_disabled {
             return Some("Manage device lighting is off in Settings → UnSynapsed.".into());
         }
@@ -801,7 +817,7 @@ impl App {
     fn inspect_again(&mut self, targets: impl Iterator<Item = Output>) {
         for t in targets {
             if let Output::Product(model) = t
-                && let Some(pid) = self.hardware.profile_connection(model)
+                && let Some(pid) = self.lighting_connection(model)
             {
                 self.studio.panels.remove(&pid);
             }
@@ -1169,6 +1185,26 @@ mod tests {
         app.scene_result(Err("Busy".into()));
         assert!(app.studio.release.is_empty() && app.studio.replaces.is_none());
         assert!(app.plays(2) && !app.plays(3));
+    }
+    #[test]
+    fn a_cabled_keyboard_is_lit_through_its_cable_while_the_dongle_is_plugged_in() {
+        let (cable, dongle) = (0x2d7, 0x2d5);
+        let mut app = App::workspace(&Context::default());
+        app.hardware.connected = vec![dongle];
+        assert_eq!(app.lighting_connection(cable), Some(dongle));
+        // The dongle was found first and is still the selected connection.
+        app.hardware.select(dongle);
+        app.hardware.connected = vec![dongle, cable];
+        assert_eq!(app.lighting_connection(cable), Some(cable));
+        for pid in [dongle, cable] {
+            app.studio.panel_sample(pid, Panel::foreign_sample(pid));
+        }
+        assert_eq!(app.panel(cable).unwrap().pid, cable);
+        // A cable that only charges does not hide the working dongle.
+        app.studio.panels.insert(cable, Err("No reply".into()));
+        assert_eq!(app.panel(cable).unwrap().pid, dongle);
+        app.hardware.connected = vec![dongle];
+        assert_eq!(app.lighting_connection(cable), Some(dongle));
     }
     #[test]
     fn stale_panel_reply_does_not_disable_lighting_for_a_replacement() {
