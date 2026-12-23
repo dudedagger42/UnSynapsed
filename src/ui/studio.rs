@@ -301,18 +301,23 @@ impl App {
     /// A dongle stays connected while its device runs on the cable, and then
     /// it cannot reach the device. So the cable goes first where it works.
     fn lighting_connection(&self, model: u16) -> Option<u16> {
-        self.hardware
-            .connected
-            .iter()
-            .copied()
-            .find(|pid| {
-                PRODUCTS
-                    .get(pid)
-                    .is_some_and(|p| p.model == model && p.variant == "Main" && !p.dedicated())
-                    && scenes::candidate(*pid)
+        let working = |main: bool| {
+            self.hardware.connected.iter().copied().find(|pid| {
+                PRODUCTS.get(pid).is_some_and(|p| {
+                    p.model == model
+                        && p.variant != "Shared"
+                        && !p.dedicated()
+                        && (!main || p.variant == "Main")
+                }) && scenes::candidate(*pid)
                     && !matches!(self.studio.panels.get(pid), Some(Err(_)))
             })
-            .or_else(|| self.hardware.profile_connection(model))
+        };
+        let usual = self.hardware.profile_connection(model);
+        let failed = |pid: &u16| matches!(self.studio.panels.get(pid), Some(Err(_)));
+        working(true)
+            .or_else(|| usual.filter(|pid| !failed(pid)))
+            .or_else(|| working(false))
+            .or(usual)
     }
     fn panel(&self, model: u16) -> Option<&Panel> {
         let pid = self.lighting_connection(model)?;
@@ -369,6 +374,8 @@ impl App {
             {
                 continue;
             }
+            // Show the connection that lights the device, not the first one.
+            let pid = self.lighting_connection(p.model).unwrap_or(pid);
             let problem = self.lighting_problem(output);
             let mut note = None;
             let state = if self.hardware.lighting_disabled {
@@ -1200,9 +1207,23 @@ mod tests {
             app.studio.panel_sample(pid, Panel::foreign_sample(pid));
         }
         assert_eq!(app.panel(cable).unwrap().pid, cable);
+        // The dongle's own failed check is not the device's state.
+        let state = |app: &App| {
+            let list = app.room_devices();
+            let mut found = list.iter().filter(|d| d.output == Output::Product(cable));
+            let ready = matches!(found.next().unwrap().state, RoomState::Ready);
+            assert!(found.next().is_none());
+            ready
+        };
+        let failed = Err("05/84 device status 4".into());
+        app.studio.panels.insert(dongle, failed);
+        assert!(state(&app));
+        app.studio
+            .panel_sample(dongle, Panel::foreign_sample(dongle));
         // A cable that only charges does not hide the working dongle.
         app.studio.panels.insert(cable, Err("No reply".into()));
         assert_eq!(app.panel(cable).unwrap().pid, dongle);
+        assert!(state(&app));
         app.hardware.connected = vec![dongle];
         assert_eq!(app.lighting_connection(cable), Some(dongle));
     }

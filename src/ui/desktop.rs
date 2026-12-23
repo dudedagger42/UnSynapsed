@@ -1678,6 +1678,8 @@ mod tests {
         browser.discovered(Ok(vec![0x46, DOCK, WIRED, DONGLE, 0xa8, NAGA_V2]));
         assert_eq!(device_pids(&browser), [NAGA_V2, DOCK, WIRED, 0x46]);
         browser.select(0xa8);
+        assert_eq!(device_pids(&browser), [NAGA_V2, DOCK, WIRED, 0x46]);
+        browser.pick(0xa8);
         assert_eq!(device_pids(&browser), [0xa8, DOCK, WIRED, 0x46]);
         browser.discovered(Ok(vec![0xe9, DONGLE]));
         assert_eq!(device_pids(&browser).len(), 2);

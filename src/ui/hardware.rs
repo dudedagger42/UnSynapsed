@@ -58,6 +58,7 @@ pub(super) struct Browser {
     pub(super) reading: Option<u16>,
     draft_profile: (u16, String, bool),
     pub(super) refresh_preview: bool,
+    picked: Option<u16>,
     drafts: std::collections::BTreeMap<String, Value>,
     stage_draft: Option<(Value, StageOptions)>,
     query: String,
@@ -108,8 +109,17 @@ impl Browser {
         }
     }
 
+    /// Use this exact connection, even while the device is on its cable.
+    pub(super) fn pick(&mut self, pid: u16) {
+        self.select(pid);
+        self.picked = Some(pid);
+    }
     // A model can expose several connection IDs. Keep the current transport
     // when possible, then prefer a connected one over the offline editor.
+    // The receiver of a keyboard or mouse stays connected while the device runs
+    // on its cable, and then it cannot reach the device. So the cable goes first
+    // unless the receiver was picked by hand. A headset can charge on its cable
+    // while it plays through the receiver, so it keeps the current one.
     pub(super) fn profile_connection(&self, model: u16) -> Option<u16> {
         let usable = |pid: &u16| {
             PRODUCTS
@@ -117,8 +127,20 @@ impl Browser {
                 .is_some_and(|p| p.model == model && !p.dedicated() && p.variant != "Shared")
         };
         let current = self.selected.filter(usable);
+        let variant = |pid: u16, name| {
+            PRODUCTS
+                .get(&pid)
+                .is_some_and(|p| p.variant == name && matches!(p.family, "Keyboard" | "Mouse"))
+        };
+        let cable = || {
+            let mut connected = self.connected.iter().copied().filter(usable);
+            connected.find(|&pid| variant(pid, "Main"))
+        };
         current
             .filter(|pid| self.connected.contains(pid))
+            .filter(|&pid| self.picked == Some(pid) || !variant(pid, "Receiver"))
+            .or_else(cable)
+            .or_else(|| current.filter(|pid| self.connected.contains(pid)))
             .or_else(|| self.connected.iter().copied().filter(usable).min())
             .or(current)
             .or_else(|| Some(model).filter(usable))
@@ -289,7 +311,11 @@ impl Browser {
             vec![]
         });
         if self.selected.is_none() {
-            self.selected = self.connected.first().copied()
+            let first = self.connected.first().copied();
+            self.selected = first
+                .and_then(|pid| self.profile_connection(PRODUCTS.get(&pid)?.model))
+                .filter(|pid| self.connected.contains(pid))
+                .or(first);
         }
     }
     pub fn received(&mut self, pid: u16, result: Result<Readings, String>) {
@@ -433,6 +459,7 @@ impl Browser {
     }
     pub fn select(&mut self, pid: u16) {
         if self.selected != Some(pid) {
+            self.picked = None;
             self.queued = None;
             self.message.clear();
             self.screen = None;
@@ -833,7 +860,7 @@ impl App {
                     .selectable_label(self.hardware.selected == Some(pid), title)
                     .clicked()
                 {
-                    self.hardware.select(pid);
+                    self.hardware.pick(pid);
                 }
             }
         });
@@ -934,7 +961,7 @@ impl App {
                     )
                     .clicked()
                 {
-                    self.hardware.select(alt.pid);
+                    self.hardware.pick(alt.pid);
                 }
             }
         });
@@ -4208,12 +4235,34 @@ mod tests {
     }
 
     #[test]
+    fn a_cabled_device_opens_on_its_cable_while_the_receiver_is_plugged_in() {
+        let (cable, dongle) = (0x2d7, 0x2d5);
+        let inventory = |usb| crate::worker::Inventory {
+            usb,
+            ..Default::default()
+        };
+        let mut browser = Browser::default();
+        browser.refresh(Ok(inventory(vec![dongle, cable])), false);
+        assert_eq!(browser.selected, Some(cable));
+        assert_eq!(crate::ui::desktop::device_pids(&browser), [cable]);
+        // The cable was plugged in after the dongle was opened.
+        browser.select(dongle);
+        assert_eq!(browser.profile_connection(cable), Some(cable));
+        browser.pick(dongle);
+        assert_eq!(browser.profile_connection(cable), Some(dongle));
+        browser.refresh(Ok(inventory(vec![dongle])), false);
+        assert_eq!(browser.profile_connection(cable), Some(dongle));
+    }
+
+    #[test]
     fn v2_navigation_uses_the_selected_connection_and_its_own_battery() {
         let mut catalog = Browser::default();
         assert_eq!(catalog.profile_connection(NAGA_V2), Some(0xa7));
         catalog.discovered(Ok(vec![0x46, 0xa9, 0xa8, 0xa7]));
         assert_eq!(catalog.profile_connection(NAGA_V2), Some(0xa7));
         catalog.select(0xa8);
+        assert_eq!(catalog.profile_connection(NAGA_V2), Some(0xa7));
+        catalog.pick(0xa8);
         assert_eq!(catalog.profile_connection(NAGA_V2), Some(0xa8));
         catalog.received(
             0xa8,
