@@ -138,7 +138,7 @@ impl Session {
             .filter_map(|(&out, claim)| {
                 let pid = claim.pid;
                 let affected = match job {
-                    Job::Scene(g) => g.targets.contains_key(&out),
+                    Job::Scene(g, _) => g.targets.contains_key(&out),
                     Job::StopScene(token, single) => {
                         single.is_none_or(|v| v == out)
                             && tokens.as_ref().and_then(|v| v.get(&out)) == Some(token)

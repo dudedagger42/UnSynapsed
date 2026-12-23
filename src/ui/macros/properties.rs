@@ -977,6 +977,11 @@ impl App {
             ui.add_space(10.);
             ui.separator();
         }
+        // The enclosing properties panel records one undo item for the
+        // entire edit, including insertion of the phase boundaries.
+        if self.hold_action(ui).is_some() {
+            return;
+        }
         if !is_loop
             && self.editor.selection(count).is_some()
             && command(ui, "Wrap in loop").clicked()

@@ -549,6 +549,10 @@ impl Timeline {
 pub enum Program {
     Preset(Light),
     Layers(Timeline),
+    /// Exact live profile fields. Unlike a Studio preset, a profile can
+    /// address only a subset of zones or omit brightness altogether.
+    Catalog(crate::catalog::scenes::ProfileLighting),
+    Zones(BTreeMap<u8, Light>),
 }
 impl Program {
     pub fn for_output(&self, target: Output) -> std::borrow::Cow<'_, Self> {
@@ -561,6 +565,8 @@ impl Program {
     }
     pub fn audio(&self) -> bool {
         match self {
+            // Profile lighting never opens a loopback or screen capture.
+            Self::Catalog(_) | Self::Zones(_) => false,
             Self::Preset(l) => l.effect == 10,
             Self::Layers(t) => t
                 .layers
@@ -570,6 +576,17 @@ impl Program {
     }
     pub fn supports(&self, dock: bool) -> bool {
         match self {
+            Self::Catalog(_) => false,
+            Self::Zones(zones) => {
+                !zones.is_empty()
+                    && zones.iter().all(|(&id, light)| {
+                        (id == crate::model::DOCK_ZONE) == dock
+                            && light.effect != 10
+                            && Light::available(light.effect, dock)
+                            && light.level <= 100
+                            && (1..=3).contains(&light.speed)
+                    })
+            }
             Self::Preset(l) => {
                 Light::available(l.effect, dock) && l.level <= 100 && (1..=3).contains(&l.speed)
             }

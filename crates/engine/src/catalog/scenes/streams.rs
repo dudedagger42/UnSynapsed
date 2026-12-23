@@ -650,7 +650,11 @@ fn one_device_that_cannot_start_does_not_stop_the_others() -> Result<()> {
     // The mouse does not open and the keyboard refuses its first row.
     devices[&0x0226].borrow_mut().row_status = 3;
     let mut bank = Bank::default();
-    let failed = bank.start_with(&group, &routes, open(0x00ab))?;
+    let arrivals = devices
+        .keys()
+        .map(|&pid| (pid, Unit::new(pid, b"unit", 1)))
+        .collect();
+    let failed = bank.start_with(&group, &routes, &arrivals, open(0x00ab))?;
     assert_eq!(failed.keys().copied().collect::<Vec<_>>(), outputs[..2]);
     assert_eq!(failed[&outputs[0]], "Device is asleep");
     assert!(failed[&outputs[1]].contains("refused it (status 3)"));
@@ -667,7 +671,17 @@ fn one_device_that_cannot_start_does_not_stop_the_others() -> Result<()> {
         assert_eq!(state.borrow().commit_status, 2);
     }
     group.replacing.clear();
-    assert!(bank.start_with(&group, &routes, open(0))?.is_empty());
+    // Without a known arrival a device is left out, and the others play.
+    let mut fewer = arrivals.clone();
+    fewer.remove(&0x0226);
+    let failed = bank.start_with(&group, &routes, &fewer, open(0))?;
+    assert_eq!(failed.keys().copied().collect::<Vec<_>>(), [outputs[1]]);
+    bank.stop(None, None, None)?;
+    let mut bank = Bank::default();
+    assert!(
+        bank.start_with(&group, &routes, &arrivals, open(0))?
+            .is_empty()
+    );
     devices[&0x0226].borrow_mut().row_status = 3;
     let error = (0..FAILURES)
         .find_map(|_| {

@@ -30,7 +30,7 @@ struct Settings {
     dpi: [u16; 2],
     stages: (usize, Vec<[u16; 2]>),
     wheel: [u8; 6],
-    rate: Option<u8>,
+    rate: u16,
     dim: (bool, usize),
     lights: BTreeMap<u8, Light>,
 }
@@ -75,9 +75,8 @@ impl Settings {
         );
         p.validate(&r)?;
         let free = p.enabled & 2 != 0;
-        // The dock's 00/40 rate is a live receiver setting. Neither power
-        // thresholds nor sleep timers carry a profile selector.
-        let rate = (!r.receiver_polling()).then(|| (1000 / p.rates(r.id)[0]) as u8);
+        // Store the desktop value only. Automatic overrides belong to the host.
+        let rate = p.rates(r.id)[0];
         let lights = p
             .lights
             .iter()
@@ -126,10 +125,7 @@ impl Settings {
             dpi: dpi(link, slot)?,
             stages: link.read_stages(slot)?,
             wheel,
-            rate: self
-                .rate
-                .map(|_| scalar(link, slot, cmd::POLL_RATE))
-                .transpose()?,
+            rate: link.rate_at(slot)?,
             dim: link.smart_dim(slot)?,
             lights,
         })
@@ -176,15 +172,9 @@ impl Link {
                 .push("The wheel mode is unset. The first enabled mode will be selected.".into());
         }
         (p.options.dim, p.options.percent) = self.smart_dim(slot)?;
-        if !r.receiver_polling() {
-            let divisor = scalar(self, slot, cmd::POLL_RATE)?;
-            ensure!(divisor.is_power_of_two(), "Invalid stored polling code");
-            p.hz = 1000 / u16::from(divisor);
-            ensure!(r.rates.contains(&p.hz), "Invalid stored polling rate");
-        } else {
-            warnings
-                .push("Receiver polling is separate. The exported profile uses 1,000 Hz.".into());
-        }
+        p.hz = self
+            .rate_at(slot)
+            .context("Cannot export the saved polling rate")?;
         for &(id, name) in r.model.zones {
             match self.onboard_effect(id, slot) {
                 Ok(light) => {
@@ -208,6 +198,9 @@ impl Link {
         let new = Settings::desired(self.polling_route(), p)?;
         dest.check(self)?;
         let mut old = new.read(self, slot)?;
+        if old.rate != new.rate {
+            self.check_polling_link(new.rate)?;
+        }
         if old.stages != new.stages {
             let table = stage_data(slot, p);
             dest.write(self, cmd::DPI_STAGES, &table)?;
@@ -223,15 +216,13 @@ impl Link {
             dest.write(self, cmd::DPI, &[slot, a, b, c, d, 0, 0])?;
             self.confirm(|l| Ok(dpi(l, slot)? == new.dpi), "Onboard DPI")?;
         }
+        if old.rate != new.rate {
+            self.save_rate(slot, old.rate, new.rate, |link| dest.check(link))?;
+        }
         let mut set = |cmd, value, name: &str| -> Result<()> {
             dest.write(self, cmd, &[slot, value])?;
             self.confirm(|l| Ok(scalar(l, slot, cmd)? == value), name)
         };
-        if let Some(rate) = new.rate
-            && old.rate != new.rate
-        {
-            set(cmd::POLL_RATE, rate, "Onboard polling")?;
-        }
         // Allow the intended mode before switching. Narrow the mask only
         // after the wheel has confirmed the intended selection.
         let bit = 1 << p.mode;
@@ -325,7 +316,7 @@ mod tests {
                     assert_eq!(data[0], 3, "Changed a different profile");
                     assert!(matches!(
                         address,
-                        (4, 5 | 6) | (2, 0x30) | (15, 2 | 4) | (7, 0x13)
+                        (4, 5 | 6) | (2, 0x30) | (15, 2 | 4) | (7, 0x13) | (0, 0x40)
                     ));
                     if class == 15 {
                         assert_eq!(data[1], 4);
@@ -339,6 +330,7 @@ mod tests {
                     data.to_vec()
                 }
                 _ if self.store.contains_key(&address) => self.store[&address].clone(),
+                (0, 0xc0) => vec![3, 8],
                 (4, 0x85) => vec![3, 6, 64, 6, 64, 0, 0],
                 (4, 0x86) => vec![3, 1, 1, 1, 6, 64, 6, 64, 0, 0],
                 (2, 0xb0) => vec![3, 255],
@@ -411,6 +403,7 @@ mod tests {
             .read(&mut link, 3)
             .unwrap();
         assert_eq!(saved.dpi, [2600, 2200]);
+        assert_eq!(saved.rate, 8000);
         assert_eq!(saved.stages, (0, p.stages.clone()));
         assert_eq!(saved.wheel[0], 0);
         assert_eq!(saved.dim, (false, 1));

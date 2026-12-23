@@ -3,6 +3,7 @@ use super::*;
 mod audio;
 pub(super) mod covers;
 mod gallery;
+mod lighting;
 mod scan;
 use crate::{
     catalog::PRODUCTS,
@@ -194,6 +195,28 @@ pub(super) fn device_name(model: u16) -> String {
         .map_or_else(|| format!("Device {model:04X}"), |p| p.name.to_string())
 }
 impl App {
+    /// A game using a headset, lighting scene or a different input device
+    /// must not stop an unrelated mouse or keyboard resuming its profile.
+    pub(super) fn game_owns_profile(&self, pid: u16) -> bool {
+        if !self.games.game_open() {
+            return false;
+        }
+        let model = if self.online && self.pid == pid {
+            WIRED
+        } else if let Some(p) = PRODUCTS.get(&pid) {
+            p.model
+        } else {
+            return false;
+        };
+        self.games.active.iter().any(|key| {
+            self.game_links().get(key).is_some_and(|g| {
+                !g.removed
+                    && (g.devices.contains_key(&model)
+                        || g.local_inputs().any(|keys| keys.model == model)
+                            && self.linked_claims(key, g, pid))
+            })
+        })
+    }
     pub(super) fn stored_choices(&self) -> Vec<Selection> {
         let mut v: Vec<_> = (0..self.library.profiles.len())
             .filter_map(|i| self.mouse_selection(i))
@@ -392,27 +415,7 @@ impl App {
             .filter_map(|key| self.linked_dpi(key).map(|(_, pair)| (key, pair)))
             .collect();
         let mut games = self.game_links().clone();
-        let scenes = self.room_scenes();
-        let mut outputs = self.scene_outputs();
-        outputs.extend(self.games.draft.rule.scenes.keys().copied());
-        let scene_choices: Vec<_> = outputs
-            .into_iter()
-            .map(|target| {
-                let names = scenes
-                    .iter()
-                    .filter(|(_, p)| self.scene_supported(p, target))
-                    .map(|(name, _)| name.clone())
-                    .collect::<Vec<_>>();
-                let show = target.dedicated().map_or_else(
-                    || self.can_play_target(target),
-                    |t| self.has_profile_target(t),
-                );
-                let label = target
-                    .dedicated()
-                    .map_or_else(|| target.name(), |t| self.profile_device_name(t));
-                (target, names, show, label)
-            })
-            .collect();
+        let lighting = lighting::choices(self, &self.games.draft.rule);
         let mut save = false;
         let mut remove = false;
         let mut forget = false;
@@ -498,6 +501,7 @@ impl App {
                     ui.separator();
                     overline(ui, "LOCAL PROFILES");
                     caption(ui, "Switch supported inputs when this program has focus. No onboard slot required.");
+                    let old_keyboard = d.rule.keyboard.clone();
                     let old_mouse = d.rule.mouse.clone();
                     for (label, profiles, key) in [
                         ("Keyboard or keypad", &keyboard_profiles, &mut d.rule.keyboard),
@@ -519,6 +523,8 @@ impl App {
                                 }
                             });
                     }
+                    lighting::follow_selection(&lighting, &mut d.rule, old_keyboard.as_ref(), false);
+                    lighting::follow_selection(&lighting, &mut d.rule, old_mouse.as_ref(), true);
                     if old_mouse != d.rule.mouse {
                         d.rule.local_dpi = false;
                     }
@@ -569,36 +575,7 @@ impl App {
                         }
                     }
                     audio::linked(ui, &mut d.rule);
-                    if !scenes.is_empty() || !d.rule.scenes.is_empty() {
-                        ui.separator();
-                        overline(ui, "LIGHTING");
-                        for (target, names, show, label) in &scene_choices {
-                            let mut selected = d.rule.scenes.get(target).cloned();
-                            if !*show && selected.is_none() {
-                                continue;
-                            }
-                            ui.label(*label);
-                            let label = match &selected {
-                                None => "None".into(),
-                                Some(n) if names.contains(n) => n.clone(),
-                                Some(n) => format!("{n} · Unavailable"),
-                            };
-                            ComboBox::from_id_salt(("scene", *target))
-                                .width(ui.available_width())
-                                .selected_text(label)
-                                .show_ui(ui, |ui| {
-                                    ui.selectable_value(&mut selected, None, "None");
-                                    for name in names {
-                                        ui.selectable_value(&mut selected, Some(name.clone()), name);
-                                    }
-                                });
-                            if let Some(name) = selected {
-                                d.rule.scenes.insert(*target, name);
-                            } else {
-                                d.rule.scenes.remove(target);
-                            }
-                        }
-                    }
+                    lighting::show(ui, &lighting, &mut d.rule);
                 });
             if !d.error.is_empty() {
                 ui.colored_label(Color32::LIGHT_RED, &d.error);
@@ -723,6 +700,9 @@ impl App {
                     for n in rule.scenes.values().collect::<BTreeSet<_>>() {
                         ui.label(format!("Lighting · {n}"));
                     }
+                    for (target, name) in &rule.profile_lighting {
+                        ui.label(format!("{} lighting · {name}", target.name()));
+                    }
                     for k in rule.local_inputs() {
                         ui.label(format!("{} · {}", device_name(k.model), k.profile));
                     }
@@ -764,6 +744,7 @@ mod tests {
                 previous: pick(from).slot,
                 selected: action.slot.clone(),
                 active: crate::worker::profiles::Active::Mouse(Box::default()),
+                warning: None,
             },
         );
     }

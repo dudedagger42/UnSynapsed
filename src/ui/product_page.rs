@@ -643,6 +643,84 @@ impl App {
             self.product.switch(index);
         }
     }
+    fn catalog_profile_selector(&mut self, menu: &mut Ui, p: &Product) {
+        let fallback = Profiles::default();
+        let profiles = self.library.products.get(&p.model).unwrap_or(&fallback);
+        let active = self.linked_catalog_slot(p.pid);
+        let mut choice = None;
+        let mut preview = false;
+        ComboBox::from_id_salt(("profile", p.model))
+            .width(229.)
+            .truncate()
+            .selected_text(if self.live_catalog_profile(p.pid) {
+                format!("{} · Local", profiles.selected)
+            } else if self.catalog_preview(p.pid) {
+                format!("{} · Preview", profiles.selected)
+            } else if let Some(id) = active
+                && profiles.onboard.get(&id) == Some(&profiles.selected)
+                && crate::catalog::onboard::spec(p.pid).is_some_and(|s| s.controller())
+            {
+                format!("{} · Slot {id}", profiles.selected)
+            } else {
+                profiles.selected.clone()
+            })
+            .show_ui(menu, |ui| {
+                for name in profiles.entries.keys() {
+                    let label = match self.catalog_profile_slot(p, name) {
+                        Some(id)
+                            if Some(id) == active && !self.switching.local.contains_key(&p.pid) =>
+                        {
+                            format!("{name}   • Active")
+                        }
+                        Some(id) => format!("{name}   · Slot {id}"),
+                        None if self.switching.local.get(&p.pid) == Some(name) => {
+                            format!("{name}   • Active")
+                        }
+                        None => name.clone(),
+                    };
+                    if ui
+                        .selectable_label(&profiles.selected == name, label)
+                        .clicked()
+                    {
+                        choice = Some(name.clone())
+                    }
+                }
+                if self.hardware.connected.contains(&p.pid)
+                    && (!profiles.onboard.is_empty()
+                        || crate::game_keys::assignments::linkable(p, p.family == "Mouse"))
+                {
+                    ui.separator();
+                    ui.menu_button("Preview without switching", |ui| {
+                        for name in profiles.entries.keys() {
+                            if ui.button(name).clicked() {
+                                preview = true;
+                                choice = Some(name.clone());
+                                ui.close();
+                            }
+                        }
+                    });
+                }
+            });
+        if let Some(name) = choice
+            && !self.defer_assignment(assignment::Leave::ProductProfile(
+                p.pid,
+                name.clone(),
+                preview,
+            ))
+        {
+            if preview {
+                self.preview_catalog_profile(p, &name);
+            } else {
+                self.select_catalog_profile(p, &name);
+            }
+        }
+    }
+
+    pub(super) fn manage_product_profiles(&mut self) {
+        self.product.manage = true;
+        self.product.profile_name.clear();
+    }
+
     pub(super) fn product_header(&mut self, ui: &mut Ui, o: Pos2, p: &Product) {
         self.product.select(p);
         let tabs = p.tabs();
@@ -703,81 +781,11 @@ impl App {
         } else {
             self.artwork.symbol(ui, "layers", o + vec2(21., 101.), 21.);
             let mut menu = child(ui, rect(o, 43., 86., 231., 33.), "model-profiles");
-            let fallback = Profiles::default();
-            let profiles = self.library.products.get(&p.model).unwrap_or(&fallback);
-            let active = self.linked_catalog_slot(p.pid);
-            let mut choice = None;
-            let mut preview = false;
-            ComboBox::from_id_salt(("profile", p.model))
-                .width(229.)
-                .truncate()
-                .selected_text(if self.live_catalog_profile(p.pid) {
-                    format!("{} · Local", profiles.selected)
-                } else if self.catalog_preview(p.pid) {
-                    format!("{} · Preview", profiles.selected)
-                } else if let Some(id) = active
-                    && profiles.onboard.get(&id) == Some(&profiles.selected)
-                    && crate::catalog::onboard::spec(p.pid).is_some_and(|s| s.controller())
-                {
-                    format!("{} · Slot {id}", profiles.selected)
-                } else {
-                    profiles.selected.clone()
-                })
-                .show_ui(&mut menu, |ui| {
-                    for name in profiles.entries.keys() {
-                        let label = match self.catalog_profile_slot(p, name) {
-                            Some(id)
-                                if Some(id) == active
-                                    && !self.switching.local.contains_key(&p.pid) =>
-                            {
-                                format!("{name}   • Active")
-                            }
-                            Some(id) => format!("{name}   · Slot {id}"),
-                            None if self.switching.local.get(&p.pid) == Some(name) => {
-                                format!("{name}   • Active")
-                            }
-                            None => name.clone(),
-                        };
-                        if ui
-                            .selectable_label(&profiles.selected == name, label)
-                            .clicked()
-                        {
-                            choice = Some(name.clone())
-                        }
-                    }
-                    if self.hardware.connected.contains(&p.pid)
-                        && (!profiles.onboard.is_empty()
-                            || crate::game_keys::assignments::linkable(p, p.family == "Mouse"))
-                    {
-                        ui.separator();
-                        ui.menu_button("Preview without switching", |ui| {
-                            for name in profiles.entries.keys() {
-                                if ui.button(name).clicked() {
-                                    preview = true;
-                                    choice = Some(name.clone());
-                                    ui.close();
-                                }
-                            }
-                        });
-                    }
-                });
-            if let Some(name) = choice
-                && !self.defer_assignment(assignment::Leave::ProductProfile(
-                    p.pid,
-                    name.clone(),
-                    preview,
-                ))
-            {
-                if preview {
-                    self.preview_catalog_profile(p, &name);
-                } else {
-                    self.select_catalog_profile(p, &name);
-                }
+            let group = profiles::Group::Catalog(p.model);
+            if !self.rename_in_selector(&mut menu, group, p.pid) {
+                self.catalog_profile_selector(&mut menu, p);
             }
-            if desktop::dots(ui, o + vec2(295., 101.)) {
-                self.product.manage = true;
-                self.product.profile_name.clear();
-            }
+            self.profile_menu_button(ui, o + vec2(295., 101.), group, p.pid);
         }
         if onboard {
             self.artwork.symbol(ui, "memory", o + vec2(333., 101.), 18.);
@@ -1002,7 +1010,7 @@ impl App {
             return;
         }
         let tabs = p.tabs();
-        self.headset_restore_overview(ui, p.pid);
+        self.restore_overview(ui, p.pid);
         if memory::available(p) {
             let spec = crate::catalog::onboard::MODELS[&p.model];
             let action = if spec.controller() {
@@ -1604,10 +1612,15 @@ impl App {
                 } else {
                     function_row.editable(p, key, shift)
                 };
+            // Synapse draws the underside profile switch on the top view.
+            // Its DKM name is neither a side-plate number nor a ring click.
+            let control = if p.family == "Mouse" && physical.input == "DKM_SB_01" {
+                "Profile switch (underside)".to_owned()
+            } else {
+                format!("{}   ·   {}", physical.label, key.input)
+            };
             let tooltip = format!(
-                "{}   ·   {}\n{}",
-                physical.label,
-                key.input,
+                "{control}\n{}",
                 if enabled {
                     value.as_str()
                 } else if is_shift {
@@ -1868,10 +1881,67 @@ impl App {
         // Keypads can have both analog controller settings and keymaps.
         // Keep the bank picker next to the diagram on both layers.
         self.map_bar(ui, p);
+        self.local_activation(ui, p);
         self.controller_cards(ui, p);
         if self.playback.contains_key(&p.pid) {
             self.special_inputs(ui, p);
         }
+    }
+
+    fn local_activation(&mut self, ui: &mut Ui, p: &Product) {
+        if !buttons::live::Plan::available(p)
+            || !self.hardware.connected.contains(&p.pid)
+            || self.stopped
+        {
+            return;
+        }
+        let Some(set) = self.library.products.get(&p.model) else {
+            return;
+        };
+        // The normal selector activates saved slots. Such profiles cannot
+        // resume as local overlays on the next launch.
+        if set.onboard.values().any(|name| name == &set.selected)
+            || !set
+                .entries
+                .get(&set.selected)
+                .is_some_and(|layers| layers.iter().any(|a| !a.is_empty()))
+        {
+            return;
+        }
+        let name = set.selected.clone();
+        // Build the exact review only while the menu is open. Ordinary
+        // rendering and importing a profile must never activate its inputs.
+        ui.vertical_centered(|ui| {
+            ui.menu_button("Activate local assignments…", |ui| {
+                ui.set_max_width(396.);
+                ui.label(RichText::new(&name).strong());
+                let plan = match self.manual_plan(p, &name) {
+                    Ok(Some(plan)) if plan.key_count() != 0 => plan,
+                    Ok(_) => {
+                        caption(ui, "No supported assignments for this connection and attached plate.");
+                        return;
+                    }
+                    Err(e) => {
+                        caption(ui, format!("{e:#}"));
+                        return;
+                    }
+                };
+                caption(ui, "Use the listed settings on this device and remember them on this computer. Onboard slots stay unchanged. Any macros must already match copies on the device.");
+                ScrollArea::vertical().max_height(210.).show(ui, |ui| {
+                    for label in plan.labels() {
+                        ui.label(label);
+                    }
+                    if let Some([x, y]) = plan.dpi {
+                        ui.label(format!("DPI   {x} × {y}"));
+                    }
+                });
+                let ready = self.pending.is_none() && !self.assignment_pending() && !self.switching_busy() && !self.foreground_inputs(p.pid);
+                if primary(ui, "Activate locally", ready) {
+                    ui.close();
+                    self.activate_catalog_inputs(plan);
+                }
+            });
+        });
     }
 
     fn product_profiles(&mut self, ctx: &Context, p: &Product) {
@@ -1889,25 +1959,12 @@ impl App {
             let name = self.product.profile_name.trim().to_owned();
             let can = !name.is_empty() && !existing.entries.contains_key(&name);
             ui.horizontal(|ui| {
-                for (i, op) in ["New", "Duplicate", "Rename"].iter().enumerate() {
-                    if ui.add_enabled(can, Button::new(*op)).clicked() {
-                        let mut next = self.library.clone();
-                        let profiles = next.products.entry(p.model).or_default();
-                        if i == 0 {
-                            profiles.entries.insert(name.clone(), Default::default());
-                            profiles.selected = name.clone();
-                        } else {
-                            profiles.copy_active(name.clone(), i == 2);
-                        }
-                        if self.update_library(next) {
-                            self.product.profile_selected();
-                            self.product.preview = i != 2 || self.product.preview;
-                            if i == 2 {
-                                self.follow_key_link(p.model, &existing.selected, Some(&name));
-                                self.product.local.rename(p.model, &existing.selected, &name);
-                                self.product.wheels.rename(&existing.selected, &name);
-                            }
-                            self.product.manage = false;
+                use profiles::names::Action;
+                for (label, action) in [("New", Action::New), ("Duplicate", Action::Duplicate), ("Rename", Action::Rename)] {
+                    if ui.add_enabled(can && self.pending.is_none(),Button::new(label)).clicked() && self.save_profile_edits() {
+                        match self.save_profile_name(profiles::Group::Catalog(p.model), action, &existing.selected, &name, Some(p.pid)) {
+                            Ok(()) => self.product.manage = false,
+                            Err(e) => self.info(format!("{e:#}")),
                         }
                     }
                 }
@@ -2286,9 +2343,15 @@ impl App {
                         );
                     }
                 } else {
+                    // Selecting a sequence or phased macro hides the repeat
+                    // picker. Do not leave a stale toggle or repeat behind.
+                    crate::bindings::playback::Playback::Once.apply(action);
                     caption(ui, "This macro uses its own press and release behavior.");
+                    if !local && input.macro_shortcut(p) {
+                        caption(ui, "Choose Play in UnSynapsed to run this macro.");
+                    }
                 }
-                if !local {
+                if standard && !local {
                     caption(
                         ui,
                         "Save reuses an exact onboard copy. You’ll be asked before a new upload.",
@@ -2544,6 +2607,7 @@ impl App {
             }
             app.catalog_button_controls(ui, p, input, route, &kinds);
             let turn_valid = app.turn_controls(ui, p, input, layer);
+            let overlay = app.live_button_owner(p.pid).map(str::to_owned);
             let draft = &mut app.product.draft;
             if *draft != before || app.shortcuts.unfinished() {
                 app.product.initial_read = false;
@@ -2646,6 +2710,7 @@ impl App {
                                 old,
                                 upload: None,
                                 profile: app.library.products.get(&p.model).map_or_else(|| "Default".into(), |s| s.selected.clone()),
+                                overlay,
                                 binding: draft.binding.clone(),
                                 sequence: playback.as_ref().ok().and_then(|s| s.as_deref().cloned()),
                             }),
@@ -2777,6 +2842,10 @@ impl App {
                 assignments.remove(&input.id);
             }
             let stored = set.then(|| draft.binding.clone());
+            let revision = match &write {
+                Some(Job::Button(t, Some(_))) => self.active_revision(p, &next, Some(*t)),
+                _ => None,
+            };
             if self.commit_button_link(stored.as_ref(), Some(next)) {
                 self.desk.changes.saved = true;
                 self.product.editing = None;
@@ -2796,6 +2865,7 @@ impl App {
                     self.send(job);
                     if idle && self.pending.is_some() {
                         self.pending_turn = pending;
+                        self.resume.revision = revision;
                     }
                 } else if inactive {
                     self.hardware.message = "Draft saved. Reopen the button and approve the shortcut to start playback.".into();
@@ -2887,6 +2957,7 @@ impl App {
             || self.hardware.selected != Some(t.pid)
             || !self.hardware.connected.contains(&t.pid)
             || saved.selected != edit.profile
+            || self.live_button_owner(t.pid) != edit.overlay.as_deref()
         {
             return false;
         }
@@ -2973,6 +3044,38 @@ mod tests {
     }
 
     #[test]
+    fn phased_macro_clears_hidden_repeat_mode_in_local_customize() {
+        let (p, input, route) = PRODUCTS
+            .values()
+            .find_map(|p| {
+                p.layout().buttons.iter().find_map(|b| {
+                    let route = inputs::route(p, b)?;
+                    (route.local() && !route.pulse() && b.accepts_macro(p, false))
+                        .then_some((p, b, route))
+                })
+            })
+            .unwrap();
+        let library = [
+            crate::catalog::onboard::local::desktop::held_chord(&Sequence {
+                name: "Hold".into(),
+                steps: vec![Step::Down(4)],
+            })
+            .unwrap(),
+        ];
+        let mut draft = Assignment {
+            binding: Binding::new(ActionKind::MacroToggle),
+            name: Some(library[0].name.clone()),
+        };
+        let kinds = App::assignment_kinds(p, input, Some(route));
+        let _ = crate::ui::offscreen_frame(&Context::default(), Default::default(), |ui| {
+            App::binding_controls(ui, p, input, &mut draft, &library, Some(route), &kinds);
+        });
+        assert_eq!(draft.binding.kind, ActionKind::MacroRepeat);
+        assert_eq!(draft.binding.count, 1);
+        crate::catalog::onboard::local::validate(route, &draft, &library).unwrap();
+    }
+
+    #[test]
     fn software_macro_inputs_can_store_the_trigger_but_never_a_macro() {
         let mut models = std::collections::BTreeSet::new();
         for p in PRODUCTS.values() {
@@ -3053,6 +3156,39 @@ mod tests {
     }
 
     #[test]
+    fn imported_mouse_assignments_offer_review_without_activating_on_open() {
+        let ctx = Context::default();
+        configure(&ctx);
+        let mut app = App::workspace(&ctx);
+        let p = &PRODUCTS[&0xa7];
+        app.hardware.connected.push(p.pid);
+        app.hardware.plates.insert(p.pid, 6);
+        let profiles = app.library.products.entry(p.model).or_default();
+        profiles.entries.get_mut(&profiles.selected).unwrap()[0].insert(
+            "side-2-KEY_2".into(),
+            Assignment {
+                binding: Binding::new(ActionKind::Disabled),
+                name: None,
+            },
+        );
+        let frame = crate::ui::offscreen_frame(
+            &ctx,
+            RawInput {
+                screen_rect: Some(rect(Pos2::ZERO, 0., 0., 420., 320.)),
+                ..Default::default()
+            },
+            |ui| app.local_activation(ui, p),
+        );
+        assert!(frame.shapes.iter().any(|shape| matches!(&shape.shape,Shape::Text(t) if t.galley.text().starts_with("Activate local assignments"))));
+        assert!(app.pending.is_none() && !app.live_catalog_profile(p.pid));
+        let set = app.library.products.get_mut(&p.model).unwrap();
+        set.onboard.insert(1, set.selected.clone());
+        let frame =
+            crate::ui::offscreen_frame(&ctx, RawInput::default(), |ui| app.local_activation(ui, p));
+        assert!(!frame.shapes.iter().any(|shape| matches!(&shape.shape,Shape::Text(t) if t.galley.text().starts_with("Activate local assignments"))));
+    }
+
+    #[test]
     fn local_profile_activation_rejects_a_late_plate_swap() {
         let mut app = App::workspace(&Context::default());
         let p = &PRODUCTS[&0xa7];
@@ -3090,7 +3226,7 @@ mod tests {
         assert_eq!(app.library.products[&p.model].selected, previous);
         let pending = request.plan.clone();
         app.hardware.plates.insert(p.pid, 12);
-        app.send(Job::LiveButtons(request));
+        app.activate_catalog_inputs(request.plan);
         assert!(app.pending.is_none());
         assert!(app.desk.message.is_some());
         assert_eq!(app.library.products[&p.model].selected, previous);

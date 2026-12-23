@@ -44,6 +44,15 @@ impl Unit {
     pub fn persistent(self) -> Self {
         Self { arrival: 0, ..self }
     }
+    /// Give a paired child its own preference key. This is a logical
+    /// identity only. Always open the actual receiver in a physical scope.
+    pub fn endpoint(self, pid: u16) -> Self {
+        if self.pid == pid {
+            self
+        } else {
+            Self::new(pid, self.folder().as_bytes(), self.arrival)
+        }
+    }
     pub fn folder(self) -> String {
         format!(
             "{}{:04x}-{:032x}",
@@ -158,8 +167,8 @@ fn partition(
     units
 }
 
-// Keep the physical identity for audio restores and display transfers even
-// when there is only one device. A new USB arrival can share the old PID.
+// Device discovery can miss the interval between unplug and replug. Keep
+// the physical arrival for single devices as well as numbered editors.
 #[derive(Default)]
 pub struct Discovery {
     pub usb: Vec<u16>,
@@ -170,14 +179,25 @@ pub struct Discovery {
 impl Discovery {
     fn track(&mut self, physical: &[Unit]) {
         for &unit in physical {
-            if self.usb.contains(&unit.pid)
-                && (super::audio_restore::supported(unit.pid)
-                    || (super::switchblade::supported(unit.pid) && !unit.bluetooth))
-            {
+            if self.usb.contains(&unit.pid) && super::PRODUCTS.contains_key(&unit.pid) {
                 self.arrivals.insert(unit.pid, unit);
             }
         }
     }
+}
+
+/// A receiver child borrows its receiver's USB lifetime. Even when the
+/// pairing list stays the same, settings read before a replug are stale.
+pub fn same_arrival(
+    pid: u16,
+    old: &BTreeMap<u16, Unit>,
+    before: &crate::pairing::radio::Routes,
+    new: &BTreeMap<u16, Unit>,
+    after: &crate::pairing::radio::Routes,
+) -> bool {
+    let receiver = before.get(&pid);
+    let port = receiver.copied().unwrap_or(pid);
+    receiver == after.get(&pid) && old.get(&port) == new.get(&port)
 }
 pub fn discover() -> Result<Discovery> {
     match ACTIVE.with_borrow(Clone::clone) {
@@ -311,14 +331,14 @@ pub fn node(pid: u16, id: &str) -> bool {
 }
 
 #[cfg(target_os = "linux")]
-mod audio_access;
+pub mod access;
 
 #[cfg(not(target_os = "macos"))]
 pub(crate) fn open_hid(d: &hidapi::DeviceInfo, api: &hidapi::HidApi) -> Result<hidapi::HidDevice> {
     // hidraw numbers can be recycled between enumeration and open.
     let opened = d.open_device(api);
     #[cfg(target_os = "linux")]
-    let opened = opened.map_err(|e| audio_access::explain(d, e));
+    let opened = opened.map_err(|e| access::explain(d, e));
     let device = opened?;
     anyhow::ensure!(
         hid(d),
@@ -384,6 +404,37 @@ pub fn apple(pid: u16, identity: impl FnOnce() -> Option<Unit>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn every_registered_connection_expires_at_replug_including_receiver_children() {
+        for &pid in super::super::PRODUCTS.keys() {
+            let a = Unit::new(pid, b"port", 1);
+            let b = Unit::new(pid, b"port", 2);
+            let mut found = Discovery {
+                usb: vec![pid],
+                ..Default::default()
+            };
+            found.track(&[a]);
+            assert_eq!(found.arrivals.get(&pid), Some(&a));
+            let next = [(pid, b)].into();
+            for (device, radios) in [(pid, BTreeMap::new()), (0xabcd, [(0xabcd, pid)].into())] {
+                assert!(same_arrival(
+                    device,
+                    &found.arrivals,
+                    &radios,
+                    &found.arrivals,
+                    &radios
+                ));
+                assert!(!same_arrival(
+                    device,
+                    &found.arrivals,
+                    &radios,
+                    &next,
+                    &radios
+                ));
+            }
+        }
+    }
+
     #[test]
     fn each_catalog_usb_id_groups_interfaces_without_merging_devices() {
         let mut tested = BTreeSet::new();

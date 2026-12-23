@@ -540,6 +540,116 @@ fn local_activation_uses_live_selectors_without_rewriting_settings_or_a_slot() -
             writes.borrow().is_empty(),
             "Re-selecting a matching profile wrote again"
         );
+        let old_stages = snapshot.profile.stages.clone();
+        let dpi_edit = |key| {
+            let mut p = library.profiles[0].clone();
+            p.stages = vec![[3001, 3002], [800, 800]];
+            p.active = 0;
+            Job::Edit(
+                pid,
+                EditTarget::Overlay(key),
+                Area::Sensor,
+                Box::new(p),
+                Fields {
+                    dpi: true,
+                    ..Fields::default()
+                },
+            )
+        };
+        assert!(
+            session
+                .dispatch(dpi_edit(Slot::named(1, "Replaced")))
+                .is_err()
+        );
+        assert!(writes.borrow().is_empty());
+        let Reply::Updated(after, ..) = session.dispatch(dpi_edit(Slot::named(1, "Default")))?
+        else {
+            panic!("Local DPI was not applied");
+        };
+        assert_eq!(after.dpi, [3001, 3002]);
+        assert_eq!(after.profile.stages, old_stages);
+        assert_eq!(*writes.borrow(), [[4, 5]]);
+    }
+    Ok(())
+}
+
+#[test]
+fn local_lighting_uses_only_the_live_bank_and_releases_it_on_switch() -> Result<()> {
+    for pid in [WIRED, DONGLE, DOCK] {
+        let mut link = crate::simulation::mock_with_inventory();
+        link.pid = pid;
+        let stored = link.read_light_raw(4, 1)?;
+        let original = link.read_light_raw(4, 0)?;
+        let (mut session, writes) = recording_session(link);
+        let library = Library {
+            profiles: vec![Profile::default()],
+            ..Default::default()
+        };
+        let key = Slot::named(1, "Default");
+        let activate =
+            || profiles::Local::prepare(pid, key.clone(), &library, &library.profiles[0].name);
+        let Reply::Activated(_, snap, _) =
+            session.dispatch(Job::Activate(Box::new(activate()?), false))?
+        else {
+            panic!("Local activation failed")
+        };
+        writes.borrow_mut().clear();
+        let mut profile = snap.editor(Target::Mouse);
+        let mut baseline = [(0, Light::default()); 4];
+        for (entry, (&id, &light)) in baseline.iter_mut().zip(&profile.lights) {
+            *entry = (id, light);
+        }
+        let next = Light {
+            effect: 1,
+            level: 23,
+            rgb: [7, 22, 1],
+            ..Light::default()
+        };
+        profile.lights.insert(4, next);
+        let edit = |fields| {
+            Job::Edit(
+                pid,
+                EditTarget::Overlay(key.clone()),
+                Area::Lights,
+                Box::new(profile.clone()),
+                fields,
+            )
+        };
+        let fields = Fields {
+            zones: 1 << 4,
+            baseline: Some(baseline),
+            ..Default::default()
+        };
+        assert!(
+            session
+                .dispatch(edit(Fields {
+                    dim: true,
+                    native_dim: Some((true, 1)),
+                    ..fields
+                }))
+                .is_err()
+        );
+        assert!(writes.borrow().is_empty());
+        let Reply::Updated(after, ..) = session.dispatch(edit(fields))? else {
+            panic!("No local lighting reply")
+        };
+        assert!(next.matches_device(&after.profile.lights[&4]));
+        assert_eq!(after.stored_lights[&4], stored.0);
+        assert_eq!(*writes.borrow(), [[15, 2], [15, 4]]);
+        assert!(!session.live.animated());
+        let link = session.link.as_mut().unwrap();
+        assert!(next.matches_device(&link.read_light_raw(4, 0)?.0));
+        assert_eq!(stored, link.read_light_raw(4, 1)?);
+        writes.borrow_mut().clear();
+        assert!(
+            session.dispatch(edit(fields)).is_err(),
+            "Accepted a stale live baseline"
+        );
+        assert!(writes.borrow().is_empty());
+        session.dispatch(Job::Activate(Box::new(activate()?), false))?;
+        let link = session.link.as_mut().unwrap();
+        assert_eq!(original, link.read_light_raw(4, 0)?);
+        assert_eq!(stored, link.read_light_raw(4, 1)?);
     }
     Ok(())
 }
@@ -724,6 +834,77 @@ fn single_button_save_confirms_only_a_new_upload_and_reuses_verified_events() {
     let err = session.dispatch(assign(changed)).err().unwrap();
     assert!(format!("{err:#}").contains("differs from the onboard copy"));
     assert!(writes.borrow().is_empty());
+}
+
+#[test]
+fn restoring_stored_keys_never_allocates_uploads_or_reuses_a_changed_macro() {
+    let (mut session, writes) = recording_session(crate::simulation::mock_with_inventory());
+    let make = |alter: bool| {
+        let a = local_assignment(65);
+        let mut profile = Box::<Profile>::default();
+        profile.maps.insert(a.key, a.binding);
+        profile.macro_names.insert(a.key, a.name.unwrap());
+        let mut seq = a.local.unwrap();
+        if alter {
+            seq.steps.push(Step::Delay(5));
+        }
+        Job::RestoreKeys(a.pid, Slot::named(1, "Default"), profile, vec![seq])
+    };
+    let err = session.dispatch(make(false)).err().unwrap();
+    assert!(
+        format!("{err:#}").contains("needs an onboard copy"),
+        "{err:#}"
+    );
+    assert!(writes.borrow().is_empty());
+    // Only this explicit save is allowed to install the copy, on another button.
+    session
+        .dispatch(Job::Assign(local_assignment(64), true))
+        .unwrap();
+    writes.borrow_mut().clear();
+    let err = session.dispatch(make(true)).err().unwrap();
+    assert!(
+        format!("{err:#}").contains("differs from the onboard copy"),
+        "{err:#}"
+    );
+    assert!(writes.borrow().is_empty());
+    for _ in 0..2 {
+        assert!(matches!(
+            session.dispatch(make(false)).unwrap(),
+            Reply::Updated(..)
+        ));
+    }
+    assert_eq!(writes.borrow().as_slice(), [[2, 12]]);
+}
+
+#[test]
+fn restoring_a_button_checks_the_route_and_the_slot_identity_even_when_the_name_matches()
+-> Result<()> {
+    for pid in [DONGLE, WIRED, DOCK] {
+        let active = Rc::new(std::cell::Cell::new(2));
+        let mut link = two_slot_mouse(active.clone(), false);
+        link.pid = pid;
+        let key = link.mouse_key(2)?;
+        let (mut session, writes) = recording_session(link);
+        let make = |pid, key| {
+            let mut profile = Box::<Profile>::default();
+            profile.maps.insert(65, Binding::new(ActionKind::Disabled));
+            Job::RestoreKeys(pid, key, profile, vec![])
+        };
+        let mut wrong = key.clone();
+        wrong.identity = Some([9; 16]);
+        assert!(session.dispatch(make(pid, wrong)).is_err());
+        assert!(session.dispatch(make(0, key.clone())).is_err());
+        assert!(writes.borrow().is_empty());
+        session.dispatch(make(pid, key.clone()))?;
+        session.dispatch(make(pid, key))?;
+        assert_eq!(*writes.borrow(), [[2, 12]]);
+        active.set(1);
+        let Some(Reply::SlotChanged(s)) = session.tick() else {
+            panic!()
+        };
+        assert_ne!(s.bindings[&65], [0; 7]);
+    }
+    Ok(())
 }
 
 #[test]

@@ -296,6 +296,16 @@ pub enum Preference {
     BossKey(Binding),
 }
 
+impl Preference {
+    /// Copies keep the game selection. Only a verified assignment on this
+    /// device and profile can arm a foreground rule.
+    pub(crate) fn clear_hardware_approval(&mut self) {
+        if let Self::Turn(game) = self {
+            game.approved_for = None;
+        }
+    }
+}
+
 pub fn preference_key(section: &str, title: &str, label: &str) -> String {
     // Keep the serialized key stable across the rebrand, including backups.
     let title = match title {
@@ -413,6 +423,9 @@ impl Profiles {
         if let Some(mut local) = self.preferences.get(original).cloned() {
             if !rename {
                 local.remove(keymaps::FIELD);
+                for setting in local.values_mut() {
+                    setting.clear_hardware_approval();
+                }
             }
             self.preferences.insert(name.clone(), local);
         }

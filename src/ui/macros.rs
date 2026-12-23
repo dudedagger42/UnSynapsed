@@ -132,7 +132,7 @@ pub(super) struct Editor {
     game_scroll: bool,
     pub(super) game_take: Option<crate::recorder::game::Take>,
     original: Sequence,
-    pub(super) playback_summary: Option<(Sequence, String)>,
+    pub(super) playback_summary: Option<(Sequence, String, bool)>,
     saved: Option<String>,
     pending: Option<Intent>,
     rename: Option<String>,
@@ -149,7 +149,8 @@ pub(super) struct Editor {
     pub(super) armed: Option<on_the_fly::Armed>,
     take_target: Option<on_the_fly::Target>,
     record_start: usize,
-    import_open: bool,
+    pub(super) import_open: bool,
+    libraries: imports::Libraries,
     files: file_browser::Browser,
     path: String,
     report: String,
@@ -769,22 +770,23 @@ impl App {
             }
         } else if self.editor.import_open {
             let modal = Modal::new(Id::new("macro-files")).show(ctx, |ui| {
-                ui.set_width(495.);
+                ui.set_width((ctx.content_rect().width() - 84.).clamp(270., 495.));
                 heading(ui, "Import & export macros");
                 ScrollArea::vertical().max_height((ctx.content_rect().height() - 155.).max(145.)).auto_shrink([false, true]).show(ui, |ui| {
-                    ui.label("Import macros into UnSynapsed from the local Razer version 4 database, or drop XML exports, an XML folder or a JSON backup here.");
-                    caption(ui, "Saved macros are kept. Different macros with the same name get a numbered suffix. Import leaves your devices unchanged.");
-                    if command(ui, "Import Razer macros").clicked() {
-                        match synapse::default_store() {
-                            Ok(path) => self.import_paths(&[path]),
-                            Err(e) => self.editor.report = e.to_string(),
-                        }
+                    ui.label("Review an installed macro library");
+                    if let Some(source) = self.editor.libraries.choose(ui, None) {
+                        self.editor.files.close();
+                        self.import_paths(&source.paths);
                     }
+                    ui.add_space(8.);
+                    ui.label("Or choose a file or folder");
+                    caption(ui, "UnSynapsed, Synapse 2–4, Logitech, Corsair, SteelSeries, ROCCAT, Swarm II and Glorious CORE");
                     self.editor.files.import_row(ui, &mut self.editor.path);
-                    if command(ui, "Import").clicked() {
+                    if command(ui, "Review import").clicked() {
                         let path = file_browser::input_path(&self.editor.path).to_owned();
                         self.import_paths(&[path]);
                     }
+                    caption(ui, "Saved macros are kept. Name conflicts get a numbered suffix. Import leaves your devices unchanged.");
                     ui.separator();
                     caption(ui, format!("Current macro · {} · {} events, including unsaved edits", self.seq.name, self.seq.steps.len()));
                     ui.horizontal_wrapped(|ui| {
@@ -820,6 +822,7 @@ impl App {
             }
             if !self.editor.import_open {
                 self.editor.files.close();
+                self.editor.libraries = Default::default();
             }
         }
     }

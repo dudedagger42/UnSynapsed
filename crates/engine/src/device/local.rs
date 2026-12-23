@@ -7,9 +7,50 @@ pub struct LocalState {
     slot: Slot,
     keys: BTreeMap<u16, [u8; 7]>,
     dpi: LiveDpi,
+    /// Zones temporarily owned by this profile, independent of its slot.
+    pub lighting: Option<u32>,
 }
 
 impl LocalState {
+    pub fn on_slot(&self, key: &Slot) -> bool {
+        self.slot == *key
+    }
+    pub fn read_lights(&self, link: &mut Link, snap: &mut Snapshot) -> Result<()> {
+        ensure!(
+            snap.active_key().as_ref() == Some(&self.slot),
+            "The active profile changed"
+        );
+        // Keep the stored baseline separate. Unreadable live effects never
+        // fall back to mirroring the colors of the underlying onboard bank.
+        for &(id, name) in route(link.pid).model.zones {
+            match link.read_light_raw(id, 0) {
+                Ok((v, _)) => {
+                    snap.profile.lights.insert(id, v);
+                }
+                Err(e) => {
+                    snap.profile.lights.remove(&id);
+                    snap.unavailable
+                        .push(Unavailable::Zone(name, e.to_string()));
+                }
+            }
+        }
+        ensure!(
+            link.slot()? == self.slot.id && link.mouse_key(self.slot.id)? == self.slot,
+            "The active profile changed while reading local lighting"
+        );
+        Ok(())
+    }
+    pub fn change_dpi(&mut self, link: &mut Link, key: &Slot, dpi: [u16; 2]) -> Result<()> {
+        ensure!(self.on_slot(key), "The active local profile changed");
+        let mut check = link.prepare_apply(Area::Keys, &Profile::default())?;
+        check.pin_live(link, key)?;
+        let mut change = LiveDpi::apply(link, key.id, dpi)?;
+        check.verify(link)?;
+        change.inherit(self.dpi);
+        self.dpi = change;
+        Ok(())
+    }
+
     pub fn assigned(&mut self, key: u16, report: [u8; 7]) {
         self.keys.insert(key, report);
     }
@@ -96,6 +137,7 @@ impl LocalState {
                 slot: slot.clone(),
                 keys,
                 dpi,
+                lighting: None,
             }
         }))
     }

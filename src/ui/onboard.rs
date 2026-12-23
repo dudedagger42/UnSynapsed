@@ -72,7 +72,7 @@ impl Dialog {
         if self.name.is_empty() {
             caption(
                 ui,
-                "To write a new profile to the mouse, choose … → Save local profile first.",
+                "To write a new profile to the mouse, choose … > Device options > Save local profile first.",
             );
             return;
         }

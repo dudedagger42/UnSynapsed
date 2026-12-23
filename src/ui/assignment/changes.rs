@@ -22,6 +22,7 @@ pub(in crate::ui) enum Leave {
     Back(bool),
     MouseProfile(Option<String>, bool),
     ProductProfile(u16, String, bool),
+    ProfileAction(crate::ui::profiles::menu::Request),
 }
 struct Draft {
     key: Id,
@@ -214,6 +215,7 @@ impl App {
         self.close_binding();
         match to {
             Leave::Close => {}
+            Leave::ProfileAction(action) => self.profile_action(action),
             Leave::Exit => self.exit_after_io = true,
             Leave::Page(page) => self.go(page),
             Leave::CloseTab(key) => self.close_active_tab(key),

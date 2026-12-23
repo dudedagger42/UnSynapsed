@@ -4,6 +4,7 @@ mod selection;
 use crate::catalog::{
     PRODUCTS,
     scenes::{self, Panel},
+    units::Unit,
 };
 use crate::studio::{Group, Output, Program};
 pub(super) use selection::Choose;
@@ -38,6 +39,9 @@ struct Link {
 struct Run {
     title: String,
     targets: BTreeMap<Output, Program>,
+    // A model may be visible through multiple connections. A suspended
+    // preview belongs to the exact connection on which it was started.
+    routes: BTreeMap<Output, (u16, Unit)>,
     game: bool,
     start: Instant,
     /// Requested devices that were left out before starting.
@@ -50,6 +54,12 @@ impl Run {
         Self {
             targets: BTreeMap::from([(t, self.targets[&t].clone())]),
             skipped: Default::default(),
+            routes: self
+                .routes
+                .get(&t)
+                .map(|&route| (t, route))
+                .into_iter()
+                .collect(),
             ..self.clone()
         }
     }
@@ -61,6 +71,7 @@ enum Pending {
 #[derive(Default)]
 pub(super) struct State {
     panels: BTreeMap<u16, Result<Panel, String>>,
+    probing: Option<(u16, Unit)>,
     token: u64,
     current: BTreeMap<u64, Run>,
     paused: BTreeMap<Output, Run>,
@@ -82,6 +93,7 @@ impl State {
         let run = Run {
             title: "Studio".into(),
             targets,
+            routes: BTreeMap::new(),
             game: false,
             start: Instant::now(),
             skipped: Default::default(),
@@ -145,14 +157,22 @@ impl State {
     pub(super) fn disconnected(&mut self, pid: u16) {
         self.panels.remove(&pid);
         if let Some(p) = PRODUCTS.get(&pid) {
-            let t = Output::Product(p.model);
-            self.requested.remove(&t);
-            self.paused.remove(&t);
-            self.current.retain(|_, r| {
-                r.targets.remove(&t);
-                !r.targets.is_empty()
-            });
+            self.forget(Output::Product(p.model), pid);
         }
+    }
+    fn forget(&mut self, target: Output, pid: u16) {
+        if let Some((id, run)) = self.running(target) {
+            if run
+                .routes
+                .get(&target)
+                .is_some_and(|&(owner, _)| owner != pid)
+            {
+                return;
+            }
+            self.stopped(id, Some(target));
+        }
+        self.requested.remove(&target);
+        self.paused.remove(&target);
     }
     pub(super) fn refresh_ports(&mut self, pid: u16) {
         self.panels.remove(&pid);
@@ -163,9 +183,31 @@ impl State {
     pub(super) fn has_game_links(&self) -> bool {
         !self.requested.is_empty() || self.current.values().any(|s| s.game)
     }
-    pub(super) fn switching(&mut self) {
-        self.requested.clear();
-        self.paused.clear();
+    pub(super) fn switching(&mut self, model: u16, pid: u16) {
+        // select_existing stops both dedicated previews. The catalog
+        // worker only releases the panel on the switching connection.
+        if model == WIRED {
+            self.forget(Output::Mouse, pid);
+            self.forget(Output::Dock, pid);
+        } else {
+            self.forget(Output::Product(model), pid);
+        }
+    }
+    fn retiring(&self, wanted: &BTreeMap<Output, Link>) -> Option<(Output, u64)> {
+        // A failed replacement can leave the old token running. Only
+        // release it after attempting the new link, never a manual scene.
+        for (&id, run) in &self.current {
+            if run.game {
+                for (&target, program) in &run.targets {
+                    if wanted.get(&target).is_none_or(|link| {
+                        self.requested.get(&target) == Some(link) && &link.program != program
+                    }) {
+                        return Some((target, id));
+                    }
+                }
+            }
+        }
+        None
     }
 }
 impl App {
@@ -198,10 +240,11 @@ impl App {
                 && crate::studio::quick::handles(pid);
             if !editing
                 && !accessory
-                && !self
-                    .game_links()
-                    .values()
-                    .any(|r| !r.removed && r.scenes.contains_key(&output))
+                && !self.game_links().values().any(|r| {
+                    !r.removed
+                        && (r.scenes.contains_key(&output)
+                            || r.profile_lighting.contains_key(&output))
+                })
                 && !self.global_links().iter().any(|l| l.uses_output(output))
             {
                 continue;
@@ -213,12 +256,24 @@ impl App {
             {
                 continue;
             }
+            let Some(unit) = self.hardware.arrival(pid) else {
+                continue;
+            };
             self.send(Job::Panel(pid));
+            if self.pending.is_some() {
+                self.studio.probing = Some((pid, unit));
+            }
             return;
         }
     }
     pub(super) fn panel_result(&mut self, pid: u16, r: Result<Panel, String>) {
-        if self.hardware.connected.contains(&pid) {
+        // An aborted probe can arrive after the inventory for a replacement.
+        // Do not cache that failure against the new connection.
+        if let Some((device, unit)) = self.studio.probing.take()
+            && device == pid
+            && self.hardware.arrival(pid) == Some(unit)
+            && self.hardware.connected.contains(&pid)
+        {
             self.studio.panels.insert(pid, r);
         }
     }
@@ -362,6 +417,37 @@ impl App {
         }
         v
     }
+    pub(super) fn lighting_profile(&self, target: Output, name: &str) -> Option<Program> {
+        if self.hardware.lighting_disabled {
+            return None;
+        }
+        let program = if let Output::Product(model) = target {
+            // A linked profile names a model, not the editor's last tab.
+            // Don't move its lighting between two simultaneous connections.
+            let mut routes = self.hardware.connected.iter().filter(|&pid| {
+                PRODUCTS
+                    .get(pid)
+                    .is_some_and(|p| p.model == model && !p.dedicated() && p.variant != "Shared")
+            });
+            let panel = self.panel(model)?;
+            let pid = routes.next()?;
+            if routes.next().is_some() || panel.pid != *pid {
+                return None;
+            }
+            panel.profile(self.library.products.get(&model)?, name)?
+        } else {
+            let device = target.dedicated()?;
+            let profile = self.linked_profile(device, name)?;
+            let zones = profile
+                .lights
+                .iter()
+                .filter(|&(&id, _)| (id == DOCK_ZONE) == (target == Output::Dock))
+                .map(|(&id, &light)| (id, light))
+                .collect();
+            Program::Zones(zones)
+        };
+        self.scene_supported(&program, target).then_some(program)
+    }
     pub(super) fn scene_ready(&self) -> bool {
         self.pending.is_none()
             && !self.switching_busy()
@@ -380,6 +466,7 @@ impl App {
         self.play_scene(Run {
             title,
             targets,
+            routes: BTreeMap::new(),
             game,
             start: Instant::now(),
             skipped: Default::default(),
@@ -394,6 +481,7 @@ impl App {
         self.play_scene(Run {
             title,
             targets,
+            routes: BTreeMap::new(),
             game: false,
             start: Instant::now(),
             skipped: Default::default(),
@@ -407,6 +495,7 @@ impl App {
         let mut run = Run {
             title,
             targets,
+            routes: BTreeMap::new(),
             game: false,
             start: Instant::now(),
             skipped: Default::default(),
@@ -417,8 +506,9 @@ impl App {
         if self.takeovers(&run).is_empty() {
             self.play_scene(run);
         } else if let Some(group) = self.group(&mut run, true) {
+            let arrivals = run.routes.values().copied().collect();
             self.studio.review = Some(run);
-            self.confirmation = Some(Job::Scene(group));
+            self.confirmation = Some(Job::Scene(group, arrivals));
         }
     }
     /// The confirmation closed. Rebuild the request from the current state.
@@ -438,7 +528,7 @@ impl App {
     }
     /// Waiting for the user to allow a takeover.
     pub(super) fn asking(&self) -> bool {
-        self.studio.review.is_some() && matches!(self.confirmation, Some(Job::Scene(_)))
+        self.studio.review.is_some() && matches!(self.confirmation, Some(Job::Scene(..)))
     }
     pub(super) fn takeover_message(&self, group: &Group) -> String {
         let mut text = String::from("Replace the live lighting?");
@@ -532,16 +622,37 @@ impl App {
             }
             playable
         });
+        let mut panels = BTreeMap::new();
+        let mut changed = Vec::new();
+        for &target in run.targets.keys() {
+            let panel = if let Output::Product(model) = target {
+                self.prepared_panel(model).map(|panel| (model, panel))
+            } else {
+                None
+            };
+            let pid = match (&panel, target) {
+                (Some((_, panel)), _) => Some(panel.pid),
+                (None, Output::Product(_)) => None,
+                _ => Some(route(self.pid).pid),
+            };
+            // A preview or a question belongs to the exact connection it was
+            // made for. A device that was replugged since is left out.
+            let current = pid.and_then(|pid| Some((pid, self.hardware.arrival(pid)?)));
+            match current {
+                Some(at) if *run.routes.entry(target).or_insert(at) == at => {
+                    panels.extend(panel);
+                }
+                _ => changed.push(target),
+            }
+        }
+        for target in changed {
+            run.targets.remove(&target);
+            run.skipped
+                .insert(target, "Refresh the device before starting a scene.".into());
+        }
+        run.routes.retain(|t, _| run.targets.contains_key(t));
         if run.targets.is_empty() {
             return None;
-        }
-        let mut panels = BTreeMap::new();
-        for &target in run.targets.keys() {
-            if let Output::Product(model) = target
-                && let Some(panel) = self.prepared_panel(model)
-            {
-                panels.insert(model, panel);
-            }
         }
         self.studio.token = self.studio.token.wrapping_add(1).max(1);
         let token = self.studio.token;
@@ -563,7 +674,7 @@ impl App {
     }
     fn launch(&mut self, run: Run, group: Group) {
         let token = group.token;
-        self.send(Job::Scene(group));
+        self.send(Job::Scene(group, run.routes.values().copied().collect()));
         if self.pending.is_some() {
             self.studio.pending = Some(Pending::Start(token, run));
         }
@@ -637,6 +748,7 @@ impl App {
                     unconfirmed,
                 } = result.clone().unwrap_or_default();
                 run.targets.retain(|t, _| !failed.contains_key(t));
+                run.routes.retain(|t, _| run.targets.contains_key(t));
                 self.inspect_again(failed.keys().copied());
                 failed.append(&mut run.skipped);
                 self.notify_scene(&run.title);
@@ -701,6 +813,44 @@ impl App {
             .chain(scenes::rivals::warning().map(|text| ("Other apps", text)))
             .collect()
     }
+    fn game_lighting(
+        &self,
+        links: &crate::games::Games,
+        active: &[String],
+    ) -> BTreeMap<Output, Link> {
+        let mut wanted = BTreeMap::new();
+        for game in active {
+            let Some(rule) = links.get(game).filter(|g| !g.removed) else {
+                continue;
+            };
+            for (&target, name) in rule.profile_lighting.iter().chain(&rule.scenes) {
+                if !self.can_play_target(target) {
+                    continue;
+                }
+                let program = if rule.profile_lighting.contains_key(&target) {
+                    self.lighting_profile(target, name)
+                } else {
+                    self.timelines()
+                        .get(name)
+                        .cloned()
+                        .map(Program::Layers)
+                        .or_else(|| self.saved_scenes().get(name).copied().map(Program::Preset))
+                        .filter(|p| self.scene_supported(p, target))
+                };
+                if let Some(program) = program {
+                    wanted.insert(
+                        target,
+                        Link {
+                            game: game.clone(),
+                            name: name.clone(),
+                            program,
+                        },
+                    );
+                }
+            }
+        }
+        wanted
+    }
     pub(super) fn linked_lighting(&mut self, running: &[String]) {
         if self.hardware.lighting_disabled {
             return;
@@ -712,45 +862,20 @@ impl App {
         {
             return;
         }
-        let mut wanted = BTreeMap::new();
-        if !running.is_empty() {
-            let programs = self.room_scenes();
-            for game in running {
-                if let Some(rule) = self.game_links().get(game) {
-                    for (&t, name) in &rule.scenes {
-                        if self.can_play_target(t)
-                            && let Some(program) =
-                                programs.get(name).filter(|p| self.scene_supported(p, t))
-                        {
-                            wanted.insert(
-                                t,
-                                Link {
-                                    game: game.clone(),
-                                    name: name.clone(),
-                                    program: program.clone(),
-                                },
-                            );
-                        }
-                    }
-                }
-            }
-        }
+        let wanted = self.game_lighting(self.game_links(), running);
         // Only a scene still owned by that game can resume a previous
         // manual scene. A manual stop or an external write wins on exit.
-        for target in self.studio.requested.keys().copied().collect::<Vec<_>>() {
-            if wanted.contains_key(&target) || self.studio.requested.remove(&target).is_none() {
-                continue;
+        self.studio.requested.retain(|t, _| wanted.contains_key(t));
+        if let Some((target, id)) = self.studio.retiring(&wanted) {
+            if let Some(previous) = self.studio.paused.remove(&target) {
+                self.play_scene(previous);
             }
-            if let Some((id, run)) = self.studio.running(target)
-                && run.game
-            {
-                if let Some(previous) = self.studio.paused.remove(&target) {
-                    self.play_scene(previous);
-                } else {
-                    self.stop_scene(id, Some(target));
-                }
-                return;
+            // If resuming isn't possible, or a queued resume failed on
+            // the previous tick, release just this game's original token.
+            if self.studio.pending.is_none() {
+                self.stop_scene(id, Some(target));
             }
+            return;
         }
         let mut start = BTreeMap::new();
         let mut names = BTreeSet::new();
@@ -788,6 +913,13 @@ impl App {
         p.supports(t == Output::Dock)
             && match p {
                 Program::Preset(_) => true,
+                Program::Catalog(_) => false,
+                Program::Zones(zones) => {
+                    t == Output::Dock
+                        || zones
+                            .keys()
+                            .all(|id| route(self.pid).model.zones.iter().any(|z| z.0 == *id))
+                }
                 Program::Layers(timeline) => match t {
                     Output::Dock => timeline.uses(DOCK_ZONE),
                     Output::Mouse => route(self.pid)
@@ -908,9 +1040,74 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn focus_changes_use_saved_dock_light_independently_of_unsupported_mouse_effects() {
+        use crate::games::{Game, Games, effective};
+        let mut app = App::workspace(&Context::default());
+        app.online = true;
+        app.pid = DOCK;
+        app.snap.slot = 1;
+        let mut links = Games::new();
+        for (id, name, level) in [("a.exe", "Video", 10), ("b.exe", "Browser", 70)] {
+            for (target, zone, effect) in [
+                (Target::Dock, DOCK_ZONE, 1),
+                (Target::Mouse, route(DOCK).model.zones[0].0, 10),
+            ] {
+                app.library.profiles.push(Profile {
+                    name: name.into(),
+                    target,
+                    lights: [(
+                        zone,
+                        Light {
+                            level,
+                            effect,
+                            ..Default::default()
+                        },
+                    )]
+                    .into(),
+                    ..Default::default()
+                });
+            }
+            links.insert(
+                id.into(),
+                Game {
+                    program: Some(std::env::temp_dir().join(id)),
+                    profile_lighting: [(Output::Dock, name.into()), (Output::Mouse, name.into())]
+                        .into(),
+                    ..Game::new_link()
+                },
+            );
+        }
+        let resolve = |app: &App, id: &str| {
+            let path = std::env::temp_dir().join(id);
+            app.game_lighting(&links, &effective(&links, &[], Some(&path)))
+        };
+        for (id, level) in [("a.exe", 10), ("b.exe", 70), ("a.exe", 10)] {
+            let active = resolve(&app, id);
+            assert_eq!(active.len(), 1);
+            let Program::Zones(zones) = &active[&Output::Dock].program else {
+                panic!("expected saved dock lighting")
+            };
+            assert_eq!(zones[&DOCK_ZONE].level, level);
+        }
+        assert!(resolve(&app, "outside.exe").is_empty());
+        app.hardware.lighting_disabled = true;
+        assert!(resolve(&app, "a.exe").is_empty());
+        app.hardware.lighting_disabled = false;
+        app.online = false;
+        assert!(resolve(&app, "a.exe").is_empty());
+        app.online = true;
+        app.library.profiles.push(app.library.profiles[0].clone());
+        assert!(
+            resolve(&app, "a.exe").is_empty(),
+            "Ambiguous saved dock profile"
+        );
+        assert_eq!(resolve(&app, "b.exe").len(), 1);
+    }
     fn run(name: &str, targets: &[Output], game: bool) -> Run {
         Run {
             title: name.into(),
+            routes: BTreeMap::new(),
             targets: targets
                 .iter()
                 .copied()
@@ -968,6 +1165,130 @@ mod tests {
         assert!(app.studio.release.is_empty() && app.studio.replaces.is_none());
         assert!(app.plays(2) && !app.plays(3));
     }
+    #[test]
+    fn stale_panel_reply_does_not_disable_lighting_for_a_replacement() {
+        let mut app = App::workspace(&Context::default());
+        let pid = 0x28d;
+        let old = Unit::new(pid, b"keyboard", 1);
+        let new = Unit::new(pid, b"keyboard", 2);
+        app.hardware.connected.push(pid);
+        app.hardware.arrivals.insert(pid, new);
+        app.studio.probing = Some((pid, old));
+        app.panel_result(pid, Err("Reconnected".into()));
+        assert!(!app.studio.panels.contains_key(&pid));
+        app.studio.probing = Some((pid, new));
+        app.panel_result(pid, Err("Unavailable".into()));
+        assert!(app.studio.panels.contains_key(&pid));
+    }
+    #[test]
+    fn a_paused_preview_cannot_resume_on_a_replugged_mouse() {
+        let mut app = App::workspace(&Context::default());
+        app.online = true;
+        app.pid = WIRED;
+        app.snap.slot = 1;
+        let old = Unit::new(WIRED, b"mouse", 1);
+        let mut manual = run("Manual", &[Output::Mouse], false);
+        manual.routes.insert(Output::Mouse, (WIRED, old));
+        app.studio.started(1, manual);
+        app.studio.started(2, run("Game", &[Output::Mouse], true));
+        let paused = app.studio.paused.remove(&Output::Mouse).unwrap();
+        assert_eq!(paused.routes[&Output::Mouse], (WIRED, old));
+        app.hardware
+            .arrivals
+            .insert(WIRED, Unit::new(WIRED, b"mouse", 2));
+        assert!(app.scene_ready() && app.can_play_target(Output::Mouse));
+        assert!(app.scene_supported(&paused.targets[&Output::Mouse], Output::Mouse));
+        app.play_scene(paused);
+        assert!(app.scene_ready());
+        app.disconnect_mouse();
+        assert!(app.studio.current.is_empty());
+    }
+    #[test]
+    fn slot_switches_release_only_the_worker_outputs_they_stop() {
+        let keyboard = Output::Product(0x28d);
+        let targets = [Output::Mouse, Output::Dock, keyboard];
+        for (model, pid, remaining) in [
+            (WIRED, DOCK, vec![keyboard]),
+            (0x28d, 0x28d, vec![Output::Mouse, Output::Dock]),
+        ] {
+            let mut state = State::default();
+            state.started(1, run("Manual", &targets, false));
+            let mut game = run("Game", &targets, true);
+            game.routes
+                .insert(keyboard, (0x28d, Unit::new(0x28d, b"keyboard", 1)));
+            for (&target, program) in &game.targets {
+                state.requested.insert(
+                    target,
+                    Link {
+                        game: "game.exe".into(),
+                        name: game.title.clone(),
+                        program: program.clone(),
+                    },
+                );
+            }
+            state.started(2, game);
+            state.switching(model, pid);
+            assert_eq!(state.requested.len(), remaining.len());
+            assert_eq!(state.paused.len(), remaining.len());
+            assert!(state.retiring(&state.requested).is_none());
+            for target in remaining {
+                assert_eq!(state.paused[&target].title, "Manual");
+                assert!(state.requested.contains_key(&target));
+                let (next, id) = state.retiring(&BTreeMap::new()).unwrap();
+                assert_eq!(id, 2);
+                state.stopped(id, Some(next));
+            }
+            assert!(state.current.is_empty());
+        }
+    }
+
+    #[test]
+    fn losing_a_second_connection_preserves_the_first_connections_preview() {
+        let model = PRODUCTS[&0xa7].model;
+        let other = PRODUCTS
+            .values()
+            .find(|p| p.model == model && p.pid != 0xa7)
+            .unwrap();
+        let output = Output::Product(model);
+        let mut state = State::default();
+        let mut preview = run("Manual", &[output], false);
+        preview
+            .routes
+            .insert(output, (0xa7, Unit::new(0xa7, b"mouse", 1)));
+        state.started(1, preview);
+        state.disconnected(other.pid);
+        assert_eq!(state.running(output).unwrap().0, 1);
+        state.disconnected(0xa7);
+        assert!(state.running(output).is_none());
+    }
+
+    #[test]
+    fn failed_link_changes_retire_the_previous_game_but_never_a_manual_override() {
+        let t = Output::Mouse;
+        let mut state = State::default();
+        state.started(1, run("Old", &[t], true));
+        let wanted = BTreeMap::from([(
+            t,
+            Link {
+                game: "game.exe".into(),
+                name: "Next".into(),
+                program: Program::Preset(Light {
+                    level: 37,
+                    ..Default::default()
+                }),
+            },
+        )]);
+        assert!(state.retiring(&wanted).is_none());
+        // The worker rejected the replacement and the old token survived.
+        state.requested = wanted.clone();
+        assert_eq!(state.retiring(&wanted), Some((t, 1)));
+        // A failed resume must also release the game after the request is gone.
+        state.requested.clear();
+        assert_eq!(state.retiring(&BTreeMap::new()), Some((t, 1)));
+        state.started(2, run("Manual", &[t], false));
+        assert!(state.retiring(&BTreeMap::new()).is_none());
+    }
+
     #[test]
     fn game_can_pause_one_target_but_a_manual_change_cancels_restore() {
         let mut s = State::default();

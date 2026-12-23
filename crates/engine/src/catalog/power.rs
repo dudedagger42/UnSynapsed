@@ -5,6 +5,20 @@ use super::{Control, Link, PRODUCTS, Value};
 use crate::model::{BASE, MOUSE};
 use anyhow::{Context, Result, ensure};
 
+/// A mouse can share lowPowerMode and powerSavingValue between its cable
+/// and receiver. The desktop and wireless polling rates are independent.
+pub fn shared_power(p: &super::Product, key: &str, v: Value) -> bool {
+    p.family == "Mouse"
+        && matches!(p.variant, "Main" | "Receiver")
+        && p.controls.iter().copied().any(|c| {
+            matches!(
+                (c, v),
+                (Control::Threshold(_), Value::Threshold(_)) | (Control::Sleep(_), Value::Sleep(_))
+            ) && c.label() == key
+                && super::saved::compatible(p.pid, v, v, c)
+        })
+}
+
 /// Discharge compensation for a replaceable AA cell. The displayed
 /// order is different from the firmware's curve indices.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -93,6 +107,56 @@ pub fn valid_silence_timeout(pid: u16, seconds: u16) -> bool {
 pub fn short_timeouts(pid: u16) -> bool {
     // Pro Click V2 Vertical and Pro Click V2, wired and receiver.
     matches!(pid, 0xc7 | 0xc8 | 0xd0 | 0xd1)
+}
+
+/// The product middleware's isBattery.yes.alwaysReadPowerSavingFromDevice
+/// flag bypasses the local sleep timer at startup and when saving. Use the
+/// model here, since a receiver and a cable can expose different USB IDs.
+pub fn device_sleep_timer(model: u16) -> bool {
+    matches!(
+        model,
+        0x0059
+            | 0x0062
+            | 0x0070
+            | 0x0073
+            | 0x0075
+            | 0x007a
+            | 0x007c
+            | 0x0080
+            | 0x0083
+            | 0x0086
+            | 0x008f
+            | 0x0094
+            | 0x009a
+            | 0x009c
+            | 0x009e
+            | 0x00a5
+            | 0x00a7
+            | 0x00aa
+            | 0x00af
+            | 0x00b4
+            | 0x00b6
+            | 0x00b8
+            | 0x00b9
+            | 0x00be
+            | 0x00c0
+            | 0x00c2
+            | 0x00c4
+            | 0x00cc
+            | 0x00d3
+            | 0x00da
+            | 0x00dd
+            | 0x00de
+            | 0x00e0
+            | 0x00e2
+            | 0x00e7
+            | 0x00eb
+            | 0x00ef
+            | 0x0a22
+            | 0xb005
+            | 0xb007
+            | 0xb00a
+    )
 }
 
 pub fn valid_timeout(pid: u16, seconds: u16) -> bool {

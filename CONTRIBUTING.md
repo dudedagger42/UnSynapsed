@@ -35,4 +35,19 @@ Describe the change, how you tested it, and what remains unverified. Distinguish
 
 Keep private captures, vendor software, signing keys, and generated builds out of commits. Contributions use the project's [MIT license](LICENSE).
 
+## Checks and test builds
+
+Draft PRs run the Linux checks. Mark a PR ready for review to run Windows, Linux and macOS. A new push replaces older automatic checks on the same PR. Documentation-only edits get a quick Git diff check.
+
+Maintainers can request a one-off run by adding a label to a PR.
+
+| Label | What runs |
+| --- | --- |
+| `ci:full` | All three platforms, even on a draft or documentation change |
+| `build:all` | The same checks plus downloadable test builds of the PR combined with its base |
+
+Remove and reapply a label to repeat the request. Leaving it on a PR has no effect on later pushes. PR artifacts have a `test-pr-` prefix and may include unreviewed changes. Only run builds from changes you trust.
+
+Each code push to `main` produces one set of `candidates-` artifacts for the final commit. Find them under [Native checks](https://github.com/remesis/UnSynapsed/actions/workflows/ci.yml) for five days. Use **Run workflow** for a fresh build. The `fixed-on-main` label means a fix is available there ahead of a signed release.
+
 Maintainers can find the signing and verification steps in [Preparing a release](docs/releasing.md).

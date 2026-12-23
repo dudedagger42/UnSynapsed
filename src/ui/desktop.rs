@@ -640,9 +640,13 @@ impl App {
                     Target::Mouse
                 },
             );
-            if dots(ui, o + vec2(297., 101.)) {
-                self.desk.more = !self.desk.more;
-            }
+            let dock = group == Workspace::Dock;
+            self.profile_menu_button(
+                ui,
+                o + vec2(297., 101.),
+                profiles::Group::Dedicated(if dock { Target::Dock } else { Target::Mouse }),
+                if dock { DOCK } else { WIRED },
+            );
             if group == Workspace::Mouse && self.supports_onboard() {
                 self.artwork.symbol(ui, "memory", o + vec2(333., 101.), 18.);
                 if hit(ui, rect(o, 320., 87., 26., 28.), "onboard")
@@ -946,6 +950,66 @@ impl App {
         ui.allocate_space(vec2(w, y));
     }
 
+    #[cfg(target_os = "linux")]
+    fn linux_permissions(&self, ui: &mut Ui) {
+        use crate::catalog::units::access;
+        // Receivers can also list a paired child. Only a physical USB
+        // interface has a hidraw node that a udev rule can match.
+        let devices = self
+            .hardware
+            .arrivals
+            .values()
+            .chain(&self.hardware.units)
+            .filter(|u| !u.bluetooth && access::interface(u.pid).is_some())
+            .map(|u| u.pid)
+            .collect::<std::collections::BTreeSet<_>>();
+        if devices.is_empty() {
+            return;
+        }
+        card(ui, |ui| {
+            heading(ui, "Linux device permissions");
+            caption(
+                ui,
+                "A listed device can still need permission. Run each affected device’s command in your desktop terminal outside any container. Unplug and reconnect the USB device, then open its page to check access.",
+            );
+            caption(
+                ui,
+                "This grants apps in the active desktop session access to this model’s control interface. It may also carry input events. Only use it on a trusted computer.",
+            );
+            for pid in devices {
+                let Some(setup) = access::commands(pid) else {
+                    continue;
+                };
+                ui.push_id(pid, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(format!("{} · 1532:{pid:04X}", PRODUCTS[&pid].name));
+                        let copied = ui.make_persistent_id("copied");
+                        let now = ui.input(|i| i.time);
+                        if command(ui, "Copy setup command").clicked() {
+                            ui.ctx().copy_text(setup.clone());
+                            ui.data_mut(|d| d.insert_temp(copied, now + 3.));
+                            ui.ctx()
+                                .request_repaint_after(std::time::Duration::from_secs(3));
+                        }
+                        if ui
+                            .data(|d| d.get_temp::<f64>(copied))
+                            .is_some_and(|end| end > now)
+                        {
+                            ui.colored_label(GREEN, "Copied");
+                        }
+                    });
+                    ui.collapsing("Review command", |ui| {
+                        ui.add(
+                            Label::new(RichText::new(setup).monospace())
+                                .wrap()
+                                .selectable(true),
+                        );
+                    });
+                });
+            }
+        });
+    }
+
     fn game_header(&mut self, ui: &mut Ui, o: Pos2) {
         if hit(ui, rect(o, 7., 85., 31., 32.), "add-game")
             .on_hover_text("Add a game or program")
@@ -1043,11 +1107,11 @@ impl App {
                     caption(ui, &self.notice);
                     if self.online {
                         ui.label(format!(
-                            "Onboard profile {}    •    {} × {} DPI    •    {} Hz",
+                            "Onboard profile {}    •    {} × {} DPI    •    {}",
                             self.snap.slot,
                             self.snap.dpi[0],
                             self.snap.dpi[1],
-                            self.snap.hz.unwrap_or(self.p.hz)
+                            self.reported_rate()
                         ));
                     }
                     ui.add_enabled_ui(self.pending.is_none(), |ui| {
@@ -1077,6 +1141,8 @@ impl App {
                         ui.colored_label(GREEN, e);
                     }
                 });
+                #[cfg(target_os = "linux")]
+                self.linux_permissions(ui);
                 card(ui, |ui| {
                     heading(ui, "About");
                     ui.label("UnSynapsed is an open-source control panel for Razer devices.");
@@ -1191,14 +1257,6 @@ pub(super) fn tab(ui: &mut Ui, b: Rect, t: &str, current: bool) -> bool {
     );
     resp.clicked()
 }
-pub(super) fn dots(ui: &mut Ui, c: Pos2) -> bool {
-    let res = hit(ui, Rect::from_center_size(c, Vec2::splat(28.)), "more");
-    for x in [-6., 0., 6.] {
-        ui.painter()
-            .circle_filled(c + vec2(x, 0.), 2., if res.hovered() { GREEN } else { INK });
-    }
-    res.clicked()
-}
 
 #[cfg(test)]
 mod tests {
@@ -1227,6 +1285,58 @@ mod tests {
             _ => None,
         })
         .collect::<Vec<_>>()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn permissions_offers_each_physical_control_once_and_only_copies_the_selected_rule() {
+        use crate::catalog::units::{Unit, access};
+        let ctx = Context::default();
+        let mut app = App::workspace(&ctx);
+        let mouse = Unit::new(0x00ef, b"mouse", 1);
+        app.hardware.arrivals.insert(mouse.pid, mouse);
+        app.hardware.units = vec![
+            mouse,
+            Unit::new(0x0568, b"audio", 1),
+            Unit::paired(0x0567, b"bt"),
+        ];
+        let frame = |events| {
+            crate::ui::offscreen_frame(
+                &ctx,
+                RawInput {
+                    screen_rect: Some(rect(Pos2::ZERO, 0., 0., 1000., 810.)),
+                    events,
+                    ..Default::default()
+                },
+                |ui| app.linux_permissions(ui),
+            )
+        };
+        let out = frame(vec![]);
+        let buttons: Vec<_> = out
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                Shape::Text(t) if t.galley.text() == "Copy setup command" => {
+                    Some(t.pos + t.galley.size() * 0.5)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(buttons.len(), 2);
+        assert!(out.platform_output.commands.is_empty());
+        let pos = buttons[1];
+        frame(vec![Event::PointerMoved(pos)]);
+        let click = |pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::default(),
+        };
+        frame(vec![click(true)]);
+        let out = frame(vec![click(false)]);
+        assert!(
+            matches!(out.platform_output.commands.as_slice(), [OutputCommand::CopyText(s)] if Some(s) == access::commands(0x0568).as_ref())
+        );
     }
 
     #[test]

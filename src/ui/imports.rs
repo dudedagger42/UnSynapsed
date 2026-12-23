@@ -2,9 +2,12 @@
 //! Worker cancellation drops the receiver. A read can never save on its own.
 use super::*;
 mod files;
+mod libraries;
 mod review;
+mod selection;
 use crate::{model::recovery::Recovery, synapse};
 use anyhow::{Context as _, Result, anyhow};
+pub(super) use libraries::Libraries;
 pub(super) use review::{Change, Data};
 use std::{
     path::PathBuf,
@@ -169,7 +172,7 @@ impl Dialog {
                             } else {
                                 Action::Wait
                             }
-                        } else if !unchanged && primary(ui, "Import", true) {
+                        } else if !unchanged && primary(ui, "Import", change.can_save()) {
                             Action::SaveFile
                         } else {
                             Action::Wait
@@ -357,7 +360,7 @@ impl App {
                     backup.display()
                 )))
             }
-            Transfer::Accepted(change) => {
+            Transfer::Accepted(mut change) => {
                 if self.load_error.is_some()
                     || self.library != change.before
                     || route(self.pid).model.key != change.model.key
@@ -368,6 +371,11 @@ impl App {
                     ));
                 }
                 Some(start(Phase::Writing, move || {
+                    change.apply_selection()?;
+                    change
+                        .after
+                        .folders
+                        .record_new(&change.before, &change.after.macros);
                     change.after.save(change.model, &change.before)?;
                     Ok(Transfer::Saved(change))
                 }))

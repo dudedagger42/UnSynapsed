@@ -590,6 +590,11 @@ impl Library {
             book.onboard.clear();
             book.stored_slots.clear();
             book.keymaps.clear();
+            for preferences in book.preferences.values_mut() {
+                for setting in preferences.values_mut() {
+                    setting.clear_hardware_approval();
+                }
+            }
         }
     }
 
@@ -703,11 +708,11 @@ impl Library {
         session: &mut reuse::Session,
     ) -> Result<BTreeMap<&'a str, String>> {
         let mut names = BTreeMap::new();
-        let mut originals = BTreeMap::new();
+        let mut resolver = reuse::Resolver::default();
         let start = self.macros.len();
         let checkpoint = session.checkpoint();
         for source in crate::bindings::Sequence::dependency_order(drafts, drafts)? {
-            let index = match session.merge(self, source, &names, &mut originals) {
+            let index = match session.merge(self, source, &names, &mut resolver) {
                 Ok(index) => index,
                 Err(e) => {
                     self.macros.truncate(start);
@@ -719,12 +724,8 @@ impl Library {
         }
         Ok(names)
     }
-    pub fn merge_one(&mut self, mut seq: crate::bindings::Sequence) -> usize {
-        if let Some(index) = reuse::resolve_name(self.macros.iter(), &mut seq) {
-            return index;
-        }
-        self.macros.push(seq);
-        self.macros.len() - 1
+    pub fn merge_one(&mut self, seq: crate::bindings::Sequence) -> usize {
+        reuse::Resolver::default().insert(self, seq)
     }
 }
 impl Library {
@@ -768,6 +769,8 @@ mod tests {
     use super::*;
     #[test]
     fn separate_libraries_keep_drafts_but_drop_hardware_slot_claims() {
+        use crate::catalog::turn::Game;
+
         let mut original = Library::default();
         original.onboard.insert(1, "Desk".into());
         original.stored_slots.insert(1, Slot::named(1, "Desk"));
@@ -777,6 +780,13 @@ mod tests {
         book.onboard.clone_from(&original.onboard);
         book.stored_slots.clone_from(&original.stored_slots);
         book.keymaps.entry(1).or_default().insert(2, "Desk".into());
+        let game = Game {
+            approved_for: Some(235),
+            ..Game::default()
+        };
+        let mouse = original.products.entry(235).or_default();
+        Game::save(mouse, "Button4", false, Some(game.clone()));
+        mouse.copy_active("Desk".into(), false);
         let mut copy = original.clone();
         copy.clear_hardware_history();
         assert!(copy.onboard.is_empty() && copy.stored_slots.is_empty());
@@ -785,6 +795,12 @@ mod tests {
         assert_eq!(new.selected, "Desk");
         assert!(new.entries.contains_key("Desk"));
         assert!(original.products[&0xc4].onboard.contains_key(&1));
+        let mouse = copy.products.get_mut(&235).unwrap();
+        mouse.selected = "Default".into();
+        assert_eq!(Game::saved(mouse, "Button4", false), Some(&Game::default()));
+        let source = original.products.get_mut(&235).unwrap();
+        source.selected = "Default".into();
+        assert_eq!(Game::saved(source, "Button4", false), Some(&game));
     }
 
     #[test]

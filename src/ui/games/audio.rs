@@ -67,7 +67,9 @@ impl App {
             self.games.mixes = desired;
             self.follow_game_monitor();
         }
-        let next = audio::commands(&self.games.mixes, &self.hardware.connected);
+        let next = audio::commands(&self.games.mixes, &self.hardware.connected, |pid| {
+            self.hardware.arrival(pid)
+        });
         if self.games.presets != next {
             if self.worker.submit(Job::GamePresets(next.clone())).is_err() {
                 self.worker_stopped();

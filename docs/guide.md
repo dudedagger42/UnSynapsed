@@ -4,7 +4,7 @@
 
 - **Setup** · [Build and permissions](#building) · [First launch](#first-launch) · [System tray](#opening-the-app-and-using-the-tray)
 - **Devices** · [Support](#device-support) · [Pairing](#pairing-a-mouse-or-keyboard) · [Wi-Fi](#add-wifi-device) · [Catalog controls](#editing-a-catalog-device) · [Dedicated controls](#dedicated-mouse-and-dock-controls)
-- **Profiles and macros** · [Linked Games](#linked-games) · [Import profiles](#moving-device-profiles-from-synapse-4) · [Import macros](#moving-macros-from-synapse) · [Record and edit](#editing-and-recording-macros) · [Recovery](#importing-and-recovering-local-data)
+- **Profiles and macros** · [Linked Games](#linked-games) · [Import profiles](#moving-device-profiles-from-synapse-4) · [Import macros](#importing-macros) · [Record and edit](#editing-and-recording-macros) · [Recovery](#importing-and-recovering-local-data)
 - **App** · [Privacy and storage](#privacy-and-files) · [Verify a download](#verify-a-download) · [Firmware](#device-firmware) · [Updates](#manual-updates) · [Diagnostics](#diagnostics)
 - **Development** · [Testing and limitations](#validation-and-limits) · [Contributing](../CONTRIBUTING.md) · [References](#references)
 
@@ -55,7 +55,9 @@ If the slot you need is occupied, **Unpair…** asks you to confirm removal. Hav
 
 The Mouse Dock V2 Pro and HyperFlux V2 can each host a compatible mouse and keyboard together. If they’re already paired, wake both and choose **Check receiver**. You can leave both pairings in place.
 
-For **high polling rates**, open the paired mouse’s **Performance** tab. Available rates depend on the mouse, receiver, firmware and whether a keyboard shares the receiver. A standard 1,000 Hz dongle cannot provide HyperPolling. If the mouse reports a stored slot rate only, the editor identifies that slot. To check the connection from the command line, see [Diagnostics](#diagnostics).
+For **high polling rates**, open the paired mouse’s **Performance** tab. Available rates depend on the mouse, receiver, firmware and whether a keyboard shares the receiver. Some receivers have a live rate and a separate rate for each stored slot. The editor distinguishes the two when the device reports both. The selected rate is a setting. To measure how many motion reports actually reach Windows, see [Diagnostics](#diagnostics).
+
+On the Mouse Dock V2 Pro, both readings can show 8,000 Hz after reconnect while Windows receives about 1,000 reports per second. When the active linked slot, receiver and power policy all agree on 8,000 Hz and the mouse is paired alone, UnSynapsed can briefly switch the live rate to 1,000 Hz and back. This leaves the saved slot rate intact. Reselecting 8,000 Hz also requests a check. A routine refresh only reads the rates.
 
 **Low Power Mode** sets the battery percentage at which the mouse starts saving power. On mice with a 5–100% slider, select a live rate of 1,000 Hz or less before adjusting it. UnSynapsed saves the setting to the selected local profile and checks the device after a live change. Synapse can keep its own cached value. Close it before testing and use **Refresh** in UnSynapsed to check the mouse. Sleep time and low-battery lighting are separate settings.
 
@@ -97,23 +99,43 @@ Pairing uses direct HTTPS. UnSynapsed checks the Signify certificate chain and b
 - **Bluetooth** uses devices already connected through your operating system. Pair the device in system settings first. Choose **Devices & Modules → Scan paired Bluetooth**, then **Read controls**. Select Kitty headsets support brightness and sleep timers. The Head Cushion supports brightness when all its zones agree. Use **Read Control Pod** for battery and mode information. Pairing and switching the Pod to Audio mode require an explicit action.
 - **USB headsets and receivers** expose different subsets of brightness, sleep timers, indicator lights, sidetone and Do Not Disturb. On supported Kitty headsets, **Cosplay Mode** has its own stored effect. It stays separate from the lighting used with the computer. Some receivers briefly enter remote control mode to read sidetone. The app attempts to restore the original mode even after a failed read. Close other controllers first.
 - **Microphone and mixer controls** depend on the device. Windows endpoint controls require a uniquely identified adapter and [hardware volume or mute support](https://learn.microsoft.com/en-us/windows/win32/api/endpointvolume/nf-endpointvolume-queryhardwaresupport). The Seiren V3 Mini has a separate HID mute command. Ripsaw HD supports four monitoring levels. The Audio Mixer has individual lighting and processor controls plus a separate local mixing session.
-- **Headset reconnect** remembers supported settings such as vibration intensity after the headset confirms an edit. With UnSynapsed running, it checks the selected profile at startup and on reconnect and restores only values that differ. Some receivers can also report a wireless wake while still plugged in. To see what will be restored or turn it off for that headset and profile, select **?** on the device page and look for **Restore headset settings on reconnect**. Existing and imported settings need a confirmed edit first. Microphone mute, gain, system volume and lighting are excluded.
+- **Headsets** can restore confirmed settings such as vibration intensity on reconnect. Some receivers also detect a wireless wake. For settings the headset manages itself, such as a firmware EQ bank, UnSynapsed reads the current value. See [what happens on reconnect](#what-happens-on-reconnect).
 - **Cameras** expose supported driver properties and selected framing, image and exposure controls. The Kiyo Pro Ultra can also store a watermark position while the watermark is hidden. Automatic settings can disable a manual slider. **Gamepads and arcade controllers** use supported PC connections for polling, D-pad, stick, sleep and mode controls. Console connections can differ.
 - **Stream Controllers** require an available USB serial port. Close Loupedeck before reading. The app checks serial number and firmware before sending brightness levels 1–10. It reports command acknowledgment only. There is no brightness readback, automatic restoration or Loupedeck profile control.
 - **ASRock B550 Taichi Razer Edition** on Windows and Linux requires a matching system board and USB controller. Static color changes are temporary and limited to individual ARGB headers already in static mode. Synchronized headers and ambiguous counts, including 30 LEDs, are excluded.
 
 See [daily controls and sessions](controls.md) for audio, lighting, display and cooling workflows. The [catalog audit](catalog-audit.md) lists coverage and testing limits. A local preference may have no corresponding hardware command.
 
+### Profile menu
+
+Choose **…** beside the profile name to add, import, link, rename, duplicate, export or delete a local profile. **Add** and **Duplicate** open a new local copy for editing. Press Enter to keep a name or Escape to cancel renaming. **Export** starts with the selected profile and its macros. **Import** opens a profile file. Use **Import Razer profiles** for migration from Synapse.
+
+Where available, **Reset** lets you clear both assignment layers or all settings for the selected local profile. Your macro library and onboard slots stay intact. **Settings > Profiles** manages local copies even when the device is disconnected.
+
+### What happens on reconnect
+
+UnSynapsed remembers the profile you activated on this computer. When you reopen the app or reconnect a recognized device, it checks the device and the active slot before restoring supported settings. On controllers that manage their own profiles, the controller chooses the active slot.
+
+- **Local profiles** can resume compatible live controls without taking up a slot. Imported profiles, previews and unconfirmed edits stay local until you activate or apply them.
+- **Linked profiles** can switch back to a known slot. Edits you confirmed for that slot can update it again if its contents have changed. A missing macro still needs approval to upload. A full profile transfer still needs review.
+- **Device settings** such as an idle timer can apply across profiles. A profile switch alone does not reapply those settings. Firmware-managed controls keep their current device values.
+
+Some mice share a low-battery threshold across cable and receiver connections. Changing it on one connection cancels a conflicting restore on the other. Each connection keeps its own polling rate.
+
+For example, a mouse with two stored profiles can open on your work profile on one PC and your gaming profile on another. Each computer keeps its own preference. Both computers share the physical slots, so an edit saved to the mouse travels with it. Use separate local profiles or separate slots to keep different configurations independent.
+
+On supported catalog pages, open **?** to review **Restore profile settings on reconnect** and **Restore device settings on reconnect**. A setting appears after a successful edit. Reconnecting checks for differences once. A regular refresh reads the device. The global lighting opt-out still takes priority.
+
 ### Editing a catalog device
 
-1. On **Customize**, select a view, Standard or Hypershift, and an input. Open the assignment editor or use **… → Import Razer profiles**. The importer matches the panel, layer and model, resolves named macros and reports skipped values. The selected product determines which settings can be migrated.
+1. On **Customize**, select a view, Standard or Hypershift, and an input. Open the assignment editor or use **… > Import Razer profiles**. The importer matches the panel, layer and model, resolves named macros and reports skipped values. The selected product determines which settings can be migrated.
 2. Use the profile menu to create, duplicate, rename, select or remove local profiles. Selecting a profile linked to a slot on a connected device can activate that slot. Button assignments follow the model. Polling and brightness can differ by connection. Offline starting values are examples. **Save local edits** stores preferences such as EQ and color. **Save to profile** stores a setting in the selected profile. Neither operation writes to hardware or starts local playback.
 3. To edit live settings, exit other controllers and choose **Read controls**. Click a control or release a slider to send the change. **Load saved value** previews a stored setting. Use **Write preview to device** to send it. Expand **Saved model preferences** to inspect imported fields that share a panel with hardware controls. A saved value for this connection takes precedence over the model preference. Calibration, write-only controls and replacement of custom lighting can require confirmation. Writing DPI stages or dynamic Chroma zones requires a valid device read. Each connection exposes its own subset of polling, sensor, power, scrolling, gaming mode, lighting and receiver options.
 4. On a compatible mouse, opening a button requests its current assignment. **Save** updates the local profile and writes the button after checking it again. With no verified reading, **Save locally** changes only the profile. Use **Read button** to retry. A live mouse assignment requires a matching onboard macro. To upload missing macros or store keyboard assignments, use the memory chip.
 
 When both the cable and receiver support a mouse’s low battery threshold or sleep timer, changing that setting updates both entries in the local profile. Wired and wireless polling rates stay separate. If a power setting or polling rate differs after a refresh, use **Apply saved** to send just that value to the current connection.
 
-On supported high-speed connections, open **Performance**, read the current desktop rate, select a different full-screen rate and confirm **Start switching**. This rule covers all full-screen apps. Switching resumes after a temporary loss of focus. **Stop switching**, a device scan, another read, manual changes or closing the app end the rule. UnSynapsed tries to restore the desktop rate only if the current rate still matches the override. A rate change can persist after a disconnection or error. Read it again to verify. Saved preferences never start this rule automatically.
+On supported high-speed connections, open **Performance**, read the current desktop rate, choose a different full-screen rate and confirm **Start switching**. This rule covers all full-screen apps. A confirmed rule can resume for the same device and profile when the app restarts or the device reconnects. **Stop switching** clears the rule. On normal exit UnSynapsed tries to restore the desktop rate only if the current rate still matches its temporary override. Check the live rate after an interrupted connection.
 
 A failed read after submission can still mean a change took effect. Check the device before retrying. See [hardware checks and limits](#validation-and-limits) for the models and operations tested on physical devices. The [contributor guide](adding-a-mouse.md) explains the sources and how to register more controls.
 
@@ -130,7 +152,7 @@ A failed read after submission can still mean a change took effect. Check the de
 
 Choose **Device profiles**, **Macros**, both, or **Skip for now**. You can reopen setup under **Settings → UnSynapsed → Open setup**. Device profiles include the macros their button assignments need. Selecting **Macros** also imports supported standalone macros with their original names where possible. When importing from a Synapse database, new macros keep their original folders and creation dates when available. Importing again preserves your local organization.
 
-On Windows, setup looks for a local Synapse 4 database. It reads unsynced edits and skips deleted profiles. If a local edit is incomplete, it uses the last complete synced record. On any platform, browse to a copied database folder, drop it into setup or paste its path. For XML or JSON macro exports or a folder of XML files, select **Macros** only.
+On Windows, setup looks for a local Synapse 4 database. It reads unsynced edits and skips deleted profiles. If a local edit is incomplete, it uses the last complete synced record. On any platform, browse to a copied database folder, drop it into setup or paste its path. For [other macro libraries](#importing-macros), pick the installed source or select **Macros** only and choose a file or folder.
 
 Choose **Review import**. Setup can skip unsupported records or offer one category when it cannot read the other. Check the counts, warnings and renamed entries, then choose **Import** to save locally. Your source files and devices stay unchanged. Keep Synapse and a backup until you have verified your assignments and playback.
 
@@ -154,7 +176,7 @@ The **Import Razer profiles** buttons in Settings and on device pages use a dete
 2. Pair the mouse to the dock ahead of time, or use the mouse's cable or bundled receiver. Wake the mouse. Exit other apps that control it before making changes.
 3. Launch **UnSynapsed**. The dashboard and selectors show each saved profile name while the editors read current settings from the hardware. Choosing a linked profile can switch the mouse to its stored slot. Choose **Preview without switching** to inspect it first. The **Refresh** arrow checks devices and current settings while keeping unsaved edits. A dock must report exactly one connected mouse matching a supported model before the app can configure it.
 4. Select **Naga V3 Pro → Customize** and choose a plate. Opening Customize reads assignments for both layers. Use the button left of **Standard** to refresh them. Select a key or label and choose an action. **Save** updates the selected button and any named profile you are editing. A local preview leaves the mouse unchanged. When editing the active linked profile, Save also updates its onboard button assignment. The primary left click stays available. The six-button rows read 6/1, 5/2 and 4/3 from top to bottom. On the two-button plate, Mouse Button 5 sits above Mouse Button 4. **Saved setting** restores a button from the active onboard slot.
-5. Under **… → Manage profiles**, name and save your edits locally. Loading a profile populates the editor. Before applying a full profile, UnSynapsed checks the selected connection, onboard slot, stored and live lighting requirements, sensor settings, polling, wheel, power and requested assignments. These checks run before the first macro allocation or setting change. Hardware commands run in order. A disconnect or a later failed check can still leave earlier changes in place.
+5. Under **… > Device options**, choose **Save local profile** to name and save your edits locally. Loading a profile populates the editor. Before applying a full profile, UnSynapsed checks the selected connection, onboard slot, stored and live lighting requirements, sensor settings, polling, wheel, power and requested assignments. These checks run before the first macro allocation or setting change. Hardware commands run in order. A disconnect or a later failed check can still leave earlier changes in place.
 
 On the Naga V3 Pro, the [lockable ring finger button](https://www.razer.com/gaming-mice/razer-naga-v3-pro) sits beside right-click. Unlock the physical switch, then choose **Customize → top view** and select the fourth label on the right. HyperShift is the default action.
 
@@ -240,14 +262,14 @@ Locking Windows or switching desktops stops playback. Release the controls and r
 
 ### Switching profiles with both apps closed
 
-On the Naga V3 Pro, open the memory chip beside the profile selector or choose **… → Onboard profiles**. Save each mouse profile to a different slot.
+On the Naga V3 Pro, open the memory chip beside the profile selector or choose **… > Device options > Onboard profiles**. Save each mouse profile to a different slot.
 
 1. Choose a local profile and a destination. Slot 1 is the default slot. The mouse calls it **Default** and UnSynapsed remembers its local name.
 2. To use the same switches in both directions, enable **Profile Cycle up** for the rear top and underside buttons in each profile. This also updates those assignments in the local copies.
 3. Choose **Review**. Check the occupied slots and any macros to upload, then choose **Save to mouse**. Keep the mouse awake until verification finishes. Existing macros stay in place.
 4. Repeat for the other profile. Press either assigned button to cycle. The mouse handles this in standalone mode, even after you exit both apps.
 
-The mouse stores DPI stages, wheel settings, assigned buttons, supported macros and built-in mouse lighting. Dock settings, power thresholds and calibration are separate. Live lighting and application-based polling rules require UnSynapsed to be running.
+The mouse stores DPI stages, wheel settings, assigned buttons, supported macros and built-in mouse lighting. A compatible receiver can also store a polling rate per slot. Dock settings, power thresholds and calibration are separate. Live lighting and application-based polling rules require UnSynapsed to be running.
 
 Choose **On mouse** to edit the active onboard slot, including one created in Synapse. Button, wheel and DPI changes are saved to that slot. Switching with the physical profile button reloads its settings and bindings.
 
@@ -280,7 +302,8 @@ On Linux, **Scan for games** checks Steam, Lutris and Faugus Launcher, including
 1. Save a local profile for each program. Choose **Preview without switching** in the device profile menu to edit assignments locally.
 2. In **Linked Games**, add or edit a program. Use **Browse** to open the system file picker, including other drives, or choose the executable under **Running programs**. Select the program that owns the game window.
 3. Under **Local profiles**, choose a saved or imported mouse, keyboard or keypad profile. Leave the onboard slot set to **None** for that device. On supported mice you can also use the profile’s active DPI while focused.
-4. Save the link. Under **Local input profiles**, review the mappings and skipped inputs. Choose **Enable automatically** for one link or enable all available links. For a temporary test, check **This session only** before enabling.
+4. Under **Lighting**, choose a saved profile or Studio scene for each device. You can link lighting on its own, including on supported docks. A new input selection suggests its matching profile lighting when available. Choose **None** to leave that device’s lighting alone. Existing links keep their lighting choices.
+5. Save the link. Under **Local input profiles**, review the mappings and skipped inputs by device. A keyboard shortcut that cannot be identified independently can be skipped while the mouse mappings remain available. Choose **Enable automatically** for one link or enable all available links. For a temporary test, check **This session only** before enabling.
 
 Alt+Tab or click another window to switch. An unlinked window gets your normal inputs. Automatic links resume when UnSynapsed starts, including in the tray. **Pause local profile switching** pauses all local mappings across restarts. **Disable** forgets an individual approval and keeps its program link.
 
@@ -300,33 +323,53 @@ On Linux, if `hid-razer` already exposes the M keys, UnSynapsed needs read acces
 
 Choose **Settings → Profiles → Import Razer profiles** to import supported models and the macros their assignments use. If Synapse is unavailable, use a [copied database](#copy-a-synapse-4-database-from-windows). To include standalone macros, use **Open setup** or **Macro → … → Import**.
 
+Importing keeps the assignments local. On supported mice, select the profile in **Customize**, open **Activate local assignments…**, review the listed buttons and any DPI change, then choose **Activate locally**. This uses the current side plate and leaves onboard slots unchanged. Macro bindings require matching copies already on the mouse.
+
 Repeat imports skip identical entries. Macros with different names stay separate even when they play the same events. Different profiles may refer to each name. Matching catalog profiles can gain settings missing from the earlier import. Conflicting saved values produce a numbered copy so existing edits are preserved.
 
-The selector remembers the last saved profile chosen for each device. On a first import it uses the active Synapse profile when available. When the dedicated mouse reconnects, **Customize** restores the selected profile’s button assignments and highlights on both layers. Other settings continue to show the device readings. Select the profile again to load all its saved settings, or choose **On mouse** or **On dock** to see the last device read.
+On a first import, the selector uses the active Synapse profile when available. Imported values are local until you apply them. On subsequent launches, [verified selections and settings can resume](#what-happens-on-reconnect). Choose **On mouse** or **On dock** to see the latest device reading.
 
 In the dedicated mouse and dock editors, clicks and slider releases save the changed settings to the named profile in the selector. **Customize → Save** saves one button on the current layer. Calibration requires confirmation. Mouse and dock profiles are separate. Choosing **On mouse** or **On dock** lets you edit the device without changing a named profile.
 
 When connected, UnSynapsed sends edits for the active profile to the device. If the device rejects a change, the local profile keeps the edit. Open a button to see the last assignment read from the mouse. **Use current mouse setting** removes its local override. The profile switching action [cycles onboard slots](#switching-profiles-with-both-apps-closed).
 
-To inspect a profile without activating it, choose **Preview without switching**. Refreshing the device also leaves it unchanged. To replace the whole set of mouse settings, choose **… → Write all settings** and review the confirmation. If a different profile owns the active slot, use **Onboard profiles** to review the destination first.
+To inspect a profile without activating it, choose **Preview without switching**. Refreshing the device also leaves it unchanged. To replace the whole set of mouse settings, choose **… > Device options > Write all settings** and review the confirmation. If a different profile owns the active slot, use **Onboard profiles** to review the destination first.
 
-To import just one catalog model, use **… → Import Razer profiles** on its device page. The Naga V2 Pro importer handles connection-specific DPI and polling, sleep, battery thresholds, supported lighting, both tracking modes, wheel stages, custom haptic curves and scroll options. Choose **Scrolling** and read the wheel before applying a draft. Browser detection uses a local Windows rule and a list of applications. The lighting editor can apply static, single-color breathing and spectrum effects to the live logo and backlight after confirmation. Other settings can remain local. Inspect the device page and the import report before replacing your controller.
+To import just one catalog model, use **… > Import Razer profiles** on its device page. The Naga V2 Pro importer handles connection-specific DPI and polling, sleep, battery thresholds, supported lighting, both tracking modes, wheel stages, custom haptic curves and scroll options. Choose **Scrolling** and read the wheel before applying a draft. Browser detection uses a local Windows rule and a list of applications. The lighting editor can apply static, single-color breathing and spectrum effects to the live logo and backlight after confirmation. Other settings can remain local. Inspect the device page and the import report before replacing your controller.
 
 The **V3 Pro** importer keeps separate wired and wireless polling rates, smart polling, Smart-Reel, lighting options, tracking distances, supported body and plate assignments, keyboard modifiers and named macro references. Dock lighting is separate. Editing V3 lighting activates the relevant host rules. A full V3 profile can include saved calibration. Review the confirmation or apply tracking separately in Calibration. Linked games and advanced Chroma Studio projects are outside the importer. Identical names alone do not establish a macro match.
 
 In the V3 editor, local macro bindings follow the saved name. When you save a button, UnSynapsed checks the event sequence against the mouse. It reuses exact matches and asks before uploading a missing macro into a free slot. Cancelling leaves the local assignment in place. A conflicting same-name sequence stops the operation. Earlier writes can remain if an upload or another step fails. Keep a backup of the whole local library before removing Synapse.
 
-## Moving macros from Synapse
+## Importing macros
 
-1. Keep the original database and exports until you’ve checked names, timing and playback. Exit Synapse before importing so the database stays consistent.
-2. Choose **Macro → … → Import**. On Windows, **Import Razer macros** reads the local Synapse 4 database. You can also drop an XML export, an XML folder or an UnSynapsed JSON library onto the Macro page. For device profiles and their macros together, use [setup](#first-launch).
-3. Check the import report. The dedicated importer stops on unsupported or inconsistent records. Setup can skip individual database records. Importing is offline and leaves your devices and the original files untouched.
-4. Search the macro selector by name. Case and Unicode are preserved. Use the local database, a profile package or a native JSON backup for Phased and Sequence macros. Use JSON when exporting to keep section boundaries. Identical imports are skipped. Different macros with the same name get a numbered suffix. Import callers and their targets together so renamed links follow the correct copy.
-5. Use **… → Export → Export saved library JSON** to back up saved macros and folders. **Export current JSON** includes unsaved edits and the saved macros the selection calls. The app reopens the JSON before finishing the export. For compatible events, you can also export XML. Some Synapse versions skip multimedia rows in XML, so keep the JSON backup and check the imported timeline. Files go to the local `exports` directory.
+1. Close the source app so it can finish saving. Keep the originals until you’ve checked playback.
+2. Choose **Macro → … → Import** and select an installed library. No export is needed. If you just moved a library into place, choose **Scan again**. You can also browse to a file or folder and choose **Review import**. For Synapse 4 device profiles and their macros together, use [setup](#first-launch).
+3. Search the preview and select the macros you want. A selected macro brings along any macros it calls. Check warnings about skipped macros, inactive actions and key codes, then choose **Import**. This saves a local copy. It never runs actions, changes the source files or writes to your device.
+4. Check the timeline and set the playback option when you [assign the macro](#editing-and-recording-macros). A source app can store repeat and toggle behavior on the button instead of in the macro. Those button assignments don’t come with a macro library.
+
+### Supported macro sources
+
+| Source | Installed library | Files you can open |
+| --- | --- | --- |
+| Synapse 4 | Windows AppEngine database | Copied database folder containing `CURRENT`, `.synapse4` packages with macros, XML or JSON |
+| Synapse 2 and 3 | Windows account macro folders, Synapse 3 migration backups, Synapse 2 for Mac with the verified v1.87 storage models | XML, `.RazerSynapse`, `.synapse3`, or a ZIP with `Macros/*.xml` |
+| Logitech G HUB and Gaming Software | G HUB settings, Gaming Software profiles and onboard backups | `settings.db`, `settings.json`, macro card JSON, profile XML, `.lgp`, supported `.dat` backups |
+| Corsair CUE and iCUE | Saved profiles and action libraries | `.cueprofile`, `.cueprofiledata`, `.cuelibrary`, older `.act` and `.prf` files |
+| SteelSeries GG and Engine | GG, Engine 3 and Engine 2 databases | `database.db`, `SS.db` or Engine macro JSON |
+| ROCCAT and Turtle Beach | Swarm and Swarm II macro libraries | Swarm `.dat` or older ROCCAT INI records |
+| Glorious CORE | Current macro library and legacy data stores | `Macros.json`, CORE JSON exports or `MacroDB.db` |
+| UnSynapsed | Your current library stays in place | Saved library or current macro JSON, XML |
+
+Discovery checks known locations on this computer. Moving from another OS? Copy the library with the source app closed. Keep database sidecars beside the main file. For Swarm, keep `custom_macro_list.dat` beside `macro_list.dat` when present. The importer uses that index to leave out unchanged factory groups. Folder import checks the selected directory, without searching subfolders. Select individual files for exports with custom names.
+
+Supported events keep their order, timing and loop structure where the source records them. A macro with an unsupported action may be skipped, and inconsistent files can stop the import. Launch and command rows remain inactive. Identical reimports are skipped. Different macros with the same name get a numbered suffix. Import callers and targets together so renamed links follow the right copy.
 
 When the preview finds **Macros with matching actions** under different names, it keeps both by default. Choose **Reuse** to point incoming assignments and calls at an existing macro. Review the updated preview before saving. Reuse leaves existing macros and assignments alone.
 
 Older XML files may use keyboard scan codes and different mouse button numbers. Keep the original version tag. Check the key names, scroll directions and movement mode in the timeline before assigning an imported macro. Mixed movement modes cannot share a single XML macro. Use JSON to preserve the complete timeline.
+
+Use **… → Export → Export saved library JSON** to back up saved macros, sections and folders. **Export current JSON** includes unsaved edits and saved macros the selection calls. UnSynapsed reopens the JSON to verify it before finishing. You can also export compatible events as XML. Some Synapse versions skip multimedia rows in XML. Files go to the local `exports` directory.
 
 ### Editing and recording macros
 
@@ -339,6 +382,8 @@ Open **Macro → New Macro**. Choose the macro type in **Record ▾** before add
 | Phased | Runs **Press**, repeats **Hold** while pressed and runs **Release** when you let go. Select a section to add, record or clear its actions. |
 
 Sequence and Phased use **Play in UnSynapsed**. Keep the app running for these and other desktop actions.
+
+If a macro contains only a press or a chord with no release, **Hold until release** in **My Macros** or **Key Binds** can turn it into a Phased macro. Check the generated Press and Release rows, save, then assign it. For an ordinary click, add the missing release instead. The editor explains which row blocks playback.
 
 **Record a take**
 
@@ -406,9 +451,9 @@ This table covers the Naga V3 Pro and Mouse Dock V2 Pro editors. For other devic
 | Power | Sleep timeout and a stored 5–100% low-battery threshold in 5% increments. The optional polling cap runs locally and pauses while charging. |
 | Profiles | The main library groups profiles by model. Numbered devices can have [separate libraries](#separate-device-libraries). A profile changes only the button assignments it contains. |
 
-The app reads settings before editing and checks device replies after writes. On the dedicated mouse, **button and wheel edits** update the onboard slot when you edit its active linked profile. Edits made in a local preview stay on this computer. Direct edits without a linked profile use live memory for buttons and the wheel. DPI, lighting, power and macro changes can persist. Direct onboard bindings use the slot ID and expected name. If a different controller rewrites the macro list, check those IDs before applying a saved profile.
+UnSynapsed checks device replies after writes. In the dedicated mouse editor, edits to buttons and the wheel update the active linked slot. **On mouse** also targets the active slot. Edits made in a preview stay on this computer. On reconnect the app verifies the slot before restoring a confirmed assignment. It matches local macros by name and actions. An onboard macro number alone cannot authorize a restore.
 
-Automatic polling requires UnSynapsed to keep running. On Windows it continues in the tray. Enabling Smart Polling or the low-battery cap activates the corresponding rule. Low battery takes priority. On normal exit the app attempts to restore the base rate only if the connection, polling selector and last rate still match. Cable and stock receiver rates belong to individual onboard slots. The dock has a shared selector. If you switch onboard slots during an override, check the original slot's rate before resuming.
+Automatic polling requires UnSynapsed to keep running. On Windows it continues in the tray. Low battery takes priority over Smart Polling. On normal exit the app attempts to restore the base rate only if the connection, polling selector and last rate still match. On receivers with separate live and stored rates, a temporary override leaves the stored rate alone.
 
 ### Lighting and calibration
 
@@ -435,7 +480,7 @@ To adjust **lift-off distance (LOD)** on the wired Cobra or original Viper Mini,
 
 On mice with custom surface calibration, choose your own mat under **Calibration** and name it. Click **Start**, move in a zigzag without lifting the mouse, then click **Finish** if prompted. Wait for the sensor to finish before choosing **Save**. Models that offer only tracking distance use the distance controls instead.
 
-Automatic edits require a known lighting zone. To replace an unknown effect, use **… → Replace mouse lighting** or apply the dock lighting profile and confirm the replacement. Failed reads, malformed data and mismatched zones block that write. Full-profile writes and temporary live effects require a recognized effect. Static settings for Off, Spectrum and Wave accept complete unused color entries. Temporary effects require a restorable live scene. Animation leaves 75–100 ms after a frame for other work and skips missed frames. It checks the active profile and reads the zone before each change. Other device commands invalidate cached identity checks.
+Automatic edits require a known lighting zone. To replace an unknown effect, use **… > Device options > Replace mouse lighting** or apply the dock lighting profile and confirm the replacement. Failed reads, malformed data and mismatched zones block that write. Full-profile writes and temporary live effects require a recognized effect. Static settings for Off, Spectrum and Wave accept complete unused color entries. Temporary effects require a restorable live scene. Animation leaves 75–100 ms after a frame for other work and skips missed frames. It checks the active profile and reads the zone before each change. Other device commands invalidate cached identity checks.
 
 - **Studio → Wi-Fi lights** saves named lighting scenes. Load a scene into the editor. Confirm **Replace mouse lighting** for the mouse or **Write dock lighting** on the dock page.
 - **Lighting** can turn off V3 or dock lighting when the display goes off or the session is idle. Smart Dimming uses the mouse setting if it can be read and verified. The local fallback responds to movement on any pointing device and restores brightness after three seconds of inactivity. Host effects require the app to remain open. Battery Level, Fire and Tidal approximate the effect using one live color per zone. Audio response uses the Windows output level meter. After a disconnect or error, recheck the device.
@@ -474,6 +519,8 @@ To switch a profile or lighting from a laptop keyboard or a Stream Deck, open **
 Choose **Launch Program → Browse…**, select the application, then choose **Use target**. On Windows you can select a local `.exe` or a `.lnk` shortcut to one without arguments. Review the executable path before saving. Changing the shortcut later does not change the approved target.
 
 Keep UnSynapsed running. If you see **Save locally**, the physical button stays unchanged. Select the active profile and read the button to enable **Save**, or review the trigger assignment under **Onboard profiles**. If the application binary changes, approve it again. Imported launch actions never run automatically.
+
+Separate presses can start applications while an earlier target is still being verified. If too many requests arrive at once, UnSynapsed shows a warning and discards the excess. Press the shortcut again once the checks finish.
 
 Global launch shortcuts work on Windows, macOS and Linux with X11. On Wayland, approve profile, lighting and brightness combinations through the desktop’s Global Shortcuts portal. Macro playback also requires the Remote Desktop portal and a function key without modifiers.
 
@@ -537,7 +584,15 @@ Use a normal `cargo build` or `cargo run` to launch the app. Building every targ
 
 ### Linux device permissions
 
-If the app reports `Permission denied`, check whether your USB ID appears in the [optional access rules](../devices/70-unsynapsed-local.rules). Keep the rules you need and install them from the extracted archive or repository root. The Kraken Tournament Edition uses HID interface 5. For Switchblade, use the [separate Switchblade rules](switchblade.md#check-access).
+If the app reports `Permission denied`, open **Settings → General → Linux device permissions**. When a USB control interface is known, the app offers a rule for that model.
+
+1. Find the affected USB device or receiver, choose **Review command**, then **Copy setup command**. Copying alone doesn’t install the rule.
+2. Open a terminal on the host desktop. On Bazzite, use Desktop Mode outside Distrobox or other containers. Paste the command, press Enter and enter your password if asked. It writes a rule under `/etc/udev/rules.d/` and reloads udev. Repeat for each affected device.
+3. Exit UnSynapsed, unplug and reconnect each USB cable or receiver, then open the app as your normal desktop user. If access still fails, run `./UnSynapsed --inventory` from the extracted folder and report the USB IDs, interface numbers and exact error.
+
+The rule gives apps in the active desktop session access to that model’s control interface. It can also carry input events. Only grant access on a trusted computer. Leave the GUI running as your regular user.
+
+If the per-device command is missing, check your USB ID in the [optional access rules](../devices/70-unsynapsed-local.rules) or the [audio rules](#usb-audio-permissions). Keep the rules you need and install them from the extracted archive or repository root. The Kraken Tournament Edition uses HID interface 5. For Switchblade, use the [separate Switchblade rules](switchblade.md#check-access).
 
 ```sh
 sudo install -m 644 devices/70-unsynapsed-local.rules /etc/udev/rules.d/
@@ -667,7 +722,7 @@ On Windows, the portable executable opens as a desktop application. PowerShell c
 | `UnSynapsed --import-buttons PID [DB]` | Merges supported assignments, named macros and settings for one catalog model into the local library. |
 | `UnSynapsed --check-profiles [DB]` | Checks the local Synapse 4 device records or a copied IndexedDB directory. No device or file changes. |
 | `UnSynapsed --import-profiles [DB]` | Imports supported profiles and referenced macros into the local library and checks the result. |
-| `UnSynapsed --check-macros [PATH...]` | Checks saved names and hardware encoding without modifying files or opening the mouse. With no paths, reads the local Synapse 4 store on Windows. |
+| `UnSynapsed --check-macros [PATH...]` | Checks the [selected sources](#supported-macro-sources) and onboard encoding without changing files or opening a device. A local-only macro can import successfully and still fail this stricter check. With no paths, reads the local Synapse 4 store on Windows. |
 | `UnSynapsed --import-macros [PATH...]` | Merges the same sources into the shared local library and verifies the saved copy. |
 
 ## Validation and limits

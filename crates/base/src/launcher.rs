@@ -3,6 +3,8 @@
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 pub mod properties;
+#[cfg(any(unix, test))]
+mod reaper;
 #[cfg(windows)]
 mod shortcut;
 use std::{
@@ -211,7 +213,15 @@ impl Launch {
         Ok(())
     }
     pub fn open(&self) -> Result<()> {
+        self.open_if(|| true)
+    }
+    /// A saved shortcut can be revoked while we verify a large executable.
+    /// Recheck its approval immediately before handing it to the OS.
+    pub fn open_if(&self, still_approved: impl FnOnce() -> bool) -> Result<()> {
         self.verify()?;
+        if !still_approved() {
+            return Ok(());
+        }
         match self {
             Self::Website(url) => open_url(url),
             Self::Program { file, .. } => {
@@ -228,15 +238,14 @@ impl Launch {
     }
 }
 fn spawn(cmd: &mut Command) -> Result<()> {
-    let mut child = cmd
-        .stdin(Stdio::null())
+    cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()?;
-    // Reap exited applications on Unix without blocking the device worker.
-    std::thread::spawn(move || {
-        let _ = child.wait();
-    });
+        .stderr(Stdio::null());
+    #[cfg(unix)]
+    reaper::spawn(cmd)?;
+    // Windows closes the process handle on drop. The program keeps running.
+    #[cfg(not(unix))]
+    drop(cmd.spawn()?);
     Ok(())
 }
 #[cfg(windows)]
@@ -320,6 +329,11 @@ mod tests {
         header.reverse();
         fs::write(&file, [&header[..], b"changed"].concat())?;
         assert!(entry.verify().is_err());
+        assert!(
+            entry
+                .open_if(|| panic!("Changed application reached dispatch"))
+                .is_err()
+        );
         Ok(())
     }
 }

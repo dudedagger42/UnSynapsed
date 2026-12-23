@@ -267,8 +267,13 @@ fn pad_power(l: &mut Link, bound: Option<u8>) -> Result<u8> {
 fn pad_read(l: &mut Link, bound: Option<u8>) -> Result<(u8, Reading)> {
     let tx = pad_power(l, bound)?;
     let reply = l.request(tx, CLASS, 0x90, 3, &[])?;
-    let &[owner, mode, step] = reply.as_slice() else {
-        bail!("Invalid cooling pad response (0D/90 {reply:02X?})")
+    // The 0F43 can report just [00, 06] when switched off. Synapse's
+    // setThermalFanCoolingMode sends no speed target for presets or Off.
+    // A short fixed-speed reply cannot confirm or restore a requested RPM.
+    let [owner, mode, step] = match *reply.as_slice() {
+        [owner @ 0..=1, mode @ 3..=6] => [owner, mode, 0],
+        [owner, mode, step] => [owner, mode, step],
+        _ => bail!("Invalid cooling pad response (0D/90 {reply:02X?})"),
     };
     let reading = if owner > 1 || mode > 6 || (mode < 3 && !(10..=54).contains(&step)) {
         Reading::PadUnknown([owner, mode, step])

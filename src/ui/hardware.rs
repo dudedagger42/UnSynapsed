@@ -2,7 +2,7 @@
 //! Selecting or searching the catalog does not open a device.
 use super::*;
 use crate::catalog::{
-    power,
+    power::{self, shared_power},
     saved::{compatible, setting_key, starting_value},
     sensitivity::selected_dpi,
 };
@@ -52,6 +52,9 @@ pub(super) struct Browser {
     pub polling: std::collections::BTreeMap<u16, Vec<crate::catalog::polling::Status>>,
     pub selected: Option<u16>,
     queued: Option<u16>,
+    // A hotplug can arrive during a save. Consume a new connection once,
+    // when the previous operation has finished. Never reopen on every scan.
+    pub(super) arriving: Option<u16>,
     pub(super) reading: Option<u16>,
     draft_profile: (u16, String, bool),
     pub(super) refresh_preview: bool,
@@ -83,9 +86,13 @@ impl Browser {
                     return true;
                 }
                 (!next.usb.contains(pid) && !next.radios.contains_key(pid))
-                    || (crate::catalog::switchblade::supported(*pid)
-                        && self.arrivals.get(pid) != next.arrivals.get(pid))
-                    || self.radios.get(pid) != next.radios.get(pid)
+                    || !crate::catalog::units::same_arrival(
+                        *pid,
+                        &self.arrivals,
+                        &self.radios,
+                        &next.arrivals,
+                        &next.radios,
+                    )
             })
             .collect()
     }
@@ -126,6 +133,11 @@ impl Browser {
             self.connected.contains(&r.pid)
                 && (r.paired().is_none() || self.paired_routes.contains(&r.id))
         })
+    }
+    pub(super) fn arrival(&self, pid: u16) -> Option<crate::catalog::units::Unit> {
+        self.arrivals
+            .get(self.radios.get(&pid).unwrap_or(&pid))
+            .copied()
     }
     pub(super) fn route_charge(&self, id: u16) -> Option<(u8, bool)> {
         let r = route(id);
@@ -182,7 +194,18 @@ impl Browser {
     ) {
         match result {
             Ok(mut data) => {
+                let previous = self.editor_route().map(|r| r.id);
                 data.usb.extend(data.radios.keys().copied());
+                let changed = previous.is_some_and(|pid| {
+                    !crate::catalog::units::same_arrival(
+                        route(pid).pid,
+                        &self.arrivals,
+                        &self.radios,
+                        &data.arrivals,
+                        &data.radios,
+                    )
+                });
+                let was_awake = previous.is_some_and(|pid| self.batteries.contains_key(&pid));
                 // The worker retains the selected device's handle while that
                 // connection stays present. An unrelated hotplug must not drop
                 // its pending edits. Removal still invalidates the whole read.
@@ -193,9 +216,18 @@ impl Browser {
                 let retained = self.selected.is_some_and(|pid| {
                     self.connected.contains(&pid)
                         && data.usb.contains(&pid)
-                        && data.radios.get(&pid) == self.radios.get(&pid)
+                        && crate::catalog::units::same_arrival(
+                            pid,
+                            &self.arrivals,
+                            &self.radios,
+                            &data.arrivals,
+                            &data.radios,
+                        )
                 });
                 if explicit
+                    || self
+                        .selected
+                        .is_some_and(|pid| self.connected.contains(&pid) && !retained)
                     || (!retained && (self.connected != data.usb || self.radios != data.radios))
                 {
                     self.discovered(Ok(data.usb));
@@ -215,6 +247,13 @@ impl Browser {
                 self.shared_dock = data.shared_dock;
                 self.paired_routes = data.paired_routes;
                 self.batteries = data.battery;
+                let current = self.editor_route().map(|r| r.id);
+                if changed
+                    || previous != current
+                    || (!was_awake && current.is_some_and(|pid| self.batteries.contains_key(&pid)))
+                {
+                    self.arriving = current;
+                }
                 #[cfg(windows)]
                 {
                     self.owners = data.owners;
@@ -606,9 +645,28 @@ impl App {
             self.hardware.message = "Checking paired Bluetooth devices…".into();
         }
     }
-    // Startup and explicit reconnects can open a dedicated editor. Routine
-    // inventory updates must never replace unapplied settings.
+    // Do not steal an open editor if a second transport becomes available.
     pub(super) fn poll_controls(&mut self, ctx: &Context) {
+        if self.online {
+            self.hardware.arriving = None;
+        } else if let Some(id) = self.hardware.arriving
+            && !self.stopped
+            && !self.closing
+            && self.pending.is_none()
+            && self.confirmation.is_none()
+            && !self.writes.in_progress()
+            && !self.pair.busy()
+            && self.onboard.is_none()
+            && self.recorder.is_none()
+            && !ctx.input(|i| i.pointer.primary_down())
+        {
+            self.hardware.arriving = None;
+            if self.hardware.editor_route().is_some_and(|r| r.id == id) && self.save_profile_edits()
+            {
+                self.send(Job::Open(id));
+                return;
+            }
+        }
         let Some(pid) = self.hardware.queued else {
             return;
         };
@@ -1039,6 +1097,7 @@ impl App {
         let show_single = filter.is_none() || !self.hardware.integrated_stages(pid, &settings);
         let mut dependencies = DependentControls::default();
         let mut save = None;
+        let mut sensor_edit = false;
         if filter.is_some()
             && self.hardware.reading == Some(pid)
             && self.hardware.readings.is_empty()
@@ -1343,7 +1402,8 @@ impl App {
                     // A local profile may already highlight this rate even
                     // though the current connection still reports another.
                     rate_click = polling_editor(ui, pid, *c, hz, rate_limit)
-                        && (*old != *edit || stored != Some(*edit));
+                        && (c.saved_polling().is_some_and(|(_,saved)| saved != *hz)
+                            || *old != *edit || stored != Some(*edit));
                 } else if let Value::Oled(crate::catalog::oled::Setting::Active, n) = edit
                     && filter.is_some()
                 {
@@ -1390,17 +1450,15 @@ impl App {
                         (Value::Optics(a), Value::Optics(b)) => !a.same(b),
                         _ => true,
                     };
-                let changed = can_save && differs(*edit);
+                let changed = can_save && (differs(*edit) || rate_click
+                    && c.saved_polling().is_some_and(|(_,saved)| *edit != Value::Polling(saved)));
                 let metadata = options_changed(ui, &old_options, &options);
                 let commit = ready && can_save && (committed || metadata || choice == Choice::Save);
                 let live_only = c.live_only();
                 // Keep the same profile for these controls on the device
                 // page and in Devices & Modules.
-                let remember = filter.is_some()
-                    || power_or_polling(*c)
-                    || (crate::catalog::audio_restore::eligible(*c)
-                        && crate::catalog::audio_restore::supported(pid));
-                if remember && !live_only && commit {
+                if !c.read_only() && !live_only && commit {
+                    sensor_edit = committed && matches!(*c, Control::Dpi { .. } | Control::Stages { .. });
                     save = Some((key, *edit, options.clone()));
                 }
                 let immediate =
@@ -1447,16 +1505,29 @@ impl App {
                 }
             });
         }
+        let mut revision = None;
         if let Some((key, v, options)) = save {
             let mut next = self.library.clone();
             let profiles = next.products.entry(p.model).or_default();
             save_setting(profiles, name, pid, key, v, options);
+            if sensor_edit {
+                revision = self.active_revision(p, &next, None);
+            }
             // A local conflict must not leave the device ahead of the
             // displayed profile. Only the field that completed is committed.
             if next != self.library && !self.update_library(next) {
                 return;
             }
             if write.is_none() {
+                if preview && let Some(update) = revision.take() {
+                    // A selected local profile owns the live DPI only. Keep
+                    // the stage table on the underlying device intact.
+                    self.send(Job::LiveButtons(crate::catalog::buttons::live::Request {
+                        plan: update.plan,
+                        focus: None,
+                    }));
+                    return;
+                }
                 self.hardware.message = "Saved locally. Device unchanged.".into();
             }
         }
@@ -1488,6 +1559,9 @@ impl App {
                 self.confirmation = Some(Job::Change(change));
             } else {
                 self.send(Job::Change(change));
+                if self.pending.is_some() {
+                    self.resume.revision = revision;
+                }
             }
         }
         if crate::catalog::freyja::supported(pid)
@@ -1627,21 +1701,6 @@ fn power_or_polling(c: Control) -> bool {
             | Control::ProfilePolling(_)
             | Control::FastPolling { .. }
     )
-}
-
-// The Synapse mouse payload has one lowPowerMode and powerSavingValue
-// per profile, but separate pollingRate and pollingRateWireless fields.
-// As in the importer, project only to connections with a matching control.
-fn shared_power(p: &crate::catalog::Product, key: &str, v: Value) -> bool {
-    p.family == "Mouse"
-        && matches!(p.variant, "Main" | "Receiver")
-        && p.controls.iter().copied().any(|c| {
-            matches!(
-                (c, v),
-                (Control::Threshold(_), Value::Threshold(_)) | (Control::Sleep(_), Value::Sleep(_))
-            ) && c.label() == key
-                && compatible(p.pid, v, v, c)
-        })
 }
 
 fn save_setting(

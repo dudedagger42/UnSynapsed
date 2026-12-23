@@ -102,6 +102,12 @@ impl App {
         )?);
         Ok(())
     }
+    fn launch_from_stand(&mut self, ctx: &Context, time: Instant, target: Launch) -> Result<()> {
+        let source = self.shortcuts.stand.launch_approval();
+        self.shortcuts
+            .launching
+            .start(ctx, time, target, Some(source))
+    }
     pub(super) fn perform_stand(&mut self, ctx: &Context, t: Task) -> Result<()> {
         let window = || {
             t.window
@@ -114,7 +120,7 @@ impl App {
             Action::Game(id, p) => {
                 self.stand_game(&id, &p)
                     .context("The linked game changed. Review this action.")?;
-                self.shortcuts.launching.start(ctx, p)
+                self.launch_from_stand(ctx, t.time, p)?;
             }
             Action::Pause => {
                 let rules = self.stand_rules();
@@ -145,6 +151,7 @@ impl App {
                     .cloned()
                     .context("The shortcut changed. Select it again.")?;
                 match d {
+                    Destination::Launch(target) => self.launch_from_stand(ctx, t.time, target)?,
                     Destination::Macro {
                         name,
                         revision,
@@ -158,7 +165,7 @@ impl App {
                                 "Another macro is playing."
                             );
                         }
-                        self.run_shortcut(ctx, chord, other);
+                        self.run_shortcut(ctx, chord, other, t.time);
                     }
                 }
             }

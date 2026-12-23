@@ -109,8 +109,12 @@ struct Preferences {
     tested_switches: BTreeMap<String, std::collections::BTreeSet<u8>>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     local_playback: BTreeMap<u16, crate::catalog::onboard::local::Automatic>,
+    #[serde(alias = "headset_restore", skip_serializing_if = "BTreeMap::is_empty")]
+    device_restore: crate::catalog::restore::Book,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    headset_restore: crate::catalog::audio_restore::Book,
+    active_profiles: crate::ui::resume::Book,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    mouse_settings: crate::ui::automatic::remember::Book,
     scenes: BTreeMap<String, Light>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     games: crate::games::Games,
@@ -149,7 +153,9 @@ impl Default for Preferences {
             hue: Default::default(),
             tested_switches: Default::default(),
             local_playback: Default::default(),
-            headset_restore: Default::default(),
+            device_restore: Default::default(),
+            active_profiles: Default::default(),
+            mouse_settings: Default::default(),
             scenes: BTreeMap::new(),
             games: Default::default(),
             pause_linked_inputs: false,
@@ -235,6 +241,8 @@ impl Preferences {
 #[derive(Default)]
 pub(super) struct State {
     data: Preferences,
+    #[cfg(test)]
+    test_file: Option<std::path::PathBuf>,
     launch: Option<Result<bool, String>>,
     light: Light,
     name: String,
@@ -245,8 +253,19 @@ pub(super) struct State {
     skipped: std::collections::BTreeSet<&'static str>,
 }
 
-fn path() -> Result<std::path::PathBuf> {
-    Ok(crate::catalog::units::directory()?.join("desktop.json"))
+impl State {
+    #[cfg(not(test))]
+    fn path(&self) -> Result<std::path::PathBuf> {
+        Ok(crate::catalog::units::directory()?.join("desktop.json"))
+    }
+    #[cfg(test)]
+    fn path(&self) -> Result<std::path::PathBuf> {
+        // A trial must opt into a temp directory. Never let an offscreen
+        // test reach the user's real desktop settings or saved activations.
+        self.test_file
+            .clone()
+            .ok_or_else(|| anyhow::anyhow!("No test desktop"))
+    }
 }
 
 fn launch(request: Option<bool>) -> Result<bool> {
@@ -468,7 +487,7 @@ fn navigation(ui: &Ui, prefs: &Preferences) -> Option<TargetPage> {
 
 /// The saved lighting switches, for a report from the command line.
 pub(crate) fn saved_lighting() -> Option<(bool, bool)> {
-    let data = Preferences::read(&path().ok()?).ok()?;
+    let data = Preferences::read(&State::default().path().ok()?).ok()?;
     Some((data.manage_lighting, data.game_lighting))
 }
 impl App {
@@ -499,8 +518,19 @@ impl App {
     pub(in crate::ui) fn start_in_tray(&self) -> bool {
         self.desk.prefs.data.start_in_tray
     }
+    #[cfg(test)]
+    pub(in crate::ui) fn test_desktop(&mut self, dir: &tempfile::TempDir) {
+        self.desk.prefs.test_file = Some(dir.path().join("desktop.json"));
+        self.start_desktop();
+        self.welcome = None;
+    }
     pub(in crate::ui) fn start_desktop(&mut self) {
-        match path().and_then(|file| Preferences::read(&file)) {
+        match self
+            .desk
+            .prefs
+            .path()
+            .and_then(|file| Preferences::read(&file))
+        {
             Ok(data) => {
                 if self.devices.current.is_none() {
                     self.set_lighting_management(data.manage_lighting);
@@ -670,15 +700,39 @@ impl App {
         }
         self.store_preferences(next);
     }
-    pub(in crate::ui) fn headset_settings(&self) -> &crate::catalog::audio_restore::Book {
-        &self.desk.prefs.data.headset_restore
+    pub(in crate::ui) fn active_profiles(&self) -> &crate::ui::resume::Book {
+        &self.desk.prefs.data.active_profiles
     }
-    pub(in crate::ui) fn save_headset_settings(
+    pub(in crate::ui) fn mouse_settings(&self) -> &crate::ui::automatic::remember::Book {
+        &self.desk.prefs.data.mouse_settings
+    }
+    pub(in crate::ui) fn save_mouse_settings(
         &mut self,
-        edit: impl FnOnce(&mut crate::catalog::audio_restore::Book),
+        edit: impl FnOnce(&mut crate::ui::automatic::remember::Book),
     ) {
         let mut next = self.desk.prefs.data.clone();
-        edit(&mut next.headset_restore);
+        edit(&mut next.mouse_settings);
+        if next.mouse_settings != self.desk.prefs.data.mouse_settings {
+            self.store_preferences(next);
+        }
+    }
+    pub(in crate::ui) fn save_active_profiles(
+        &mut self,
+        edit: impl FnOnce(&mut crate::ui::resume::Book),
+    ) {
+        let mut next = self.desk.prefs.data.clone();
+        edit(&mut next.active_profiles);
+        self.store_preferences(next);
+    }
+    pub(in crate::ui) fn restore_settings(&self) -> &crate::catalog::restore::Book {
+        &self.desk.prefs.data.device_restore
+    }
+    pub(in crate::ui) fn save_restore_settings(
+        &mut self,
+        edit: impl FnOnce(&mut crate::catalog::restore::Book),
+    ) {
+        let mut next = self.desk.prefs.data.clone();
+        edit(&mut next.device_restore);
         self.store_preferences(next);
     }
     pub(in crate::ui) fn local_approvals(
@@ -865,8 +919,20 @@ impl App {
         if data == self.desk.prefs.data {
             return true;
         }
-        match path().and_then(|file| data.save(&file, &self.desk.prefs.data)) {
+        match self
+            .desk
+            .prefs
+            .path()
+            .and_then(|file| data.save(&file, &self.desk.prefs.data))
+        {
             Ok(()) => {
+                let previous = &self.desk.prefs.data;
+                if previous.global != data.global
+                    || previous.stand != data.stand
+                    || previous.games != data.games
+                {
+                    self.shortcuts.revoke_launches();
+                }
                 self.desk.hide_notices = data.hide_notices;
                 self.desk.prefs.data = data;
                 self.msg = "Preferences saved locally.".into();
@@ -1047,7 +1113,7 @@ impl App {
             heading(ui, "Device controls");
             ui.horizontal_wrapped(|ui| {
                 if command(ui, "Devices & Modules")
-                    .on_hover_text("For supported devices, open the device page and choose … → Import Razer profiles.")
+                    .on_hover_text("For supported devices, open the device page and choose … > Import Razer profiles.")
                     .clicked()
                 {
                     self.go(Screen::Devices);
@@ -1131,7 +1197,7 @@ impl App {
             heading(ui, "UnSynapsed profile migration");
             caption(
                 ui,
-                "Review your Synapse 4 profiles and macros together, or manage them separately.",
+                "Import Synapse 4 profiles or review macros from Synapse and other installed apps.",
             );
             ui.horizontal_wrapped(|ui| {
                 if command(ui, "Open setup").clicked() {
@@ -1649,6 +1715,40 @@ mod tests {
         disabled.games.get_mut("demo.exe").unwrap().local_approval = None;
         disabled.save(&file, &paused)?;
         assert!(!restart(&mut app)?);
+        Ok(())
+    }
+
+    #[test]
+    fn old_headset_preferences_keep_the_original_scope_after_a_restart() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("desktop.json");
+        let legacy = serde_json::json!({
+            "schema_version":1,
+            "headset_restore":{"receiver":{
+                "pid":0x51a,
+                "profiles":{"Work":{
+                    "paused":true,
+                    "values":{"Haptic Intensity":{
+                        "Setting":{"Haptics":{"enabled":true,"level":42}}
+                    }}
+                }}
+            }},
+            "future_flag":true
+        });
+        std::fs::write(&file, serde_json::to_vec(&legacy)?)?;
+        let original = Preferences::read(&file)?;
+        let receiver = &original.device_restore["receiver"];
+        assert!(receiver.shared.is_none());
+        let work = &receiver.profiles["Work"];
+        assert!(work.paused && work.slot.is_none() && work.values.len() == 1);
+        let mut next = original.clone();
+        next.start_in_tray = !original.start_in_tray;
+        next.save(&file, &original)?;
+        let reloaded = Preferences::read(&file)?;
+        assert!(reloaded.device_restore == original.device_restore);
+        assert_eq!(reloaded.extensions, original.extensions);
+        let data: serde_json::Value = serde_json::from_slice(&std::fs::read(file)?)?;
+        assert!(data.get("headset_restore").is_none() && data.get("device_restore").is_some());
         Ok(())
     }
 

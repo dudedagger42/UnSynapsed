@@ -1,6 +1,7 @@
 //! Temporary selectors only. No curve uploads, preset reordering, gain
 //! changes, audio capture, or enabling haptics on a muted device.
 use super::*;
+use crate::catalog::units::{Scope, Unit};
 use crate::{
     catalog::{Session, Value, bands, onboard, speakers, valkyrie, vibration},
     link::Link,
@@ -9,8 +10,14 @@ use crate::{
 use anyhow::{Context, Result, bail, ensure};
 use std::collections::BTreeSet;
 
-pub type Request = BTreeMap<(u16, Field), String>;
-pub fn commands(selected: &Rules, connected: &[u16]) -> Request {
+// Keep the physical arrival in the transient selection, never the saved
+// game rule. A replacement device needs its own preset and restore baseline.
+pub type Request = BTreeMap<(u16, Field), (Unit, String)>;
+pub fn commands(
+    selected: &Rules,
+    connected: &[u16],
+    arrival: impl Fn(u16) -> Option<Unit>,
+) -> Request {
     let mut result = Request::new();
     for (&model, settings) in selected {
         let mut visible = connected
@@ -21,12 +28,13 @@ pub fn commands(selected: &Rules, connected: &[u16]) -> Request {
         if visible.next().is_some() {
             continue;
         }
+        let Some(unit) = arrival(p.pid) else { continue };
         for field in Field::ALL {
             if let Some(Mode::Preset(name)) = settings.get(field)
                 && field.native(p)
                 && (field == Haptics || has_preset(p.pid, name))
             {
-                result.insert((p.pid, field), name.to_string());
+                result.insert((p.pid, field), (unit, name.to_string()));
             }
         }
     }
@@ -254,8 +262,8 @@ impl Bank {
         self.requested = new;
         let mut reports = Vec::new();
         for (pid, field) in changed {
-            let name = self.requested.get(&(pid, field));
-            if name.is_none()
+            let preset = self.requested.get(&(pid, field));
+            if preset.is_none()
                 && !self
                     .active
                     .get(&pid)
@@ -266,7 +274,7 @@ impl Bank {
             let run = (|| -> Result<Value> {
                 let p = PRODUCTS.get(&pid).context("Unknown audio device")?;
                 ensure!(field.native(p), "No matching hardware preset");
-                if let Some(n) = name {
+                if let Some((_, n)) = preset {
                     ensure!(
                         field.choices(p).contains(&Mode::Preset(n.clone())),
                         "Preset unavailable"
@@ -275,10 +283,11 @@ impl Bank {
                 let device = match self.active.entry(pid) {
                     std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
                     std::collections::btree_map::Entry::Vacant(e) => {
-                        e.insert(Connection::open(pid, routes)?)
+                        let (unit, _) = preset.context("No active game preset to restore")?;
+                        e.insert(Scope::Device(*unit).run(|| Connection::open(pid, routes))?)
                     }
                 };
-                device.transition(field, name.map(String::as_str))
+                device.transition(field, preset.map(|(_, name)| name.as_str()))
             })();
             reports.push(Report {
                 pid,
@@ -357,7 +366,10 @@ mod tests {
             d.transition(Haptics, Some("Balanced"))?;
             let mut players = Bank {
                 active: BTreeMap::from([(PID, d)]),
-                requested: Request::from([((PID, Haptics), "Balanced".into())]),
+                requested: Request::from([(
+                    (PID, Haptics),
+                    (Unit::new(PID, b"headset", 1), "Balanced".into()),
+                )]),
             };
             if manual {
                 players.manual(PID, Control::HapticProfile);

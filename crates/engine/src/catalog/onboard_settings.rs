@@ -2,7 +2,7 @@
 //! live-only and obsolete keys. Only select controls exposed by this USB
 //! route with a known nonzero profile selector and matching read-back.
 use super::{Control, Link, PRODUCTS, Product, Value, effect_control, onboard, regions, stages};
-use crate::product::{Preference, Profiles, preference_key};
+use crate::product::{Preference, Preferences, Profiles, preference_key};
 use anyhow::{Context, Result, bail, ensure};
 use std::collections::BTreeMap;
 
@@ -34,6 +34,28 @@ fn trinity_brightness(l: &mut Link, slot: u8) -> Result<Value> {
     common.context("No Trinity brightness reading")
 }
 
+/// Resolve linked values with the same rounding and link switches for
+/// live restoration and an explicit onboard review.
+pub(super) fn unified(p: &Product, prefs: &Preferences) -> (Option<u8>, Option<Value>) {
+    let get = |group: &str, label: &str| prefs.get(&preference_key("Lighting", group, label));
+    let level = match (
+        get("Brightness", "Enabled"),
+        get("Brightness", "Brightness"),
+    ) {
+        (Some(Preference::Toggle(false)), _) => Some(0),
+        (None | Some(Preference::Toggle(true)), Some(Preference::Number(n @ 0..=100))) => {
+            Some(((n * 255 + 50) / 100) as u8)
+        }
+        _ => None,
+    };
+    let level = level.filter(|_| super::presets::together(p.model, true, |k| prefs.get(k)));
+    let effect = super::presets::from_preferences(|name| get("Effects", name))
+        .ok()
+        .flatten()
+        .filter(|_| super::presets::together(p.model, false, |k| prefs.get(k)));
+    (level, effect)
+}
+
 // Imported unified lighting lives in preference fields. Preserve the user's
 // more specific edits and expand unified requests only after reading the
 // actual decorative regions and checking their effect masks.
@@ -50,21 +72,9 @@ pub fn project(
     let Some(spec) = onboard::spec(p.pid).filter(|s| s.feature("brightness")) else {
         return settings;
     };
-    let get = |group: &str, label: &str| prefs.get(&preference_key("Lighting", group, label));
+    let (level, effect) = unified(p, prefs);
     let chroma = p.controls.iter().any(|c| matches!(c, Control::Chroma(_)));
-    let level = match (
-        get("Brightness", "Enabled"),
-        get("Brightness", "Brightness"),
-    ) {
-        (Some(Preference::Toggle(false)), _) => Some(0),
-        (None | Some(Preference::Toggle(true)), Some(Preference::Number(n @ 0..=100))) => {
-            Some(((n * 255 + 50) / 100) as u8)
-        }
-        _ => None,
-    };
-    if let Some(raw) = level
-        && super::presets::together(p.model, true, |k| prefs.get(k))
-    {
+    if let Some(raw) = level {
         let master = p.controls.iter().find(|c| c.brightness_zone() == Some(0));
         if let Some(master) = master {
             settings
@@ -84,10 +94,7 @@ pub fn project(
             }
         }
     }
-    if chroma
-        && super::presets::together(p.model, false, |k| prefs.get(k))
-        && let Ok(Some(value)) = super::presets::from_preferences(|name| get("Effects", name))
-    {
+    if chroma && let Some(value) = effect {
         settings.insert(ALL_EFFECTS.into(), value);
     }
     settings
@@ -143,6 +150,16 @@ impl Plan {
 
 fn effect_report(l: &mut Link, tx: u8, slot: u8, zone: u8) -> Result<Vec<u8>> {
     let mut b = l.request(tx, 15, 0x82, 80, &[slot, zone])?;
+    // BlackWidow V4 Pro (#20) can return one unused RGB triplet on the
+    // live keyboard backlight. Synapse's Spectrum decoder ignores that
+    // color and its encoder sends none. The RGB bytes were not in the
+    // diagnostic. Only accept this exact shape on the reported route.
+    if (l.pid, tx, slot, zone) == (0x028d, 0x1f, 0, 5)
+        && matches!(b[..], [0, 5, 3, 0, 0, 1, _, _, _])
+    {
+        b.truncate(6);
+        b[5] = 0;
+    }
     // The Thunderbolt 5 Dock Chroma reports spectrum cycling at
     // startup with speed 4 and a single red palette entry.
     if (l.pid, tx, slot, zone) == (0xf52, 0x1f, 0, 5) && b == [0, 5, 3, 0, 4, 1, 255, 0, 0] {

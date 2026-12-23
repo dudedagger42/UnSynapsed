@@ -85,8 +85,8 @@ pub fn read(p: &Product, mut link: Link) -> Result<(Readings, String)> {
         lines.push(format!("Receiver firmware  {}", version(versions.receiver)));
     }
     let (before, rows) = verified_controls(p, &mut link)?;
-    // Check the saved selector independently when a live rate was read.
-    // Do not promote this diagnostic value to an editable control.
+    // verified_controls already attempted the independent stored GET. Do
+    // not probe a second time or mix values from different samples.
     if let Some((c, Ok(Value::Polling(live)))) = rows.iter().find(|(c, result)| {
         matches!(
             c,
@@ -102,9 +102,9 @@ pub fn read(p: &Product, mut link: Link) -> Result<(Readings, String)> {
             Some(slot) == before || before.is_none(),
             "Active profile changed during read"
         );
-        let saved = match c.read_at(&mut link, slot) {
-            Ok(Value::Polling(hz)) if hz != *live => format!("{hz} Hz (live {live} Hz)"),
-            Ok(Value::Polling(hz)) => format!("{hz} Hz"),
+        let saved = match c.saved_polling().filter(|(id, _)| *id == slot) {
+            Some((_, hz)) if hz != *live => format!("{hz} Hz (live {live} Hz)"),
+            Some((_, hz)) => format!("{hz} Hz"),
             _ => "unavailable".into(),
         };
         onboard::guard(&mut link, before)?;

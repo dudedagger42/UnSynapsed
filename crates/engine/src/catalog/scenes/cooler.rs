@@ -49,6 +49,7 @@ fn selected(program: &Program) -> Result<[bool; 3]> {
     );
     Ok(match program {
         Program::Preset(_) => [true; 3],
+        Program::Catalog(_) | Program::Zones(_) => bail!("Choose a cooler lighting scene"),
         Program::Layers(t) => ZONES.map(|id| {
             t.layers.iter().any(|l| {
                 l.enabled()

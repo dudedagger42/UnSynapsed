@@ -102,6 +102,36 @@ impl Snapshot {
         })
     }
 
+    /// A one-control gesture only needs that field and its dependencies.
+    /// Full-profile writes still require a complete read.
+    pub fn can_edit(&self, fields: Fields, profile: &Profile) -> bool {
+        use Unavailable::*;
+        !self.unavailable.iter().any(|missing| match missing {
+            Stages => fields.dpi,
+            Polling => fields.rate || fields.policy || (fields.cap || fields.low) && profile.eco,
+            Sleep => fields.sleep,
+            Threshold => fields.low || fields.cap && profile.eco,
+            Wheel(op) if *op == cmd::WHEEL_MODE.operation() => fields.mode || fields.modes,
+            Wheel(op) if *op == cmd::WHEEL_STAGES.operation() => {
+                fields.modes || fields.mode || fields.reel || fields.accel
+            }
+            Wheel(op) if *op == cmd::WHEEL_SPEED.operation() => fields.speed,
+            Wheel(op) if *op == cmd::WHEEL_SENSITIVITY.operation() => fields.sensitivity,
+            Wheel(_) => {
+                fields.mode
+                    || fields.modes
+                    || fields.reel
+                    || fields.sensitivity
+                    || fields.accel
+                    || fields.speed
+            }
+            SmartReel => fields.reel,
+            Acceleration => fields.accel,
+            // A zone needs a positive, fresh baseline in check_lights.
+            Zone(..) | MacroList => false,
+        })
+    }
+
     pub fn missing_text(&self) -> String {
         self.unavailable
             .iter()
@@ -152,6 +182,8 @@ pub struct Snapshot {
     pub previous_names: BTreeMap<u16, String>,
     pub unavailable: Vec<Unavailable>,
     pub dpi: [u16; 2],
+    /// Independently reported desktop rate on high-speed receivers.
+    pub stored_hz: Option<u16>,
     pub hz: Option<u16>,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -452,7 +484,13 @@ impl Link {
             .filter(|rate| rate.matches_slot(s.slot))
             .map(|rate| rate.hz);
         if let Some(hz) = s.hz {
-            p.hz = hz
+            if self.polling_route().receiver_polling() && s.slot != 0 {
+                s.stored_hz = self
+                    .rate_at(s.slot)
+                    .ok()
+                    .filter(|_| self.slot().ok() == Some(s.slot));
+            }
+            p.hz = s.stored_hz.unwrap_or(hz);
         } else {
             s.unavailable.push(Unavailable::Polling)
         }
@@ -711,6 +749,60 @@ impl Link {
         self.commit_keys(check, slot, plan)
     }
 
+    /// Only previously verified keys from this exact linked slot. The
+    /// normal transfer path can create macros. Reconnect may only resolve
+    /// an existing name and matching body, never reuse a numeric macro ID.
+    pub fn restore_slot_keys(
+        &mut self,
+        slot: Slot,
+        p: &mut Profile,
+        local: &[Sequence],
+    ) -> Result<()> {
+        ensure!(
+            p.target == Target::Mouse
+                && !p.maps.is_empty()
+                && p.maps.iter().all(|(&key, b)| {
+                    key as u8 != 1
+                        && b.kind != ActionKind::SavedSetting
+                        && (!b.kind.is_macro() || b.value == 0)
+                }),
+            "A button requires manual review"
+        );
+        let mut check = self.prepare_apply(Area::Keys, p)?;
+        check.pin(self, &EditTarget::Stored(slot))?;
+        let before = self.key_plan(check.destination(), p, true)?;
+        ensure!(
+            before
+                .iter()
+                .all(|(_, old, _)| Binding::from_report(old).is_some()),
+            "A stored button has an unrecognized assignment"
+        );
+        let plan = self.plan_macros(p, local, false)?;
+        ensure!(
+            plan.missing.is_empty(),
+            "A macro needs an onboard copy. Review its button in Customize."
+        );
+        for (key, binding) in &mut p.maps {
+            if binding.kind.is_macro() {
+                binding.value = p
+                    .macro_names
+                    .get(key)
+                    .and_then(|name| plan.resolved.get(name))
+                    .copied()
+                    .context("No confirmed onboard macro")?;
+            }
+        }
+        let after = self.key_plan(check.destination(), p, false)?;
+        ensure!(
+            before
+                .iter()
+                .map(|(k, old, _)| (k, old))
+                .eq(after.iter().map(|(k, old, _)| (k, old))),
+            "A button changed while checking the profile"
+        );
+        self.commit_keys(&check, check.destination(), after)
+    }
+
     fn commit_keys(
         &mut self,
         check: &ApplyCheck,
@@ -964,11 +1056,7 @@ impl Link {
             check.verify_slot(self)?;
         }
         if fields.rate {
-            check.verify_profile(self)?;
-            self.set_rate(
-                check.polling.context("Missing polling check")?,
-                p.rates(self.pid)[0],
-            )?;
+            self.apply_rate(&check, p.rates(self.pid)[0])?;
         }
         if r.model.wheel && matches!(area, Area::Wheel | Area::All) {
             check.verify_slot(self)?;

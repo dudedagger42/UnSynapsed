@@ -6,7 +6,7 @@ use crate::catalog::{
     onboard,
     scenes::{
         self,
-        adaptive::{Options, Request, Settings, wireless},
+        adaptive::{Options, Request, Settings, options, wireless},
     },
 };
 
@@ -17,51 +17,6 @@ pub(super) fn panel(pid: u16, name: &str) -> bool {
 }
 fn pref(group: &str, label: &str) -> String {
     key("Lighting", group, label)
-}
-fn ranges(model: u16) -> Option<(u8, u8)> {
-    panels::for_tab(model, "Lighting")
-        .iter()
-        .find(|p| p.title == OFF)?
-        .fields
-        .iter()
-        .find(|f| f.label == "Idle Timeout")
-        .map(|f| (f.min.clamp(1, 60) as u8, f.max.clamp(1, 60) as u8))
-}
-fn options(model: u16, values: &Preferences, motion: bool) -> Options {
-    let enabled = |group, name| {
-        matches!(
-            values.get(&pref(group, name)),
-            Some(Preference::Toggle(true))
-        )
-    };
-    let minutes = ranges(model)
-        .filter(|_| enabled(OFF, "Idle"))
-        .map(|(lo, hi)| {
-            if let Some(Preference::Number(n)) = values.get(&pref(OFF, "Idle Timeout")) {
-                (*n).clamp(i32::from(lo), i32::from(hi)) as u8
-            } else {
-                lo
-            }
-        });
-    let moving = if motion
-        && enabled(DIM, "Enabled")
-        && panels::for_tab(model, "Lighting")
-            .iter()
-            .any(|p| p.title == DIM)
-    {
-        Some(match values.get(&pref(DIM, "Dimming")) {
-            Some(Preference::Choice(v)) if v == "0%" => 0,
-            Some(Preference::Choice(v)) if v == "50%" => 50,
-            _ => 25,
-        })
-    } else {
-        None
-    };
-    Options {
-        display: enabled(OFF, "Display Off"),
-        minutes,
-        moving,
-    }
 }
 fn merge(mut active: Options, saved: Options, keys: &[String]) -> Options {
     if keys.contains(&pref(OFF, "Display Off")) {

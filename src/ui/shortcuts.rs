@@ -213,6 +213,24 @@ pub(super) struct State {
     sequences: BTreeMap<Chord, ([u8; 32], usize)>,
 }
 impl State {
+    pub(super) fn revoke_launches(&mut self) {
+        self.launching.revoke();
+    }
+
+    // Only the active workspace polls these system-wide listeners. Releasing
+    // them also discards queued input before another workspace claims a key.
+    // This is independent of the window's visibility and local device playback.
+    pub(super) fn suspend(&mut self) {
+        self.revoke_launches();
+        self.cancel_playback();
+        self.button6 = None;
+        self.waiting.clear();
+        self.levels.clear();
+        self.stand.suspend();
+        self.speaker_watch = Default::default();
+        self.registry = Registry::default();
+    }
+
     pub(super) fn pending_content(&self) -> bool {
         self.inline.pending_content()
     }
@@ -585,7 +603,13 @@ impl App {
             )
             || (dimming && matches!(action, Destination::GlobalBrightness(_)))
     }
-    fn run_shortcut(&mut self, ctx: &Context, key: Chord, action: Destination) {
+    fn run_shortcut(
+        &mut self,
+        ctx: &Context,
+        key: Chord,
+        action: Destination,
+        at: std::time::Instant,
+    ) {
         use Destination::*;
         if self.hardware.lighting_disabled && action.lighting_only() {
             return;
@@ -671,7 +695,9 @@ impl App {
                 return;
             }
             Launch(action) => {
-                self.shortcuts.launching.start(ctx, action);
+                if let Err(e) = self.shortcuts.launching.start(ctx, at, action, None) {
+                    self.info(format!("Could not launch shortcut. {e:#}"));
+                }
                 return;
             }
             Text(block) => {
@@ -717,12 +743,16 @@ impl App {
         }
     }
     pub(super) fn poll_shortcuts(&mut self, ctx: &Context) {
-        if self.closing || self.stopped || self.recorder.is_some() {
-            self.shortcuts.cancel_playback();
-            self.shortcuts.button6 = None;
-        }
         if self.closing || self.stopped {
             return;
+        }
+        if self.exit_after_io {
+            self.shortcuts.suspend();
+            return;
+        }
+        if self.recorder.is_some() {
+            self.shortcuts.cancel_playback();
+            self.shortcuts.button6 = None;
         }
         if let Some(error) = self.shortcuts.launching.error() {
             self.info(error);
@@ -743,6 +773,7 @@ impl App {
         self.poll_button6(ctx);
         self.poll_shortcut_playback(ctx);
         if let Some(take) = &mut self.editor.game_take {
+            self.shortcuts.revoke_launches();
             self.shortcuts.waiting.clear();
             self.shortcuts
                 .registry
@@ -793,12 +824,18 @@ impl App {
             || self.welcome.is_some()
             || self.import_modal()
             || self.confirmation.is_some()
+            || self.profile_menu.busy()
+            || self.profile_name.is_some()
+            || self.profile_removal.is_some()
             || self.onboard.is_some()
             || self.pair.busy()
             || self.desk.assignment
             || (self.page == Screen::Product && self.product.assigning())
             || (self.page == Screen::Shortcuts && self.shortcuts.editing.is_some())
             || keyboard::listening(ctx);
+        if blocked {
+            self.shortcuts.revoke_launches();
+        }
         self.poll_speakers(ctx, blocked || own_window);
         self.poll_stand(ctx, blocked || own_window);
         if blocked {
@@ -819,7 +856,7 @@ impl App {
                 self.shortcuts.waiting.push_front(waiting);
                 break;
             }
-            self.run_shortcut(ctx, waiting.link.chord, waiting.link.action);
+            self.run_shortcut(ctx, waiting.link.chord, waiting.link.action, waiting.at);
             device_dispatched = true;
             ctx.request_repaint();
             break;
@@ -865,7 +902,7 @@ impl App {
                     self.pending.is_some(),
                     self.shortcuts.levels.running,
                 ) {
-                    self.run_shortcut(ctx, key, link.action.clone());
+                    self.run_shortcut(ctx, key, link.action.clone(), at);
                     ctx.request_repaint();
                 }
                 if !is_dial {
@@ -1290,7 +1327,11 @@ struct Waiting {
 struct Targets {
     units: Vec<crate::catalog::units::Unit>,
     current: Option<crate::catalog::units::Unit>,
+    // A single device or receiver can reconnect without changing the list
+    // of numbered workspaces. A second paired device can change dock limits.
+    arrivals: BTreeMap<u16, crate::catalog::units::Unit>,
     radios: crate::pairing::radio::Routes,
+    shared_dock: bool,
     slots: BTreeMap<u16, Option<u8>>,
     identities: BTreeMap<u16, Slot>,
     mouse: Option<(u16, u8, Option<Slot>)>,
@@ -1300,7 +1341,9 @@ impl Targets {
         Self {
             units: app.hardware.units.clone(),
             current: app.devices.current.map(|(id, _)| id),
+            arrivals: app.hardware.arrivals.clone(),
             radios: app.hardware.radios.clone(),
+            shared_dock: app.hardware.shared_dock,
             slots: app
                 .hardware
                 .connected
@@ -1405,6 +1448,46 @@ mod tests {
         app.switching.observed.insert(pid, 2);
         assert!(before != Targets::capture(&app));
     }
+    #[test]
+    fn deferred_device_keys_expire_when_a_single_usb_device_is_replaced() {
+        use crate::catalog::units::Unit;
+        let mut app = App::workspace(&Context::default());
+        let pid = 0x028d;
+        app.hardware.connected = vec![pid];
+        app.hardware
+            .arrivals
+            .insert(pid, Unit::new(pid, b"board", 1));
+        let before = Targets::capture(&app);
+        assert!(before == Targets::capture(&app));
+        for (name, arrival) in [(b"board", 2), (b"other", 1)] {
+            app.hardware
+                .arrivals
+                .insert(pid, Unit::new(pid, name, arrival));
+            assert!(before != Targets::capture(&app));
+        }
+    }
+
+    #[test]
+    fn deferred_device_keys_expire_on_receiver_replug_or_changed_sharing() {
+        use crate::catalog::units::Unit;
+        let mut app = App::workspace(&Context::default());
+        let child = 0x02d5;
+        app.hardware.connected = vec![DOCK, child];
+        app.hardware.radios.insert(child, DOCK);
+        app.hardware
+            .arrivals
+            .insert(DOCK, Unit::new(DOCK, b"dock", 1));
+        let before = Targets::capture(&app);
+        app.hardware.shared_dock = true;
+        assert!(before != Targets::capture(&app));
+        app.hardware.shared_dock = false;
+        assert!(before == Targets::capture(&app));
+        app.hardware
+            .arrivals
+            .insert(DOCK, Unit::new(DOCK, b"dock", 2));
+        assert!(before != Targets::capture(&app));
+    }
+
     #[test]
     fn lighting_opt_out_preserves_profile_shortcuts_and_skips_their_scenes() {
         let mut app = App::workspace(&Context::default());

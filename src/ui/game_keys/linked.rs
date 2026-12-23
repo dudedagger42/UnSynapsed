@@ -1,5 +1,6 @@
 //! Exact-program links for local profiles. Remember only the reviewed
 //! mapping digest. Rebuild the actions from the library before activation.
+use super::super::games::device_name;
 use super::*;
 use crate::{
     game_keys::assignments,
@@ -46,19 +47,22 @@ fn plan(
         c.travel.is_none(),
         "Test analogue assignments on the device page"
     );
-    if c.empty() {
-        anyhow::bail!(
-            "{}",
-            c.skipped().first().map_or(
-                "Save a supported button, key or gaming rule first.",
-                String::as_str
-            )
-        );
-    }
     Ok(c)
 }
 
 fn follow(game: &mut Game, model: u16, old: &str, new: Option<&str>) {
+    let target = crate::studio::Output::model(model);
+    if game
+        .profile_lighting
+        .get(&target)
+        .is_some_and(|name| name == old)
+    {
+        if let Some(new) = new {
+            game.profile_lighting.insert(target, new.to_owned());
+        } else {
+            game.profile_lighting.remove(&target);
+        }
+    }
     for slot in [&mut game.keyboard, &mut game.mouse] {
         if let Some(link) = slot.as_mut()
             && link.model == model
@@ -79,7 +83,8 @@ fn follow(game: &mut Game, model: u16, old: &str, new: Option<&str>) {
 impl App {
     pub(in crate::ui) fn follow_key_link(&mut self, model: u16, old: &str, new: Option<&str>) {
         self.edit_local_approvals(model, |a| a.follow(old, new));
-        self.follow_headset_settings(model, old, new);
+        self.follow_restore_settings(model, old, new);
+        self.follow_active_profile(model, old, new);
         let mut games = self.game_links().clone();
         for game in games.values_mut() {
             follow(game, model, old, new);
@@ -119,10 +124,16 @@ impl App {
         result
     }
     fn dedicated_profile(&self, key: &LocalKeys) -> Option<&Profile> {
-        self.library
+        self.linked_profile(Target::Mouse, &key.profile)
+    }
+    pub(in crate::ui) fn linked_profile(&self, target: Target, name: &str) -> Option<&Profile> {
+        let mut candidates = self
+            .library
             .profiles
             .iter()
-            .find(|p| p.target == Target::Mouse && p.name == key.profile)
+            .filter(|p| p.target == target && p.name == name);
+        let profile = candidates.next()?;
+        candidates.next().is_none().then_some(profile)
     }
     // Opening the device reads settings but defers both layers of button
     // reports. A link can be reviewed or restored before Customize ever opens.
@@ -249,7 +260,7 @@ impl App {
             )
         };
         ensure!(
-            self.playback.get(&pid).is_none_or(|s| s.automatic()),
+            config.empty() || self.playback.get(&pid).is_none_or(|s| s.automatic()),
             "Stop the other input session first"
         );
         if let Some(label) = self.conflicting_shortcut(&config) {
@@ -258,16 +269,62 @@ impl App {
         Ok((pid, config))
     }
     fn linked_plan(&self, game: &Game) -> Result<(u16, Config)> {
-        match (&game.keyboard, &game.mouse) {
+        let input = |key: &LocalKeys, mouse| {
+            self.input_plan(key, mouse, mouse && game.local_dpi)
+                .map_err(|e| anyhow::anyhow!("{} · {e:#}", device_name(key.model)))
+        };
+        // A profile with no independent source (e.g. a keyboard shortcut
+        // chord) must not hide a usable mouse. Still require a complete read
+        // of each device and review the exact combined plan before playback.
+        let (pid, config) = match (&game.keyboard, &game.mouse) {
             (Some(k), Some(m)) => {
-                let (pid, keyboard) = self.input_plan(k, false, false)?;
-                let (_, mouse) = self.input_plan(m, true, game.local_dpi)?;
-                Ok((pid, keyboard.with_mouse(mouse)?))
+                let (kb_pid, keyboard) = input(k, false)?;
+                let (mouse_pid, mouse) = input(m, true)?;
+                let pid = if keyboard.empty() { mouse_pid } else { kb_pid };
+                (pid, keyboard.with_mouse(mouse)?)
             }
-            (Some(k), None) => self.input_plan(k, false, false),
-            (None, Some(m)) => self.input_plan(m, true, game.local_dpi),
+            (Some(k), None) => input(k, false)?,
+            (None, Some(m)) => input(m, true)?,
             _ => anyhow::bail!("Choose an input profile first"),
+        };
+        if config.empty() {
+            if let Some((model, message)) = config.skipped_by_device().next() {
+                anyhow::bail!("{} · {message}", device_name(model));
+            }
+            anyhow::bail!("Save a supported button, key or gaming rule first.");
         }
+        Ok((pid, config))
+    }
+    /// Reserve the linked devices while the foreground plan is being read.
+    /// Once reviewed, only the inputs it actually uses own their device.
+    pub(in crate::ui) fn linked_claims(&self, key: &str, game: &Game, pid: u16) -> bool {
+        if self.linked_inputs_paused()
+            || !self
+                .games
+                .focus
+                .as_deref()
+                .is_some_and(|path| game.matches_focus(key, path))
+        {
+            return false;
+        }
+        self.game_keys
+            .linked
+            .iter()
+            .find(|s| s.game == key)
+            .map_or_else(
+                || {
+                    // A stored approval can no longer reserve desktop
+                    // mappings once the plan has failed review or startup.
+                    game.local_approval.is_some()
+                        && self.game_keys.failed_link.as_deref() != Some(key)
+                        && self
+                            .game_keys
+                            .retry_link
+                            .as_ref()
+                            .is_none_or(|(id, _)| id != key)
+                },
+                |s| s.pid == pid || s.config.includes(pid),
+            )
     }
     fn armed_key_link(&self, s: &Session, focused: bool) -> bool {
         let Some(g) = self.game_links().get(&s.game).filter(|g| {
@@ -375,6 +432,13 @@ impl App {
             }
         }
     }
+    pub(in crate::ui) fn disconnect_linked_inputs(&mut self, pid: u16) {
+        // Cancel queued focus leases even if the same PID is already back
+        // in the new inventory. Remembered links will recheck their plan.
+        self.game_keys
+            .linked
+            .retain(|s| s.pid != pid && !s.config.includes(pid));
+    }
     pub(super) fn poll_linked_keys(&mut self, ctx: &Context) {
         if self.games.focus.is_none() {
             self.game_keys.retry_link = None;
@@ -439,7 +503,7 @@ impl App {
             } else {
                 if focused
                     && let Some(request) = s.local_buttons()
-                    && self.worker.submit(Job::LiveButtons(request)).is_err()
+                    && self.submit(Job::LiveButtons(request)).is_err()
                 {
                     self.worker_stopped();
                     return;
@@ -451,7 +515,7 @@ impl App {
                         self.active_catalog_slot(pid)
                     };
                     if let Some(request) = s.local_sensitivity(expected)
-                        && self.worker.submit(Job::Sensitivity(request)).is_err()
+                        && self.submit(Job::Sensitivity(request)).is_err()
                     {
                         self.worker_stopped();
                         return;
@@ -646,8 +710,8 @@ impl App {
                         if let Some(desc) = c.blocked_labels() {
                             ui.label(format!("Disabled    {desc}"));
                         }
-                        for skip in c.skipped() {
-                            caption(ui, format!("Skipped    {skip}"));
+                        for (model, skip) in c.skipped_by_device() {
+                            caption(ui, format!("Skipped    {} · {skip}", device_name(model)));
                         }
                         if command(ui, if remember { "Enable automatically" } else { "Enable for this session" }).clicked() {
                             enable_one = Some(ready.len());
@@ -691,6 +755,133 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn mixed_link_reviews_the_six_button_plate_even_when_keyboard_has_only_chords() -> Result<()> {
+        use crate::product::Assignment;
+        let mut app = App::workspace(&Context::default());
+        let mouse = 0xa7;
+        let keyboard = 0x28d;
+        app.hardware.connected = vec![keyboard, mouse];
+        app.hardware.plates.insert(mouse, 6);
+        let key = |model| LocalKeys {
+            model,
+            profile: "Player".into(),
+        };
+        for model in [keyboard, mouse] {
+            app.library
+                .products
+                .entry(model)
+                .or_default()
+                .copy_active("Player".into(), false);
+        }
+        let disabled = Assignment {
+            binding: Binding::new(ActionKind::Disabled),
+            name: None,
+        };
+        // Keyboard side key 1 normally sends Win+Print Screen. It is not
+        // an independent key and is unrelated to either mouse switch.
+        app.library
+            .products
+            .get_mut(&keyboard)
+            .unwrap()
+            .entries
+            .get_mut("Player")
+            .unwrap()[0]
+            .insert("DKM_KB_SIDE1".into(), disabled.clone());
+        let layer = &mut app
+            .library
+            .products
+            .get_mut(&mouse)
+            .unwrap()
+            .entries
+            .get_mut("Player")
+            .unwrap()[0];
+        for (id, value, mods) in [(2, 48, 0), (3, 97, 0), (4, 89, 0), (5, 47, 0), (6, 91, 4)] {
+            layer.insert(
+                format!("side-2-KEY_{id}"),
+                Assignment {
+                    binding: Binding {
+                        value,
+                        mods,
+                        ..Binding::new(ActionKind::Shortcut)
+                    },
+                    name: None,
+                },
+            );
+        }
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("player.exe");
+        std::fs::write(&path, [])?;
+        let mut game = Game {
+            program: Some(path.clone()),
+            keyboard: Some(key(keyboard)),
+            mouse: Some(key(mouse)),
+            ..Game::new_link()
+        };
+        let (pid, c) = app.linked_plan(&game)?;
+        assert_eq!(pid, mouse);
+        assert!(!c.needs_filter() && c.includes(mouse) && !c.includes(keyboard));
+        assert_eq!(c.live_buttons.as_ref().unwrap().key_count(), 5);
+        let skipped: Vec<_> = c.skipped_by_device().collect();
+        assert_eq!(skipped.len(), 1);
+        assert_eq!(skipped[0].0, keyboard);
+        assert!(skipped[0].1.contains("Side button 1") && skipped[0].1.contains("shortcut"));
+        let reviewed = c.approval(&game)?;
+        game.local_approval = Some(reviewed);
+        app.games.focus = Some(path.clone());
+        assert!(app.linked_claims("player.exe", &game, mouse));
+        app.game_keys.retry_link = Some(("player.exe".into(), Instant::now()));
+        assert!(!app.linked_claims("player.exe", &game, mouse));
+        app.game_keys.retry_link = None;
+        app.game_keys.failed_link = Some("player.exe".into());
+        assert!(!app.linked_claims("player.exe", &game, mouse));
+        app.game_keys.failed_link = None;
+        app.game_keys.linked.push(Session::new(
+            pid,
+            profile_names(&game),
+            "player.exe".into(),
+            path,
+            c,
+            &app.worker,
+        )?);
+        assert!(app.linked_claims("player.exe", &game, mouse));
+        assert!(!app.linked_claims("player.exe", &game, keyboard));
+        app.disconnect_linked_inputs(keyboard);
+        assert_eq!(app.game_keys.linked.len(), 1);
+        app.disconnect_linked_inputs(mouse);
+        assert!(app.game_keys.linked.is_empty());
+        app.games.focus = None;
+        game.while_focused = false;
+        assert!(!app.linked_claims("player.exe", &game, mouse));
+        app.library
+            .products
+            .get_mut(&mouse)
+            .unwrap()
+            .entries
+            .get_mut("Player")
+            .unwrap()[0]
+            .insert("side-2-KEY_1".into(), disabled.clone());
+        let (_, c) = app.linked_plan(&game)?;
+        assert_eq!(c.live_buttons.as_ref().unwrap().key_count(), 6);
+        assert_ne!(c.approval(&game)?, reviewed);
+        app.hardware.plates.insert(mouse, 12);
+        assert!(app.linked_plan(&game).is_err());
+        app.library
+            .products
+            .get_mut(&keyboard)
+            .unwrap()
+            .entries
+            .get_mut("Player")
+            .unwrap()[0]
+            .insert("KEY_A".into(), disabled);
+        let (pid, c) = app.linked_plan(&game)?;
+        assert_eq!(pid, keyboard);
+        assert!(c.uses(4) && c.includes(keyboard) && !c.includes(mouse));
+        assert!(c.live_buttons.is_none());
+        app.hardware.connected.retain(|&id| id != mouse);
+        assert!(app.linked_plan(&game).is_err());
+        Ok(())
+    }
     #[test]
     fn imported_mouse_link_reads_buttons_without_opening_customize_or_saving_a_slot() -> Result<()>
     {
@@ -855,7 +1046,7 @@ mod tests {
         );
         let p = &PRODUCTS[&0x203];
         assert!(plan(p, "Racing", &set, &[], Default::default(), None)?.uses(4));
-        assert!(plan(p, &set.selected, &set, &[], Default::default(), None).is_err());
+        assert!(plan(p, &set.selected, &set, &[], Default::default(), None)?.empty());
         assert_ne!(set.selected, "Racing");
         Ok(())
     }
@@ -867,6 +1058,11 @@ mod tests {
         };
         let mut g = Game {
             keyboard: Some(key.clone()),
+            profile_lighting: [(
+                crate::studio::Output::Product(key.model),
+                key.profile.clone(),
+            )]
+            .into(),
             ..Default::default()
         };
         assert!(!g.valid("race"));
@@ -877,7 +1073,15 @@ mod tests {
         assert_eq!(g.keyboard, Some(key));
         follow(&mut g, 0x203, "Racing", Some("Driving"));
         assert_eq!(g.keyboard.as_ref().unwrap().profile, "Driving");
+        assert_eq!(
+            g.profile_lighting[&crate::studio::Output::Product(0x203)],
+            "Driving"
+        );
         follow(&mut g, 0x203, "Driving", None);
+        assert!(!g.linked());
+        g.profile_lighting
+            .insert(crate::studio::Output::Dock, "Dock".into());
+        follow(&mut g, DOCK, "Dock", None);
         assert!(!g.linked());
     }
 }

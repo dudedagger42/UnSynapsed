@@ -5,7 +5,61 @@ use super::*;
 use crate::activity::{self, Activity};
 use std::collections::BTreeSet;
 
-#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+fn ranges(model: u16) -> Option<(u8, u8)> {
+    use crate::panels;
+    const OFF: &str = "Switch Off Lighting";
+    panels::for_tab(model, "Lighting")
+        .iter()
+        .find(|p| p.title == OFF)?
+        .fields
+        .iter()
+        .find(|f| f.label == "Idle Timeout")
+        .map(|f| (f.min.clamp(1, 60) as u8, f.max.clamp(1, 60) as u8))
+}
+pub fn options(model: u16, values: &crate::product::Preferences, motion: bool) -> Options {
+    use crate::{
+        panels,
+        product::{Preference, preference_key},
+    };
+    const OFF: &str = "Switch Off Lighting";
+    const DIM: &str = "Smart Dimming";
+    let pref = |group, label| preference_key("Lighting", group, label);
+    let enabled = |group, name| {
+        matches!(
+            values.get(&pref(group, name)),
+            Some(Preference::Toggle(true))
+        )
+    };
+    let minutes = ranges(model)
+        .filter(|_| enabled(OFF, "Idle"))
+        .map(|(lo, hi)| {
+            if let Some(Preference::Number(n)) = values.get(&pref(OFF, "Idle Timeout")) {
+                (*n).clamp(i32::from(lo), i32::from(hi)) as u8
+            } else {
+                lo
+            }
+        });
+    let moving = if motion
+        && enabled(DIM, "Enabled")
+        && panels::for_tab(model, "Lighting")
+            .iter()
+            .any(|p| p.title == DIM)
+    {
+        Some(match values.get(&pref(DIM, "Dimming")) {
+            Some(Preference::Choice(v)) if v == "0%" => 0,
+            Some(Preference::Choice(v)) if v == "50%" => 50,
+            _ => 25,
+        })
+    } else {
+        None
+    };
+    Options {
+        display: enabled(OFF, "Display Off"),
+        minutes,
+        moving,
+    }
+}
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Options {
     pub display: bool,
     pub minutes: Option<u8>,
@@ -399,8 +453,8 @@ impl Rules {
         if pid == hanbo::PID {
             ensure!(scope.slot.is_none(), "No lighting memory on the cooler");
             if let Some(l) = scenes.1.as_mut() {
-                return memory.program(scope, l.token, 255, l.program.brightness(), |n| {
-                    l.program.set_brightness(n);
+                return memory.program(scope, l.token, 255, l.program.brightness()?, |n| {
+                    l.program.set_brightness(n)?;
                     l.frame()
                 });
             }
@@ -412,10 +466,33 @@ impl Rules {
         if let Some(player) = scenes.0.values_mut().find(|p| p.link.pid == pid) {
             player.key.check(&mut player.link, true)?;
             check_slot(&mut scope, &player.key)?;
-            return memory.program(scope, player.token, 255, player.program.brightness(), |n| {
-                player.program.set_brightness(n);
-                player.frame()
-            });
+            if let Program::Catalog(profile) = &player.program {
+                let mut levels = Vec::new();
+                for (&id, zone) in &player.zones {
+                    let Value::Brightness(raw) = profile.frame(id, zone.saved)?.level else {
+                        bail!("Unknown profile brightness");
+                    };
+                    levels.push((id, raw));
+                }
+                let next = memory.adjust(scope, Some(player.token), &levels, |id, _, raw| {
+                    let Program::Catalog(profile) = &mut player.program else {
+                        bail!("Lighting program changed");
+                    };
+                    profile.set_level(id, raw)?;
+                    player.frame()
+                })?;
+                return Ok(crate::brightness::percent(next[0].1));
+            }
+            return memory.program(
+                scope,
+                player.token,
+                255,
+                player.program.brightness()?,
+                |n| {
+                    player.program.set_brightness(n)?;
+                    player.frame()
+                },
+            );
         }
         if let Some(rule) = self.active.get_mut(&pid) {
             rule.profile.check(&mut rule.link, true)?;

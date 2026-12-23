@@ -9,14 +9,13 @@ use crate::catalog::levels::{
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 
 pub(super) struct Watch {
-    pub id: String,
     _stop: Sender<()>,
     status: Receiver<Result<Option<(Instant, StandEvent)>, String>>,
     pub error: Option<String>,
     pub ready: bool,
 }
 impl Watch {
-    pub fn start(ctx: Context, id: String) -> Self {
+    pub fn start(ctx: Context) -> Self {
         let (quit, shutdown) = mpsc::channel();
         let (report, status) = mpsc::sync_channel(4);
         let handle = std::thread::Builder::new()
@@ -53,14 +52,13 @@ impl Watch {
                 }
             }));
         Self {
-            id,
             _stop: quit,
             status,
             ready: false,
             error: handle.err().map(|e| e.to_string()),
         }
     }
-    pub fn read(&mut self, blocked: bool) -> Option<StandEvent> {
+    pub fn read(&mut self, blocked: bool) -> Option<(Instant, StandEvent)> {
         if self.error.is_some() {
             return None;
         }
@@ -71,7 +69,7 @@ impl Watch {
                 Ok(Ok(Some((time, e))))
                     if !blocked && time.elapsed() <= Duration::from_millis(500) =>
                 {
-                    latest = Some(e)
+                    latest = Some((time, e))
                 }
                 Ok(Ok(_)) => {}
                 Ok(Err(e)) => {
@@ -171,7 +169,6 @@ fn stand_drops_blocked_stale_or_disconnected_events() {
         status,
         ready: true,
         error: None,
-        id: String::new(),
     };
     tx.send(Ok(Some((Instant::now(), StandEvent::Lift))))
         .unwrap();
@@ -179,10 +176,10 @@ fn stand_drops_blocked_stale_or_disconnected_events() {
     let stale = Instant::now() - Duration::from_secs(1);
     tx.send(Ok(Some((stale, StandEvent::Return)))).unwrap();
     assert_eq!(w.read(false), None);
-    for event in [StandEvent::Lift, StandEvent::Return] {
-        tx.send(Ok(Some((Instant::now(), event)))).unwrap();
-    }
-    assert_eq!(w.read(false), Some(StandEvent::Return));
+    let last = (Instant::now(), StandEvent::Return);
+    tx.send(Ok(Some((last.0, StandEvent::Lift)))).unwrap();
+    tx.send(Ok(Some(last))).unwrap();
+    assert_eq!(w.read(false), Some(last));
     tx.send(Ok(Some((Instant::now(), StandEvent::Lift))))
         .unwrap();
     drop(tx);

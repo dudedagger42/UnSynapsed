@@ -51,6 +51,7 @@ pub fn scene_revision(p: &Program) -> Result<[u8; 32]> {
     use ring::digest::{SHA256, digest};
     let mut encoding = Vec::new();
     match p {
+        Program::Catalog(_) | Program::Zones(_) => anyhow::bail!("Choose a saved Studio scene"),
         Program::Preset(v) => serde_json::to_writer(&mut encoding, v)?,
         Program::Layers(t) => serde_json::to_writer(&mut encoding, t)?,
     }

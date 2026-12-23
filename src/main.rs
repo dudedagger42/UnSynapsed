@@ -462,12 +462,18 @@ fn import_macros(args: &[String]) -> anyhow::Result<()> {
     };
     let drafts = synapse::read_group(&paths)?;
     if args[0] == "--check-macros" {
+        use anyhow::Context as _;
         for note in &drafts.warnings {
             eprintln!("{note}");
         }
         let drafts = drafts.drafts;
         for macro_ in &drafts {
-            macro_.encode_in(&drafts)?;
+            macro_.encode_in(&drafts).with_context(|| {
+                format!(
+                    "Imported “{}” but its onboard encoding check failed",
+                    macro_.name
+                )
+            })?;
         }
         println!(
             "Verified {} named macros with {} events. No files written.",

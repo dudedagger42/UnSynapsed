@@ -844,6 +844,9 @@ impl App {
             if let Err(e) = playback::revision(&name, &self.library.macros) {
                 caption(ui, format!("{e:#}"));
             }
+            if ui.link("Edit in My Macros").clicked() {
+                self.configure_macro(Some(name));
+            }
             return None;
         };
         if let Some(seq) = self.library.macros.iter().find(|s| s.name == name) {

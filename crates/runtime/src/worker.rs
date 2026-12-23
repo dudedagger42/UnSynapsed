@@ -50,14 +50,15 @@ pub enum Job {
     Panel(u16),
     /// Read-only facts about one device or all of them, for a bug report.
     Report(Box<crate::report::Facts>),
-    Scene(Group),
+    // Scenes can span multiple physical devices, including receiver children.
+    Scene(Group, BTreeMap<u16, crate::catalog::units::Unit>),
     StopScene(u64, Option<Output>),
     Switch(profiles::Switch),
     InputMode(input_mode::Command),
     Turns(Vec<crate::catalog::turn::Rule>),
     AudioGames(bool),
     HeadsetPresence(crate::catalog::units::Unit),
-    RestoreHeadset(crate::catalog::audio_restore::Request),
+    RestoreSettings(Box<crate::catalog::restore::Request>),
     GamePresets(crate::catalog::game_audio::Request),
     InspectDock(u16),
     Pair(u16, crate::pairing::Kind),
@@ -66,7 +67,7 @@ pub enum Job {
     StopPairing,
     StopBrowser,
     ReadTracking,
-    Tracking(Tracking, Tracking),
+    Tracking(u16, Tracking, Tracking),
     Polling(Rule),
     StopRate(u16, u8),
     Discover,
@@ -106,8 +107,9 @@ pub enum Job {
     ExportOnboard(u16, u8),
     ReviewOnboard(Box<OnboardRequest>),
     StoreOnboard(Box<OnboardReview>),
-    ReadKeys(BTreeMap<u16, String>),
+    ReadKeys(u16, BTreeMap<u16, String>),
     Assign(Box<Assignment>, bool),
+    RestoreKeys(u16, Slot, Box<Profile>, Vec<Sequence>),
     Activate(Box<profiles::Local>, bool),
     Edit(u16, EditTarget, Area, Box<Profile>, Fields),
     Apply(Area, Box<Profile>, Vec<Sequence>),
@@ -226,7 +228,7 @@ pub enum Reply {
     #[cfg(target_os = "linux")]
     Raptor(Result<crate::catalog::display::Target, String>),
     HeadsetPresence(crate::catalog::units::Unit, Result<bool, String>),
-    HeadsetRestored(crate::catalog::units::Unit, Result<usize, String>),
+    SettingsRestored(crate::catalog::units::Unit, Result<usize, String>),
     GamePresets(Vec<crate::catalog::game_audio::Report>),
     Sensitivity(Result<sensitivity::Change, String>),
     LiveButtons(Result<side_buttons::Plan, String>),
@@ -414,6 +416,33 @@ pub fn test_request_id(n: u64) -> RequestId {
 struct Request {
     id: RequestId,
     job: Job,
+    arrival: Option<crate::catalog::units::Unit>,
+}
+
+impl Job {
+    /// A receiver child is keyed by its logical PID, but any new transport
+    /// must be opened on the same physical master the editor saw.
+    pub fn profile_pid(&self) -> Option<u16> {
+        match self {
+            Self::Switch(s) => Some(s.pid),
+            Self::Activate(s, _) => Some(s.pid),
+            Self::ReadKeys(pid, _) => Some(*pid),
+            Self::LiveButtons(s) => Some(s.plan.pid),
+            Self::Sensitivity(r) => Some(r.sensor.pid),
+            Self::Panel(pid) => Some(*pid),
+            Self::Edit(pid, ..) | Self::Tracking(pid, ..) => Some(*pid),
+            Self::Assign(s, _) => Some(s.pid),
+            Self::RestoreKeys(pid, ..) => Some(*pid),
+            Self::Change(c) => Some(c.pid),
+            Self::QuickLighting(p) => Some(p.pid),
+            Self::LightingRule(r) => Some(r.pid),
+            Self::Polling(r) => Some(r.pid),
+            Self::StopRate(pid, _) => Some(*pid),
+            Self::RestoreSettings(r) => Some(r.unit.pid),
+            Self::Open(id) => ROUTES.iter().find(|r| r.id == *id).map(|r| r.pid),
+            _ => None,
+        }
+    }
 }
 pub struct Delivery {
     pub completed: Option<RequestId>,
@@ -446,6 +475,7 @@ impl Drop for Worker {
         let _ = self.tx.send(Request {
             id: RequestId(0),
             job: Job::Quit,
+            arrival: None,
         });
         if let Some(h) = self.handle.take() {
             let _ = h.join();
@@ -469,10 +499,17 @@ impl Worker {
             .store(enabled, std::sync::atomic::Ordering::Relaxed);
     }
     pub fn submit(&mut self, job: Job) -> Result<RequestId> {
+        self.submit_on(job, None)
+    }
+    pub fn submit_on(
+        &mut self,
+        job: Job,
+        arrival: Option<crate::catalog::units::Unit>,
+    ) -> Result<RequestId> {
         self.last_id = self.last_id.checked_add(1).context("No more request IDs")?;
         let id = RequestId(self.last_id);
         self.tx
-            .send(Request { id, job })
+            .send(Request { id, job, arrival })
             .map_err(|_| anyhow::anyhow!("Device worker stopped"))?;
         Ok(id)
     }
@@ -483,6 +520,7 @@ impl Worker {
             tx.send(Request {
                 id: RequestId(0),
                 job: Job::InputMode(cmd),
+                arrival: None,
             })
             .is_ok()
         })
@@ -658,6 +696,21 @@ impl Worker {
                 // Recheck on both queued requests and timer wakes, before
                 // another frame, profile operation or shutdown restoration.
                 state.manage_lighting(!blocked.load(std::sync::atomic::Ordering::Acquire));
+                // A stale request must not release the current device's held
+                // buttons, DPI clutch or lighting before we reject it.
+                let received = match received {
+                    Ok(req) if !state.current_request(&req) => {
+                        finish(
+                            req.id,
+                            aborted(
+                                req.job,
+                                "The device reconnected. Read the settings again.".into(),
+                            ),
+                        );
+                        continue;
+                    }
+                    other => other,
+                };
                 if let Some(keys) = side_keys.as_ref() {
                     let stopped = match &received {
                         Err(RecvTimeoutError::Disconnected) => true,
@@ -778,6 +831,7 @@ impl Worker {
                     Ok(Request {
                         id,
                         job: Job::StopPairing,
+                        ..
                     }) => {
                         if let Some((active, ..)) = pairing.take() {
                             finish(
@@ -793,12 +847,14 @@ impl Worker {
                     Ok(Request {
                         id,
                         job: Job::StopBrowser,
+                        ..
                     }) => {
                         finish(id, state.stop_browser().unwrap_or(Reply::Acknowledged));
                     }
                     Ok(Request {
                         id,
                         job: Job::ConfirmPair(request, receiver, pid),
+                        ..
                     }) => {
                         if let Some((current, session)) = pairing.as_mut()
                             && *current == request
@@ -809,7 +865,7 @@ impl Worker {
                         }
                         finish(id, Reply::Acknowledged);
                     }
-                    Ok(Request { id, job }) if pairing.is_some() => {
+                    Ok(Request { id, job, .. }) if pairing.is_some() => {
                         // A scan will be requested by the UI once the pairing completes.
                         // Reject, never buffer, writes targeting the previous occupant.
                         finish(id, reject_for_pairing(job));
@@ -817,6 +873,7 @@ impl Worker {
                     Ok(Request {
                         id,
                         job: Job::LiveButtons(request),
+                        arrival,
                     }) => {
                         let plan = request.plan.clone();
                         let result = (|| -> Result<_> {
@@ -828,7 +885,9 @@ impl Worker {
                                     || state.radios.contains_key(&plan.pid),
                                 "Reconnect the mouse and select the profile again"
                             );
-                            side_keys = request.apply(&state.radios, &mut state.extra.local)?;
+                            side_keys = on_unit(arrival, || {
+                                request.apply(&state.radios, &mut state.extra.local)
+                            })?;
                             Ok(plan)
                         })()
                         .map_err(|e| format!("Live mouse profile failed. {e:#}"));
@@ -837,6 +896,7 @@ impl Worker {
                     Ok(Request {
                         id,
                         job: Job::Sensitivity(request),
+                        arrival,
                     }) => {
                         let pid = request.sensor.pid;
                         let connected = if request.sensor.model == WIRED {
@@ -845,8 +905,7 @@ impl Worker {
                             state.usb.contains(&pid) || state.radios.contains_key(&pid)
                         };
                         let result = if connected {
-                            request
-                                .apply(&state.radios)
+                            on_unit(arrival, || request.apply(&state.radios))
                                 .map(|(change, held)| {
                                     clutch = held;
                                     change
@@ -860,6 +919,7 @@ impl Worker {
                     Ok(Request {
                         id,
                         job: Job::InspectDock(receiver),
+                        ..
                     }) => {
                         reviewed = None;
                         let result = crate::pairing::Review::open(receiver)
@@ -874,6 +934,7 @@ impl Worker {
                     Ok(Request {
                         id,
                         job: Job::Unpair(receiver, pid),
+                        ..
                     }) => {
                         let result = (|| -> Result<crate::pairing::Inventory> {
                             let review = reviewed.take().context("Check the receiver again.")?;
@@ -916,6 +977,7 @@ impl Worker {
                     Ok(Request {
                         id,
                         job: Job::Pair(receiver, kind),
+                        ..
                     }) => {
                         if let Some(reply) = state.stop_browser() {
                             send(reply);
@@ -933,7 +995,7 @@ impl Worker {
                             Err(e) => finish(id, Reply::Paired(Err(format!("{e:#}")))),
                         }
                     }
-                    Ok(Request { id, job }) => {
+                    Ok(Request { id, job, arrival }) => {
                         if let Err(e) = state
                             .check_keymap(&job)
                             .and_then(|()| state.before_lighting_change(&job))
@@ -950,6 +1012,7 @@ impl Worker {
                         let explicit_write = matches!(
                             job,
                             Job::Assign(..)
+                                | Job::RestoreKeys(..)
                                 | Job::Activate(..)
                                 | Job::Edit(..)
                                 | Job::Apply(..)
@@ -964,7 +1027,7 @@ impl Worker {
                         };
                         let result = match job {
                             Job::Report(facts) => Ok(state.report(*facts, &send)),
-                            job => state.dispatch(job),
+                            job => on_unit(arrival, || state.dispatch(job)),
                         };
                         match result {
                             Ok(reply) if inspecting.is_some() => {
@@ -987,6 +1050,10 @@ impl Worker {
                                         state.extra.get(pid).observed_key(),
                                     ));
                                 }
+                                finish(id, reply)
+                            }
+                            Ok(reply @ Reply::SettingsRestored(unit, _)) => {
+                                send(state.extra.reply(unit.pid, String::new()));
                                 finish(id, reply)
                             }
                             Ok(reply) => finish(id, reply),
@@ -1152,7 +1219,7 @@ fn reject_for_pairing(job: Job) -> Reply {
 fn aborted(job: Job, reason: String) -> Reply {
     match job {
         Job::HeadsetPresence(unit) => Reply::HeadsetPresence(unit, Err(reason)),
-        Job::RestoreHeadset(r) => Reply::HeadsetRestored(r.unit, Err(reason)),
+        Job::RestoreSettings(r) => Reply::SettingsRestored(r.unit, Err(reason)),
         Job::GamePresets(_) => Reply::Error(reason),
         Job::Pod(..) => Reply::Pod(Err(reason)),
         #[cfg(target_os = "linux")]
@@ -1169,7 +1236,7 @@ fn aborted(job: Job, reason: String) -> Reply {
         }),
         Job::Backlight(r) => Reply::Backlight(r.pid, Err(reason)),
         Job::Switch(_) => Reply::Switched(Err(reason)),
-        Job::Scene(_) | Job::StopScene(..) => Reply::Scene(Err(reason)),
+        Job::Scene(..) | Job::StopScene(..) => Reply::Scene(Err(reason)),
         #[cfg(windows)]
         Job::LightingOwner(pid, _) => Reply::LightingOwner(pid, Err(reason)),
         Job::Panel(pid) => Reply::Panel(pid, Err(reason)),
@@ -1250,7 +1317,37 @@ struct Session {
     // Background samples must never adopt a different slot or outside change.
     rate: Option<Polling>,
 }
+fn on_unit<T>(unit: Option<crate::catalog::units::Unit>, f: impl FnOnce() -> T) -> T {
+    match unit {
+        Some(unit) => crate::catalog::units::Scope::Device(unit).run(f),
+        None => f(),
+    }
+}
+
 impl Session {
+    fn arrival(&self, pid: u16) -> Option<crate::catalog::units::Unit> {
+        self.arrivals
+            .get(self.radios.get(&pid).unwrap_or(&pid))
+            .copied()
+    }
+    fn on_arrival(&self, job: &Job, unit: crate::catalog::units::Unit) -> bool {
+        job.profile_pid().and_then(|pid| self.arrival(pid)) == Some(unit)
+    }
+    fn current_request(&self, request: &Request) -> bool {
+        if let Some(unit) = request.arrival {
+            return self.on_arrival(&request.job, unit);
+        }
+        // A foreground link must never fall back to selecting by PID.
+        match &request.job {
+            Job::LiveButtons(r) => r.focus.is_none(),
+            Job::Sensitivity(r) => !matches!(r.trigger, sensitivity::Trigger::Focus(..)),
+            Job::Scene(group, arrivals) => self.scene_arrivals_match(group, arrivals),
+            Job::GamePresets(presets) => presets
+                .iter()
+                .all(|(&(pid, _), &(unit, _))| self.arrival(pid) == Some(unit)),
+            _ => true,
+        }
+    }
     fn forget_slot(&mut self) {
         // Do not restore the previous scene or rate into a different profile.
         self.observed_slot = None;
@@ -1289,9 +1386,7 @@ impl Session {
         }
         self.last_presence = Some(Instant::now());
         let found = crate::catalog::units::discover()?;
-        self.units = found.units;
-        self.arrivals = found.arrivals;
-        Ok(self.scan_usb(found.usb))
+        Ok(self.scan_usb(found))
     }
 
     // Check USB presence without reading settings or invalidating an in-flight
@@ -1311,11 +1406,7 @@ impl Session {
         (self.units != found.units
             || self.arrivals != found.arrivals
             || self.needs_scan(&found.usb))
-        .then(|| {
-            self.units = found.units;
-            self.arrivals = found.arrivals;
-            Ok(self.scan_usb(found.usb))
-        })
+        .then(|| Ok(self.scan_usb(found)))
     }
 
     fn needs_scan(&self, usb: &[u16]) -> bool {
@@ -1329,7 +1420,10 @@ impl Session {
             || (self.link.is_none() && ROUTES.iter().any(|r| usb.contains(&r.pid)))
     }
 
-    fn scan_usb(&mut self, usb: Vec<u16>) -> Inventory {
+    fn scan_usb(&mut self, found: crate::catalog::units::Discovery) -> Inventory {
+        let usb = found.usb;
+        self.units = found.units;
+        let previous = std::mem::replace(&mut self.arrivals, found.arrivals);
         self.live.invalidate();
         self.last_scan = Some(Instant::now());
         self.usb.clone_from(&usb);
@@ -1346,7 +1440,13 @@ impl Session {
             if *pid == crate::catalog::display::FAST && lost_stand {
                 return true;
             }
-            self.radios.get(pid) != radios.get(pid)
+            !crate::catalog::units::same_arrival(
+                *pid,
+                &previous,
+                &self.radios,
+                &self.arrivals,
+                &radios,
+            )
         };
         let mut devices = usb.clone();
         devices.extend(radios.keys().copied());
@@ -1583,9 +1683,11 @@ impl Session {
                 ));
             }
             Job::Report(facts) => return Ok(self.report(*facts, &|_| {})),
-            Job::Scene(request) => {
+            Job::Scene(request, arrivals) => {
                 let names: Vec<_> = request.targets.keys().map(|t| t.name()).collect();
-                let result = self.play_group(request).map_err(|e| format!("{e:#}"));
+                let result = self
+                    .play_group(request, &arrivals)
+                    .map_err(|e| format!("{e:#}"));
                 crate::report::log::lighting(started(&names.join(", "), &result));
                 return Ok(Reply::Scene(result));
             }
@@ -1619,7 +1721,7 @@ impl Session {
                 return Ok(self.extra.reply(
                     rule.pid,
                     match result {
-                        Ok(()) => "Smart Polling is active for this session.".into(),
+                        Ok(()) => "Smart Polling is active for this profile.".into(),
                         Err(e) => format!("Could not start Smart Polling. {e:#}"),
                     },
                 ));
@@ -1866,16 +1968,41 @@ impl Session {
                 };
                 return Ok(Reply::HeadsetPresence(unit, result));
             }
-            Job::RestoreHeadset(request) => {
+            Job::RestoreSettings(request) => {
                 let unit = request.unit;
-                let result = if self.arrivals.get(&unit.pid) == Some(&unit) {
+                let pid = unit.pid;
+                let receiver = self.radios.get(&pid).copied().unwrap_or(pid);
+                let result = if let Some(&master) = self.arrivals.get(&receiver) {
+                    let lighting = !self.lighting_disabled
+                        && !self.games.active()
+                        && !self
+                            .panels
+                            .tokens()
+                            .any(|(o, _)| o == crate::studio::Output::Product(pid))
+                        && !self.adaptive.status().contains_key(&pid);
+                    #[cfg(windows)]
+                    let lighting = lighting && self.require_app_lighting(pid).is_ok();
+                    let dim = request.rules.lighting.clone().filter(|_| lighting);
                     self.extra
-                        .restore_headset(request)
+                        .restore_settings(*request, master, &self.radios, lighting)
+                        .and_then(|count| {
+                            if let Some(settings) = dim {
+                                self.adaptive.change(
+                                    scenes::adaptive::Request {
+                                        pid,
+                                        target: Some(settings),
+                                    },
+                                    &mut self.panels,
+                                    &self.radios,
+                                )?;
+                            }
+                            Ok(count)
+                        })
                         .map_err(|e| format!("{e:#}"))
                 } else {
-                    Err("Headset connection changed".into())
+                    Err("Device connection changed".into())
                 };
-                return Ok(Reply::HeadsetRestored(unit, result));
+                return Ok(Reply::SettingsRestored(unit, result));
             }
             Job::GamePresets(request) => {
                 return Ok(Reply::GamePresets(
@@ -2067,11 +2194,19 @@ impl Session {
                 return Ok(Reply::OnboardStored(review));
             }
             Job::ReadTracking => return Ok(Reply::Tracking(l.read_tracking()?)),
-            Job::Tracking(old, next) => {
+            Job::Tracking(pid, old, next) => {
+                anyhow::ensure!(
+                    l.pid == pid,
+                    "The mouse connection changed. Read the sensor again."
+                );
                 l.apply_tracking(&old, &next)?;
                 "Tracking distance applied and verified".to_owned()
             }
-            Job::ReadKeys(wanted) => {
+            Job::ReadKeys(pid, wanted) => {
+                anyhow::ensure!(
+                    pid == l.pid,
+                    "The mouse connection changed. Refresh the device."
+                );
                 scan = Some(wanted);
                 "Button scan complete".to_owned()
             }
@@ -2080,14 +2215,41 @@ impl Session {
                     self.observed_slot == Some(request.from.id),
                     "Onboard profile changed. Refresh the mouse before switching."
                 );
+                let local_lights = self.local_profile.as_ref().is_some_and(|previous| {
+                    previous.on_slot(&request.from) && previous.lighting.is_some()
+                });
                 let Some(applied) = request.apply(l, allow_upload, &mut self.local_profile)? else {
                     return Ok(Reply::ActivationUpload(request));
                 };
+                if local_lights {
+                    self.lighting.stop(l, Target::Mouse)?;
+                    self.live.stop(l, Target::Mouse)?;
+                }
                 activation = Some(request);
                 keys = applied;
                 String::new()
             }
+            Job::RestoreKeys(pid, slot, mut profile, local) => {
+                anyhow::ensure!(
+                    l.pid == pid
+                        && self.observed_slot == Some(slot.id)
+                        && self.local_profile.is_none(),
+                    "The active profile changed before restoring buttons"
+                );
+                l.restore_slot_keys(slot, &mut profile, &local)?;
+                keys = KeyRead::Applied {
+                    resolved: profile.maps,
+                    local,
+                };
+                "Checked saved button assignments".into()
+            }
             Job::Assign(request, allow_upload) => {
+                if let EditTarget::Overlay(key) = &request.target {
+                    anyhow::ensure!(
+                        self.local_profile.as_ref().is_some_and(|s| s.on_slot(key)),
+                        "Select the local profile again"
+                    );
+                }
                 anyhow::ensure!(
                     self.observed_slot == Some(request.target.slot()),
                     "Onboard profile changed. Refresh the mouse before assigning a button."
@@ -2095,7 +2257,7 @@ impl Session {
                 let Some(binding) = request.apply(l, allow_upload)? else {
                     return Ok(Reply::AssignmentUpload(request));
                 };
-                if matches!(request.target, EditTarget::Live(_))
+                if matches!(request.target, EditTarget::Live(_) | EditTarget::Overlay(_))
                     && let Some(local) = &mut self.local_profile
                     && binding.kind != ActionKind::SavedSetting
                 {
@@ -2108,7 +2270,44 @@ impl Session {
                 };
                 "Button updated and verified".into()
             }
+            Job::Apply(Area::Sensor, p, _)
+                if matches!(
+                    edit,
+                    Some((_, EditTarget::Overlay(_), Fields { dpi: true, .. }))
+                ) =>
+            {
+                let Some((pid, EditTarget::Overlay(key), fields)) = edit else {
+                    unreachable!()
+                };
+                anyhow::ensure!(
+                    pid == l.pid
+                        && p.target == Target::Mouse
+                        && self.observed_slot == Some(key.id)
+                        && fields
+                            == (Fields {
+                                dpi: true,
+                                ..Fields::default()
+                            }),
+                    "The active local sensitivity changed. Check the profile."
+                );
+                let dpi = p
+                    .stages
+                    .get(p.active)
+                    .copied()
+                    .context("No active sensitivity stage")?;
+                self.local_profile
+                    .as_mut()
+                    .context("Select the local profile again")?
+                    .change_dpi(l, &key, dpi)?;
+                "Local sensitivity applied and verified".into()
+            }
             Job::Apply(area, mut p, local) => {
+                if let Some((_, EditTarget::Overlay(key), _)) = &edit {
+                    anyhow::ensure!(
+                        self.local_profile.as_ref().is_some_and(|s| s.on_slot(key)),
+                        "Select the local profile again"
+                    );
+                }
                 [p.hz, p.game_hz] = p.rates(l.pid);
                 // Nothing below this gate may allocate a macro, stop a scene,
                 // or touch a setting until all requested controls pass.
@@ -2164,11 +2363,23 @@ impl Session {
                 l.apply_prepared(check, &p)
                     .context("Apply stopped. Earlier changes may have taken effect")?;
                 if matches!(area, Area::Lights | Area::All) {
-                    self.live.start(l, &p, self.power.0)?;
+                    let local = if matches!(edit, Some((_, EditTarget::Overlay(_), _))) {
+                        self.local_profile.as_mut()
+                    } else {
+                        None
+                    };
+                    let zones = local
+                        .as_ref()
+                        .map_or(0, |s| s.lighting.unwrap_or_default() | fields.zones);
+                    self.live
+                        .start_with_local_zones(l, &p, self.power.0, zones)?;
                     if let Err(e) = self.lighting.enable(l, &p) {
                         let _ = self.live.stop(l, p.target);
                         return Err(e)
                             .context("Lighting applied. Automatic brightness could not start");
+                    }
+                    if let Some(state) = local {
+                        state.lighting = Some(zones);
                     }
                 }
                 if fields.rate || fields.policy || fields.cap || fields.low {
@@ -2249,6 +2460,11 @@ impl Session {
             anyhow::bail!("Onboard profile changed during the request. Refreshing the mouse.");
         }
         s.rules = self.lighting.options();
+        if let Some(active) = &self.local_profile
+            && !self.lighting_disabled
+        {
+            active.read_lights(l, &mut s)?;
+        }
         self.live.overlay(&mut s.profile);
         let observed = Polling::from_snapshot(l.polling_route(), &s);
         if self.policy.is_some() && self.rate != observed {
@@ -2383,6 +2599,21 @@ impl Session {
 mod delivery_tests {
     use super::*;
     #[test]
+    fn replug_or_different_master_invalidates_a_queued_activation() {
+        use crate::catalog::units::Unit;
+        let old = Unit::new(DOCK, b"receiver", 1);
+        let mut state = Session::default();
+        let job = Job::Open(DONGLE);
+        state.radios.insert(DONGLE, DOCK);
+        state.arrivals.insert(DOCK, old);
+        assert!(state.on_arrival(&job, old));
+        state.arrivals.insert(DOCK, Unit::new(DOCK, b"receiver", 2));
+        assert!(!state.on_arrival(&job, old));
+        state.arrivals.insert(DOCK, old);
+        state.radios.clear();
+        assert!(!state.on_arrival(&job, old));
+    }
+    #[test]
     fn listener_commands_and_shutdown_never_consume_a_ui_request_id() -> Result<()> {
         // Inspect the queue without starting a thread or opening a device.
         let (tx, commands) = channel();
@@ -2415,6 +2646,86 @@ mod delivery_tests {
         drop(commands);
         assert!(host.legacy_keys(0x011a, &target).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn linked_input_requires_the_queued_mouse_or_receiver_arrival() -> Result<()> {
+        use crate::catalog::{PRODUCTS, units::Unit};
+        use crate::product::{Assignment, Layers};
+        let pid = 0xa8;
+        let target = foreground::Target {
+            app: "example".into(),
+            window: 0,
+        };
+        let mut layers = Layers::default();
+        layers[0].insert(
+            "side-2-KEY_2".into(),
+            Assignment {
+                binding: Binding::new(ActionKind::Disabled),
+                name: None,
+            },
+        );
+        let plan = side_buttons::Plan::for_profile(&PRODUCTS[&pid], &layers, Some(6))?.unwrap();
+        let buttons = Job::LiveButtons(side_buttons::Request {
+            plan,
+            focus: Some((target.clone(), Default::default())),
+        });
+        let dpi = Job::Sensitivity(sensitivity::Request {
+            sensor: sensitivity::Sensor::new(pid).unwrap(),
+            action: sensitivity::Action::Clutch([800, 800]),
+            trigger: sensitivity::Trigger::Focus(target, Default::default()),
+            expected: Some(1),
+        });
+        for job in [buttons, dpi] {
+            let mut state = Session::default();
+            let mut request = Request {
+                id: RequestId(1),
+                job,
+                arrival: None,
+            };
+            assert_eq!(request.job.profile_pid(), Some(pid));
+            let direct = Unit::new(pid, b"mouse", 1);
+            state.arrivals.insert(pid, direct);
+            assert!(!state.current_request(&request));
+            request.arrival = Some(direct);
+            assert!(state.current_request(&request));
+            let receiver = Unit::new(DOCK, b"receiver", 1);
+            state.radios.insert(pid, DOCK);
+            state.arrivals.insert(DOCK, receiver);
+            assert!(!state.current_request(&request));
+            request.arrival = Some(receiver);
+            assert!(state.current_request(&request));
+            state.arrivals.insert(DOCK, Unit::new(DOCK, b"receiver", 2));
+            assert!(!state.current_request(&request));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn linked_game_presets_cannot_follow_a_replug_or_a_changed_receiver() {
+        use crate::catalog::{game_audio, units::Unit};
+        let pid = 1383;
+        let old = Unit::new(pid, b"headset", 1);
+        let new = Unit::new(pid, b"headset", 2);
+        let request = |unit| Request {
+            id: RequestId(1),
+            job: Job::GamePresets([((pid, game_audio::Output), (unit, "Movie".into()))].into()),
+            arrival: None,
+        };
+        let mut state = Session::default();
+        state.arrivals.insert(pid, old);
+        let queued = request(old);
+        assert!(state.current_request(&queued));
+        state.arrivals.insert(pid, new);
+        assert!(!state.current_request(&queued));
+        assert!(state.current_request(&request(new)));
+        let receiver = Unit::new(DOCK, b"receiver", 1);
+        state.radios.insert(pid, DOCK);
+        state.arrivals.insert(DOCK, receiver);
+        assert!(!state.current_request(&request(new)));
+        assert!(state.current_request(&request(receiver)));
+        state.arrivals.remove(&DOCK);
+        assert!(!state.current_request(&request(receiver)));
     }
 
     #[test]
@@ -2453,7 +2764,7 @@ mod delivery_tests {
         };
         assert!(!s.needs_scan(&[0xa7, DOCK]));
         assert!(s.needs_scan(&[DOCK]));
-        assert!(s.scan_usb(vec![]).usb.is_empty());
+        assert!(s.scan_usb(Default::default()).usb.is_empty());
         assert!(s.link.is_none());
         assert_eq!(s.power, (None, false));
         assert!(s.needs_scan(&[DOCK]));
@@ -2529,7 +2840,7 @@ mod delivery_tests {
         let upload = worker
             .submit(Job::Upload(Sequence::default(), None))
             .unwrap();
-        let read = worker.submit(Job::ReadKeys(BTreeMap::new())).unwrap();
+        let read = worker.submit(Job::ReadKeys(DOCK, BTreeMap::new())).unwrap();
         for expected in [apply, upload, read] {
             let event = worker.rx.recv_timeout(Duration::from_secs(3)).unwrap();
             assert_eq!(event.completed, Some(expected));

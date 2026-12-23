@@ -437,6 +437,8 @@ mod tests {
         let mut app = App::workspace(&Context::default());
         app.online = false;
         app.hardware.connected.push(PID);
+        let unit = |arrival| crate::catalog::units::Unit::new(PID, b"keyboard", arrival);
+        app.hardware.arrivals.insert(PID, unit(1));
         let panel = crate::catalog::scenes::Panel::foreign_sample(PID);
         app.studio.panel_sample(PID, panel);
         let out = Output::Product(crate::catalog::PRODUCTS[&PID].model);
@@ -460,15 +462,16 @@ mod tests {
         // The button asks. Nothing is sent before the answer.
         app.send_studio(false);
         assert!(app.asking());
-        let Some(crate::worker::Job::Scene(group)) = app.confirmation.take() else {
+        let Some(crate::worker::Job::Scene(group, arrivals)) = app.confirmation.take() else {
             panic!("no question");
         };
         assert!(group.takeover && group.targets.contains_key(&out));
+        assert_eq!(arrivals[&PID], unit(1));
         assert!(app.starting().is_none());
         assert!(app.desk.prefs.studio.asked.is_some());
         assert!(app.desk.prefs.studio.sent.is_none());
         // Unplugging a device closes the question and forgets it.
-        app.confirmation = Some(crate::worker::Job::Scene(group));
+        app.confirmation = Some(crate::worker::Job::Scene(group, arrivals));
         app.disconnect_catalog(PID);
         assert!(app.confirmation.is_none());
         assert!(!app.asking() && app.starting().is_none());

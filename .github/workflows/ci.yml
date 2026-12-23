@@ -4,19 +4,72 @@ on:
   push:
     branches: [main]
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review, labeled]
   workflow_dispatch:
 
 permissions:
   contents: read
 
+# Supersede older automatic checks on the same PR. Labels must never cancel a
+# running check, and a requested build should finish for the revision it tested.
+concurrency:
+  group: native-${{ github.event_name == 'pull_request' && github.event.action != 'labeled' && format('pr-{0}', github.event.number) || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' && github.event.action != 'labeled' }}
+
 jobs:
+  plan:
+    if: github.event.action != 'labeled' || github.event.label.name == 'ci:full' || github.event.label.name == 'build:all'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      mode: ${{ steps.select.outputs.mode }}
+    steps:
+      # Compare the entire push, or the PR merge result against its first parent.
+      # A sparse checkout keeps product artwork out of this job.
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        if: github.event_name != 'workflow_dispatch' && github.event.action != 'labeled'
+        with:
+          persist-credentials: false
+          sparse-checkout: .github
+          fetch-depth: ${{ github.event_name == 'pull_request' && 2 || 0 }}
+      - id: select
+        name: Select checks
+        shell: bash
+        env:
+          BASE: ${{ github.event_name == 'pull_request' && 'HEAD^1' || github.event.before }}
+          DRAFT: ${{ github.event.pull_request.draft }}
+          LABEL: ${{ github.event.label.name }}
+        run: |
+          # Only the label just added counts. Later commits use the normal rules.
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch || "$LABEL" == build:all ]]; then
+            mode=build
+          elif [[ "$LABEL" == ci:full ]]; then
+            mode=full
+          elif git rev-parse --verify --quiet "$BASE^{commit}" >/dev/null &&
+               git diff --quiet --no-renames "$BASE" HEAD -- . \
+                 ':(exclude,glob)*.md' ':(exclude,glob)docs/**/*.md' \
+                 ':(exclude,glob)assets/**/README.md' ':(exclude)drivers/windows/README.md'; then
+            git diff --check "$BASE" HEAD
+            mode=docs
+          elif [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            mode=build
+          elif [[ "$DRAFT" == true ]]; then
+            mode=quick
+          else
+            mode=full
+          fi
+          echo "mode=$mode" >> "$GITHUB_OUTPUT"
+          echo "Selected **$mode** for \`$GITHUB_SHA\`." >> "$GITHUB_STEP_SUMMARY"
+
   test:
+    needs: plan
+    if: needs.plan.outputs.mode != 'docs'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, ubuntu-24.04, macos-15]
+        os: ${{ fromJSON(needs.plan.outputs.mode == 'quick' && '["ubuntu-24.04"]' || '["windows-latest","ubuntu-24.04","macos-15"]') }}
     env:
       CARGO_PROFILE_DEV_DEBUG: 0
       RUSTUP_TOOLCHAIN: 1.95.0
@@ -35,7 +88,7 @@ jobs:
 
       # Build unsigned candidates. Release signatures are created offline.
       - name: Build Windows and Linux binaries
-        if: github.event_name != 'pull_request' && runner.os != 'macOS'
+        if: needs.plan.outputs.mode == 'build' && runner.os != 'macOS'
         shell: bash
         run: |
           cargo build --release --locked --offline
@@ -46,7 +99,7 @@ jobs:
             cp target/release/UnSynapsed candidates/UnSynapsed-Linux-x64
           fi
       - name: Build Apple Silicon and Intel binaries
-        if: github.event_name != 'pull_request' && runner.os == 'macOS'
+        if: needs.plan.outputs.mode == 'build' && runner.os == 'macOS'
         run: |
           rustup target add x86_64-apple-darwin
           mkdir candidates
@@ -59,7 +112,7 @@ jobs:
             codesign --verify "$out"
           done
       - name: Check binary sizes for the updater
-        if: github.event_name != 'pull_request'
+        if: needs.plan.outputs.mode == 'build'
         shell: bash
         run: |
           for file in candidates/UnSynapsed-*; do
@@ -72,9 +125,9 @@ jobs:
             fi
           done
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        if: github.event_name != 'pull_request'
+        if: needs.plan.outputs.mode == 'build'
         with:
-          name: candidates-${{ runner.os }}
+          name: ${{ github.event_name == 'pull_request' && format('test-pr-{0}', github.event.number) || 'candidates' }}-${{ runner.os }}
           path: candidates/
           if-no-files-found: error
           retention-days: 5

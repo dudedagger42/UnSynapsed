@@ -557,6 +557,17 @@ mod tests {
         assert_eq!(Rule::saved(235, &set).len(), 1);
         assert!(Rule::saved(234, &set).is_empty());
         assert!(Rule::saved(45061, &set).is_empty());
+
+        set.copy_active("Office".into(), true);
+        assert_eq!(Rule::saved(235, &set).len(), 1);
+        let mut draft = Game::saved(&set, "Button4", false).unwrap().clone();
+        draft.approved_for = None;
+        set.copy_active("Clone".into(), false);
+        assert!(Rule::saved(235, &set).is_empty());
+        assert_eq!(Game::saved(&set, "Button4", false), Some(&draft));
+        assert!(stage(&set).confirm(target, bytes, &mut set));
+        set.selected = "Office".into();
+        assert_eq!(Rule::saved(235, &set).len(), 1);
     }
     #[test]
     fn reports_preserve_direction_and_reject_out_of_range_values() {

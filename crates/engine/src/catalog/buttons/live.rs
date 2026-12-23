@@ -12,7 +12,9 @@ use crate::{
 use anyhow::{Context, Result, bail, ensure};
 use std::collections::BTreeMap;
 mod manual;
+mod reconnect;
 pub use manual::Applied;
+pub use reconnect::ConfirmedButton;
 
 pub(super) fn side_plate(pid: u16, id: u8) -> Option<u8> {
     if !matches!(pid, 0x67 | 0x8f | 0x90 | 0xa7 | 0xa8) {
@@ -82,10 +84,46 @@ impl Plan {
         self.keys.len()
     }
     pub fn labels(&self) -> Vec<String> {
-        self.keys.iter().map(|k| k.label.clone()).collect()
+        self.keys
+            .iter()
+            .map(|k| {
+                if k.shift {
+                    format!("Hypershift + {}", k.label)
+                } else {
+                    k.label.clone()
+                }
+            })
+            .collect()
     }
     pub fn selection(&self) -> Option<&str> {
         self.manual.as_ref().map(|(s, _)| s.as_str())
+    }
+    /// Only the live outputs belong to a local profile. On a new connection
+    /// the worker checks the newly observed slot, plate and macro bodies
+    /// again. Never reuse an old slot as authority for a live write.
+    pub fn local_inputs(&self) -> impl serde::Serialize + '_ {
+        (self.pid, self.plate, &self.keys, self.dpi)
+    }
+    /// Allow a single verified edit to advance an existing approval. A
+    /// different profile, layer, plate or unrelated key must not ride along.
+    pub fn revises(&self, old: &Self, button: Option<Target>) -> bool {
+        if self.pid != old.pid || self.manual != old.manual || self.expected_key != old.expected_key
+        {
+            return false;
+        }
+        let Some(target) = button else {
+            return self.dpi != old.dpi && self.keys == old.keys && self.plate == old.plate;
+        };
+        let other = |k: &&Key| k.id != target.id || k.shift != target.shift;
+        target.pid == self.pid
+            && self.dpi == old.dpi
+            && self.keys != old.keys
+            && self
+                .keys
+                .iter()
+                .filter(other)
+                .eq(old.keys.iter().filter(other))
+            && (self.plate == old.plate || side_plate(target.pid, target.id).is_some())
     }
     pub fn for_profile(p: &Product, layers: &Layers, plate: Option<u8>) -> Result<Option<Self>> {
         Self::build(p, layers, plate, None, None)
@@ -299,6 +337,30 @@ pub struct Active {
     changed: Vec<Change>,
 }
 impl Active {
+    fn overlay(
+        mut link: Link,
+        slot: Option<u8>,
+        plate: Option<u8>,
+        focus: Option<Focus>,
+    ) -> Result<Self> {
+        // Mouse slot 1 is fixed. Another controller can replace a user
+        // slot without changing its number while a program has focus.
+        let (key, driver) = if let Some(id) = slot.filter(|&id| id > 1) {
+            let (key, driver) = onboard::active_key(&mut link, id)?;
+            (Some(key), driver)
+        } else {
+            (None, onboard::driver_mode(&mut link, MOUSE)?)
+        };
+        Ok(Self {
+            link,
+            slot,
+            key,
+            plate,
+            driver,
+            focus,
+            changed: vec![],
+        })
+    }
     pub fn pid(&self) -> u16 {
         self.link.pid
     }
@@ -490,16 +552,7 @@ impl Request {
             profiles.insert(pid, state);
             return Ok(None);
         }
-        let driver = onboard::driver_mode(&mut link, MOUSE)?;
-        let mut live = Active {
-            link,
-            slot,
-            key: None,
-            plate: plan.plate,
-            driver,
-            focus,
-            changed: vec![],
-        };
+        let mut live = Active::overlay(link, slot, plan.plate, focus)?;
         if live.current()
             && let Err(error) = live.write(plan.keys, &[])
         {

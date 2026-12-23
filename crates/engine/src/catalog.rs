@@ -10,13 +10,14 @@ pub mod advanced;
 pub(crate) mod asrock;
 mod audio;
 pub mod audio_presence;
-pub mod audio_restore;
 pub mod backlight;
 pub mod bands;
 pub mod ble;
 pub mod buttons;
 pub mod calibration;
 pub mod camera;
+#[cfg(test)]
+mod device_files;
 #[cfg(windows)]
 mod devnode;
 pub mod display;
@@ -49,6 +50,7 @@ pub mod power;
 pub mod presets;
 pub mod prompts;
 pub mod quick_lighting;
+pub mod restore;
 pub mod room_lights;
 pub mod saved;
 pub mod scenes;
@@ -1932,7 +1934,13 @@ impl Control {
     }
     fn change(self, l: &mut Link, old: Value, new: Value) -> Result<()> {
         // One field per confirmation. Never retry an ambiguous write.
-        ensure!(old != new, "No change");
+        ensure!(
+            old != new
+                || self
+                    .saved_polling()
+                    .is_some_and(|(_, saved)| matches!(new, Value::Polling(hz) if hz != saved)),
+            "No change"
+        );
         let slot = self.edit_slot(l)?;
         if self == Self::Ports {
             return strips::Ports::change(l, old, new);
@@ -2379,7 +2387,13 @@ pub(crate) fn report_controls(p: &Product, link: &mut Link) -> (Result<Option<u8
 fn verified_controls(p: &Product, link: &mut Link) -> Result<(Option<u8>, Readings)> {
     let receiver = link.io.paired_receiver();
     let slot = onboard::baseline(link)?;
-    let values = read_controls(p, link);
+    let mut values = read_controls(p, link);
+    for (control, reading) in &mut values {
+        if matches!(reading, Ok(Value::Polling(_))) {
+            // A missing stored response does not invalidate a valid live GET.
+            *control = control.observe_polling(link).unwrap_or(*control);
+        }
+    }
     ensure!(
         onboard::baseline(link)? == slot,
         "Profile switched during read. Refresh the device."
@@ -3969,7 +3983,7 @@ mod tests {
     }
 
     #[test]
-    fn blackshark_rejects_absent_headsets_and_invalid_values_before_writing() {
+    fn blackshark_rejects_absent_reconnect_and_invalid_values_before_writing() {
         let mut sim = headset();
         sim.values.insert((0, 0x38, 0, 0), vec![0]);
         sim.values.insert((7, 0, 0, 0), vec![0, 101]);
@@ -4085,6 +4099,101 @@ mod tests {
             regions(&mut link, 0xff).unwrap(),
             [Control::Zone { tx: 0xff, zone: 15 }]
         );
+    }
+
+    #[test]
+    fn blackwidow_short_mode_is_scoped_to_matching_routes() {
+        for (pid, tx) in [(0x028d, 0x1f), (0x02b4, 0xff), (0x0258, 0), (0x0295, 0)] {
+            let mut sim = Simulated::default();
+            let writes = sim.writes.clone();
+            sim.values.insert((0, 4, 0, 0), vec![3]);
+            let mut link = Link {
+                pid,
+                io: Box::new(sim),
+            };
+            assert!(onboard::driver_mode(&mut link, tx).is_err());
+            assert!(writes.borrow().is_empty());
+        }
+    }
+
+    #[test]
+    fn keyboard_spectrum_ignores_only_the_unused_live_backlight_palette() -> Result<()> {
+        let effect = |tx, mask| Control::Effect { tx, zone: 5, mask };
+        let spectrum = effect(0x1f, 1 << 3);
+        let report = vec![0, 5, 3, 0, 0, 1, 17, 22, 254];
+        let device = |pid, slot, bytes| {
+            let mut sim = Simulated::default();
+            sim.values.insert((15, 2, slot, 5), bytes);
+            Link {
+                pid,
+                io: Box::new(sim),
+            }
+        };
+        let mut link = device(0x028d, 0, report.clone());
+        assert_eq!(spectrum.read(&mut link)?, Value::Effect(3, [0; 3]));
+        assert!(effect(0x1f, 1 << 1).read(&mut link).is_err());
+        assert!(effect(0x3f, 1 << 3).read(&mut link).is_err());
+        // A shared keyboard protocol alone is not evidence that another
+        // device can restore this effect with the unused palette removed.
+        for p in PRODUCTS.values().filter(|p| {
+            p.pid != 0x028d && p.family == "Keyboard" && p.controls.contains(&Control::Chroma(0x1f))
+        }) {
+            assert!(
+                spectrum
+                    .read(&mut device(p.pid, 0, report.clone()))
+                    .is_err()
+            );
+        }
+        for bytes in [
+            vec![0, 5, 3, 0, 0, 1, 0, 0],
+            vec![0, 5, 3, 0, 0, 2, 0, 0, 1],
+            vec![0, 5, 3, 1, 0, 1, 0, 0, 1],
+            vec![0, 5, 3, 0, 4, 1, 255, 0, 0],
+            vec![0, 4, 3, 0, 0, 1, 0, 0, 1],
+            vec![1, 5, 3, 0, 0, 1, 0, 0, 1],
+        ] {
+            assert!(spectrum.read(&mut device(0x028d, 0, bytes)).is_err());
+        }
+        let mut stored = report.clone();
+        stored[0] = 1;
+        assert!(spectrum.read_at(&mut device(0x028d, 1, stored), 1).is_err());
+        assert!(spectrum.read(&mut device(0x0f52, 0, report)).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn blackwidow_can_change_startup_spectrum_to_static_without_touching_brightness() -> Result<()>
+    {
+        let pid = 0x028d;
+        let mut sim = Simulated::default();
+        let writes = sim.writes.clone();
+        sim.values.insert((15, 0, 0, 0), vec![5, 1, 1, 1, 18]);
+        sim.values
+            .insert((15, 2, 0, 5), vec![0, 5, 3, 0, 0, 1, 255, 0, 0]);
+        sim.values.insert((15, 4, 0, 5), vec![0, 5, 102]);
+        let mut link = Link {
+            pid,
+            io: Box::new(sim),
+        };
+        let allowed: Vec<_> = read_controls(&PRODUCTS[&pid], &mut link)
+            .into_iter()
+            .filter_map(|(c, v)| v.ok().map(|v| (c, v)))
+            .collect();
+        assert!(allowed.iter().any(|(_, v)| *v == Value::Effect(3, [0; 3])));
+        assert!(writes.borrow().is_empty());
+        let plan = quick_lighting::Plan::build(
+            pid,
+            &allowed,
+            None,
+            Some(Value::Effect(1, [0, 192, 192])),
+        )?;
+        let mut session = Session(Some((link, allowed)), None, Some(1));
+        session.apply_quick_lighting(plan)?;
+        assert_eq!(
+            *writes.borrow(),
+            [vec![0x1f, 15, 2, 0, 5, 1, 0, 0, 1, 0, 192, 192]]
+        );
+        Ok(())
     }
 
     #[test]

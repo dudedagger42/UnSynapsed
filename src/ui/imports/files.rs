@@ -6,12 +6,59 @@ use crate::ui::{
     file_browser::{Browser, Kind},
     games::device_name,
 };
+use std::collections::BTreeMap;
+
+// Portable profiles reference local macros by name. An explicit onboard ID
+// is a different choice, even when a local macro happens to have its label.
+type Confirmations = BTreeMap<String, BTreeMap<String, bool>>;
+
+fn local_copies(lib: &Library, model: u16, mut verified: BTreeMap<u16, Sequence>) -> Confirmations {
+    let mut checks = Confirmations::new();
+    if model != WIRED {
+        return checks;
+    }
+    let local: BTreeMap<_, _> = lib.macros.iter().map(|m| (&m.name, m)).collect();
+    verified.retain(|_, seq| {
+        local.get(&seq.name).is_some_and(|m| {
+            m.resolved(&lib.macros)
+                .is_ok_and(|resolved| resolved.as_ref() == seq)
+        })
+    });
+    for p in lib.profiles.iter().filter(|p| p.target == Target::Mouse) {
+        for (key, name) in &p.macro_names {
+            if let Some(b) = p.maps.get(key)
+                && b.kind.is_macro()
+                && b.value != 0
+                && local.contains_key(name)
+                && verified.get(&b.value).is_none_or(|seq| &seq.name != name)
+            {
+                checks
+                    .entry(p.name.clone())
+                    .or_default()
+                    .insert(name.clone(), false);
+            }
+        }
+    }
+    checks
+}
+
+fn confirmed(file: &File, checks: &Confirmations) -> bool {
+    file.options.rows.iter().filter(|p| p.enabled).all(|p| {
+        checks.get(&p.name).is_none_or(|row| {
+            p.assignments
+                .iter()
+                .filter(|m| m.enabled)
+                .all(|m| row.get(&m.name) != Some(&false))
+        })
+    })
+}
 
 #[derive(Default)]
 pub(super) struct Picker {
     expected: Option<u16>,
     file: Option<File>,
     exporting: bool,
+    confirmations: Confirmations,
     path: String,
     browser: Browser,
 }
@@ -29,19 +76,43 @@ fn open(path: PathBuf, expected: Option<u16>) -> Dialog {
 }
 
 impl Picker {
-    fn create(before: Library, model: u16, warnings: Vec<String>) -> Dialog {
+    fn import(expected: Option<u16>) -> Dialog {
+        Dialog::Profiles(Box::new(Self {
+            expected,
+            ..Self::default()
+        }))
+    }
+
+    fn create(
+        before: Library,
+        model: u16,
+        warnings: Vec<String>,
+        selected: Option<String>,
+        verified: BTreeMap<u16, Sequence>,
+    ) -> Dialog {
         start(Phase::Reading, move || {
             let mut file = File::library(&before, model)?;
+            if let Some(name) = &selected {
+                for row in &mut file.options.rows {
+                    row.select(row.name == *name);
+                }
+                anyhow::ensure!(
+                    file.options.rows.iter().filter(|row| row.enabled).count() == 1,
+                    "{STALE_PROFILE}"
+                );
+            }
             file.options.warnings.extend(warnings);
             Ok(Transfer::File(Box::new(Self {
+                expected: selected.map(|_| model),
                 file: Some(file),
                 exporting: true,
+                confirmations: local_copies(&before, model, verified),
                 path: crate::storage::exports()?.display().to_string(),
                 ..Self::default()
             })))
         })
     }
-    fn options(ui: &mut Ui, file: &mut File) {
+    fn options(ui: &mut Ui, file: &mut File, checks: &mut Confirmations) {
         let vendor = file.vendor();
         let o = &mut file.options;
         let count = o.rows.iter().filter(|c| c.enabled).count();
@@ -71,6 +142,12 @@ impl Picker {
                     ui.indent("macro-assignments", |ui| {
                         for m in &mut p.assignments {
                             ui.checkbox(&mut m.enabled, &m.name);
+                            if m.enabled
+                                && let Some(allow) = checks.get_mut(&p.name).and_then(|row| row.get_mut(&m.name))
+                            {
+                                caption(ui, "The onboard macro may differ. To read it directly, use Export slot.");
+                                ui.checkbox(allow, format!("Use the local copy of “{}”", m.name));
+                            }
                         }
                     });
                 }
@@ -146,9 +223,12 @@ impl Picker {
                     self.browser.path_row(ui, &mut self.path, Kind::Profiles, "Profile file path");
                 }
                 if let Some(file) = self.file.as_mut() {
-                    Self::options(ui, file);
+                    Self::options(ui, file, &mut self.confirmations);
                     let o = &file.options;
-                    ok = o.rows.iter().any(|p| p.enabled) && (!o.movement || o.screen.iter().all(|n| *n > 0)) && (!self.exporting || !self.path.trim().is_empty());
+                    ok = o.rows.iter().any(|p| p.enabled)
+                        && (!o.movement || o.screen.iter().all(|n| *n > 0))
+                        && (!self.exporting || !self.path.trim().is_empty())
+                        && confirmed(file, &self.confirmations);
                 }
             });
         let picking = matches!(self.browser, Browser::Native(..));
@@ -182,9 +262,21 @@ impl Picker {
     ) -> Dialog {
         match action {
             Action::OpenFile(path) => open(path, self.expected),
-            Action::CheckFile if self.file.is_some() => {
+            Action::CheckFile
+                if self
+                    .file
+                    .as_ref()
+                    .is_some_and(|file| confirmed(file, &self.confirmations)) =>
+            {
                 let file = self.file.take().unwrap();
                 if self.exporting {
+                    if let Some(model) = self.expected
+                        && file.options.rows.iter().any(|row| {
+                            row.enabled && saved_profile(lib, model, &row.name) != Some(model)
+                        })
+                    {
+                        return Dialog::Message(STALE_PROFILE.into());
+                    }
                     let dir = file_browser::input_path(&self.path).to_owned();
                     start(Phase::Writing, move || {
                         anyhow::ensure!(
@@ -208,6 +300,38 @@ impl Picker {
     }
 }
 
+const STALE_PROFILE: &str = "This profile is missing or its name is ambiguous. Reopen the profile menu and choose a saved profile.";
+
+// Resolve only an existing local entry. In particular, a device page can show
+// “Default” before this model has ever saved a profile.
+fn saved_profile(lib: &Library, pid: u16, name: &str) -> Option<u16> {
+    let model = PRODUCTS.get(&pid)?.model;
+    if name.trim().is_empty() {
+        return None;
+    }
+    let target = match model {
+        WIRED => Target::Mouse,
+        DOCK => Target::Dock,
+        _ => {
+            return lib
+                .products
+                .get(&model)?
+                .entries
+                .contains_key(name)
+                .then_some(model);
+        }
+    };
+    if Profile::reserved_name(name) {
+        return None;
+    }
+    let mut matches = lib
+        .profiles
+        .iter()
+        .filter(|p| p.target == target && p.name == name);
+    matches.next()?;
+    matches.next().is_none().then_some(model)
+}
+
 fn saved_models(lib: &Library) -> Vec<(String, u16)> {
     let mut devices = lib
         .products
@@ -227,6 +351,42 @@ fn saved_models(lib: &Library) -> Vec<(String, u16)> {
 }
 
 impl App {
+    fn library_export(&self, model: u16, selected: Option<String>) -> Dialog {
+        let verified = if model == WIRED {
+            self.verified_macro_snapshot()
+        } else {
+            BTreeMap::new()
+        };
+        Picker::create(self.library.clone(), model, vec![], selected, verified)
+    }
+
+    pub(in crate::ui) fn import_profile_file(&mut self, pid: u16) {
+        if self.load_error.is_none()
+            && !self.import_modal()
+            && let Some(p) = PRODUCTS.get(&pid)
+        {
+            self.imports.dialog = Some(Picker::import(Some(p.model)));
+            self.desk.more = false;
+        }
+    }
+
+    pub(in crate::ui) fn can_export_profile(&self, pid: u16, name: &str) -> bool {
+        self.load_error.is_none()
+            && !self.import_modal()
+            && saved_profile(&self.library, pid, name).is_some()
+    }
+
+    pub(in crate::ui) fn export_profile_file(&mut self, pid: u16, name: &str) {
+        if self.load_error.is_some() || self.import_modal() {
+            return;
+        }
+        self.imports.dialog = Some(match saved_profile(&self.library, pid, name) {
+            Some(model) => self.library_export(model, Some(name.to_owned())),
+            None => Dialog::Message(STALE_PROFILE.into()),
+        });
+        self.desk.more = false;
+    }
+
     pub(in crate::ui) fn export_snapshot(
         &mut self,
         lib: Library,
@@ -234,12 +394,20 @@ impl App {
         warnings: Vec<String>,
     ) {
         if !self.import_modal() {
-            self.imports.dialog = Some(Picker::create(lib, model, warnings));
+            self.imports.dialog = Some(Picker::create(lib, model, warnings, None, BTreeMap::new()));
         }
     }
 
     pub(in crate::ui) fn profile_file_buttons(&mut self, ui: &mut Ui, pid: Option<u16>) -> bool {
-        let model = pid.and_then(|pid| PRODUCTS.get(&pid).map(|p| p.model));
+        let model = match pid {
+            Some(pid) => {
+                let Some(p) = PRODUCTS.get(&pid) else {
+                    return false;
+                };
+                Some(p.model)
+            }
+            None => None,
+        };
         if self.load_error.is_some() {
             return false;
         }
@@ -266,12 +434,9 @@ impl App {
             return false;
         }
         self.imports.dialog = Some(if import {
-            Dialog::Profiles(Box::new(Picker {
-                expected: model,
-                ..Picker::default()
-            }))
+            Picker::import(model)
         } else if let Some(m) = export {
-            Picker::create(self.library.clone(), m, vec![])
+            self.library_export(m, None)
         } else {
             return false;
         });
@@ -292,5 +457,240 @@ impl App {
         } else {
             Dialog::Message("Drop one profile file at a time.".into())
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn picker(dialog: Dialog) -> Result<Box<Picker>> {
+        let Dialog::Working(task, Phase::Reading) = dialog else {
+            panic!("expected export preparation")
+        };
+        let Transfer::File(picker) = task.0.recv_timeout(Duration::from_secs(5))?? else {
+            panic!("expected profile picker")
+        };
+        Ok(picker)
+    }
+
+    fn with_onboard_assignment(ctx: &Context) -> App {
+        let mut app = App::workspace(ctx);
+        app.online = true;
+        app.snap.ids = vec![17, 18];
+        app.snap.names = [(17, "Intro".into()), (18, "Intro".into())].into();
+        for (name, id) in [("Desk", 17), ("Local", 0)] {
+            let mut p = Profile {
+                name: name.into(),
+                ..Default::default()
+            };
+            let mut binding = Binding::new(ActionKind::MacroRepeat);
+            binding.value = id;
+            p.maps.insert(2, binding);
+            p.macro_names.insert(2, "Intro".into());
+            app.library.profiles.push(p);
+        }
+        app.library.macros = vec![
+            Sequence {
+                name: "Intro".into(),
+                steps: vec![Step::Macro("Tap".into())],
+            },
+            Sequence {
+                name: "Tap".into(),
+                steps: vec![Step::Down(4), Step::Up(4)],
+            },
+        ];
+        app
+    }
+
+    #[test]
+    fn menu_export_never_silently_substitutes_a_same_named_local_macro() -> Result<()> {
+        let ctx = Context::default();
+        let mut app = with_onboard_assignment(&ctx);
+        let before = app.library.clone();
+        let dir = tempfile::tempdir()?;
+        app.export_profile_file(WIRED, "Desk");
+        let mut dialog = picker(app.imports.dialog.take().unwrap())?;
+        dialog.path = dir.path().display().to_string();
+        crate::ui::offscreen_frame(&ctx, RawInput::default(), |ui| {
+            assert!(dialog.show(ui) == Action::Wait);
+        });
+        let Dialog::Profiles(mut dialog) =
+            dialog.next(Action::CheckFile, &app.library, route(WIRED).model)
+        else {
+            panic!("a shared name is not evidence of identical macro actions");
+        };
+        assert_eq!(dir.path().read_dir()?.count(), 0);
+        let file = dialog.file.as_mut().unwrap();
+        file.options.rows[0].assignments[0].enabled = false;
+        assert!(confirmed(file, &dialog.confirmations));
+        for p in &mut file.options.rows {
+            p.select(true);
+        }
+        assert!(!confirmed(file, &dialog.confirmations));
+        file.options.rows[0].select(false);
+        assert!(confirmed(file, &dialog.confirmations));
+        file.options.rows[0].select(true);
+        file.options.rows[1].select(false);
+        *dialog
+            .confirmations
+            .get_mut("Desk")
+            .unwrap()
+            .get_mut("Intro")
+            .unwrap() = true;
+        let Dialog::Working(task, Phase::Writing) =
+            dialog.next(Action::CheckFile, &app.library, route(WIRED).model)
+        else {
+            panic!("explicit approval should export the chosen local copy");
+        };
+        let Transfer::Written(path) = task.0.recv_timeout(Duration::from_secs(5))?? else {
+            panic!("expected an exported profile");
+        };
+        let (copy, _) =
+            File::open(&path, Some(WIRED))?.merge(&Library::default(), route(WIRED).model)?;
+        assert_eq!(copy.profiles.len(), 1);
+        assert_eq!(copy.profiles[0].maps[&2].value, 0);
+        assert_eq!(copy.macros.len(), 2);
+        assert_eq!(app.library, before);
+        Ok(())
+    }
+
+    #[test]
+    fn verified_export_checks_the_current_id_and_nested_actions() -> Result<()> {
+        let mut app = with_onboard_assignment(&Context::default());
+        let slot = Sequence {
+            name: "Intro".into(),
+            steps: vec![Step::Down(4), Step::Up(4)],
+        };
+        let export_ready = |app: &App| -> Result<bool> {
+            let picker = picker(app.library_export(WIRED, None))?;
+            Ok(confirmed(
+                picker.file.as_ref().unwrap(),
+                &picker.confirmations,
+            ))
+        };
+        for id in [18, 17] {
+            app.refresh_settings(
+                app.snap.clone(),
+                crate::worker::KeyRead::Scanned([(id, slot.clone())].into()),
+            );
+            assert_eq!(export_ready(&app)?, id == 17);
+        }
+        app.online = false;
+        assert!(!export_ready(&app)?);
+        app.online = true;
+        app.library.macros[1].steps.insert(1, Step::Delay(20));
+        assert!(!export_ready(&app)?);
+        app.refresh_settings(
+            app.snap.clone(),
+            crate::worker::KeyRead::Scanned([(17, slot)].into()),
+        );
+        assert!(!export_ready(&app)?);
+        Ok(())
+    }
+
+    #[test]
+    fn menu_export_preselects_only_the_named_profile_and_its_dependencies() -> Result<()> {
+        let ctx = Context::default();
+        let mut app = App::workspace(&ctx);
+        for (name, action) in [("Other", "Private"), ("Desk", "Intro")] {
+            let mut p = Profile {
+                name: name.into(),
+                ..Default::default()
+            };
+            let mut local = Binding::new(ActionKind::MacroRepeat);
+            local.value = 0;
+            p.maps.insert(2, local);
+            p.macro_names.insert(2, action.into());
+            app.library.profiles.push(p);
+        }
+        app.library.profiles.push(Profile {
+            name: "Desk".into(),
+            target: Target::Dock,
+            ..Default::default()
+        });
+        app.library.macros = vec![
+            Sequence {
+                name: "Intro".into(),
+                steps: vec![Step::Macro("Tap".into())],
+            },
+            Sequence {
+                name: "Tap".into(),
+                steps: vec![Step::Down(4), Step::Up(4)],
+            },
+            Sequence {
+                name: "Private".into(),
+                steps: vec![Step::Text("Not shared".into())],
+            },
+        ];
+        let before = app.library.clone();
+        assert!(app.can_export_profile(DONGLE, "Desk"));
+        app.export_profile_file(DONGLE, "Desk");
+        let mut dialog = picker(app.imports.dialog.take().unwrap())?;
+        assert!(dialog.confirmations.is_empty());
+        crate::ui::offscreen_frame(&ctx, RawInput::default(), |ui| {
+            assert!(dialog.show(ui) == Action::Wait);
+        });
+        let file = dialog.file.take().unwrap();
+        assert_eq!(file.options.model, WIRED);
+        assert_eq!(file.options.rows.len(), 2);
+        assert!(!file.options.rows[0].enabled);
+        assert!(file.options.rows[1].enabled);
+        let dir = tempfile::tempdir()?;
+        let path = file.export(dir.path())?;
+        let (copy, _) =
+            File::open(&path, Some(DONGLE))?.merge(&Library::default(), route(WIRED).model)?;
+        assert_eq!(copy.profiles.len(), 1);
+        assert_eq!(copy.profiles[0].name, "Desk");
+        assert_eq!(copy.macros.len(), 2);
+        assert!(copy.macros.iter().all(|m| m.name != "Private"));
+        assert!(File::open(&path, Some(DOCK)).is_err());
+        let bulk = picker(app.library_export(WIRED, None))?.file.unwrap();
+        assert!(bulk.options.rows.iter().all(|row| row.enabled));
+        assert_eq!(app.library, before);
+        Ok(())
+    }
+
+    #[test]
+    fn profile_file_actions_stay_within_the_model_and_recheck_names() -> Result<()> {
+        let mut app = App::workspace(&Context::default());
+        let alias = 0x00a8;
+        assert!(!app.can_export_profile(alias, "Default"));
+        app.library.products.entry(NAGA_V2).or_default();
+        for device in PRODUCTS.values() {
+            assert_eq!(
+                app.can_export_profile(device.pid, "Default"),
+                device.model == NAGA_V2
+            );
+            app.import_profile_file(device.pid);
+            assert!(matches!(
+                app.imports.dialog.take(),
+                Some(Dialog::Profiles(p)) if p.expected == Some(device.model)
+            ));
+        }
+        assert!(!app.can_export_profile(0xffff, "Default"));
+        app.import_profile_file(0xffff);
+        assert!(app.imports.dialog.is_none());
+        app.export_profile_file(alias, "Default");
+        let selected = picker(app.imports.dialog.take().unwrap())?;
+        app.library
+            .products
+            .get_mut(&NAGA_V2)
+            .unwrap()
+            .copy_active("Renamed".into(), true);
+        assert!(!app.can_export_profile(alias, "Default"));
+        assert!(matches!(
+            selected.next(Action::CheckFile, &app.library, route(WIRED).model),
+            Dialog::Message(_)
+        ));
+        let p = Profile {
+            name: "Twin".into(),
+            ..Default::default()
+        };
+        app.library.profiles.extend([p.clone(), p]);
+        assert!(!app.can_export_profile(WIRED, "Twin"));
+        app.export_profile_file(WIRED, "Twin");
+        assert!(matches!(app.imports.dialog, Some(Dialog::Message(_))));
+        Ok(())
     }
 }

@@ -343,7 +343,13 @@ pub fn accepts(pid: u16, key: &str, saved: Value) -> bool {
                 #[cfg(not(target_os = "macos"))]
                 Control::BoardColor(_) => Value::BoardColor([0; 3]),
                 Control::BluetoothSleep => Value::PowerMinutes(0),
-                Control::BluetoothLight => Value::LimitedBrightness(0),
+                // The cushion and most Kitty editions use the full byte.
+                // Only two editions of 0562 report the limited scale.
+                // The actual edition is checked again on the live read.
+                Control::BluetoothLight => match (pid, saved) {
+                    (0x562, Value::LimitedBrightness(_)) => Value::LimitedBrightness(0),
+                    _ => Value::Brightness(0),
+                },
                 _ => {
                     if let Some(value) = starting_value(pid, c) {
                         value

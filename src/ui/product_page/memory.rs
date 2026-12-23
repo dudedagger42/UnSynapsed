@@ -311,7 +311,7 @@ impl App {
             }
             Ok(Response::Stored(inv, name, slot, map)) => {
                 if slot == inv.active {
-                    self.switching.local.remove(&pid);
+                    self.switching.clear_local(pid);
                 }
                 let mut next = self.library.clone();
                 let model = PRODUCTS[&pid].model;
@@ -343,7 +343,7 @@ impl App {
                 )
             }
             Ok(Response::Switched(inv)) => {
-                self.switching.local.remove(&pid);
+                self.switching.clear_local(pid);
                 if visible {
                     self.product.memory.active = None;
                     self.product.preview = false;

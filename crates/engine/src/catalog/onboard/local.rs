@@ -93,7 +93,9 @@ fn compile(route: Route, a: &Assignment, macros: &[Sequence]) -> Result<Program>
         );
         return Ok(Program::Navigate(action));
     }
-    Program::compile(a, macros)
+    let program = Program::compile(a, macros)?;
+    program.check_trigger(route.pulse())?;
+    Ok(program)
 }
 
 pub fn validate(route: Route, a: &Assignment, macros: &[Sequence]) -> Result<()> {

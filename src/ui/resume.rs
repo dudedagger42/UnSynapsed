@@ -1,0 +1,492 @@
+//! The profile in an import or editor is not necessarily the one this PC
+//! activated. Remember successful selections separately, per physical unit.
+//! Rebuild the request from the local library and verify it on the new link.
+use super::*;
+use crate::{
+    catalog::{
+        PRODUCTS, Product,
+        buttons::{self, live},
+        units::Unit,
+    },
+    worker::profiles::Local,
+};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use switching::{Origin, Selection};
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct Choice {
+    model: u16,
+    name: String,
+    source: Source,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+enum Source {
+    Stored(Slot),
+    // Selection only. The playback service separately verifies each
+    // approved input and compiled action before starting.
+    Playback,
+    // Keep a digest of the approved inputs, never another executable copy
+    // of the mappings or their event streams in desktop preferences.
+    Local([u8; 32]),
+}
+
+pub(super) type Book = BTreeMap<String, Choice>;
+
+fn key(pid: u16, unit: Unit) -> String {
+    format!("{}-{pid:04x}", unit.folder())
+}
+
+pub(super) fn stamp(data: &impl Serialize) -> Option<[u8; 32]> {
+    let bytes = serde_json::to_vec(data).ok()?;
+    ring::digest::digest(&ring::digest::SHA256, &bytes)
+        .as_ref()
+        .try_into()
+        .ok()
+}
+
+impl Choice {
+    fn mouse(ticket: &Local) -> Option<Self> {
+        let p = &ticket.profile;
+        // Ordinary live keys and DPI are independent of the underlying bank.
+        // An explicit onboard macro number or a saved action is not.
+        let depends_on_slot = p
+            .maps
+            .values()
+            .any(|b| b.kind == ActionKind::SavedSetting || b.kind.is_macro() && b.value != 0);
+        Some(Self {
+            model: WIRED,
+            name: p.name.clone(),
+            source: Source::Local(stamp(&(
+                ticket.pid,
+                depends_on_slot.then_some(&ticket.from),
+                &p.maps,
+                &p.macro_names,
+                &ticket.macros,
+                p.stages.get(p.active)?,
+            ))?),
+        })
+    }
+    fn plan(plan: &live::Plan) -> Option<Self> {
+        Some(Self {
+            model: PRODUCTS.get(&plan.pid)?.model,
+            name: plan.selection()?.into(),
+            source: Source::Local(stamp(&plan.local_inputs())?),
+        })
+    }
+}
+
+#[derive(Default)]
+pub(super) struct State {
+    due: BTreeMap<u16, Unit>,
+    inspect: Option<(RequestId, u16, Unit)>,
+    pub activating: Option<RequestId>,
+    pub revision: Option<Revision>,
+}
+
+pub(super) struct Revision {
+    unit: Unit,
+    pub plan: live::Plan,
+    button: Option<buttons::Target>,
+}
+
+impl State {
+    pub fn waiting(&self, pid: u16) -> bool {
+        self.due.contains_key(&pid)
+            || self.activating.is_some()
+            || self.inspect.is_some_and(|(_, p, _)| p == pid)
+    }
+    pub fn disconnect(&mut self, pid: u16) {
+        self.due.remove(&pid);
+        if self.revision.as_ref().is_some_and(|r| r.plan.pid == pid) {
+            self.revision = None;
+        }
+        if self.inspect.is_some_and(|(_, p, _)| p == pid) {
+            self.inspect = None;
+        }
+    }
+}
+
+impl App {
+    pub(super) fn follow_active_profile(&mut self, model: u16, old: &str, new: Option<&str>) {
+        if self
+            .active_profiles()
+            .values()
+            .any(|c| c.model == model && c.name == old)
+        {
+            self.save_active_profiles(|book| {
+                book.retain(|_, c| {
+                    if c.model != model || c.name != old {
+                        return true;
+                    }
+                    let Some(name) = new else { return false };
+                    name.clone_into(&mut c.name);
+                    true
+                })
+            });
+        }
+    }
+    fn remember_choice(&mut self, pid: u16, choice: Option<Choice>) {
+        self.resume.disconnect(pid);
+        let Some(unit) = self.hardware.arrival(pid) else {
+            return;
+        };
+        let key = key(pid, unit);
+        if self.active_profiles().get(&key) == choice.as_ref() {
+            return;
+        }
+        self.save_active_profiles(|book| {
+            if let Some(choice) = choice {
+                book.insert(key, choice);
+            } else {
+                book.remove(&key);
+            }
+        });
+    }
+    pub(super) fn clear_resume(&mut self, pid: u16) {
+        self.remember_choice(pid, None);
+    }
+    fn playback_choice(&self, p: &Product) -> Option<Choice> {
+        let set = self.library.products.get(&p.model)?;
+        let plan = self.local_approvals().get(&p.pid)?;
+        if plan.paused
+            || !plan.requested(set)
+            || self.hardware.radios.contains_key(&p.pid)
+            || !crate::catalog::onboard::local::supported(p.pid)
+            || set.onboard.values().any(|name| *name == set.selected)
+        {
+            return None;
+        }
+        Some(Choice {
+            model: p.model,
+            name: set.selected.clone(),
+            source: Source::Playback,
+        })
+    }
+    pub(super) fn remember_playback(&mut self, p: &Product) {
+        self.remember_choice(p.pid, self.playback_choice(p));
+    }
+    /// A transition observed while running is a choice. The initial read
+    /// after plugging a device in may instead reflect another computer.
+    pub(super) fn remember_physical(&mut self, pid: u16) {
+        if self.game_owns_profile(pid) || self.switching_busy() || self.load_error.is_some() {
+            return;
+        }
+        let choice = if self.online && pid == self.pid {
+            self.current_mouse_slot().and_then(|slot| {
+                let name = self.library.onboard.get(&slot.id)?;
+                if self.library.mouse_slot(slot.id).as_ref() != Some(&slot)
+                    || !self
+                        .library
+                        .profiles
+                        .iter()
+                        .any(|p| p.target == Target::Mouse && p.name == *name)
+                {
+                    return None;
+                }
+                Some(Choice {
+                    model: WIRED,
+                    name: name.clone(),
+                    source: Source::Stored(slot),
+                })
+            })
+        } else {
+            self.linked_catalog_slot(pid).and_then(|id| {
+                let model = PRODUCTS.get(&pid)?.model;
+                let set = self.library.products.get(&model)?;
+                let name = set.onboard.get(&id)?;
+                let slot = self.switching.identities.get(&pid)?;
+                set.entries.contains_key(name).then(|| Choice {
+                    model,
+                    name: name.clone(),
+                    source: Source::Stored(slot.clone()),
+                })
+            })
+        };
+        // A hardware change can arrive while only the dashboard or tray is
+        // visible. Follow that linked profile before scheduling its settings.
+        // The open editor has its own preview and pending-edit guards.
+        if let Some(c) = &choice
+            && pid != self.pid
+            && !self.product.opened(pid)
+            && self
+                .library
+                .products
+                .get(&c.model)
+                .is_some_and(|set| set.selected != c.name)
+        {
+            let mut next = self.library.clone();
+            next.products
+                .entry(c.model)
+                .or_default()
+                .selected
+                .clone_from(&c.name);
+            if !self.update_library(next) {
+                return;
+            }
+        }
+        self.remember_choice(pid, choice);
+    }
+    pub(super) fn remember_local_mouse(&mut self, ticket: &Local) {
+        self.remember_choice(ticket.pid, Choice::mouse(ticket));
+    }
+    pub(super) fn remember_catalog_plan(&mut self, plan: &live::Plan) {
+        let active = plan.key_count() != 0 || plan.dpi.is_some();
+        self.remember_choice(plan.pid, if active { Choice::plan(plan) } else { None });
+    }
+    // Capture this before saving a single edit. Never approve a whole
+    // replacement from an import, a failed write or a late device reply.
+    pub(super) fn active_revision(
+        &self,
+        p: &Product,
+        next: &Library,
+        button: Option<buttons::Target>,
+    ) -> Option<Revision> {
+        if !self.live_catalog_profile(p.pid) || self.game_owns_profile(p.pid) {
+            return None;
+        }
+        let unit = self.hardware.arrival(p.pid)?;
+        let approved = self.active_profiles().get(&key(p.pid, unit))?;
+        let old = self.manual_plan(p, &approved.name).ok()??;
+        if Choice::plan(&old).as_ref() != Some(approved) {
+            return None;
+        }
+        let plan = self.manual_plan_in(p, &approved.name, next).ok()??;
+        plan.revises(&old, button)
+            .then_some(Revision { unit, plan, button })
+    }
+    pub(super) fn confirm_revision(&mut self, reply: &Reply) {
+        let Some(revision) = self.resume.revision.take() else {
+            return;
+        };
+        // The upload prompt finishes the first request, not the assignment.
+        // Only the verified second reply can advance the approved plan.
+        if let Reply::CatalogUpload(target, edit) = reply
+            && revision.button == Some(*target)
+            && revision.plan.selection() == Some(edit.profile.as_str())
+            && self.confirmation.is_none()
+            && self.current_button_upload(*target, edit)
+        {
+            self.resume.revision = Some(revision);
+            return;
+        }
+        let plan = revision.plan;
+        let pid = plan.pid;
+        if self.hardware.arrival(pid) != Some(revision.unit)
+            || !self.live_catalog_profile(pid)
+            || !self.current_plan(&plan)
+        {
+            return;
+        }
+        let confirmed = match (revision.button, reply) {
+            (Some(target), Reply::Button(t, Ok(_), true, _)) => target == *t,
+            (None, Reply::Controls(id, Ok(rows))) if *id == pid => {
+                plan.dpi.is_some_and(|[x, y]| {
+                    rows.iter().any(|(_, result)| {
+                        result.as_ref().is_ok_and(|value| {
+                            crate::catalog::sensitivity::selected_dpi(*value)
+                                == Some(crate::catalog::Value::Dpi(x, y))
+                        })
+                    })
+                })
+            }
+            _ => false,
+        };
+        if confirmed {
+            self.remember_catalog_plan(&plan);
+        }
+    }
+    pub(super) fn remember_stored(&mut self, s: &Selection, actual: Slot) {
+        self.remember_choice(
+            s.pid,
+            Some(Choice {
+                model: s.model,
+                name: s.name.clone(),
+                source: Source::Stored(actual),
+            }),
+        );
+    }
+    pub(super) fn queue_mouse_resume(&mut self) {
+        if let Some(unit) = self.hardware.arrival(self.pid) {
+            self.resume.due.insert(self.pid, unit);
+        }
+    }
+    pub(super) fn queue_catalog_resume(&mut self, scan: &crate::worker::Inventory) {
+        if self.active_profiles().is_empty() {
+            return;
+        }
+        for &pid in scan.usb.iter().chain(scan.radios.keys()) {
+            let Some(unit) = scan
+                .arrivals
+                .get(scan.radios.get(&pid).unwrap_or(&pid))
+                .copied()
+            else {
+                continue;
+            };
+            if self.hardware.arrival(pid) != Some(unit)
+                && PRODUCTS.get(&pid).is_some_and(|p| {
+                    !p.dedicated() && !crate::catalog::restore::firmware_profiles(p.model)
+                })
+                && self.active_profiles().contains_key(&key(pid, unit))
+            {
+                self.resume.due.insert(pid, unit);
+            }
+        }
+    }
+    pub(super) fn poll_resume(&mut self, ctx: &Context) {
+        if self.resume.due.is_empty()
+            || self.closing
+            || self.stopped
+            || self.load_error.is_some()
+            || self.welcome.is_some()
+            || self.pending.is_some()
+            || self.confirmation.is_some()
+            || self.switching_busy()
+            || self.import_modal()
+            || self.pair.busy()
+            || self.recorder.is_some()
+            || self.onboard.is_some()
+            || self.assignment_pending()
+            || self.writes.in_progress()
+            || self.product.memory_busy()
+            || ctx.input(|i| i.pointer.primary_down())
+        {
+            return;
+        }
+        // Consume once, including errors. Never fight a foreground or a
+        // physical switch, and never keep retrying an unanswered command.
+        let Some((pid, unit)) = self.resume.due.pop_first() else {
+            return;
+        };
+        if self.hardware.arrival(pid) != Some(unit) {
+            return;
+        }
+        if self.game_owns_profile(pid) {
+            return;
+        }
+        let mouse = self.online && self.pid == pid;
+        if let Some(choice) = self.active_profiles().get(&key(pid, unit)).cloned()
+            && self.resume_choice(pid, mouse, choice)
+        {
+            return;
+        }
+        if mouse && !self.preview_mouse && !self.live_mouse() {
+            self.follow_mouse_rules();
+        }
+    }
+    fn resume_choice(&mut self, pid: u16, mouse: bool, choice: Choice) -> bool {
+        if crate::catalog::restore::firmware_profiles(choice.model) {
+            return false;
+        }
+        let name = &choice.name;
+        let local = !matches!(choice.source, Source::Stored(_));
+        if mouse {
+            if choice.model != WIRED
+                || self.preview_mouse
+                || local && self.library.selected.get(&Target::Mouse) != Some(name)
+            {
+                return false;
+            }
+        } else if !self.hardware.connected.contains(&pid)
+            || !PRODUCTS
+                .get(&pid)
+                .is_some_and(|p| !p.dedicated() && p.model == choice.model)
+            || !self
+                .library
+                .products
+                .get(&choice.model)
+                .is_some_and(|s| (!local || s.selected == *name) && s.entries.contains_key(name))
+            || self.product.opened(pid) && self.product.edit_locally
+        {
+            return false;
+        }
+        match &choice.source {
+            Source::Playback => {
+                if mouse || self.playback_choice(&PRODUCTS[&pid]).as_ref() != Some(&choice) {
+                    return false;
+                }
+                self.switching.local.insert(pid, choice.name);
+                self.playback_errors.remove(&pid);
+            }
+            Source::Stored(key) => {
+                let selection = if mouse {
+                    self.library
+                        .profiles
+                        .iter()
+                        .position(|p| p.name == *name && p.target == Target::Mouse)
+                        .and_then(|i| self.mouse_selection(i))
+                } else {
+                    self.catalog_selection(&PRODUCTS[&pid], name)
+                };
+                let Some(mut s) = selection.filter(|s| s.pid == pid && s.slot == *key) else {
+                    return false;
+                };
+                if mouse
+                    && (self.current_mouse_slot().is_none()
+                        || self.current_mouse_slot().as_ref() == Some(key))
+                {
+                    return false;
+                }
+                s.slot = key.clone();
+                s.origin = Origin::Reopen;
+                self.request_switch(s);
+            }
+            Source::Local(_) if mouse => {
+                let Ok(ticket) = self.local_mouse_request(name) else {
+                    return false;
+                };
+                if Choice::mouse(&ticket).as_ref() != Some(&choice) {
+                    return false;
+                }
+                self.send(Job::Activate(Box::new(ticket), false));
+                self.resume.activating = self.pending;
+            }
+            Source::Local(_) => {
+                let p = &PRODUCTS[&pid];
+                if self.catalog_selection(p, name).is_some() {
+                    return false;
+                }
+                if crate::catalog::onboard::spec(pid).is_some_and(|s| s.slots > 1)
+                    && self.active_catalog_slot(pid).is_none()
+                {
+                    // Read the real slot before reconstructing a local plan.
+                    // A failed inspection must not requeue another inspection.
+                    self.send(Job::Inspect(pid));
+                    self.resume.inspect = self
+                        .pending
+                        .zip(self.hardware.arrival(pid))
+                        .map(|(id, unit)| (id, pid, unit));
+                    return true;
+                }
+                let Ok(Some(plan)) = self.manual_plan(p, name) else {
+                    return false;
+                };
+                if Choice::plan(&plan).as_ref() != Some(&choice) {
+                    return false;
+                }
+                self.send(Job::LiveButtons(live::Request { plan, focus: None }));
+            }
+        }
+        true
+    }
+
+    pub(super) fn resume_inspected(&mut self, completed: RequestId, reply: &Reply) {
+        let Some((id, pid, unit)) = self.resume.inspect else {
+            return;
+        };
+        if completed != id {
+            return;
+        }
+        self.resume.inspect = None;
+        if matches!(reply, Reply::Controls(p, Ok(_)) if *p == pid)
+            && self.hardware.arrival(pid) == Some(unit)
+            && self.active_catalog_slot(pid).is_some()
+        {
+            self.resume.due.insert(pid, unit);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

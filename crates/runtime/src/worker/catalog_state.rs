@@ -64,12 +64,71 @@ impl Devices {
         }
         list
     }
-    pub fn restore_headset(
-        &self,
-        request: crate::catalog::audio_restore::Request,
+    pub fn restore_settings(
+        &mut self,
+        mut request: crate::catalog::restore::Request,
+        master: crate::catalog::units::Unit,
+        radios: &crate::pairing::radio::Routes,
+        lighting: bool,
     ) -> Result<usize> {
+        use crate::catalog::{Change, Control};
         let pid = request.unit.pid;
-        request.restore(|control| self.presets.requested(pid, control))
+        if !lighting || self.power.contains_key(&pid) {
+            request.skip_lighting();
+        }
+        let rules = request.rules.clone();
+        let count = request.restore(master, radios, |control| {
+            self.presets.requested(pid, control)
+                || !control.rates_for(pid).is_empty() && self.policies.keys().any(|k| k.0 == pid)
+                || matches!(control, Control::GameMode { .. } | Control::BladeGame)
+                    && self.gaming.contains_key(&pid)
+                || control == Control::Listening(Audio::Latency) && self.latency.contains_key(&pid)
+                || matches!(control, Control::Dpi { .. } | Control::Stages { .. })
+                    && self.local.contains_key(&pid)
+        })?;
+        let polling = rules.polling.filter(|_| {
+            let slot = rules.slot.as_ref().map_or(0, |s| s.id);
+            !self.policies.contains_key(&(pid, slot))
+        });
+        let game = rules.game.filter(|(c, _)| {
+            !self.presets.requested(pid, *c)
+                && !self.gaming.contains_key(&pid)
+                && !self.latency.contains_key(&pid)
+        });
+        if polling.is_none() && game.is_none() {
+            return Ok(count);
+        }
+        // The temporary rule must own the editor that ticks it. Never
+        // resume it from an old UI reading or an unrelated profile.
+        let editor = self.get(pid);
+        let rows = editor.read_via(pid, radios)?;
+        if let Some(slot) = rules.slot.as_ref() {
+            anyhow::ensure!(
+                editor.observed_key().as_ref() == Some(slot),
+                "Profile changed before resuming rules"
+            );
+        }
+        if let Some(rule) = polling {
+            foreground::active().context("Full-screen detection unavailable")?;
+            self.start(rule)?;
+        }
+        if let Some((control, next)) = game {
+            let previous = rows
+                .iter()
+                .find(|(c, _)| *c == control)
+                .and_then(|(_, v)| v.as_ref().ok())
+                .copied()
+                .context("Read the current game setting before resuming")?;
+            if previous != next {
+                self.select_audio(Change {
+                    pid,
+                    control,
+                    previous,
+                    next,
+                })?;
+            }
+        }
+        Ok(count)
     }
     pub fn select_audio(&mut self, change: crate::catalog::Change) -> Result<()> {
         if matches!(

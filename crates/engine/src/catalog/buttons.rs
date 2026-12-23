@@ -45,6 +45,9 @@ pub struct Edit {
     pub sequence: Option<Sequence>,
     pub upload: Option<Box<super::onboard::ButtonUpload>>,
     pub profile: String,
+    /// Name at the last manual activation, only for edits to that live bank.
+    /// The current library name above can change while the bank stays active.
+    pub overlay: Option<String>,
 }
 
 fn mouse_dpi(p: &Product) -> Option<Control> {
@@ -289,7 +292,7 @@ impl Session {
             edits.push((target, old));
         }
         for (index, (target, old)) in edits.iter().copied().enumerate() {
-            self.button(target,Some(Edit{old,binding:change.next.clone(),sequence:None,upload:None,profile:String::new()}))
+            self.button(target,Some(Edit{old,binding:change.next.clone(),sequence:None,upload:None,profile:String::new(),overlay:None}))
                 .with_context(||format!("Could not confirm Hypershift button {}. {index} earlier changes confirmed. Read the buttons again.",target.id))?;
         }
         Ok(edits.len())
@@ -542,6 +545,7 @@ mod tests {
             sequence: None,
             upload: None,
             profile: String::new(),
+            overlay: None,
         }
     }
 

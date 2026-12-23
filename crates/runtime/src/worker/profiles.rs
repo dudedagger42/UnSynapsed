@@ -107,6 +107,9 @@ pub struct Switched {
     pub previous: Slot,
     pub selected: Slot,
     pub active: Active,
+    /// The profile selection succeeded even if its independent receiver
+    /// transition did not. Keep the confirmed selection in the editor.
+    pub warning: Option<String>,
 }
 
 impl Switch {
@@ -224,6 +227,7 @@ impl Session {
                 previous,
                 selected,
                 active: Active::Catalog(next),
+                warning: None,
             });
         }
         let l = self.link.as_mut().context("Connect the mouse first")?;
@@ -254,6 +258,10 @@ impl Session {
             && let Some(active) = &self.local_profile
         {
             active.release(l, &selected)?;
+            if active.lighting.is_some() {
+                self.lighting.stop(l, Target::Mouse)?;
+                self.live.stop(l, Target::Mouse)?;
+            }
             self.local_profile = None;
         }
         let l = self.link.as_mut().unwrap();
@@ -266,8 +274,35 @@ impl Session {
             "The profile changed before the device read finished."
         );
         let polling_route = l.polling_route();
+        // A fresh attachment or physical slot change can leave this dock at
+        // the USB default despite both selectors echoing 8 kHz. Use the
+        // measured workaround only for that transition, never on polling,
+        // refresh, or an unlinked profile. A failed pair is not retried.
+        let mut warning = None;
+        if (ticket.resume_only || changed)
+            && let Some(rule) = &rules
+            && let Some(current) = Polling::from_snapshot(polling_route, &snap)
+            && current.needs_receiver_restart()
+            && rule.hz == current.hz
+            && snap.stored_hz == Some(current.hz)
+            && rule.desired(snap.battery, snap.charging, false, "") == current.hz
+            && (!rule.smart || rule.game_hz == current.hz)
+            && let Err(e) = l.restart_receiver(current, &selected)
+        {
+            self.policy = None;
+            snap.hz = l.polling().ok().map(|rate| rate.hz);
+            ensure!(
+                l.slot()? == selected.id && l.mouse_key(selected.id)? == selected,
+                "Profile changed during polling recovery. Refresh the mouse."
+            );
+            warning = Some(format!(
+                "Profile active. Check the live receiver rate. {e:#}"
+            ));
+        }
         self.remember_snapshot(polling_route, &snap);
-        if let Some(p) = rules {
+        if let Some(p) = rules
+            && warning.is_none()
+        {
             let current = self.rate.context(
                 "Profile active. Check the polling rate before resuming automatic rules.",
             )?;
@@ -282,10 +317,21 @@ impl Session {
             previous,
             selected,
             active: Active::Mouse(Box::new(snap)),
+            warning,
         })
     }
 
     pub(super) fn overlay_policy(&self, s: &mut Snapshot) {
+        // A temporary profile has no polling bank of its own. Preserve the
+        // saved reading for comparison, but edit the live receiver here.
+        if self
+            .local_profile
+            .as_ref()
+            .is_some_and(|active| s.active_key().is_some_and(|key| active.on_slot(&key)))
+            && let Some(hz) = s.hz
+        {
+            s.profile.hz = hz;
+        }
         if let Some(policy) = &self.policy {
             s.cap_threshold = policy.eco.then_some(policy.low);
             s.profile.eco = policy.eco;

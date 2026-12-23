@@ -395,33 +395,42 @@ impl App {
         hold: bool,
     ) -> bool {
         let required = host == DesktopPlayback::Required;
-        let available = host != DesktopPlayback::Unavailable
-            && self
-                .editor
-                .saved
-                .as_deref()
-                .is_some_and(|n| self.allows_desktop_macro(n))
-            && !self.dirty();
-        if required && !available {
-            caption(
-                ui,
-                "This control needs a saved macro that UnSynapsed can play.",
-            );
+        let Some(name) = self.editor.saved.as_deref().filter(|_| !self.dirty()) else {
+            caption(ui, "Save this macro in My Macros before assigning it.");
+            return false;
+        };
+        let playable =
+            (local || host != DesktopPlayback::Unavailable) && self.allows_desktop_macro(name);
+        let available = host != DesktopPlayback::Unavailable && playable;
+        // Preserve valid onboard-only assignments. A control requiring
+        // desktop playback needs the actual reason the saved rows failed.
+        if !playable
+            && (required
+                || local
+                || (host == DesktopPlayback::Optional
+                    && self.seq.encode_in(&self.library.macros).is_err()))
+            && let Err(error) =
+                crate::catalog::onboard::local::desktop::revision(name, &self.library.macros)
+        {
+            caption(ui, format!("{error:#}"));
             return false;
         }
         let queue = available || local;
         let mut method = Playback::from_binding(&draft.action);
-        if matches!(self.seq.steps.first(), Some(Step::Part(_))) {
+        if let Some(Step::Part(first)) = self.seq.steps.first() {
             method = Playback::Once;
-            if !hold
-                && matches!(
-                    self.seq.steps.first(),
-                    Some(Step::Part(crate::bindings::MacroPart::Press))
-                )
-            {
+            if *first == MacroPart::Sequence {
+                ui.colored_label(GREEN, "One command per press");
+            } else if !hold {
+                caption(ui, "Choose a control that can be held.");
                 return false;
+            } else {
+                ui.colored_label(GREEN, "Press, hold and release");
             }
         } else {
+            if !hold && matches!(method, Playback::Held | Playback::Toggle) {
+                method = Playback::Once;
+            }
             playback_editor(ui, &mut method, hold, hold, queue);
         }
         method.apply(&mut draft.action);
@@ -438,7 +447,18 @@ impl App {
         } else {
             self.desktop_option(ui, &mut draft.desktop, available && !local, required);
         }
-        hold || !matches!(method, Playback::Held | Playback::Toggle)
+        true
+    }
+    fn edit_failed_playback(&mut self, ui: &mut Ui) -> bool {
+        if let Some(before) = self.hold_action(ui) {
+            self.editor.remember(before);
+            return true;
+        }
+        if ui.link("Edit in My Macros").clicked() {
+            self.editor.view = 0;
+            return true;
+        }
+        false
     }
     fn desktop_option(&self, ui: &mut Ui, desktop: &mut bool, available: bool, required: bool) {
         if !available {
@@ -539,11 +559,7 @@ impl App {
             valid_playback = self.bind_playback(ui, draft, desktop_ok, local, hold);
         });
         if !valid_playback {
-            caption(ui, "Choose a playback option supported by this control.");
-        }
-        if self.dirty() || self.editor.saved.is_none() {
-            caption(ui, "Save this macro in My Macros before assigning it.");
-            return false;
+            return self.edit_failed_playback(ui);
         }
         if !profiles.entries.contains_key(name) {
             caption(
@@ -990,7 +1006,7 @@ impl App {
             );
         });
         if !valid_playback {
-            caption(ui, "Choose different playback for this control.");
+            *close |= self.edit_failed_playback(ui);
             return;
         }
         let profile = draft.profile.as_ref().map_or(Some(&self.p), |name| {
@@ -1017,10 +1033,6 @@ impl App {
             if !draft.replace {
                 return;
             }
-        }
-        if self.dirty() || self.editor.saved.is_none() {
-            caption(ui, "Save this macro in My Macros before assigning it.");
-            return;
         }
         if !draft.desktop
             && let Err(error) = self.seq.encode_in(&self.library.macros)

@@ -111,6 +111,16 @@ pub struct Plan {
     zones: Vec<Control>,
 }
 impl Plan {
+    /// Only direct live-zone changes can be repeated after reconnect. A
+    /// reviewed slot write and a streamed frame have different lifetimes.
+    pub fn live_edits(&self) -> &[Change] {
+        if self.stored.is_none() && self.frame.is_none() {
+            &self.edits
+        } else {
+            &[]
+        }
+    }
+
     pub fn build(
         pid: u16,
         actual: &[(Control, Value)],

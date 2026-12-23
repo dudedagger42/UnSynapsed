@@ -148,8 +148,10 @@ fn connection(p: &Product) -> Value {
         "hardware": p.has_hardware(),
         "writable": p.can_write(),
         "separate_actions": p.separate_actions(),
-        "headset_restore": if catalog::audio_restore::supported(p.pid) {
-            p.controls.iter().copied().filter(|&c| catalog::audio_restore::eligible(c))
+        "headset_restore": if catalog::restore::headset(p.pid) {
+            p.controls.iter().copied().filter(|&c| catalog::restore::audio_setting(c)
+                && catalog::restore::eligible(p.pid, c)
+                && !catalog::restore::firmware_setting(p.model, c))
                 .map(|c|c.label()).collect::<Vec<_>>()
         } else { vec![] },
         "headset_presence": catalog::audio_presence::supported(p.pid),
@@ -186,6 +188,26 @@ fn connection(p: &Product) -> Value {
         "dpi_limit": limit
     });
     result["pipewire_app_audio"] = json!(app_audio);
+    result["firmware_profiles"] = catalog::restore::firmware_profiles(p.model).into();
+    result["firmware_settings"] = json!(
+        p.controls
+            .iter()
+            .copied()
+            .filter(|&c| catalog::restore::firmware_setting(p.model, c))
+            .map(|c| c.label())
+            .collect::<Vec<_>>()
+    );
+    let (device, profile): (Vec<_>, Vec<_>) = p
+        .controls
+        .iter()
+        .copied()
+        .filter(|&c| {
+            catalog::restore::eligible(p.pid, c) && !catalog::restore::firmware_setting(p.model, c)
+        })
+        .partition(|&c| catalog::restore::device_setting(p.pid, c));
+    result["profile_restore"] = json!(profile.into_iter().map(|c| c.label()).collect::<Vec<_>>());
+    result["device_restore"] = json!(device.into_iter().map(|c| c.label()).collect::<Vec<_>>());
+    result["device_sleep_timer"] = catalog::power::device_sleep_timer(p.model).into();
     result["chroma_game_candidate"] =
         (dedicated.is_some() || catalog::scenes::game_candidate(p.pid)).into();
     result

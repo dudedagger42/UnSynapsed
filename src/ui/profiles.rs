@@ -1,9 +1,10 @@
 use super::*;
 use crate::catalog::PRODUCTS;
 use std::collections::BTreeSet;
+pub(super) mod menu;
 pub(super) mod names;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Group {
     Dedicated(Target),
     Catalog(u16),
@@ -89,7 +90,7 @@ impl App {
             return;
         }
         if let Err(e) = next.remember_slot(slot, request.prepared()).and_then(|()| {
-            if let Some(k) = review.key {
+            if let Some(k) = review.key.clone() {
                 next.stored_slots.insert(slot, k);
             }
             self.commit_library(next)
@@ -98,6 +99,9 @@ impl App {
                 "Slot {slot} saved on the mouse. Could not save its local link. {e:#}"
             ));
             return;
+        }
+        if let Some(key) = review.key {
+            self.remember_slot_settings(&request.profile, key);
         }
         self.msg = format!("Saved “{name}” to onboard slot {slot}.");
         self.desk.last_status.clear();
@@ -120,6 +124,7 @@ impl App {
         self.desk.scanned = false;
         self.set_editor(self.live_profile(Target::Mouse));
         self.restore_profile(Target::Mouse);
+        self.queue_settings(Target::Mouse);
         if !self.p.maps.is_empty() {
             self.reconcile_slot_bindings();
             self.select_after_read();
@@ -372,9 +377,6 @@ impl App {
         }
         true
     }
-    fn load_profile(&mut self, target: Target, selection: Option<usize>) {
-        self.load_local_profile(target, selection, false);
-    }
     fn load_local_profile(&mut self, target: Target, selection: Option<usize>, preview: bool) {
         if !self.save_profile_edits() {
             return;
@@ -391,6 +393,9 @@ impl App {
         if next == self.library || self.update_library(next) {
             if target == Target::Mouse {
                 self.following_slot = false;
+                if selection.is_none() && !preview {
+                    self.clear_resume(self.pid);
+                }
             }
             self.set_editor(p);
             if target == Target::Mouse {
@@ -399,13 +404,13 @@ impl App {
             self.msg = match target {
                 Target::V2 => return,
                 Target::Dock => {
-                    "Loaded in editor. Use … → Write dock lighting to update the dock."
+                    "Loaded in editor. Use … > Device options > Write dock lighting to update the dock."
                 }
                 Target::Mouse if self.mouse_preview() => {
                     "Preview · Edits stay on this computer. Select the profile in the device menu to activate it."
                 }
                 Target::Mouse => {
-                    "Loaded in editor. Use … → Write all settings to review the full write."
+                    "Loaded in editor. Use … > Device options > Write all settings to review the full write."
                 }
             }
             .into();
@@ -419,6 +424,13 @@ impl App {
 impl App {
     pub(super) fn selector(&mut self, ui: &mut Ui, o: Pos2, target: Target) {
         let mut sub = child(ui, rect(o, 44., 87., 230., 30.), "profile");
+        if self.rename_in_selector(
+            &mut sub,
+            Group::Dedicated(target),
+            if target == Target::Dock { DOCK } else { WIRED },
+        ) {
+            return;
+        }
         let mut load = None;
         let mut manage = false;
         let mut import = false;
@@ -603,6 +615,7 @@ impl App {
         next.selected.insert(Target::Dock, profile.name.clone());
         if next == self.library || self.update_library(next) {
             self.switching.local.insert(DOCK, profile.name.clone());
+            self.remember_dock_settings(&profile);
             self.set_editor(profile);
         }
     }
@@ -826,9 +839,23 @@ impl App {
             })
     }
 
+    // A replacement with the same name has never been activated. Keep
+    // other devices' active selections, including same-named profiles.
+    fn forget_local_activation(&mut self, model: u16, name: &str) {
+        self.switching.local.retain(|pid, selected| {
+            selected != name || PRODUCTS.get(pid).is_none_or(|p| p.model != model)
+        });
+    }
+
     fn profile_removed(&mut self, group: Group, name: &str, active: bool) {
+        self.forget_local_activation(group.model(), name);
+        if let Group::Dedicated(target) = group {
+            self.follow_mouse_settings(target, name, None);
+        }
         if group == Group::Dedicated(Target::Mouse) {
             self.follow_key_link(WIRED, name, None);
+        } else if group == Group::Dedicated(Target::Dock) {
+            self.follow_key_link(DOCK, name, None);
         }
         if let Group::Dedicated(target) = group
             && active

@@ -46,6 +46,7 @@ struct State {
     lose_mode_ack: bool,
     wrong: bool,
     pad: [u8; 3],
+    short_pad: bool,
     power: [u8; 2],
     pad_reports: Vec<(u8, u8, u8)>,
     legacy_pad: bool,
@@ -97,7 +98,11 @@ impl Transport for Sim {
                 {
                     s.power = power;
                 }
-                s.pad.to_vec()
+                if s.short_pad && s.pad[1] >= 3 {
+                    s.pad[..2].to_vec()
+                } else {
+                    s.pad.to_vec()
+                }
             }
             (13, 0x10, [f, m, n]) => {
                 if s.delay {
@@ -392,6 +397,68 @@ fn unknown_pad_lost_ack_reads_the_bound_pad_without_retry_or_rollback() {
                 assert!(message.contains("Medium · Target 2200 RPM"));
             }
         }
+    }
+}
+
+#[test]
+fn short_off_and_preset_reports_work_before_and_after_a_fan_change() -> Result<()> {
+    for (start, mode, expected) in [
+        ([0, 6, 0], Mode::Fixed, [1, 1, 44]),
+        ([0, 6, 0], Mode::Auto, [0, 4, 0]),
+        ([1, 1, 44], Mode::Off, [0, 6, 0]),
+        ([0, 5, 0], Mode::Off, [0, 6, 0]),
+    ] {
+        let mut plan = Program::default_for(PAD);
+        plan.mode = mode;
+        plan.index = 1;
+        let (mut s, r, state) = board_with_pad(PAD, &[1], plan, start);
+        state.lock().unwrap().short_pad = true;
+        assert!(session::Rule::begin(&mut s, r)?.is_none());
+        assert_eq!(state.lock().unwrap().out, [(0x10, expected.to_vec())]);
+    }
+    Ok(())
+}
+
+#[test]
+fn lost_ack_after_short_off_restores_off_once_and_verifies_the_short_reply() {
+    for legacy in [false, true] {
+        let (mut session, request, state) =
+            board_with_pad(PAD, &[1], Program::default_for(PAD), [0, 6, 0]);
+        {
+            let mut s = state.lock().unwrap();
+            s.short_pad = true;
+            s.legacy_pad = legacy;
+            s.lose_mode_ack = true;
+        }
+        let Err(error) = session::Rule::begin(&mut session, request) else {
+            panic!("A lost acknowledgment must still be reported");
+        };
+        let message = format!("{error:#}");
+        assert!(message.contains("Lost cooling pad reply"));
+        assert!(!message.contains("cannot be restored"));
+        let s = state.lock().unwrap();
+        assert_eq!(s.out, [(0x10, vec![1, 1, 44]), (0x10, vec![0, 6, 0])]);
+        assert_eq!(s.pad, [0, 6, 0]);
+        let last = s.pad_reports.last().unwrap();
+        assert_eq!((last.0, last.1), (if legacy { 0x1f } else { 2 }, 0x90));
+    }
+}
+
+#[test]
+fn two_bytes_cannot_confirm_a_fixed_target_or_an_unknown_owner_or_mode() {
+    for reply in [
+        vec![],
+        vec![0],
+        vec![1, 1],
+        vec![0, 2],
+        vec![2, 6],
+        vec![0, 7],
+        vec![0, 6, 0, 0],
+    ] {
+        let (mut s, r, state) = board_with_pad(PAD, &[1], Program::default_for(PAD), [0, 6, 0]);
+        state.lock().unwrap().stale = Some((0x90, reply));
+        assert!(session::Rule::begin(&mut s, r).is_err());
+        assert!(state.lock().unwrap().out.is_empty());
     }
 }
 

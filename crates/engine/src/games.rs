@@ -45,6 +45,10 @@ pub struct Game {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mouse: Option<LocalKeys>,
     pub scenes: BTreeMap<crate::studio::Output, String>,
+    /// Saved device lighting and Studio scenes use independent name spaces.
+    /// An existing input-only link must not start changing lighting.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub profile_lighting: BTreeMap<crate::studio::Output, String>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub audio: crate::catalog::game_audio::Rules,
 }
@@ -123,6 +127,7 @@ impl Game {
         !self.removed
             && (!self.devices.is_empty()
                 || !self.scenes.is_empty()
+                || !self.profile_lighting.is_empty()
                 || !self.audio.is_empty()
                 || self.local_inputs().next().is_some())
     }
@@ -157,16 +162,18 @@ impl Game {
         Ok(name)
     }
     pub fn valid(&self, name: &str) -> bool {
+        let valid_profile =
+            |s: &str| !s.trim().is_empty() && s.len() <= 1024 && !s.chars().any(char::is_control);
         self.title.len() <= 256
             && !self.title.chars().any(char::is_control)
             && self.audio.iter().all(|(&model, item)| item.valid(model))
             && self.devices.values().all(|s| (1..=8).contains(&s.id))
             && (!self.local_dpi || self.mouse.is_some())
-            && self.local_inputs().all(|k| {
-                self.program.is_some()
-                    && !k.profile.trim().is_empty()
-                    && k.profile.len() <= 1024
-                    && !k.profile.chars().any(char::is_control)
+            && self
+                .local_inputs()
+                .all(|k| self.program.is_some() && valid_profile(&k.profile))
+            && self.profile_lighting.iter().all(|(target, profile)| {
+                !self.scenes.contains_key(target) && valid_profile(profile)
             })
             && match &self.program {
                 Some(p) => {
@@ -414,6 +421,26 @@ pub fn running_programs() -> Result<Vec<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn old_links_keep_their_lighting_and_new_links_cannot_claim_the_same_output_twice() {
+        use crate::studio::Output;
+        let mut g: Game = serde_json::from_str(r#"{"while_focused":true}"#).unwrap();
+        assert!(g.profile_lighting.is_empty());
+        assert!(
+            serde_json::to_value(&g)
+                .unwrap()
+                .get("profile_lighting")
+                .is_none()
+        );
+        g.profile_lighting
+            .insert(Output::Product(0xa4), "Game".into());
+        assert!(g.linked() && g.valid("demo.exe"));
+        let bytes = serde_json::to_vec(&g).unwrap();
+        assert_eq!(serde_json::from_slice::<Game>(&bytes).unwrap(), g);
+        g.scenes.insert(Output::Product(0xa4), "Another".into());
+        assert!(!g.valid("demo.exe"));
+    }
+
     #[test]
     fn exact_files_with_the_same_name_do_not_overlap() -> Result<()> {
         let dir = tempfile::tempdir()?;

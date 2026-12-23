@@ -8,6 +8,12 @@ use super::*;
 pub struct Fields {
     pub dpi: bool,
     pub rate: bool,
+    /// Receiver profile rate the user saw, independent of the live override.
+    pub stored_hz: Option<u16>,
+    /// Explicit second click on the current desktop value.
+    pub reselect: bool,
+    /// A one-shot replay of verified settings from this computer.
+    pub restoring: bool,
     pub policy: bool,
     pub sleep: bool,
     pub low: bool,
@@ -48,6 +54,9 @@ impl Fields {
     }
 
     fn valid_edit(self, area: Area) -> bool {
+        if self.reselect && (!self.rate || area != Area::Sensor) {
+            return false;
+        }
         if area != Area::Lights && (self.zones != 0 || self.dim) {
             return false;
         }
@@ -71,26 +80,32 @@ impl Fields {
 pub enum EditTarget {
     Live(u8),
     Stored(Slot),
+    /// A local profile is active over this exact, otherwise unrelated slot.
+    Overlay(Slot),
 }
 
 impl EditTarget {
     pub fn slot(&self) -> u8 {
         match self {
             Self::Live(id) => *id,
-            Self::Stored(slot) => slot.id,
+            Self::Stored(slot) | Self::Overlay(slot) => slot.id,
         }
     }
 }
 
 pub struct ApplyCheck {
+    // Local lighting is applied by LiveEffects on selector zero. A local
+    // brightness edit must never reach the stored lighting command path.
+    pub(super) local_lighting: bool,
     pub(super) area: Area,
     pub(super) automatic: bool,
     pub fields: Fields,
     route: u16,
     pub slot: Option<u8>,
-    identity: Option<Slot>,
+    pub(super) identity: Option<Slot>,
     destination: u8,
     pub polling: Option<Polling>,
+    pub(super) saved_polling: Option<u16>,
     pub(super) tracking: Option<Tracking>,
 }
 impl ApplyCheck {
@@ -99,6 +114,9 @@ impl ApplyCheck {
             self.slot == Some(target.slot()),
             "Onboard profile changed. Refresh the mouse"
         );
+        if let EditTarget::Overlay(key) = target {
+            return self.pin_live(l, key);
+        }
         if let EditTarget::Stored(key) = target {
             ensure!(
                 l.onboard_ids()?.contains(&key.id),
@@ -107,6 +125,17 @@ impl ApplyCheck {
             self.destination = key.id;
             self.identity = Some(key.clone());
             self.verify_profile(l)?;
+            if self.fields.rate && l.polling_route().receiver_polling() {
+                let old = l
+                    .rate_at(key.id)
+                    .context("Cannot verify the saved polling rate")?;
+                ensure!(
+                    self.fields.stored_hz == Some(old),
+                    "Saved polling changed. Refresh the mouse"
+                );
+                self.saved_polling = Some(old);
+                self.verify_profile(l)?;
+            }
         }
         Ok(())
     }
@@ -173,6 +202,23 @@ impl Link {
             "Refresh the current onboard profile"
         );
         ensure!(fields.valid_edit(area), "Invalid settings edit");
+        if matches!(target, EditTarget::Overlay(_)) {
+            // Live sensitivity is handled by LocalState, which owns its
+            // pre-activation value. Never point its changes at a stage bank.
+            ensure!(
+                !fields.dpi && p.target == Target::Mouse,
+                "This setting needs the active local editor"
+            );
+            ensure!(
+                !fields.dim || fields.native_dim.is_none(),
+                "Smart Dimming is stored in the mouse profile. Save to an onboard profile to change it"
+            );
+            ensure!(
+                !(fields.rate || fields.policy || fields.cap && p.eco)
+                    || self.polling_route().receiver_polling(),
+                "This connection stores polling in an onboard slot"
+            );
+        }
         if area == Area::Lights {
             let mut available = 0u32;
             for &id in p.lights.keys() {
@@ -187,7 +233,7 @@ impl Link {
                 "Lighting selection changed. Refresh the device"
             );
         }
-        let mut check = self.prepare(area, p, fields, Some(slot))?;
+        let mut check = self.prepare(area, p, fields, Some(target))?;
         check.pin(self, target)?;
         Ok(check)
     }
@@ -197,8 +243,9 @@ impl Link {
         area: Area,
         p: &Profile,
         fields: Fields,
-        expected_slot: Option<u8>,
+        target: Option<&EditTarget>,
     ) -> Result<ApplyCheck> {
+        let expected_slot = target.map(EditTarget::slot);
         let r = self.polling_route();
         ensure!(
             p.target == Target::Mouse
@@ -214,6 +261,7 @@ impl Link {
         }
         self.verify()?;
         let mut check = ApplyCheck {
+            local_lighting: area == Area::Lights && matches!(target, Some(EditTarget::Overlay(_))),
             area,
             automatic: expected_slot.is_some(),
             fields,
@@ -222,6 +270,7 @@ impl Link {
             identity: None,
             destination: 0,
             polling: None,
+            saved_polling: None,
             tracking: None,
         };
         if expected_slot.is_some() {

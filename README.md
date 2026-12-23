@@ -30,6 +30,8 @@ The easiest setup is to grab a portable archive from the [latest release](https:
 
 Each archive and standalone binary has a detached Ed25519 signature. The app checks for updates only when you ask.
 
+On Linux, if a device appears but settings report `Permission denied`, follow [Linux device permissions](docs/guide.md#linux-device-permissions).
+
 ### Build from source
 
 Install [Rust and the tools for your platform](docs/guide.md#building), then build and launch the app from the repository root.
@@ -38,13 +40,13 @@ Install [Rust and the tools for your platform](docs/guide.md#building), then bui
 cargo run --release --locked --target-dir ../UnSynapsed-work/target
 ```
 
-## Moving from Synapse
+## Import profiles and macros
 
-On first launch, choose **Device profiles**, **Macros**, or both. UnSynapsed imports supported Synapse 4 profiles and macros and preserves their names when available.
+On first launch, bring over device profiles from Synapse 4 or pick a local macro library. [Macro import](docs/guide.md#importing-macros) supports Synapse 2, 3 and 4, Logitech, Corsair, SteelSeries, ROCCAT, Turtle Beach Swarm II and Glorious CORE.
 
-Choose **Review import** to see what will be added or skipped. Importing saves a local copy and leaves your original files and device settings unchanged. [Check your migration](docs/guide.md#first-launch) before removing Synapse.
+Choose **Review import** to see what will be added or skipped. You can select individual macros from a detected library without exporting them first, or open an export file. Your original files and device settings stay unchanged.
 
-Prefer to start fresh? Choose **Skip for now**. You can return to the importer anytime under **Settings → UnSynapsed → Open setup**.
+Prefer to start fresh? Choose **Skip for now**. You can [reopen setup](docs/guide.md#first-launch) anytime under **Settings → UnSynapsed → Open setup**.
 
 ---
 

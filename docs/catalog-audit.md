@@ -35,11 +35,26 @@ The [memory registry](../devices/onboard.tsv) covers every model. The [guide](gu
 | Gamepad | 0 | 8 |
 | **Total** | **35** | **81** |
 
-For controllers with `onboard.reported_slots_only`, the slot count is an upper bound. Saving and activation require an ID from the connected controller. Across 43 headset and earbud models, 58 connections list settings eligible for restoration in `headset_restore`. `headset_presence` identifies 32 connections that can also report a wireless reconnect.
+For controllers with `onboard.reported_slots_only`, the slot count is an upper bound. Saving and activation require an ID from the connected controller.
 
 Of the 81 multi-slot models, 56 expose programmable navigation and 79 advertise a physical switching mechanism. These groups overlap. In `onboard.navigation`, U/D means cycle up/down, N/P means next/previous and S means a specific slot. A dash means no verified programmable navigation. `profile_route` identifies how a connection accesses storage. Bluetooth supports reading slots on 12 connections and choosing an existing slot on four. A supported dock can address its paired mouse. The catalog identifies 76 models with onboard macro storage, subject to action, size and connection limits.
 
 The remaining 220 models have no enabled general profile route. The [Reclusa X Mini 65%](https://dl.razer.com/master-guides/RazerSynapse4/RECLUSAXMINI65-00000739-en.pdf#page=13) (`02E3`) uses fixed device settings and local profiles. Its device page explicitly disables onboard profile storage. The dashboard lists `02A8` without enough information to select a hardware protocol. Equalizer presets alone do not qualify as device profiles.
+
+### Reconnecting a device
+
+The Windows inventory lists [settings that can resume](guide.md#what-happens-on-reconnect) through the shared catalog editor on 352 connections across 299 models. The dedicated mouse and dock editors handle their own settings. A listed control still needs a verified edit on this computer and a compatible device reading.
+
+| Inventory field | What it means |
+| --- | --- |
+| `profile_restore` | Settings the app checks when a profile becomes active or the device reconnects. |
+| `device_restore` | Settings shared across profiles on this computer. The app checks them only on reconnect. |
+| `firmware_profiles` | The controller supplies the active slot on reconnect. |
+| `firmware_settings` | Settings the app reads from the device on arrival. `device_sleep_timer` identifies models with a firmware-managed sleep timer. |
+| `headset_restore` | The audio subset for older catalog readers, covering 47 connections across 37 headset and earbud models. |
+| `headset_presence` | The receiver can report a wireless reconnect. This is available on 32 connections. |
+
+### Onboard assignments
 
 Across 115 models in the shared editor, `stored_input_ids` lists 4,262 individually addressed inputs. A mapped input can still reject a particular function, layer or macro. The audit classifies another 92 controls on 27 models in `special_inputs`.
 

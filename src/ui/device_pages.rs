@@ -1,11 +1,13 @@
 use super::*;
 
-fn rates(ui: &mut Ui, o: Pos2, selected: &mut u16, supported: &[u16], smart: bool) {
+fn rates(ui: &mut Ui, o: Pos2, selected: &mut u16, supported: &[u16], smart: bool) -> bool {
+    let mut reselected = false;
     for (i, n) in [125, 500, 1000, 2000, 4000, 8000].into_iter().enumerate() {
         let b = rect(o, i as f32 * 82., 0., 72., 28.);
         let res = hit(ui, b, ("rate", smart, n));
         let available = supported.contains(&n);
         if res.clicked() && available {
+            reselected = *selected == n;
             *selected = n
         }
         ui.painter().rect_filled(b, 3, BG);
@@ -31,23 +33,43 @@ fn rates(ui: &mut Ui, o: Pos2, selected: &mut u16, supported: &[u16], smart: boo
             res.on_hover_text("Unavailable on this connection");
         }
     }
+    reselected
 }
 fn surface(ui: &mut Ui, height: f32) -> Pos2 {
     let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
     r.center_top() - vec2(610., -20.)
 }
 impl App {
+    pub(super) fn reported_rate(&self) -> String {
+        let rate = |value: Option<u16>| {
+            value.map_or_else(|| "unknown".to_string(), |hz| format!("{hz} Hz"))
+        };
+        let mut status = format!("Device reports {}", rate(self.snap.hz));
+        if route(self.pid)
+            .via(self.hardware.radios.get(&self.pid).copied())
+            .receiver_polling()
+            && self.snap.slot != 0
+        {
+            status.push_str(&format!(
+                "   •   Slot {} saved rate {}",
+                self.snap.slot,
+                rate(self.snap.stored_hz)
+            ));
+        }
+        status
+    }
+
     pub(super) fn sensor(&mut self, ui: &mut Ui) {
         let route = route(self.pid);
         let supported = self.hardware.mouse_rates(self.pid);
         let h = sensitivity::height(&self.p);
-        let o = surface(ui, 730_f32.max(h + 40.));
+        let o = surface(ui, 770_f32.max(h + 40.));
         let ruler = sensitivity::Ruler::for_route(route);
         sensitivity::panel(ui, o, &mut self.p, ruler);
         let a = o + vec2(620., 0.);
         panel_at(
             ui,
-            rect(a, 0., 0., 600., 265.),
+            rect(a, 0., 0., 600., 301.),
             "POLLING RATE",
             "Smart polling runs while UnSynapsed is open. Use Linked Games for the application filter and … for all rates.",
         );
@@ -62,13 +84,19 @@ impl App {
                 "The frequency (Hz) of data updates in a second."
             },
         );
-        rates(
+        if rates(
             ui,
             a + vec2(40., 99.),
             self.p.edit_rate(self.pid, false),
             supported,
             false,
-        );
+        ) {
+            self.reselect_rate();
+        }
+        if self.online {
+            label_at(ui, a, 40., 146., self.reported_rate());
+        }
+        let a = a + vec2(0., 36.);
         text(
             ui,
             a + vec2(40., 159.),
@@ -704,12 +732,12 @@ impl App {
                 return;
             }
             if *before != staged && self.ready() && link_at(ui, a + vec2(493., 42.), "SAVE") {
-                if self.mouse_preview() {
+                if self.mouse_preview() && !self.live_mouse() {
                     if self.save_profile_tracking() {
                         self.msg = "Saved calibration to the local preview.".into();
                     }
                 } else {
-                    self.confirmation = Some(Job::Tracking(before.clone(), staged));
+                    self.confirmation = Some(Job::Tracking(self.pid, before.clone(), staged));
                 }
             }
         } else if self.pending.is_none() && link_at(ui, a + vec2(423., 42.), "Read sensor") {

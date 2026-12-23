@@ -66,6 +66,11 @@ impl LiveEffects {
             for id in ids {
                 let effect = match &program {
                     Program::Preset(light) => *light,
+                    Program::Zones(lights) => match lights.get(&id) {
+                        Some(light) => *light,
+                        None => continue,
+                    },
+                    Program::Catalog(_) => anyhow::bail!("Choose a matching lighting profile"),
                     Program::Layers(t) if t.uses(id) => Light::for_zone(id),
                     Program::Layers(_) => continue,
                 };
@@ -96,7 +101,8 @@ impl LiveEffects {
                 );
             }
             ensure!(
-                !zones.is_empty(),
+                !zones.is_empty()
+                    && !matches!(&program, Program::Zones(values) if zones.len() != values.len()),
                 "Select at least one zone on this device."
             );
             let meter = program.audio().then(meter::open).transpose()?;
@@ -149,6 +155,74 @@ impl LiveEffects {
 mod tests {
     use super::*;
     use crate::studio::{Kind, Layer, Timeline};
+    #[test]
+    fn linked_profile_lighting_is_zone_scoped_reversible_and_never_stored() -> Result<()> {
+        let mut l = LiveEffects::lit_mock()?;
+        let mut live = LiveEffects::default();
+        let slot = l.slot()?;
+        let zones = route(l.pid).model.zones;
+        let first = zones[0].0;
+        let second = zones[1].0;
+        let ids = [first, second, DOCK_ZONE];
+        let old = ids.map(|id| l.read_light_raw(id, 0).unwrap());
+        let stored = ids.map(|id| l.read_light_raw(id, slot).unwrap());
+        let red = Light {
+            effect: 1,
+            level: 20,
+            rgb: [255, 0, 0],
+            ..Default::default()
+        };
+        let blue = Light {
+            level: 30,
+            rgb: [0, 0, 255],
+            ..red
+        };
+        let program = |id, light| Program::Zones([(id, light)].into());
+        let request = Request {
+            pid: l.pid,
+            slot,
+            token: 1,
+            start: Instant::now(),
+            replacing: BTreeMap::new(),
+            targets: [
+                (Target::Mouse, program(first, red)),
+                (Target::Dock, program(DOCK_ZONE, blue)),
+            ]
+            .into(),
+        };
+        for bad in [
+            program(250, red),
+            program(DOCK_ZONE, red),
+            program(first, Light { effect: 10, ..red }),
+        ] {
+            let mut malformed = request.clone();
+            malformed.targets.insert(Target::Mouse, bad);
+            assert!(live.preview(&mut l, malformed, None).is_err());
+            assert_eq!(ids.map(|id| l.read_light_raw(id, 0).unwrap()), old);
+        }
+        live.preview(&mut l, request, None)?;
+        assert!(red.matches_device(&l.read_light(first, 0)?));
+        assert_eq!(l.read_light_raw(second, 0)?, old[1]);
+        assert!(blue.matches_device(&l.read_light(DOCK_ZONE, 0)?));
+        let mut turns = crate::brightness::Turns::default();
+        let mut memory = crate::brightness::Memory::default();
+        turns.push(crate::catalog::backlight::Action::Toggle);
+        let scope = crate::brightness::Scope {
+            pid: l.pid,
+            slot: Some(slot),
+            turns: &turns,
+        };
+        live.brightness(&mut l, Target::Mouse, None, scope, &mut memory)?;
+        assert_eq!(l.read_light_raw(first, 0)?.1, 0);
+        live.brightness(&mut l, Target::Mouse, None, scope, &mut memory)?;
+        assert!(red.matches_device(&l.read_light(first, 0)?));
+        live.stop_targets(&mut l, Some(1), Some(Target::Mouse))?;
+        assert!(blue.matches_device(&l.read_light(DOCK_ZONE, 0)?));
+        live.stop_preview(&mut l, Some(1))?;
+        assert_eq!(ids.map(|id| l.read_light_raw(id, 0).unwrap()), old);
+        assert_eq!(ids.map(|id| l.read_light_raw(id, slot).unwrap()), stored);
+        Ok(())
+    }
     #[test]
     fn game_overlays_leave_saved_profile_and_raw_brightness_alone_and_restore_independently()
     -> Result<()> {

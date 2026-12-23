@@ -205,12 +205,18 @@ fn a_short_device_mode_reply_is_read_and_an_unknown_mode_still_stops() -> Result
     for mode in [&[][..], &[2], &[2, 0]] {
         assert!(read(0x226, mode).is_err());
     }
-    // Only the Huntsman Elite is known to leave the parameter out.
-    assert!(read(0x2d7, &[3]).is_err());
+    // The BlackWidow V4 Tenkeyless may leave it out like the V4 Pro does.
+    assert!(read(0x2d7, &[3])?);
+    assert!(read(0x2d7, &[2]).is_err());
+    // Other keyboards must send both bytes.
+    assert!(read(0x2d4, &[3, 0])?);
+    assert!(read(0x2d4, &[3]).is_err());
     // Code that changes the mode still needs both bytes.
     let state = keyboard(None);
     state.borrow_mut().mode = vec![3];
-    assert!(onboard::driver_mode(&mut link(0x226, &state), 0).is_err());
+    for pid in [0x226, 0x2d7] {
+        assert!(onboard::driver_mode(&mut link(pid, &state), 0).is_err());
+    }
     Ok(())
 }
 

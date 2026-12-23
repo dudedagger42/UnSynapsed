@@ -61,6 +61,7 @@ impl Link {
         self.verify()?;
         let active = self.slot()?;
         let mode = self.onboard_mode()?;
+        self.check_polling_link(p.rates(self.pid)[0])?;
         let mut slots = BTreeMap::new();
         for id in self.onboard_ids()? {
             slots.insert(

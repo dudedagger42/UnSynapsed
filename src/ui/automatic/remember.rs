@@ -1,0 +1,766 @@
+//! Resume only the properties this PC actually set and verified. A profile
+//! selected for preview, a file import and a device read grant no permission.
+//! Brightness and effect have separate lifetimes even on a combined report.
+use super::*;
+use crate::catalog::units::Unit;
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(in crate::ui) enum Value {
+    Button(u16, [u8; 32]),
+    Stages(Vec<[u16; 2]>, usize),
+    Rate(u16),
+    Fullscreen(bool, u16, String),
+    Threshold(u8),
+    Cap(bool, u16),
+    Wheel(u8),
+    Modes(u8),
+    Reel(bool),
+    Sensitivity(u8),
+    Acceleration(bool),
+    Speed(u8),
+    Level(u8, bool, u8),
+    Effect(u8, Light),
+    Display(bool),
+    Idle(bool, u8),
+    Dimming(bool, usize),
+}
+
+impl Value {
+    fn button(key: u16, binding: &Binding, sequence: Option<&Sequence>) -> Option<Self> {
+        if key as u8 == 1
+            || binding.kind == ActionKind::SavedSetting
+            || binding.kind.is_macro() != sequence.is_some()
+            || binding.kind.is_macro() && binding.value != 0
+        {
+            return None;
+        }
+        Some(Self::Button(
+            key,
+            crate::ui::resume::stamp(&(key, binding, sequence))?,
+        ))
+    }
+
+    fn same_property(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Button(a, _), Self::Button(b, _)) => a == b,
+            (Self::Level(a, ..), Self::Level(b, ..)) | (Self::Effect(a, _), Self::Effect(b, _)) => {
+                a == b
+            }
+            _ => std::mem::discriminant(self) == std::mem::discriminant(other),
+        }
+    }
+
+    fn area(&self) -> Section {
+        use Value::*;
+        match self {
+            Button(..) => Section::Keys,
+            Stages(..) | Rate(_) | Fullscreen(..) => Section::Sensor,
+            Threshold(_) | Cap(..) => Section::Power,
+            Wheel(_) | Modes(_) | Reel(_) | Sensitivity(_) | Acceleration(_) | Speed(_) => {
+                Section::Wheel
+            }
+            Level(..) | Effect(..) | Display(_) | Idle(..) | Dimming(..) => Section::Lights,
+        }
+    }
+
+    // A missing register is not a default. Restore other verified controls
+    // in the same section without depending on the unavailable value.
+    fn readable(&self, s: &Snapshot, p: &Profile, local: bool) -> bool {
+        use Value::*;
+        let mut f = Fields::default();
+        match self {
+            Button(..) => return false,
+            Stages(..) => f.dpi = true,
+            Rate(_) => f.rate = true,
+            Fullscreen(..) => f.policy = true,
+            Threshold(_) => f.low = true,
+            Cap(enabled, _) => {
+                f.cap = true;
+                if *enabled
+                    && (s.hz.is_none()
+                        || !s.can_edit(
+                            Fields {
+                                low: true,
+                                ..Default::default()
+                            },
+                            p,
+                        ))
+                {
+                    return false;
+                }
+            }
+            Wheel(_) => f.mode = true,
+            Modes(_) => f.modes = true,
+            Reel(_) => f.reel = true,
+            Sensitivity(_) => f.sensitivity = true,
+            Acceleration(_) => f.accel = true,
+            Speed(_) => f.speed = true,
+            Level(id, ..) | Effect(id, _) => {
+                return if local {
+                    s.profile.lights.contains_key(id)
+                } else {
+                    s.stored_lights.contains_key(id)
+                };
+            }
+            Dimming(..) => return !local || s.native_dim.is_none(),
+            Display(_) | Idle(..) => return true,
+        }
+        s.can_edit(f, p)
+    }
+
+    fn apply(&self, p: &mut Profile, pid: u16) {
+        use Value::*;
+        match *self {
+            Button(..) => {}
+            Stages(ref table, active) if active < table.len() && table.len() <= 5 => {
+                p.stages.clone_from(table);
+                p.active = active;
+            }
+            Stages(..) => {}
+            Rate(hz) => {
+                if p.rates(pid)[0] != hz {
+                    *p.edit_rate(pid, false) = hz;
+                }
+            }
+            Fullscreen(on, hz, ref games) => {
+                p.smart = on;
+                if p.rates(pid)[1] != hz {
+                    *p.edit_rate(pid, true) = hz;
+                }
+                p.games.clone_from(games);
+            }
+            Threshold(v) => p.low = v,
+            Cap(on, hz) => {
+                p.eco = on;
+                p.eco_hz = hz;
+            }
+            Wheel(v) if v <= 2 => p.mode = v,
+            Wheel(_) => {}
+            Modes(v) => p.enabled = v,
+            Reel(v) => p.reel = v,
+            Sensitivity(v) => p.sensitivity = v,
+            Acceleration(v) => p.accel = v,
+            Speed(v) => p.speed = v,
+            Level(id, off, n) => {
+                if let Some(l) = p.lights.get_mut(&id) {
+                    l.level = n;
+                    l.disabled = off;
+                }
+            }
+            Effect(id, next) => {
+                if let Some(l) = p.lights.get_mut(&id) {
+                    *l = Light {
+                        level: l.level,
+                        disabled: l.disabled,
+                        ..next
+                    };
+                }
+            }
+            Display(v) => p.options.display = v,
+            Idle(on, n) => {
+                p.options.idle = on;
+                p.options.minutes = n;
+            }
+            Dimming(on, n) => {
+                p.options.dim = on;
+                p.options.percent = n;
+            }
+        }
+    }
+
+    /// A later local-only edit invalidates just its property. Do not replay
+    /// a conflicting setting from a previous generation of the same profile.
+    fn unchanged(&self, profile: &Profile, pid: u16) -> bool {
+        if let Self::Level(id, ..) | Self::Effect(id, _) = self
+            && !profile.lights.contains_key(id)
+        {
+            return false;
+        }
+        let mut check = profile.clone();
+        self.apply(&mut check, pid);
+        check == *profile
+    }
+}
+
+fn difference(
+    pid: u16,
+    area: Section,
+    fields: Fields,
+    before: &Profile,
+    p: &Profile,
+) -> Vec<Value> {
+    use Value::*;
+    let mut edits = Vec::new();
+    match area {
+        Section::Sensor => {
+            if fields.dpi {
+                edits.push(Stages(p.stages.clone(), p.active));
+            }
+            if fields.rate {
+                edits.push(Rate(p.rates(pid)[0]));
+            }
+            if fields.policy {
+                edits.push(Fullscreen(p.smart, p.rates(pid)[1], p.games.clone()));
+            }
+        }
+        Section::Power => {
+            // All dedicated mouse connections read sleep from the device.
+            // Keep it in explicit exports, never in the startup override.
+            if fields.low {
+                edits.push(Threshold(p.low));
+            }
+            if fields.cap {
+                edits.push(Cap(p.eco, p.eco_hz));
+            }
+        }
+        Section::Wheel => {
+            if fields.mode {
+                edits.push(Wheel(p.mode));
+            }
+            if fields.modes {
+                edits.push(Modes(p.enabled));
+            }
+            if fields.reel {
+                edits.push(Reel(p.reel));
+            }
+            if fields.sensitivity {
+                edits.push(Sensitivity(p.sensitivity));
+            }
+            if fields.accel {
+                edits.push(Acceleration(p.accel));
+            }
+            if fields.speed {
+                edits.push(Speed(p.speed));
+            }
+        }
+        Section::Lights => {
+            for (&id, &next) in &p.lights {
+                if id >= 32 || fields.zones & (1 << id) == 0 {
+                    continue;
+                }
+                let Some(old) = before.lights.get(&id) else {
+                    continue;
+                };
+                if old.level != next.level || old.disabled != next.disabled {
+                    edits.push(Level(id, next.disabled, next.level));
+                }
+                if (Light {
+                    level: old.level,
+                    disabled: old.disabled,
+                    ..next
+                }) != *old
+                {
+                    edits.push(Effect(
+                        id,
+                        Light {
+                            level: 0,
+                            disabled: false,
+                            ..next
+                        },
+                    ));
+                }
+            }
+            let (a, b) = (&before.options, &p.options);
+            if a.display != b.display {
+                edits.push(Display(b.display));
+            }
+            if (a.idle, a.minutes) != (b.idle, b.minutes) {
+                edits.push(Idle(b.idle, b.minutes));
+            }
+            if fields.dim {
+                edits.push(Dimming(b.dim, b.percent));
+            }
+        }
+        _ => {}
+    }
+    edits
+}
+
+// A reviewed profile transfer has already verified the complete set, even
+// the fields which happened to equal the device defaults. Reopen those
+// settings individually. A transfer never approves another macro upload.
+fn reviewed_lighting(p: &Profile, stored: bool) -> Vec<Value> {
+    let mut edits = Vec::new();
+    for (&id, &light) in &p.lights {
+        if (id == DOCK_ZONE) != (p.target == Target::Dock) || stored && light.live() {
+            continue;
+        }
+        edits.push(Value::Level(id, light.disabled, light.level));
+        edits.push(Value::Effect(
+            id,
+            Light {
+                level: 0,
+                disabled: false,
+                ..light
+            },
+        ));
+    }
+    if p.target == Target::Mouse {
+        edits.push(Value::Dimming(p.options.dim, p.options.percent));
+    }
+    if !stored {
+        edits.push(Value::Display(p.options.display));
+        edits.push(Value::Idle(p.options.idle, p.options.minutes));
+    }
+    edits
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Key {
+    device: String,
+    pid: u16,
+    target: Target,
+    profile: Option<String>,
+    slot: Option<Slot>,
+    local: bool,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(in crate::ui) struct Saved {
+    key: Key,
+    edits: Vec<Value>,
+}
+pub(in crate::ui) type Book = Vec<Saved>;
+
+#[derive(Clone, PartialEq, Eq)]
+struct Owner {
+    unit: Unit,
+    pid: u16,
+    target: Target,
+    name: Option<String>,
+    slot: Option<Slot>,
+    local: bool,
+}
+impl Owner {
+    fn key(&self) -> Key {
+        // Arrival epochs expire pending work, while the physical identity
+        // and underlying bank determine the durable preference.
+        Key {
+            device: self.unit.folder(),
+            pid: self.pid,
+            target: self.target,
+            profile: self.name.clone(),
+            // The current slot is checked on every job. Only a stored edit
+            // may write that slot and must remember its exact identity.
+            slot: if self.local { None } else { self.slot.clone() },
+            local: self.local,
+        }
+    }
+    fn read<'a>(&self, book: &'a Book) -> Option<&'a [Value]> {
+        let key = self.key();
+        book.iter()
+            .find(|s| s.key == key)
+            .map(|s| s.edits.as_slice())
+    }
+    fn record(&self, book: &mut Book, changes: Vec<Value>) {
+        if changes.is_empty() {
+            return;
+        }
+        let key = self.key();
+        if let Some(saved) = book.iter_mut().find(|s| s.key == key) {
+            for change in changes {
+                saved.edits.retain(|e| !change.same_property(e));
+                saved.edits.push(change);
+            }
+        } else {
+            book.push(Saved {
+                key,
+                edits: changes,
+            });
+        }
+    }
+}
+
+pub(in crate::ui) struct ReplyCheck {
+    owner: Owner,
+    edits: Vec<Value>,
+    local_inputs: bool,
+    restoring: bool,
+}
+
+#[derive(Default)]
+pub(in crate::ui) struct State {
+    pub(in crate::ui) pending: Option<ReplyCheck>,
+    due: VecDeque<(Owner, Section)>,
+}
+
+impl App {
+    fn button_sequence(&self, profile: &Profile, key: u16) -> Option<Sequence> {
+        let name = profile.macro_names.get(&key)?;
+        self.library
+            .macros
+            .iter()
+            .find(|s| s.name == *name)?
+            .playable(&self.library.macros)
+            .ok()
+            .map(|s| s.into_owned())
+    }
+
+    pub(in crate::ui) fn remember_slot_settings(&mut self, p: &Profile, slot: Slot) {
+        use Value::*;
+        let Some(unit) = self.hardware.arrival(self.pid) else {
+            return;
+        };
+        if !self.online
+            || p.target != Target::Mouse
+            || self.library.mouse_slot(slot.id) != Some(slot.clone())
+            || self.library.onboard.get(&slot.id) != Some(&p.name)
+        {
+            return;
+        }
+        let owner = Owner {
+            unit,
+            pid: self.pid,
+            target: p.target,
+            name: Some(p.name.clone()),
+            slot: Some(slot),
+            local: false,
+        };
+        let free = p.enabled & 2 != 0;
+        let mut edits = vec![
+            Stages(p.stages.clone(), p.active),
+            Rate(p.rates(self.pid)[0]),
+            Wheel(p.mode),
+            Modes(p.enabled),
+            Reel(free && p.reel),
+            Sensitivity(p.sensitivity),
+            Acceleration(free && p.accel),
+            Speed(p.speed),
+        ];
+        edits.extend(reviewed_lighting(p, true));
+        for (&key, binding) in &p.maps {
+            if let Some(button) = Value::button(key, binding, self.button_sequence(p, key).as_ref())
+            {
+                edits.push(button);
+            }
+        }
+        self.save_mouse_settings(|book| owner.record(book, edits));
+    }
+    pub(in crate::ui) fn remember_dock_settings(&mut self, p: &Profile) {
+        if let Some(owner) = self.owner_of(Target::Dock)
+            && p.target == Target::Dock
+            && owner.name.as_ref() == Some(&p.name)
+        {
+            self.save_mouse_settings(|book| owner.record(book, reviewed_lighting(p, false)));
+        }
+    }
+    pub(in crate::ui) fn clear_saved_buttons(&mut self, target: Target, name: &str) {
+        self.save_mouse_settings(|book| {
+            for saved in book {
+                if saved.key.target == target && saved.key.profile.as_deref() == Some(name) {
+                    saved.edits.retain(|e| !matches!(e, Value::Button(..)));
+                }
+            }
+        });
+    }
+    pub(in crate::ui) fn follow_mouse_settings(
+        &mut self,
+        target: Target,
+        old: &str,
+        new: Option<&str>,
+    ) {
+        self.save_mouse_settings(|book| {
+            book.retain_mut(|saved| {
+                if saved.key.target != target || saved.key.profile.as_deref() != Some(old) {
+                    return true;
+                }
+                saved.key.profile = new.map(str::to_owned);
+                new.is_some()
+            });
+        });
+    }
+    fn owner_of(&self, target: Target) -> Option<Owner> {
+        if !self.online
+            || (target == Target::Mouse && self.mouse_preview() && !self.live_mouse())
+            || (target == Target::Dock && route(self.pid).paired().is_none())
+        {
+            return None;
+        }
+        Some(Owner {
+            unit: self.hardware.arrival(self.pid)?,
+            pid: self.pid,
+            target,
+            name: self.editing_profile(target).map(str::to_owned),
+            slot: if target == Target::Mouse {
+                Some(self.current_mouse_slot()?)
+            } else {
+                None
+            },
+            local: target == Target::Mouse && self.live_mouse(),
+        })
+    }
+    pub(in crate::ui) fn mouse_edit(&mut self, job: &Job) -> Option<ReplyCheck> {
+        let (owner, edits, local_inputs) = match job {
+            Job::Edit(pid, _, area, p, fields) if *pid == self.pid => {
+                let owner = self.owner_of(p.target)?;
+                let edits = difference(*pid, *area, *fields, &self.snap.editor(p.target), p);
+                let inputs = fields.dpi && owner.local;
+                (owner, edits, inputs)
+            }
+            Job::Assign(a, _) if matches!(a.target, EditTarget::Overlay(_)) => {
+                (self.owner_of(Target::Mouse)?, Vec::new(), true)
+            }
+            Job::Assign(a, _) if matches!(a.target, EditTarget::Stored(_)) => {
+                let owner = self.owner_of(Target::Mouse)?;
+                let name = owner.name.as_ref()?;
+                if owner.local || self.library.onboard.get(&owner.slot.as_ref()?.id) != Some(name) {
+                    return None;
+                }
+                let button = Value::button(a.key, &a.binding, a.local.as_ref())?;
+                (owner, vec![button], false)
+            }
+            Job::Apply(Section::Lights, p, _)
+                if p.target == Target::Mouse && !self.live_mouse() =>
+            {
+                (
+                    self.owner_of(Target::Mouse)?,
+                    reviewed_lighting(p, false),
+                    false,
+                )
+            }
+            _ => return None,
+        };
+        let restoring = matches!(job, Job::Edit(_, _, _, _, fields) if fields.restoring);
+        if !restoring {
+            // Only the area the user touched supersedes queued work. Sending
+            // the first restore must leave the remaining sections armed.
+            self.remembered.due.retain(|(o, area)| {
+                o.target != owner.target || !edits.iter().any(|e| e.area() == *area)
+            });
+        }
+        Some(ReplyCheck {
+            owner,
+            edits,
+            local_inputs,
+            restoring,
+        })
+    }
+
+    pub(in crate::ui) fn confirm_mouse_edit(&mut self, reply: &Reply) {
+        let Some(check) = self.remembered.pending.take() else {
+            return;
+        };
+        let Reply::Updated(s, ..) = reply else {
+            if check.restoring {
+                self.remembered.due.retain(|(o, _)| *o != check.owner);
+            }
+            return;
+        };
+        let owner = check.owner;
+        if check.restoring
+            || self.owner_of(owner.target).as_ref() != Some(&owner)
+            || owner
+                .slot
+                .as_ref()
+                .is_some_and(|k| s.active_key().as_ref() != Some(k))
+        {
+            return;
+        }
+        if check.local_inputs
+            && let Some(name) = owner.name.as_deref()
+            && let Ok(ticket) = self.local_mouse_request(name)
+            && ticket.profile.stages.get(ticket.profile.active) == Some(&s.dpi)
+        {
+            self.remember_local_mouse(&ticket);
+        }
+        if check.edits.is_empty() {
+            return;
+        }
+        self.save_mouse_settings(|book| owner.record(book, check.edits));
+    }
+
+    pub(in crate::ui) fn queue_settings(&mut self, target: Target) {
+        self.remembered.due.retain(|(o, _)| o.target != target);
+        let Some(o) = self.owner_of(target) else {
+            return;
+        };
+        let Some(changes) = o.read(self.mouse_settings()) else {
+            return;
+        };
+        let areas = [
+            Section::Sensor,
+            Section::Power,
+            Section::Wheel,
+            Section::Lights,
+            Section::Keys,
+        ]
+        .into_iter()
+        .filter(|a| changes.iter().any(|e| e.area() == *a))
+        .collect::<Vec<_>>();
+        self.remembered
+            .due
+            .extend(areas.into_iter().map(|area| (o.clone(), area)));
+    }
+
+    fn restored_edit(&self, o: &Owner, area: Section, book: &Book) -> Option<Edit> {
+        if self.owner_of(o.target).as_ref() != Some(o)
+            || area == Section::Lights && self.hardware.lighting_disabled
+        {
+            return None;
+        }
+        let saved = o.read(book)?;
+        let named = if let Some(name) = &o.name {
+            Some(
+                self.library
+                    .profiles
+                    .iter()
+                    .find(|p| p.target == o.target && p.name == *name)?,
+            )
+        } else {
+            None
+        };
+        let mut before = self.snap.editor(o.target);
+        if o.local {
+            // Activation has already selected the live DPI. The underlying
+            // slot's table and its original polling bank must stay intact.
+            before.active = self.p.active;
+            before.stages.clone_from(&self.p.stages);
+        }
+        let mut after = before.clone();
+        for change in saved.iter().filter(|e| e.area() == area) {
+            if o.local && matches!(change, Value::Stages(..)) {
+                continue;
+            }
+            if change.readable(&self.snap, &before, o.local)
+                && named.is_none_or(|profile| change.unchanged(profile, o.pid))
+            {
+                // The editor can already show this PC's desktop rate while
+                // the other computer's value is still in the physical bank.
+                // Conversely a matching bank can have a lower temporary rate.
+                if let Value::Rate(wanted) = *change
+                    && matches!(self.edit_target(o.target), Some(EditTarget::Stored(_)))
+                    && route(o.pid)
+                        .via(self.hardware.radios.get(&o.pid).copied())
+                        .receiver_polling()
+                {
+                    let Some((live, bank)) = self.snap.hz.zip(self.snap.stored_hz) else {
+                        continue;
+                    };
+                    *before.edit_rate(o.pid, false) =
+                        if bank != wanted || before.smart || before.eco {
+                            bank
+                        } else {
+                            live
+                        };
+                }
+                change.apply(&mut after, o.pid);
+            }
+        }
+        if area == Section::Lights {
+            for (id, wanted) in &mut after.lights {
+                if let Some(old) = before.lights.get(id)
+                    && wanted.matches_device(old)
+                {
+                    *wanted = *old;
+                }
+            }
+        }
+        let edit = Edit {
+            pid: o.pid,
+            target: self.edit_target(o.target),
+            area,
+            before,
+            after,
+        };
+        edit.changed().then_some(edit)
+    }
+
+    fn restored_buttons(&self, owner: &Owner, book: &Book) -> Option<Job> {
+        if owner.local
+            || owner.target != Target::Mouse
+            || self.owner_of(owner.target).as_ref() != Some(owner)
+        {
+            return None;
+        }
+        let slot = owner.slot.as_ref()?;
+        let name = owner.name.as_ref()?;
+        if self.library.onboard.get(&slot.id) != Some(name)
+            || self.library.mouse_slot(slot.id).as_ref() != Some(slot)
+            || self.edit_target(owner.target) != Some(EditTarget::Stored(slot.clone()))
+        {
+            return None;
+        }
+        let source = self
+            .library
+            .profiles
+            .iter()
+            .find(|p| p.target == Target::Mouse && p.name == *name)?;
+        let mut profile = Box::<Profile>::default();
+        let mut macros = std::collections::BTreeMap::new();
+        for saved in owner.read(book)? {
+            let Value::Button(key, _) = saved else {
+                continue;
+            };
+            let Some(binding) = source.maps.get(key) else {
+                continue;
+            };
+            let sequence = self.button_sequence(source, *key);
+            if Value::button(*key, binding, sequence.as_ref()).as_ref() != Some(saved) {
+                continue;
+            }
+            profile.maps.insert(*key, binding.clone());
+            if let Some(sequence) = sequence {
+                profile.macro_names.insert(*key, sequence.name.clone());
+                macros.insert(sequence.name.clone(), sequence);
+            }
+        }
+        (!profile.maps.is_empty()).then(|| {
+            Job::RestoreKeys(
+                owner.pid,
+                slot.clone(),
+                profile,
+                macros.into_values().collect(),
+            )
+        })
+    }
+
+    pub(in crate::ui) fn poll_mouse_settings(&mut self, ctx: &Context) {
+        if self.remembered.due.is_empty()
+            || !self.ready()
+            || self.stopped
+            || self.closing
+            || self.load_error.is_some()
+            || self.welcome.is_some()
+            || self.confirmation.is_some()
+            || self.switching_busy()
+            || self.resume.waiting(self.pid)
+            || self.import_modal()
+            || self.pair.busy()
+            || self.recorder.is_some()
+            || self.onboard.is_some()
+            || self.assignment_pending()
+            || self.writes.in_progress()
+            || self.writes.gesture_open(ctx)
+        {
+            return;
+        }
+        while let Some((owner, area)) = self.remembered.due.pop_front() {
+            if self.game_owns_profile(owner.pid) && owner.target == Target::Mouse {
+                continue;
+            }
+            if area == Section::Keys {
+                if let Some(job) = self.restored_buttons(&owner, self.mouse_settings()) {
+                    self.send(job);
+                    return;
+                }
+                continue;
+            }
+            let Some(edit) = self.restored_edit(&owner, area, self.mouse_settings()) else {
+                continue;
+            };
+            match edit.job(&self.snap) {
+                Ok(Job::Edit(pid, target, a, p, mut fields)) => {
+                    fields.restoring = true;
+                    self.send(Job::Edit(pid, target, a, p, fields));
+                    return;
+                }
+                Ok(_) => unreachable!(),
+                Err(e) => self.msg = format!("Could not restore settings. {e:#}"),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

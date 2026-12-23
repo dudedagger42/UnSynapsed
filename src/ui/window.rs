@@ -190,6 +190,7 @@ impl App {
     }
 
     pub(super) fn request_exit(&mut self, ctx: &Context) {
+        self.shortcuts.revoke_launches();
         self.end_capture();
         if self.assignment_pending() {
             self.defer_assignment(assignment::Leave::Exit);
@@ -217,6 +218,7 @@ impl App {
     }
 
     pub(super) fn finish_exit(&mut self, ctx: &Context) {
+        self.shortcuts.suspend();
         let room = self.wifi.stop_room();
         if self.wifi.hue.stop() || room || self.wifi.busy() {
             self.exit_after_io = true;

@@ -109,8 +109,10 @@ pub(in crate::ui) struct Change {
     pub after: Library,
     pub report: String,
     pub macros_only: bool,
+    selection: selection::Selection,
     original: Option<Box<Original>>,
     rows: Vec<Match>,
+    match_page: usize,
     choices: Choices,
     applied: Choices,
     invalid: Option<String>,
@@ -150,7 +152,16 @@ impl Change {
         if !rows.is_empty() {
             references(&before, &after, &mut rows);
         }
-        let macros_only = matches!(data, Data::Macros(_));
+        let macros_only = matches!(
+            data,
+            Data::Macros(_)
+                | Data::Database {
+                    product: None,
+                    profiles: false,
+                    macros: true,
+                    ..
+                }
+        );
         let original = (!rows.is_empty()).then(|| Box::new(Original::new(data, &after)));
         Ok(Self {
             model,
@@ -158,8 +169,10 @@ impl Change {
             after,
             report,
             macros_only,
+            selection: Default::default(),
             original,
             rows,
+            match_page: 0,
             choices,
             applied: Choices::default(),
             invalid: None,
@@ -172,6 +185,21 @@ impl Change {
 
     pub(in crate::ui) fn can_refresh(&self) -> bool {
         self.invalid.is_none()
+    }
+    pub(in crate::ui) fn can_save(&self) -> bool {
+        !self.pending() && self.invalid.is_none() && self.selection.ready()
+    }
+
+    pub(in crate::ui) fn apply_selection(&mut self) -> Result<()> {
+        ensure!(
+            self.can_save(),
+            "Review the selected macros before importing."
+        );
+        if self.macros_only {
+            self.selection
+                .apply(&self.before, &mut self.after, &mut self.report)?;
+        }
+        Ok(())
     }
 
     pub(in crate::ui) fn refresh(mut self) -> Result<Self> {
@@ -190,6 +218,8 @@ impl Change {
             report.push_str(&format!("\nReuse · {source} → {target}"));
         }
         let added = &after.macros[self.before.macros.len()..];
+        self.selection.redirect(&self.choices.0);
+        self.selection.refresh(added);
         original.update_calls(added, &self.choices);
         if !self.choices.0.is_empty() {
             // Two source entries can now point to one new target. Keep that
@@ -213,14 +243,51 @@ impl Change {
     }
 
     pub(in crate::ui) fn show(&mut self, ui: &mut Ui) {
-        if !self.rows.is_empty() {
+        if self.macros_only && !self.pending() {
+            self.selection
+                .show(ui, &self.after.macros[self.before.macros.len()..]);
+        }
+        let rows = self
+            .rows
+            .iter()
+            .filter(|row| {
+                self.selection.includes(&row.incoming) || self.applied.0.contains_key(&row.incoming)
+            })
+            .collect::<Vec<_>>();
+        if !rows.is_empty() {
             let mut changed = false;
             ui.strong("Macros with matching actions");
             caption(
                 ui,
                 "Keep each name or reuse a matching macro. Only imported calls and assignments follow your choice.",
             );
-            for row in &self.rows {
+            // A library can include thousands of matching keyboard shortcuts.
+            // Lay out just the current page of variable-height match rows.
+            const PER_PAGE: usize = 8;
+            let pages = rows.len().div_ceil(PER_PAGE);
+            self.match_page = self.match_page.min(pages - 1);
+            if pages > 1 {
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .add_enabled(self.match_page > 0, Button::new("Previous"))
+                        .clicked()
+                    {
+                        self.match_page -= 1;
+                    }
+                    ui.label(format!("{} of {pages}", self.match_page + 1));
+                    if ui
+                        .add_enabled(self.match_page + 1 < pages, Button::new("Next"))
+                        .clicked()
+                    {
+                        self.match_page += 1;
+                    }
+                });
+            }
+            for row in rows
+                .into_iter()
+                .skip(self.match_page * PER_PAGE)
+                .take(PER_PAGE)
+            {
                 ui.separator();
                 ui.push_id(&row.incoming, |ui| {
                     let chosen = self.choices.0.get(&row.incoming).cloned();
@@ -278,7 +345,10 @@ impl Change {
         } else if self.pending() {
             ui.label("Update the preview to check the final names and assignments before saving.");
         } else {
-            ui.add(Label::new(&self.report).wrap());
+            let details = self.selection.details(&self.report);
+            if !details.is_empty() {
+                ui.add(Label::new(details).wrap());
+            }
         }
     }
 }
@@ -629,6 +699,38 @@ mod tests {
         );
         change.choices.0.clear();
         assert_eq!(change.refresh()?.after, incoming);
+        Ok(())
+    }
+
+    #[test]
+    fn reusing_an_unchecked_new_target_keeps_it_in_a_partial_preview() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("sample.json");
+        std::fs::write(
+            &path,
+            serde_json::to_vec(&[
+                seq("One", vec![Delay(10)]),
+                seq("Two", vec![Delay(10)]),
+                seq("Other", vec![Delay(11)]),
+            ])?,
+        )?;
+        let mut change = Input::Macros(vec![path]).read(Library::default(), route(WIRED).model)?;
+        change.selection.select(&change.after.macros, "One", false);
+        change
+            .selection
+            .select(&change.after.macros, "Other", false);
+        change.choices.0.insert("Two".into(), "One".into());
+        let mut change = change.refresh()?;
+        assert!(change.selection.includes("One") && !change.selection.includes("Other"));
+        change.choices.0.clear();
+        let mut change = change.refresh()?;
+        assert!(change.selection.includes("Two") && !change.selection.includes("One"));
+        change.choices.0.insert("Two".into(), "One".into());
+        let mut change = change.refresh()?;
+        assert!(change.can_save());
+        change.apply_selection()?;
+        assert_eq!(change.after.macros.len(), 1);
+        assert_eq!(change.after.macros[0].name, "One");
         Ok(())
     }
 

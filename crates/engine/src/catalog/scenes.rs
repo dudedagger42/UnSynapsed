@@ -9,6 +9,8 @@ mod game;
 mod matrix;
 pub(super) mod nommo;
 mod port;
+mod profile;
+pub use profile::ProfileLighting;
 mod reactive;
 pub mod rivals;
 #[cfg(test)]
@@ -18,6 +20,7 @@ mod takeover;
 use super::hanbo;
 use super::strips;
 use super::system::static_frame;
+use super::units::{Scope, Unit};
 use super::{Control, Link, PRODUCTS, Readings, Session, Value, effect_control, onboard, regions};
 use crate::link::{Delivery, Undelivered};
 use crate::{
@@ -307,6 +310,8 @@ impl Panel {
     }
     pub fn supports(&self, program: &Program) -> bool {
         match program {
+            Program::Catalog(profile) => profile.supported(self),
+            Program::Zones(_) => false,
             Program::Preset(l) => {
                 l.effect <= 3
                     && !(l.effect == 2 && l.random)
@@ -537,6 +542,7 @@ fn pixel(
     cell: &crate::studio::layout::Cell,
 ) -> Result<[u8; 3]> {
     let (color, level) = match program {
+        Program::Catalog(_) | Program::Zones(_) => bail!("Use a supported pixel effect"),
         Program::Preset(l) => {
             let time = now.as_secs_f32();
             let rgb = match l.effect {
@@ -662,6 +668,9 @@ impl Player {
         };
         let mut zones = BTreeMap::new();
         for (id, region) in fresh.zones {
+            if matches!(&program, Program::Catalog(profile) if !profile.uses(id)) {
+                continue;
+            }
             if stream.is_none() && matches!(&program,Program::Layers(t) if !t.uses(id)) {
                 continue;
             }
@@ -745,19 +754,21 @@ impl Player {
             );
         }
         for (i, (&id, zone)) in self.zones.iter_mut().enumerate() {
-            let light = match &self.program {
-                Program::Preset(light) => *light,
-                Program::Layers(t) if t.reactive() => t
-                    .native_reactive()
-                    .context("Reactive needs a compatible keyboard layout")?,
-                Program::Layers(t) => Light {
+            let mut frame = match &self.program {
+                Program::Catalog(profile) => profile.frame(id, zone.saved)?,
+                Program::Zones(_) => bail!("Choose a matching lighting profile"),
+                Program::Preset(light) => Frame::from_light(*light),
+                Program::Layers(t) if t.reactive() => Frame::from_light(
+                    t.native_reactive()
+                        .context("Reactive needs a compatible keyboard layout")?,
+                ),
+                Program::Layers(t) => Frame::from_light(Light {
                     effect: 1,
                     level: t.level,
                     rgb: t.sample((elapsed % u128::from(t.length)) as u32, id, i, None, peak)?,
                     ..Default::default()
-                },
+                }),
             };
-            let mut frame = Frame::from_light(light);
             if matches!(&self.program,Program::Layers(t) if t.layers.iter().any(|l|l.quick.is_some()))
             {
                 frame.level = zone.saved.level;
@@ -913,13 +924,19 @@ impl Bank {
         }
     }
     /// Start every device that can start. Returns the others with a reason.
-    pub fn start(&mut self, group: &Group, routes: &radio::Routes) -> Result<Failures> {
-        self.start_with(group, routes, |pid| open(pid, routes))
+    pub fn start(
+        &mut self,
+        group: &Group,
+        routes: &radio::Routes,
+        arrivals: &BTreeMap<u16, Unit>,
+    ) -> Result<Failures> {
+        self.start_with(group, routes, arrivals, |pid| open(pid, routes))
     }
     fn start_with(
         &mut self,
         group: &Group,
         routes: &radio::Routes,
+        arrivals: &BTreeMap<u16, Unit>,
         open: impl Fn(u16) -> Result<Link>,
     ) -> Result<Failures> {
         ensure!(
@@ -935,13 +952,16 @@ impl Bank {
             };
             let prepared = (|| -> Result<()> {
                 let panel = group.panels.get(&model).context("Inspect lighting first")?;
+                // A grouped preview may open several transports. Pin each one
+                // to its own physical arrival, including any input stream.
+                let unit = *arrivals
+                    .get(&panel.pid)
+                    .context("Refresh the lighting device.")?;
+                let scope = Scope::Device(unit);
                 if target == cooler::TARGET {
-                    lights = Some(Box::new(cooler::Cooler::prepare(
-                        self.1.as_deref(),
-                        panel,
-                        group,
-                        program,
-                    )?));
+                    lights = Some(Box::new(scope.run(|| {
+                        cooler::Cooler::prepare(self.1.as_deref(), panel, group, program)
+                    })?));
                     return Ok(());
                 }
                 let prior = self.0.get(&target);
@@ -951,14 +971,16 @@ impl Bank {
                         && prior.is_none_or(|p| p.token != group.token),
                     "The lighting target changed."
                 );
-                let p = Player::prepare(
-                    open(panel.pid)?,
-                    routes,
-                    panel,
-                    group,
-                    program.clone(),
-                    prior,
-                )?;
+                let p = scope.run(|| {
+                    Player::prepare(
+                        open(panel.pid)?,
+                        routes,
+                        panel,
+                        group,
+                        program.clone(),
+                        prior,
+                    )
+                })?;
                 next.insert(target, p);
                 Ok(())
             })();

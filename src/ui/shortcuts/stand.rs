@@ -5,7 +5,11 @@ use crate::catalog::onboard::local::{StandEvent, StandInput};
 use crate::foreground::Target as Window;
 use crate::product::Preference;
 use config::{Action, BINDING, Kind, Rules, eligible, hash};
-use std::{collections::VecDeque, time::Instant};
+use std::{
+    collections::VecDeque,
+    sync::{Arc, Weak},
+    time::Instant,
+};
 
 mod config;
 mod monitor;
@@ -15,6 +19,8 @@ pub(in crate::ui) use config::Book;
 const PID: u16 = StandInput::PID;
 #[derive(Default)]
 pub(super) struct State {
+    binding: Option<String>,
+    launches: Arc<()>,
     watcher: Option<monitor::Watch>,
     audio: monitor::Audio,
     queue: VecDeque<Task>,
@@ -22,14 +28,31 @@ pub(super) struct State {
     editor: Option<view::Editor>,
 }
 impl State {
+    pub(super) fn launch_approval(&self) -> Weak<()> {
+        Arc::downgrade(&self.launches)
+    }
+    fn clear_actions(&mut self) {
+        self.queue.clear();
+        if Arc::weak_count(&self.launches) != 0 {
+            self.launches = Arc::default();
+        }
+    }
     pub(super) fn is_active(&self, id: &str) -> bool {
-        self.watcher
-            .as_ref()
-            .is_some_and(|w| w.id == id && w.ready && w.error.is_none())
+        self.binding.as_deref() == Some(id)
+            && self
+                .watcher
+                .as_ref()
+                .is_some_and(|w| w.ready && w.error.is_none())
+    }
+    pub(super) fn suspend(&mut self) {
+        // Keep the previous audio output for Restore if the same rule
+        // resumes. Discard the sensor and its events with the workspace.
+        self.clear_actions();
+        self.watcher = None;
     }
     fn stop(&mut self) {
-        self.queue.clear();
-        self.watcher = None;
+        self.suspend();
+        self.binding = None;
         self.audio = Default::default();
         self.message.clear();
     }
@@ -42,6 +65,13 @@ struct Task {
     action: Action,
 }
 impl App {
+    pub(in crate::ui) fn disconnect_stand(&mut self, pid: u16) {
+        if pid == PID {
+            // The replacement can have the same product and rule. Drop the
+            // old watcher, pending actions, approval and audio restore state.
+            self.shortcuts.stand = State::default();
+        }
+    }
     fn stand_key(&self) -> Option<&str> {
         let profiles = self.library.products.get(&PID)?;
         let Preference::Choice(id) = profiles.preferences.get(&profiles.selected)?.get(BINDING)?
@@ -116,15 +146,12 @@ impl App {
         if !visible {
             stand.editor = None;
         }
-        if stand
-            .watcher
-            .as_ref()
-            .is_some_and(|w| Some(&w.id) != current.as_ref())
-        {
+        if stand.binding.is_some() && stand.binding != current {
             stand.stop()
         }
         stand.audio.poll(ctx);
         let Some(id) = current else { return };
+        stand.binding = Some(id);
         let blocked = blocked
             || stand.editor.is_some()
             || self.stopped
@@ -132,19 +159,18 @@ impl App {
             || self.editor.game_take.is_some();
         let watcher = stand
             .watcher
-            .get_or_insert_with(|| monitor::Watch::start(ctx.clone(), id));
+            .get_or_insert_with(|| monitor::Watch::start(ctx.clone()));
         let next = watcher.read(blocked);
         if blocked || watcher.error.is_some() {
-            stand.queue.clear();
+            stand.clear_actions();
             return;
         }
-        if let Some(event) = next {
+        if let Some((time, event)) = next {
             let label = if event == StandEvent::Lift {
                 "Headset lifted"
             } else {
                 "Headset placed back"
             };
-            let time = Instant::now();
             let window = crate::foreground::target();
             let mut queue = self
                 .stand_rules()

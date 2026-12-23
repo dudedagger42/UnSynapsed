@@ -215,20 +215,23 @@ mod tests {
 }
 
 impl Program {
-    pub fn brightness(&self) -> u8 {
+    pub fn brightness(&self) -> Result<u8> {
         match self {
-            Self::Preset(l) => l.brightness(),
-            Self::Layers(t) => t.level,
+            Self::Preset(l) => Ok(l.brightness()),
+            Self::Layers(t) => Ok(t.level),
+            Self::Catalog(_) | Self::Zones(_) => bail!("Profile brightness is per zone"),
         }
     }
-    pub fn set_brightness(&mut self, n: u8) {
+    pub fn set_brightness(&mut self, n: u8) -> Result<()> {
         match self {
             Self::Preset(l) => {
                 l.level = n;
                 l.disabled = false;
             }
             Self::Layers(t) => t.level = n,
+            Self::Catalog(_) | Self::Zones(_) => bail!("Profile brightness is per zone"),
         }
+        Ok(())
     }
 }
 

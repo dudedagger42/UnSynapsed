@@ -21,6 +21,7 @@ impl Transport for Device {
         self.request = *b;
         let tx = match self.lights.pid {
             0x290 | 0x296 => 0x80,
+            0xa4 => 0xff,
             0xa7 => 0x1f,
             _ => 0,
         };
@@ -47,6 +48,7 @@ impl Transport for Device {
     fn recv(&mut self) -> Result<[u8; 90]> {
         let mut b = self.request;
         let s = self.state.borrow();
+        let zone = if self.lights.pid == 0xa4 { 10 } else { 5 };
         let data = match (b[6], b[7]) {
             (0, 0x84) => s.mode.clone(),
             (5, 0x84) => vec![s.slot],
@@ -58,8 +60,16 @@ impl Transport for Device {
                 header
             }
             (0, 0x86) => vec![1, 0, 0],
-            (15, 0x80) => vec![5, 1, 3, 22, 6],
-            (15, 0x81) => vec![5, 0, 1, 3, 5, 8],
+            (15, 0x80) => vec![zone, 1, 3, 22, 6],
+            (15, 0x81) => vec![zone, 0, 1, 3, 5, 8],
+            // BlackWidow V4 Pro startup reports, through the first edit of
+            // each register. Subsequent reads go back to the mock device.
+            (15, 0x82) if self.lights.pid == 0x028d && !s.writes.iter().any(|v| v[1] == 2) => {
+                vec![0, 5, 3, 0, 0, 1, 255, 0, 0]
+            }
+            (15, 0x84) if self.lights.pid == 0x028d && !s.writes.iter().any(|v| v[1] == 4) => {
+                vec![0, 5, 102]
+            }
             _ => return self.lights.io.recv(),
         };
         b[0] = 2;
@@ -213,6 +223,113 @@ fn lighting_checks_the_whole_mode_without_authorizing_mode_changes() -> Result<(
             assert!(key.check(&mut l, true).is_err());
         }
         assert!(state.borrow().writes.is_empty());
+    }
+    Ok(())
+}
+
+#[test]
+fn blackwidow_short_mode_is_checked_for_every_lighting_session() -> Result<()> {
+    for mode in [0, 3] {
+        let (mut l, state) = device(0x028d, &[mode]);
+        let key = Profile::current(&mut l)?;
+        key.check(&mut l, true)?;
+        for invalid in [
+            vec![],
+            vec![1],
+            vec![2],
+            vec![5],
+            vec![255],
+            vec![mode, 0, 0],
+        ] {
+            state.borrow_mut().mode = invalid;
+            assert!(Profile::current(&mut l).is_err());
+            assert!(key.check(&mut l, false).is_err());
+        }
+        for changed in [vec![3 - mode], vec![mode, 0], vec![mode, 7]] {
+            state.borrow_mut().mode = changed;
+            assert!(key.check(&mut l, true).is_err());
+            assert!(key.check(&mut l, false).is_err());
+        }
+        assert!(onboard::driver_mode(&mut l, 0).is_err());
+        assert!(state.borrow().writes.is_empty());
+    }
+    Ok(())
+}
+
+#[test]
+fn linked_profiles_switch_live_effects_and_restore_omitted_fields_and_original_levels() -> Result<()>
+{
+    use crate::product::{Preference, Profiles, preference_key};
+    // The mouse, keyboard and lighting-only dock have independent protocols.
+    // The dock accepts its own underglow, never the mouse or keyboard zone.
+    for (pid, zone) in [(0xa7, 5), (0x28d, 5), (0xa4, 10)] {
+        let mode: &[u8] = if pid == 0x028d { &[0] } else { &[0, 0] };
+        let (mut link, state) = device(pid, mode);
+        let routes = radio::Routes::new();
+        let (panel, _, _) = Panel::capture(&mut link, &routes)?;
+        let group = Group {
+            pid: 0,
+            slot: 0,
+            token: 9,
+            targets: Default::default(),
+            panels: Default::default(),
+            replacing: Default::default(),
+            start: Instant::now(),
+            takeover: false,
+        };
+        let mut profiles = Profiles::default();
+        let key = |group, name| preference_key("Lighting", group, name);
+        let effect = key("Effects", "Quick Effect");
+        for name in ["A", "B"] {
+            profiles.entries.insert(name.into(), Default::default());
+        }
+        profiles.preferences.insert(
+            "A".into(),
+            [
+                (key("Brightness", "Brightness"), Preference::Number(25)),
+                (effect.clone(), Preference::Choice("Static".into())),
+                (key("Effects", "Color"), Preference::Color([11, 22, 33])),
+            ]
+            .into(),
+        );
+        profiles.preferences.insert(
+            "B".into(),
+            [(effect, Preference::Choice("Spectrum Cycling".into()))].into(),
+        );
+        let a = panel.profile(&profiles, "A").unwrap();
+        let b = panel.profile(&profiles, "B").unwrap();
+        let mut incompatible = panel.clone();
+        incompatible.zones.get_mut(&zone).unwrap().mask &= !2;
+        assert!(incompatible.profile(&profiles, "A").is_none());
+        assert!(incompatible.profile(&profiles, "B").is_some());
+        assert!(!incompatible.supports(&a));
+        assert!(state.borrow().writes.is_empty());
+        let mut player = Player::prepare(link, &routes, &panel, &group, a.clone(), None)?;
+        player.frame()?;
+        for next in [b, a] {
+            let link = std::mem::replace(&mut player.link, fake(pid));
+            player = Player::prepare(link, &routes, &panel, &group, next, Some(&player))?;
+            player.frame()?;
+        }
+        player.restore()?;
+        let (level, original) = if pid == 0x028d {
+            (102, vec![15, 2, 0, zone, 3, 0, 0, 0])
+        } else {
+            (127, vec![15, 2, 0, zone, 1, 0, 0, 1, 0, 255, 0])
+        };
+        assert_eq!(
+            state.borrow().writes,
+            [
+                vec![15, 2, 0, zone, 1, 0, 0, 1, 11, 22, 33],
+                vec![15, 4, 0, zone, 64],
+                vec![15, 2, 0, zone, 3, 0, 0, 0],
+                vec![15, 4, 0, zone, level],
+                vec![15, 2, 0, zone, 1, 0, 0, 1, 11, 22, 33],
+                vec![15, 4, 0, zone, 64],
+                original,
+                vec![15, 4, 0, zone, level],
+            ]
+        );
     }
     Ok(())
 }

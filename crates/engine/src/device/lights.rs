@@ -186,6 +186,23 @@ impl Link {
 
     pub(super) fn check_lights(&mut self, p: &Profile, check: &ApplyCheck) -> Result<()> {
         for (&id, &light) in &p.lights {
+            if check.local_lighting && check.fields.zones & (1 << id) != 0 {
+                let (live, _) = self
+                    .read_light_raw(id, 0)
+                    .with_context(|| format!("Cannot verify local lighting for zone {id}"))?;
+                let (_, before) = check
+                    .fields
+                    .baseline
+                    .as_ref()
+                    .and_then(|zones| zones.iter().find(|(zone, _)| *zone == id))
+                    .context("No verified live lighting baseline")?;
+                // Animated frames are checked against the last color sent by
+                // LiveEffects, not the user's animation parameters.
+                ensure!(
+                    before.live() || before.matches_device(&live),
+                    "Zone {id} changed. Refresh lighting"
+                );
+            }
             if !light.live() {
                 continue;
             }
@@ -203,7 +220,9 @@ impl Link {
             ))?;
         }
         // Check again at commit time. Resolving local macros can take seconds.
-        self.stored_changes(p, check)?;
+        if !check.local_lighting {
+            self.stored_changes(p, check)?;
+        }
         if check.automatic {
             self.dim_before(p, check)?;
         }
@@ -275,6 +294,10 @@ impl Link {
     }
 
     pub(super) fn apply_lights(&mut self, p: &Profile, check: &ApplyCheck) -> Result<()> {
+        if check.local_lighting {
+            // The worker starts the reversible live scene after this check.
+            return check.verify(self);
+        }
         let slot = check.slot.context("Missing profile")?;
         let pending = self.stored_changes(p, check)?;
         if let Some(before) = self.dim_before(p, check)? {

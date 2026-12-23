@@ -16,6 +16,12 @@ pub enum Query {
     Standard,
     ShortLive,
     LongLive,
+    Both {
+        slot: u8,
+        saved: u16,
+        receiver: Option<(u16, bool)>,
+        live_size: u8,
+    },
     Profile {
         slot: u8,
         receiver: Option<(u16, bool)>,
@@ -23,9 +29,29 @@ pub enum Query {
 }
 
 impl Query {
+    fn wire(self, link: &Link) -> Result<Self> {
+        let Self::Both {
+            receiver,
+            live_size,
+            ..
+        } = self
+        else {
+            return Ok(self);
+        };
+        ensure!(
+            receiver == link.io.paired_receiver(),
+            "Polling receiver changed. Read controls again"
+        );
+        [Self::Standard, Self::LongLive, Self::ShortLive]
+            .into_iter()
+            .find(|q| q.size(link, 0).ok() == Some(live_size))
+            .context("Polling query changed. Read controls again")
+    }
+
     pub(super) fn size(self, link: &Link, slot: u8) -> Result<u8> {
         let receiver = link.io.paired_receiver();
         match self {
+            Self::Both { .. } => self.wire(link)?.size(link, slot),
             Self::Standard if slot == 0 && receiver.is_none() => Ok(request_size(link.pid)),
             Self::Standard => Ok(2),
             Self::ShortLive if receiver == Some((HYPERPOLLING, false)) => {
@@ -50,6 +76,54 @@ impl Query {
 }
 
 impl Control {
+    // Keep the independent profile read with this discovery. A temporary
+    // fullscreen rate must never masquerade as the desktop preference.
+    pub fn saved_polling(self) -> Option<(u8, u16)> {
+        match self {
+            Self::FastPolling {
+                query: Query::Both { slot, saved, .. },
+                ..
+            } => Some((slot, saved)),
+            _ => None,
+        }
+    }
+
+    pub(super) fn observe_polling(self, link: &mut Link) -> Result<Self> {
+        let Self::FastPolling {
+            tx,
+            max,
+            store_tx: Some(store),
+            query,
+        } = self
+        else {
+            return Ok(self);
+        };
+        if self.profile_polling_slot().is_some() || self.saved_polling().is_some() {
+            return Ok(self);
+        }
+        let receiver = link.io.paired_receiver();
+        let live_size = query.size(link, 0)?;
+        let slot = self.edit_slot(link)?;
+        let Value::Polling(saved) = self.read_at(link, slot)? else {
+            bail!("Invalid stored rate");
+        };
+        ensure!(
+            slot != 0 && self.edit_slot(link)? == slot && link.io.paired_receiver() == receiver,
+            "Polling profile changed. Read controls again"
+        );
+        Ok(Self::FastPolling {
+            tx,
+            max,
+            store_tx: Some(store),
+            query: Query::Both {
+                slot,
+                saved,
+                receiver,
+                live_size,
+            },
+        })
+    }
+
     pub fn profile_polling_slot(self) -> Option<u8> {
         match self {
             Self::FastPolling {
@@ -297,6 +371,10 @@ pub fn saved_rate(pid: u16, hz: u16) -> bool {
 pub fn paired_diagnostic(pid: u16, control: Control) -> Option<String> {
     let source = match control {
         Control::FastPolling {
+            query: Query::Both { slot, saved, .. },
+            ..
+        } => format!("high-speed live, profile {slot} saved rate {saved} Hz"),
+        Control::FastPolling {
             query: Query::Profile { slot, .. },
             ..
         } => format!("high-speed profile {slot}, live rate unavailable"),
@@ -329,6 +407,14 @@ pub fn mouse_hint(
     control: Control,
 ) -> Option<String> {
     let reason = mouse_limit_hint(pid, via, shared_dock, control);
+    if let Some((slot, saved)) = control.saved_polling() {
+        let mut hint = format!("Slot {slot} saved rate {saved} Hz.");
+        if let Some(reason) = reason {
+            hint.push(' ');
+            hint.push_str(&reason);
+        }
+        return Some(hint);
+    }
     let Some(slot) = control.profile_polling_slot() else {
         return reason;
     };
@@ -562,11 +648,24 @@ pub(super) fn change_live_and_stored(
         control.edit_slot(l)? == slot,
         "Profile changed. Read controls again"
     );
-    control.set_fast(l, 0, hz)?;
-    ensure!(
-        settled_value(old, || control.read(l))? == new,
-        "Live rate did not change. Storage was skipped"
-    );
+    if let Some((id, previous)) = control.saved_polling() {
+        ensure!(
+            slot == id && saved == Value::Polling(previous),
+            "Saved polling rate changed. Read controls again"
+        );
+    }
+    if old != new {
+        control.set_fast(l, 0, hz)?;
+        ensure!(
+            settled_value(old, || control.read(l))? == new,
+            "Live rate did not change. Storage was skipped"
+        );
+    } else {
+        ensure!(
+            control.read(l)? == old,
+            "Receiver rate changed. Read controls again"
+        );
+    }
     let current = control.read_at(l, slot)?;
     ensure!(
         control.edit_slot(l)? == slot,
@@ -592,7 +691,8 @@ pub(super) fn change_live_and_stored(
     }
     // Restore only our own live change on a confirmed ignored save.
     // Never retry an ambiguous write.
-    if confirmed == saved
+    if old != new
+        && confirmed == saved
         && let Value::Polling(original) = old
         && control.rates_for(l.pid).contains(&original)
         && fits_link(l, original)
@@ -643,7 +743,7 @@ pub fn preference(pid: u16) -> String {
     )
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Rule {
     pub pid: u16,
     pub desktop: u16,
@@ -702,6 +802,9 @@ impl Switcher {
         // catalog's one-byte GET. Compare the catalog form only here.
         // All live checks and transitions must keep the verified length.
         let mut catalog_form = control;
+        if let Control::FastPolling { query, .. } = &mut catalog_form {
+            *query = query.wire(link)?;
+        }
         if let Control::FastPolling { query, .. } = &mut catalog_form
             && *query == Query::LongLive
         {
@@ -1486,6 +1589,29 @@ mod tests {
             assert!(d.queries[1..].iter().all(|&q| q == (2, 0)));
             assert_eq!(d.writes, [(0, 2), (0, 8)]);
             assert_eq!(d.fast, [8; 6]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn reselecting_live_speed_updates_only_the_displayed_bank() -> Result<()> {
+        for (pid, required, tx) in BUNDLES {
+            let (mut link, device) = fixture(pid, bundle(required, tx));
+            device.borrow_mut().fast[0] = 1;
+            let fast = for_link(&mut link, control(pid)).observe_polling(&mut link)?;
+            assert_eq!(fast.saved_polling(), Some((1, 1000)));
+            let value = fast.read(&mut link)?;
+            assert_eq!(value, Value::Polling(8000));
+            device.borrow_mut().fast[1] = 2;
+            assert!(fast.change(&mut link, value, value).is_err());
+            assert!(device.borrow().writes.is_empty());
+            device.borrow_mut().fast[1] = 8;
+            fast.change(&mut link, value, value)?;
+            assert_eq!(device.borrow().writes, [(1, 1)]);
+            let current = for_link(&mut link, control(pid)).observe_polling(&mut link)?;
+            assert_eq!(current.saved_polling(), Some((1, 8000)));
+            assert!(current.change(&mut link, value, value).is_err());
+            assert_eq!(device.borrow().writes, [(1, 1)]);
         }
         Ok(())
     }

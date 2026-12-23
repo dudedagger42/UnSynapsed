@@ -91,8 +91,13 @@ def route(c, model, notes):
         names.append("Scroll wheel settings")
     if c["automatic_polling"] and c["polling_rates"] and not c["requires_paired_id"]:
         names.append("Smart polling")
-    if ready and c.get("headset_restore"):
-        names.append("Restore headset settings on reconnect")
+    if ready and (c.get("profile_restore") or c.get("device_restore") or c.get("headset_restore")):
+        if c.get("profile_restore"):
+            names.append("Restore profile settings on reconnect")
+        if c.get("device_restore"):
+            names.append("Restore device settings on reconnect")
+        if "profile_restore" not in c:
+            names.append("Restore headset settings on reconnect")
         if c.get("headset_presence"):
             names.append("Restore on wireless wake")
     if c.get("chroma_game_candidate"):

@@ -18,6 +18,8 @@ enum Action {
 
 pub(super) struct Welcome {
     detected: Option<PathBuf>,
+    libraries: imports::Libraries,
+    selected: Option<synapse::sources::Library>,
     manual: bool,
     path: String,
     browser: file_browser::Browser,
@@ -29,8 +31,7 @@ pub(super) struct Welcome {
 }
 
 fn is_export(path: &Path) -> bool {
-    path.extension()
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("xml") || ext.eq_ignore_ascii_case("json"))
+    synapse::sources::accepts(path)
 }
 
 fn stage(
@@ -44,20 +45,20 @@ fn stage(
     if path.join("CURRENT").is_file() {
         Review::database(before, model, path, None, profiles, macros)
     } else {
+        let folder = path.is_dir();
         ensure!(
-            !profiles,
+            macros && (!profiles || folder),
             "Profiles require a Synapse 4 database folder containing CURRENT. For a macro export, select only Macros."
         );
         ensure!(
-            path.is_dir() || (path.is_file() && is_export(path)),
-            "Drop a macro XML or JSON file, an XML folder, or a copied Synapse database."
+            folder || (path.is_file() && is_export(path)),
+            "Choose a supported macro file, a folder of macro files or a copied Synapse database."
         );
-        Review::read(
-            before,
-            model,
-            Data::Macros(synapse::read_group(&[path.to_owned()])?),
-            None,
-        )
+        let mut group = synapse::read_group(&[path.to_owned()])?;
+        if profiles {
+            group.warnings.insert(0, "Only macros were found in this folder. Device profiles require a Synapse 4 database.".into());
+        }
+        Review::read(before, model, Data::Macros(group), None)
     }
 }
 
@@ -69,6 +70,8 @@ impl Welcome {
         Self {
             manual: detected.is_none(),
             detected,
+            libraries: Default::default(),
+            selected: None,
             profiles: true,
             macros: true,
             path: String::new(),
@@ -90,6 +93,7 @@ impl Welcome {
 
     fn drop_file(&mut self, path: &Path) {
         self.browser.close();
+        self.selected = None;
         self.manual = true;
         self.error = None;
         self.path = path.to_string_lossy().into_owned();
@@ -100,11 +104,25 @@ impl Welcome {
     }
 
     fn read(&mut self, lib: &Library, model: &'static Model) {
-        let Some(source) = self.source() else { return };
         let before = lib.clone();
+        let manual = self.source();
+        let installed = self.selected.as_ref().map(|s| s.paths.clone());
         let (profiles, macros) = (self.profiles, self.macros);
         self.error = None;
-        match Pending::spawn(move || stage(&source, before, model, profiles, macros)) {
+        match Pending::spawn(move || {
+            if let Some(paths) = installed {
+                Review::read(
+                    before,
+                    model,
+                    Data::Macros(synapse::read_group(&paths)?),
+                    None,
+                )
+            } else if let Some(source) = manual {
+                stage(&source, before, model, profiles, macros)
+            } else {
+                anyhow::bail!("Select a source to import")
+            }
+        }) {
             Ok(task) => self.pending = Some(task),
             Err(e) => self.error = Some(format!("Could not start import. {e}")),
         }
@@ -201,8 +219,19 @@ impl Welcome {
                 ui.label("Checking profiles and macros…");
             });
             caption(ui, "Nothing has been saved yet.");
+        } else if let Some(source) = &self.selected {
+            ui.label(format!("Import macros from {}?", source.title));
+            caption(
+                ui,
+                "Review the macros before saving them locally. Device settings and the original library stay unchanged.",
+            );
+            if ui.link("Choose another source").clicked() {
+                self.selected = None;
+                self.error = None;
+            }
+            allow = self.selected.is_some() && load_error.is_none();
         } else {
-            ui.label("Would you like to import your settings and macros from Razer Synapse 4?");
+            ui.label("Import device profiles from Synapse 4 or bring in macros from another app.");
             ui.add_space(10.);
             self.choose_source(ui);
             ui.add_space(9.);
@@ -224,8 +253,16 @@ impl Welcome {
                 ui,
                 "Review skipped items before saving. Matching profiles can gain missing settings. Conflicting edits are kept in separate copies.",
             );
-            allow =
-                load_error.is_none() && (self.profiles || self.macros) && self.source().is_some();
+            ui.separator();
+            ui.label("Other installed macro libraries");
+            if let Some(source) = self.libraries.choose(ui, self.detected.as_deref()) {
+                self.browser.close();
+                self.error = None;
+                self.selected = Some(source);
+            }
+            allow = load_error.is_none()
+                && (self.selected.is_some()
+                    || ((self.profiles || self.macros) && self.source().is_some()));
         }
         if let Some(error) = load_error.or(self.error.as_deref()) {
             ui.add_space(8.);
@@ -267,7 +304,11 @@ impl Welcome {
                         if primary(ui, "Done", true) {
                             action = Action::Done;
                         }
-                    } else if primary(ui, "Import", can_save && self.error.is_none()) {
+                    } else if primary(
+                        ui,
+                        "Import",
+                        can_save && self.error.is_none() && review.can_save(),
+                    ) {
                         action = Action::Save;
                     }
                 } else if self.pending.is_none() && primary(ui, "Review import", allow) {
@@ -306,7 +347,7 @@ impl Welcome {
         if self.manual {
             caption(
                 ui,
-                "Drop a copied database folder or a macro export (XML or JSON), or paste its path.",
+                "Drop a copied database, macro file or folder here, or paste its path.",
             );
             if self.browser.import_row(ui, &mut self.path) {
                 self.error = None;
@@ -360,14 +401,17 @@ impl App {
                 return;
             }
             Action::Save => {
-                let review = dialog.review.as_ref().unwrap();
+                let review = dialog.review.as_mut().unwrap();
                 if review.pending()
                     || review.before != self.library
                     || route(self.pid).model.key != review.model.key
                 {
                     dialog.error =
                         Some("Your library changed. Go back and review the import again.".into());
-                } else if let Err(e) = self.commit_library(review.after.clone()) {
+                } else if let Err(e) = review
+                    .apply_selection()
+                    .and_then(|()| self.commit_library(review.after.clone()))
+                {
                     dialog.error = Some(format!("Could not save the import. {e:#}"));
                 } else {
                     self.restore_imported_profiles(&review.before);
@@ -393,6 +437,91 @@ mod tests {
     use super::*;
 
     #[test]
+    fn installed_source_uses_only_its_own_files_and_allows_a_partial_first_import() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let source = dir.path().join("Macros.json");
+        let bytes = br#"{"macros":[
+            {"name":"One","schedule":{"entries":[{"componentIdentifier":"KeyA","actions":[{"startTime":0,"endTime":25}]}]}},
+            {"name":"Two","schedule":{"entries":[{"componentIdentifier":"KeyB","actions":[{"startTime":0,"endTime":50}]}]}}
+        ]}"#;
+        std::fs::write(&source, bytes)?;
+        let mut setup = Welcome {
+            detected: None,
+            libraries: Default::default(),
+            selected: Some(synapse::sources::Library {
+                title: "Glorious CORE".into(),
+                paths: vec![source.clone()],
+            }),
+            manual: true,
+            path: dir.path().join("unused").to_string_lossy().into_owned(),
+            browser: Default::default(),
+            profiles: true,
+            macros: true,
+            pending: None,
+            review: None,
+            error: None,
+        };
+        let ctx = Context::default();
+        let before = Library::default();
+        setup.read(&before, route(WIRED).model);
+        let start = std::time::Instant::now();
+        while setup.pending.is_some() {
+            ensure!(
+                start.elapsed() < std::time::Duration::from_secs(10),
+                "Preview timed out"
+            );
+            setup.poll(&ctx);
+            std::thread::yield_now();
+        }
+        assert!(setup.error.is_none(), "{:?}", setup.error);
+        let mut frame = |events| {
+            crate::ui::offscreen_frame(
+                &ctx,
+                RawInput {
+                    screen_rect: Some(rect(Pos2::ZERO, 0., 0., 920., 630.)),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    assert!(setup.show(ui.ctx(), None) == Action::None);
+                },
+            )
+        };
+        for _ in 0..3 {
+            frame(vec![]);
+        }
+        let out = frame(vec![]);
+        let pos = out
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                Shape::Text(t) if t.galley.text() == "Two · 3 rows" => {
+                    Some(t.visual_bounding_rect().center())
+                }
+                _ => None,
+            })
+            .expect("Installed library preview");
+        frame(vec![Event::PointerMoved(pos)]);
+        for pressed in [true, false] {
+            frame(vec![Event::PointerButton {
+                pos,
+                pressed,
+                button: PointerButton::Primary,
+                modifiers: Modifiers::NONE,
+            }]);
+        }
+        let mut preview = setup.review.take().unwrap();
+        assert!(preview.macros_only && preview.before == before);
+        preview.apply_selection()?;
+        assert_eq!(preview.after.macros.len(), 1);
+        assert_eq!(preview.after.macros[0].name, "One");
+        assert!(preview.report.starts_with("1 of 2"));
+        assert_eq!(std::fs::read(source)?, bytes);
+        assert_eq!(std::fs::read_dir(dir.path())?.count(), 1);
+        Ok(())
+    }
+
+    #[test]
     fn first_run_xml_offscreen_keeps_matching_names_and_reviews_reuse_before_saving() -> Result<()>
     {
         let dir = tempfile::tempdir()?;
@@ -406,12 +535,25 @@ mod tests {
             dir.path(),
             Library::default(),
             route(WIRED).model,
-            false,
+            true,
             true,
         )?;
+        assert!(preview.macros_only && preview.report.contains("Only macros were found"));
+        assert!(
+            stage(
+                dir.path(),
+                Library::default(),
+                route(WIRED).model,
+                true,
+                false
+            )
+            .is_err()
+        );
         assert_eq!(preview.after.macros.len(), 2);
         let mut welcome = Welcome {
             detected: None,
+            libraries: Default::default(),
+            selected: None,
             manual: true,
             path: String::new(),
             browser: Default::default(),

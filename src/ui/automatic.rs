@@ -6,6 +6,7 @@ use crate::{
     worker::Assignment,
 };
 use std::collections::VecDeque;
+pub(super) mod remember;
 
 #[derive(Default)]
 pub(super) struct Writes {
@@ -113,12 +114,19 @@ impl Edit {
         anyhow::ensure!(
             target.slot() != 0
                 && target.slot() == snap.slot
-                && snap.complete(self.area)
-                && !matches!(target, EditTarget::Stored(key) if snap.active_key().as_ref() != Some(key)),
+                && !matches!(target, EditTarget::Stored(key) | EditTarget::Overlay(key) if snap.active_key().as_ref() != Some(key)),
             "Refresh the device before changing this setting."
         );
         let mut p = snap.editor(self.after.target);
+        if matches!(target, EditTarget::Overlay(_)) && self.area == Section::Sensor {
+            p.stages.clone_from(&self.before.stages);
+            p.active = self.before.active;
+        }
         let fields = self.merge(&mut p, Some(snap))?;
+        anyhow::ensure!(
+            matches!(target, EditTarget::Overlay(_)) && fields.dpi || snap.can_edit(fields, &p),
+            "Refresh the device before changing this setting."
+        );
         Ok(Job::Edit(
             self.pid,
             target.clone(),
@@ -188,7 +196,8 @@ impl Edit {
                 let old = a.rates(pid);
                 fields.rate = old[0] != base;
                 fields.policy = old[1] != game || a.smart != b.smart || a.games != b.games;
-                if old[0] != base {
+                if fields.rate {
+                    fields.stored_hz = live.and_then(|snapshot| snapshot.stored_hz);
                     *p.edit_rate(pid, false) = base;
                 }
                 if old[1] != game || (live.is_some() && a.smart != b.smart) {
@@ -250,7 +259,12 @@ impl Edit {
             Section::Lights => {
                 if let Some(snap) = live {
                     let mut baseline = [(0, Light::default()); 4];
-                    for (entry, (&id, &light)) in baseline.iter_mut().zip(&snap.stored_lights) {
+                    let source = if matches!(self.target, Some(EditTarget::Overlay(_))) {
+                        &snap.profile.lights
+                    } else {
+                        &snap.stored_lights
+                    };
+                    for (entry, (&id, &light)) in baseline.iter_mut().zip(source) {
                         *entry = (id, light);
                     }
                     fields.baseline = Some(baseline);
@@ -398,9 +412,52 @@ impl Writes {
 }
 
 impl App {
+    // Clicking the selected desktop rate is intentional. The live selector
+    // and the profile can differ, even if the highlighted option is right.
+    pub(super) fn reselect_rate(&mut self) {
+        if !self.ready()
+            || self.writes.in_progress()
+            || self.confirmation.is_some()
+            || self.mouse_preview()
+            || self.switching_busy()
+            || self.snap.hz.is_none()
+        {
+            return;
+        }
+        let Some(EditTarget::Stored(key)) = self.edit_target(Target::Mouse) else {
+            return;
+        };
+        let hz = self.p.rates(self.pid)[0];
+        if !self.hardware.mouse_rates(self.pid).contains(&hz)
+            || self.snap.stored_hz.is_none()
+            || (self.snap.hz == Some(hz)
+                && self.snap.stored_hz == Some(hz)
+                && !(self.pid == DOCK && hz == 8000))
+        {
+            return;
+        }
+        let mut p = self.snap.editor(Target::Mouse);
+        *p.edit_rate(self.pid, false) = hz;
+        self.send(Job::Edit(
+            self.pid,
+            EditTarget::Stored(key),
+            Section::Sensor,
+            Box::new(p),
+            Fields {
+                rate: true,
+                reselect: true,
+                stored_hz: self.snap.stored_hz,
+                ..Fields::default()
+            },
+        ));
+    }
+
     // On mouse edits belong to the active hardware profile, including slots
     // created on another computer. A separate local draft has no such link.
     fn edit_target(&self, target: Target) -> Option<EditTarget> {
+        if target == Target::Mouse && self.live_mouse() {
+            return self.snap.active_key().map(EditTarget::Overlay);
+        }
         if target == Target::Mouse
             && (self.editing_profile(target).is_none() || self.linked_mouse())
         {
@@ -452,7 +509,32 @@ impl App {
         if let Some(name) = self.editing_profile(edit.after.target).map(str::to_owned) {
             self.profile_edits.stage(&edit, &name);
         }
-        if self.online && edit.after.target == Target::Mouse && self.mouse_preview() {
+        if self.online && edit.after.target == Target::Mouse && self.live_mouse() {
+            let receiver = route(self.pid)
+                .via(self.hardware.radios.get(&self.pid).copied())
+                .receiver_polling();
+            let can_overlay = match area {
+                Section::Sensor => {
+                    (edit.before.rates(self.pid) == edit.after.rates(self.pid)
+                        && edit.before.smart == edit.after.smart
+                        && edit.before.games == edit.after.games)
+                        || receiver
+                }
+                Section::Wheel => true,
+                Section::Power => !edit.after.eco || receiver,
+                Section::Lights => {
+                    self.snap.native_dim.is_none()
+                        || (edit.before.options.dim, edit.before.options.percent)
+                            == (edit.after.options.dim, edit.after.options.percent)
+                }
+                _ => false,
+            };
+            if can_overlay {
+                self.writes.push(edit);
+            } else if edit.changed() {
+                self.msg = "Saved locally. The current onboard slot is unchanged.".into();
+            }
+        } else if self.online && edit.after.target == Target::Mouse && self.mouse_preview() {
             self.msg = "Editing locally. Use Onboard profiles to update the stored copy.".into();
         } else if self.online {
             self.writes.push(edit);
@@ -666,6 +748,24 @@ mod tests {
             panic!("Unexpected job")
         };
         (scope, p, fields)
+    }
+
+    #[test]
+    fn one_unavailable_field_never_authorizes_a_fallback_or_blocks_an_independent_edit() {
+        let mut a = connected(&Context::default());
+        a.snap.unavailable.push(crate::device::Unavailable::Polling);
+        let p = a.p.clone();
+        a.p.stages[a.p.active] = [800, 900];
+        a.queue_edit(Section::Sensor, p);
+        assert!(take_edit(&mut a).2.dpi);
+        let p = a.p.clone();
+        a.p.hz = if p.hz == 500 { 1000 } else { 500 };
+        a.queue_edit(Section::Sensor, p);
+        let Some(Pending::Controls(edit)) = a.writes.waiting.pop_front() else {
+            panic!()
+        };
+        assert!(edit.job(&a.snap).is_err());
+        assert!(!a.snap.complete(Section::All));
     }
 
     #[test]

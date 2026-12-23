@@ -51,7 +51,7 @@ impl Kind {
             Self::Program | Self::Launch => &[],
             Self::Profiles => &["synapse4", "unsynapsed"],
             Self::Lighting => &["ChromaEffects", "unsynapsed-lighting"],
-            Self::Macros => &["xml", "json"],
+            Self::Macros => crate::synapse::sources::EXTENSIONS,
             Self::Folder | Self::Running => &[],
         }
     }

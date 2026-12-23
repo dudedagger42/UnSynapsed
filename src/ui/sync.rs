@@ -81,6 +81,22 @@ fn options(p: &LightOptions) -> (bool, Option<u8>, Option<usize>) {
 }
 
 impl App {
+    /// Copy only the evidence still associated with the connected mouse. The
+    /// export worker rechecks it against the exact library snapshot it exports.
+    pub(super) fn verified_macro_snapshot(&self) -> BTreeMap<u16, Sequence> {
+        if !self.online {
+            return BTreeMap::new();
+        }
+        self.verified_keys
+            .local
+            .iter()
+            .filter(|(id, seq)| {
+                self.snap.ids.contains(id) && self.snap.names.get(id) == Some(&seq.name)
+            })
+            .map(|(&id, seq)| (id, seq.clone()))
+            .collect()
+    }
+
     /// Keep local labels only for actions still present on the mouse. Never
     /// hide a new or unassigned action behind a previously saved overlay.
     pub(super) fn reconcile_slot_bindings(&mut self) {
@@ -119,7 +135,7 @@ impl App {
             .local_assignments()
             .map(|(key, name)| (key, name.clone()))
             .collect();
-        self.send(Job::ReadKeys(local));
+        self.send(Job::ReadKeys(self.pid, local));
     }
 
     pub(super) fn show_device_settings(&mut self) {
@@ -157,8 +173,16 @@ impl App {
             next.bindings = bindings;
         }
         self.verified_keys.record(keys, &next, &self.library.macros);
-        follow_device(&mut self.p, self.pid, &self.snap, &next);
-        follow_device(&mut self.desk.dock, self.pid, &self.snap, &next);
+        let local = self.live_mouse();
+        let dock_active = self.switching.local.get(&DOCK) == Some(&self.desk.dock.name);
+        follow_device(&mut self.p, self.pid, &self.snap, &next, local);
+        follow_device(
+            &mut self.desk.dock,
+            self.pid,
+            &self.snap,
+            &next,
+            dock_active,
+        );
         self.snap = next;
         if scanned {
             self.reconcile_slot_bindings();
@@ -261,8 +285,9 @@ impl App {
 
 // Incidental reads (e.g. checking assignments or applying power settings)
 // must not reset an edit on another tab. Only advance untouched live values.
-fn follow_device(draft: &mut Profile, pid: u16, old: &Snapshot, next: &Snapshot) {
-    if !matches!(draft.name.as_str(), "On mouse" | "On dock") {
+fn follow_device(draft: &mut Profile, pid: u16, old: &Snapshot, next: &Snapshot, local: bool) {
+    use crate::device::Fields;
+    if !local && !matches!(draft.name.as_str(), "On mouse" | "On dock") {
         return;
     }
     let before = old.editor(draft.target);
@@ -281,30 +306,61 @@ fn follow_device(draft: &mut Profile, pid: u16, old: &Snapshot, next: &Snapshot)
     if draft.target == Target::Dock {
         return;
     }
-    if next.complete(Section::Sensor) {
-        if draft.stages == before.stages && draft.active == before.active {
-            draft.stages = after.stages;
-            draft.active = after.active;
-        }
-        if draft.rates(pid)[0] == before.hz {
+    if !local
+        && next.can_edit(
+            Fields {
+                dpi: true,
+                ..Default::default()
+            },
+            draft,
+        )
+        && draft.stages == before.stages
+        && draft.active == before.active
+    {
+        draft.stages = after.stages;
+        draft.active = after.active;
+    }
+    if next.hz.is_some() {
+        if draft.rates(pid)[0] == before.hz && before.hz != after.hz {
             *draft.edit_rate(pid, false) = after.hz;
         }
+        if draft.smart == before.smart
+            && draft.rates(pid)[1] == before.game_hz
+            && draft.games == before.games
+        {
+            draft.smart = after.smart;
+            if before.game_hz != after.game_hz {
+                *draft.edit_rate(pid, true) = after.game_hz;
+            }
+            draft.games.clone_from(&after.games);
+        }
+        if (draft.eco, draft.eco_hz) == (before.eco, before.eco_hz) {
+            draft.eco = after.eco;
+            draft.eco_hz = after.eco_hz;
+        }
     }
-    if next.complete(Section::Wheel) && wheel(draft) == wheel(&before) {
+    // A missing sleep timer must not hide a confirmed battery threshold,
+    // and a failed wheel read must not reset independent working controls.
+    macro_rules! follow {
+        ($($field:ident),+) => {$(
+            if draft.$field == before.$field && next.can_edit(Fields{$field:true,..Default::default()},draft) {
+                draft.$field=after.$field;
+            }
+        )+};
+    }
+    follow!(speed, sensitivity, reel, accel, low, sleep);
+    if (draft.mode, draft.enabled) == (before.mode, before.enabled)
+        && next.can_edit(
+            Fields {
+                mode: true,
+                modes: true,
+                ..Default::default()
+            },
+            draft,
+        )
+    {
         draft.mode = after.mode;
         draft.enabled = after.enabled;
-        draft.speed = after.speed;
-        draft.sensitivity = after.sensitivity;
-        draft.reel = after.reel;
-        draft.accel = after.accel;
-    }
-    if next.complete(Section::Power) {
-        if draft.low == before.low {
-            draft.low = after.low;
-        }
-        if draft.sleep == before.sleep {
-            draft.sleep = after.sleep;
-        }
     }
     if next.tracking.is_some() && draft.tracking == before.tracking {
         draft.tracking = after.tracking;

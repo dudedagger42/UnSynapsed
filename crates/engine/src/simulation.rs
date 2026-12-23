@@ -121,6 +121,8 @@ impl Transport for Mouse {
                 let key = if c == 15 {
                     assert_eq!(tx, if data[1] == 15 { BASE } else { MOUSE });
                     data[..2].to_vec()
+                } else if (c, cmd) == (0, 64) {
+                    vec![data[0]]
                 } else {
                     vec![]
                 };
@@ -128,7 +130,7 @@ impl Transport for Mouse {
                     .values
                     .entry((tx, c, cmd, key))
                     .or_insert_with(|| match (c, cmd) {
-                        (0, 64) => vec![0, 8],
+                        (0, 64) => vec![data[0], 8],
                         (4, 5) => vec![0, 3, 32, 3, 32, 0, 0],
                         (4, 6) => vec![1, 1, 1, 1, 3, 32, 3, 32, 0, 0],
                         (21, 11) => vec![0, 7],
@@ -395,6 +397,150 @@ fn dock_polling_requires_a_complete_live_reply_before_changing_rates() -> Result
     Ok(())
 }
 
+#[test]
+fn dock_desktop_rate_survives_reload_and_temporary_overrides() -> Result<()> {
+    use crate::device::{EditTarget, Fields};
+    use std::{cell::RefCell, rc::Rc};
+
+    // 00F1 with two occupied slots. The live selector reported 8 kHz after
+    // reconnect even though both slots still returned a divisor of eight.
+    for (live, saved, expected) in [
+        (1, 8, vec![[2, 1], [0, 8], [0, 1]]),
+        (8, 8, vec![[0, 1], [2, 1]]),
+        (8, 1, vec![[0, 1]]),
+        (1, 1, vec![]),
+    ] {
+        let writes = Rc::new(RefCell::new(Vec::new()));
+        let sent = writes.clone();
+        let mut link = intercept(move |m, d| {
+            for (id, divisor) in [(0, live), (2, saved)] {
+                m.values
+                    .entry((MOUSE, 0, 64, vec![id]))
+                    .or_insert(vec![id, divisor]);
+            }
+            if d[7] < 128 {
+                assert_eq!((d[1], d[5], d[6], d[7]), (MOUSE, 2, 0, 0x40));
+                sent.borrow_mut().push([d[8], d[9]]);
+            }
+            m.send(d)?;
+            if d[6] != 5 {
+                return Ok(());
+            }
+            m.reply[5] = 1;
+            match (d[6], d[7]) {
+                (5, 0x84) => m.reply[8] = 2,
+                (5, 0x8a) => m.reply[8] = 5,
+                (5, 0x80) => m.reply[8] = 2,
+                (5, 0x81) => {
+                    m.reply[5] = 3;
+                    m.reply[8..11].copy_from_slice(&[5, 1, 2]);
+                }
+                (5, 0x88) => {
+                    m.reply[5] = d[5];
+                    m.reply[8..11].copy_from_slice(&d[8..11]);
+                    if d[10] == 0 {
+                        m.reply[13] = 23;
+                        m.reply[29..33].copy_from_slice(b"Work");
+                    }
+                }
+                _ => panic!("Unexpected profile query {:?}", d[7]),
+            }
+            m.reply[88] = checksum(&m.reply);
+            Ok(())
+        });
+        let s = link.snapshot(false)?;
+        assert_eq!(s.hz, Some(8000 / u16::from(live)));
+        assert_eq!(s.stored_hz, Some(8000 / u16::from(saved)));
+        let target = EditTarget::Stored(s.active_key().unwrap());
+        let p = Profile {
+            hz: 8000,
+            ..Profile::default()
+        };
+        let fields = Fields {
+            rate: true,
+            stored_hz: s.stored_hz,
+            ..Fields::default()
+        };
+        for baseline in [None, Some(4000)] {
+            let changed = Fields {
+                stored_hz: baseline,
+                ..fields
+            };
+            assert!(
+                link.prepare_edit(Area::Sensor, &p, changed, DOCK, &target)
+                    .is_err()
+            );
+        }
+        let check = link.prepare_edit(Area::Sensor, &p, fields, DOCK, &target)?;
+        assert!(writes.borrow().is_empty());
+        link.apply_prepared(check, &p)?;
+        assert_eq!(*writes.borrow(), expected);
+        let s = link.snapshot(false)?;
+        assert_eq!((s.hz, s.stored_hz), (Some(8000), Some(8000)));
+        let rate = link.polling()?;
+        let key = s.active_key().unwrap();
+        let mut stale = key.clone();
+        stale.id = 1;
+        writes.borrow_mut().clear();
+        assert!(link.restart_receiver(rate, &stale).is_err());
+        assert!(writes.borrow().is_empty());
+        assert_eq!(link.restart_receiver(rate, &key)?, rate);
+        assert_eq!(*writes.borrow(), [[0, 8], [0, 1]]);
+        link.set_rate(rate, 500)?;
+        assert!(link.restart_receiver(rate, &key).is_err());
+        assert_eq!(writes.borrow().len(), 3);
+        let s = link.snapshot(false)?;
+        assert_eq!((s.hz, s.stored_hz), (Some(500), Some(8000)));
+        assert_eq!(link.get(0, 0x40, 2, &[1])?, [1, 8]);
+        assert_eq!(writes.borrow().last(), Some(&[0, 16]));
+    }
+    Ok(())
+}
+
+#[test]
+fn receiver_restart_never_retries_either_step_or_changes_a_profile_after_lost_ack() -> Result<()> {
+    use std::{cell::RefCell, rc::Rc};
+    for failed in [8, 1] {
+        for accepted in [false, true] {
+            let writes = Rc::new(RefCell::new(Vec::new()));
+            let sent = writes.clone();
+            let mut link = intercept(move |m, d| {
+                for key in [0, 1] {
+                    m.values
+                        .entry((MOUSE, 0, 64, vec![key]))
+                        .or_insert(vec![key, 1]);
+                }
+                if d[7] < 128 {
+                    assert_eq!(d[6..9], [0, 64, 0]);
+                    sent.borrow_mut().push(d[9]);
+                    if d[9] == failed {
+                        if accepted {
+                            m.send(d)?;
+                        }
+                        bail!("Lost polling reply");
+                    }
+                }
+                m.send(d)
+            });
+            let before = link.polling()?;
+            let key = link.mouse_key(1)?;
+            let error = link.restart_receiver(before, &key).unwrap_err();
+            let hz = if (failed == 8) == accepted {
+                1000
+            } else {
+                8000
+            };
+            assert!(format!("{error:#}").contains(&format!("now reads {hz} Hz")));
+            assert_eq!(link.polling()?.hz, hz);
+            assert_eq!(link.snapshot(false)?.stored_hz, Some(8000));
+            assert_eq!(
+                *writes.borrow(),
+                if failed == 8 { vec![8] } else { vec![8, 1] }
+            );
+        }
+    }
+    Ok(())
+}
 #[test]
 fn dedicated_polling_lost_ack_checks_once_without_another_set() -> Result<()> {
     for pid in [WIRED, DONGLE, DOCK] {
@@ -1033,7 +1179,31 @@ fn full_inventory(m: &mut Mouse, d: &[u8; 90]) -> Result<()> {
 }
 
 pub fn mock_with_inventory() -> Link {
-    intercept(full_inventory)
+    intercept(|m, d| {
+        full_inventory(m, d)?;
+        // This device has a complete button list and just its factory slot.
+        match (d[6], d[7]) {
+            (5, 0x8a) => {
+                m.reply[5] = 1;
+                m.reply[8] = 5;
+            }
+            (5, 0x80) => {
+                m.reply[5] = 1;
+                m.reply[8] = 1;
+            }
+            (5, 0x81) => {
+                m.reply[5] = 2;
+                m.reply[8..10].copy_from_slice(&[5, 1]);
+            }
+            (2, 0xb0 | 0xa2 | 0xa3 | 0x97 | 0x96) | (0x15, 0x8b) => {
+                // The active slot and live wheel queries echo their own selectors.
+                m.reply[8] = d[8];
+            }
+            _ => return Ok(()),
+        }
+        m.reply[88] = checksum(&m.reply);
+        Ok(())
+    })
 }
 
 /// The user can switch onboard profiles or change a rate independently

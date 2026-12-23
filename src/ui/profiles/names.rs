@@ -4,7 +4,7 @@ use super::*;
 use anyhow::{Context as _, Result, ensure};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Action {
+pub(in crate::ui) enum Action {
     New,
     Duplicate,
     Rename,
@@ -28,19 +28,34 @@ pub(in crate::ui) struct Dialog {
 }
 
 impl Group {
-    fn contains(self, lib: &Library, name: &str) -> bool {
+    pub(super) fn contains(self, lib: &Library, name: &str) -> bool {
         match self {
-            Self::Dedicated(t) => lib
-                .profiles
-                .iter()
-                .any(|p| p.target == t && p.name.eq_ignore_ascii_case(name)),
+            Self::Dedicated(t) => lib.profiles.iter().any(|p| p.target == t && p.name == name),
             Self::Catalog(m) => lib
                 .products
                 .get(&m)
-                .is_some_and(|set| set.entries.keys().any(|n| n.eq_ignore_ascii_case(name))),
+                .is_some_and(|set| set.entries.contains_key(name)),
         }
     }
-    fn change(self, lib: &mut Library, op: Action, old: &str, name: &str) -> Result<()> {
+
+    // Imports can contain two distinct, case-sensitive names. Exempt only
+    // the exact source when changing capitalization. Legacy previews also
+    // share their names with catalog reset and deletion.
+    pub(super) fn name_taken(self, lib: &Library, name: &str, source: Option<&str>) -> bool {
+        let taken = |n: &str| Some(n) != source && n.eq_ignore_ascii_case(name);
+        let dedicated = |t| lib.profiles.iter().any(|p| p.target == t && taken(&p.name));
+        match self {
+            Self::Dedicated(t) => dedicated(t),
+            Self::Catalog(m) => {
+                lib.products
+                    .get(&m)
+                    .is_some_and(|set| set.entries.keys().any(|n| taken(n)))
+                    || (m == NAGA_V2 && dedicated(Target::V2))
+            }
+        }
+    }
+
+    pub(super) fn change(self, lib: &mut Library, op: Action, old: &str, name: &str) -> Result<()> {
         ensure!(
             !name.trim().is_empty()
                 && !name.chars().any(char::is_control)
@@ -53,7 +68,7 @@ impl Group {
         );
         let rename = op == Action::Rename;
         ensure!(
-            !self.contains(lib, name) || (rename && old.eq_ignore_ascii_case(name) && old != name),
+            !self.name_taken(lib, name, (rename && old != name).then_some(old)),
             "That profile already exists for this device."
         );
         match self {
@@ -98,6 +113,21 @@ impl Group {
                         set.entries.contains_key(old),
                         "This profile was removed. Reopen Profiles."
                     );
+                    // Older imports stored a second preview and its macro
+                    // references. Keep a later delete/reset on the same name.
+                    if rename && m == NAGA_V2 {
+                        for legacy in lib
+                            .profiles
+                            .iter_mut()
+                            .filter(|p| p.target == Target::V2 && p.name == old)
+                        {
+                            name.clone_into(&mut legacy.name);
+                        }
+                        if let Some(local) = lib.selected.get_mut(&Target::V2).filter(|s| *s == old)
+                        {
+                            name.clone_into(local);
+                        }
+                    }
                     let selected = std::mem::replace(&mut set.selected, old.into());
                     set.copy_active(name.into(), rename);
                     if !rename || selected != old {
@@ -119,7 +149,7 @@ impl Dialog {
         let mut name = base.to_owned();
         if op != Action::Rename {
             let mut i = 1;
-            while group.contains(lib, &name) {
+            while group.name_taken(lib, &name, None) {
                 name = format!("{base} ({i})");
                 i += 1;
             }
@@ -203,59 +233,120 @@ impl App {
             return;
         }
         if submit && self.save_profile_edits() {
-            let name = d.name.trim().to_owned();
-            let mut next = self.library.clone();
-            match d.group.change(&mut next, d.op, &d.old, &name) {
-                Err(e) => d.error = e.to_string(),
-                Ok(()) if self.update_library(next) => {
-                    match d.group {
-                        Group::Dedicated(t) => {
-                            if d.op == Action::Rename {
-                                if t == Target::Mouse {
-                                    self.follow_key_link(WIRED, &d.old, Some(&name));
-                                }
-                                let draft = if t == Target::Dock {
-                                    &mut self.desk.dock
-                                } else {
-                                    &mut self.p
-                                };
-                                if draft.name == d.old {
-                                    draft.name.clone_from(&name);
-                                }
-                                if let Some(n) = self.save_as.get_mut(&t).filter(|n| **n == d.old) {
-                                    n.clone_from(&name);
-                                }
-                            } else {
-                                let i = self
-                                    .library
-                                    .profiles
-                                    .iter()
-                                    .position(|p| p.target == t && p.name == name);
-                                if i.is_some() {
-                                    self.load_profile(t, i);
-                                }
-                            }
-                        }
-                        Group::Catalog(model) => {
-                            if d.op == Action::Rename {
-                                self.product.renamed_profile(model, &d.old, &name);
-                                self.follow_key_link(model, &d.old, Some(&name));
-                            }
-                        }
-                    }
-                    self.msg = format!("Saved “{name}” on this computer.");
-                    return;
-                }
-                Ok(()) => {}
+            match self.save_profile_name(d.group, d.op, &d.old, d.name.trim(), None) {
+                Ok(()) => return,
+                Err(e) => d.error = format!("{e:#}"),
             }
         }
         self.profile_name = Some(d);
+    }
+    // The ellipsis and Settings use the same conflict checks and alias updates.
+    // The menu selects a new local copy without selecting a firmware slot.
+    pub(in crate::ui) fn save_profile_name(
+        &mut self,
+        group: Group,
+        op: Action,
+        old: &str,
+        name: &str,
+        menu_pid: Option<u16>,
+    ) -> Result<()> {
+        let mut next = self.library.clone();
+        let menu_product = match (group, menu_pid) {
+            (Group::Catalog(model), Some(pid)) => {
+                let p = PRODUCTS
+                    .get(&pid)
+                    .filter(|p| p.model == model)
+                    .context("The selected device changed.")?;
+                let set = next.products.entry(model).or_default();
+                ensure!(set.selected == old, "The selected profile changed.");
+                Some(p)
+            }
+            _ => None,
+        };
+        group.change(&mut next, op, old, name)?;
+        if op != Action::Rename {
+            match group {
+                Group::Dedicated(target) => {
+                    next.selected.insert(target, name.into());
+                }
+                Group::Catalog(model) if menu_product.is_some() => {
+                    next.products.get_mut(&model).unwrap().selected = name.into();
+                }
+                _ => {}
+            }
+        }
+        self.commit_library(next)?;
+        if op == Action::Rename {
+            let model = group.model();
+            match group {
+                Group::Dedicated(target) => {
+                    self.follow_mouse_settings(target, old, Some(name));
+                    let draft = if target == Target::Dock {
+                        &mut self.desk.dock
+                    } else {
+                        &mut self.p
+                    };
+                    if draft.name == old {
+                        name.clone_into(&mut draft.name);
+                    }
+                    if let Some(n) = self.save_as.get_mut(&target).filter(|n| n.as_str() == old) {
+                        name.clone_into(n);
+                    }
+                }
+                Group::Catalog(model) => self.product.renamed_profile(model, old, name),
+            }
+            self.switching.rename_local(model, old, name);
+            self.follow_key_link(model, old, Some(name));
+        } else if let Some(p) = menu_product {
+            self.preview_catalog_profile(p, name);
+        } else if let Group::Dedicated(target) = group
+            && let Some(i) = self
+                .library
+                .profiles
+                .iter()
+                .position(|p| p.target == target && p.name == name)
+        {
+            self.load_local_profile(target, Some(i), menu_pid.is_some());
+        }
+        self.msg = format!("Saved “{name}” on this computer.");
+        Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn changing_case_cannot_overwrite_a_separate_imported_profile() {
+        for group in [Group::Dedicated(Target::Mouse), Group::Catalog(NAGA_V2)] {
+            let mut lib = Library::default();
+            for name in ["Desk", "desk", "Work"] {
+                lib.profiles.push(Profile {
+                    name: name.into(),
+                    ..Default::default()
+                });
+                lib.products
+                    .entry(NAGA_V2)
+                    .or_default()
+                    .entries
+                    .insert(name.into(), Default::default());
+            }
+            let original = lib.clone();
+            assert!(
+                group
+                    .change(&mut lib, Action::Rename, "Desk", "desk")
+                    .is_err()
+            );
+            assert_eq!(lib, original);
+            group
+                .change(&mut lib, Action::Rename, "Work", "WORK")
+                .unwrap();
+            assert!(group.contains(&lib, "WORK"));
+            assert!(!group.contains(&lib, "Work"));
+        }
+    }
+
     #[test]
     fn rename_preserves_firmware_identity_and_duplicate_gets_no_slot() {
         let mut lib = Library::default();

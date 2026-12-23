@@ -1,0 +1,769 @@
+//! Resume individual, verified controls on a new connection. An imported
+//! profile, a local preview or a read of factory defaults cannot arm a write.
+use super::{
+    Change, Control, PRODUCTS, Readings, Session, Value, bands,
+    buttons::live,
+    listening, polling,
+    saved::{compatible, setting_key},
+    scenes::adaptive,
+    sound,
+    units::{Scope, Unit},
+};
+use crate::model::Slot;
+use anyhow::{Context, Result, ensure};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+mod scope;
+pub use scope::{
+    audio_setting, device_setting, eligible, firmware_profiles, firmware_setting, headset,
+    multi_slot, supported,
+};
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Target {
+    Setting(Value),
+    // The switch and the preset are independent edits in the EQ editor.
+    Equalizer {
+        enabled: Option<bool>,
+        preset: Option<bands::Bank>,
+    },
+}
+impl Target {
+    fn resolve(self, control: Control, current: Value) -> Result<Value> {
+        match self {
+            Self::Setting(value) => Ok(value),
+            Self::Equalizer { enabled, preset } => {
+                let (Control::PlaybackEq, Value::BandEq(live)) = (control, current) else {
+                    anyhow::bail!("Unexpected headset equalizer");
+                };
+                let mut bank = preset.unwrap_or(live);
+                // Older 0555 profiles may contain the receiver's status bit.
+                // A route with no audible switch must never write that bit.
+                bank.enabled = live.enabled.map(|state| enabled.unwrap_or(state));
+                Ok(Value::BandEq(bank))
+            }
+        }
+    }
+}
+
+#[derive(Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Saved {
+    pub paused: bool,
+    pub values: BTreeMap<String, Target>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub buttons: Vec<live::ConfirmedButton>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slot: Option<Slot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub polling: Option<polling::Rule>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lighting: Option<adaptive::Options>,
+}
+
+impl Saved {
+    /// Use the same filter for the review panel and the worker. Older
+    /// preferences can contain controls now known to come from firmware.
+    /// Dynamic Chroma zones are checked separately against a fresh reading.
+    pub fn controls(&self, pid: u16, shared: bool) -> impl Iterator<Item = (Control, Target)> {
+        PRODUCTS.get(&pid).into_iter().flat_map(move |p| {
+            p.controls.iter().copied().filter_map(move |c| {
+                let legacy = !shared && headset(pid) && audio_setting(c);
+                if !eligible(pid, c)
+                    || (!legacy && device_setting(pid, c) != shared)
+                    || matches!(
+                        c,
+                        Control::Zone { .. } | Control::Effect { .. } | Control::Chroma(_)
+                    )
+                {
+                    return None;
+                }
+                let target = *self.values.get(&setting_key(c))?;
+                match (c, target) {
+                    // Only the host's automatic latency rule can resume.
+                    (
+                        Control::Listening(listening::Field::Latency),
+                        Target::Setting(Value::AudioMode(listening::Mode::Smart)),
+                    ) => {}
+                    // Uploading a custom 1,000-byte table always needs review.
+                    (Control::Dynamic, Target::Setting(Value::Dynamic(v)))
+                        if v.enabled && v.mode == 3 =>
+                    {
+                        return None;
+                    }
+                    _ if firmware_setting(p.model, c) => return None,
+                    _ => {}
+                }
+                Some((c, target))
+            })
+        })
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Device {
+    pub pid: u16,
+    pub profiles: BTreeMap<String, Saved>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared: Option<Saved>,
+}
+
+pub type Book = BTreeMap<String, Device>;
+
+fn device(book: &mut Book, unit: Unit) -> Option<&mut Device> {
+    let d = book.entry(unit.folder()).or_insert_with(|| Device {
+        pid: unit.pid,
+        profiles: Default::default(),
+        shared: None,
+    });
+    (d.pid == unit.pid).then_some(d)
+}
+
+/// One profile name must never transfer approval to a replacement bank.
+pub fn entry(
+    book: &mut Book,
+    unit: Unit,
+    profile: String,
+    slot: Option<Slot>,
+) -> Option<&mut Saved> {
+    if !supported(unit.pid) || multi_slot(unit.pid) != slot.is_some() {
+        return None;
+    }
+    let saved = device(book, unit)?.profiles.entry(profile).or_default();
+    if saved.slot != slot {
+        *saved = Saved {
+            slot,
+            paused: saved.paused,
+            ..Saved::default()
+        };
+    }
+    Some(saved)
+}
+
+pub struct Edit {
+    pub unit: Unit,
+    pub profile: String,
+    change: Change,
+    slot: Option<Slot>,
+}
+impl Edit {
+    pub fn shared(&self) -> bool {
+        device_setting(self.unit.pid, self.change.control)
+    }
+    pub fn new(unit: Unit, profile: String, change: Change) -> Option<Self> {
+        (unit.pid == change.pid && supported(unit.pid) && eligible(unit.pid, change.control))
+            .then_some(Self {
+                unit,
+                profile,
+                change,
+                slot: None,
+            })
+    }
+
+    pub fn pin(mut self, key: Option<Slot>) -> Option<Self> {
+        if multi_slot(self.unit.pid) && !device_setting(self.unit.pid, self.change.control) {
+            self.slot = Some(key?);
+        }
+        Some(self)
+    }
+
+    pub fn confirm(self, rows: &Readings, book: &mut Book) {
+        let control = self.change.control;
+        if multi_slot(self.unit.pid)
+            && !device_setting(self.unit.pid, control)
+            && self.slot.is_none()
+        {
+            return;
+        }
+        let Some((fresh, actual)) = reading(rows, control) else {
+            return;
+        };
+        if let Some((_, hz)) = fresh.saved_polling()
+            && self.change.next != Value::Polling(hz)
+        {
+            return;
+        }
+        // A selector is distinct from a preset upload. Never recreate a
+        // firmware bank, replay an ordering command or replace an unedited curve.
+        let target = match (self.change.next, actual) {
+            (Value::Dynamic(want), Value::Dynamic(have)) if have.matches(want) => self.change.next,
+            (Value::Threshold(want), Value::Threshold(have))
+                if same_threshold(self.unit.pid, want, have) =>
+            {
+                self.change.next
+            }
+            (Value::StoreEq(bands::order::Edit::Activate(id)), Value::StoredEq(board))
+                if board.active == id =>
+            {
+                self.change.next
+            }
+            (Value::BandEq(v), Value::BandEq(bank))
+                if v.gains.is_none() && bank.selection() == v =>
+            {
+                self.change.next
+            }
+            (Value::HeadphoneEq(v), Value::HeadphoneEq(bank))
+                if v.gains.is_none() && bank.selection() == v =>
+            {
+                self.change.next
+            }
+            (Value::MicEq(v), Value::MicEq(bank)) if v.gains.is_none() && bank.selection() == v => {
+                self.change.next
+            }
+            (desired, value) if value == desired => value,
+            _ => return,
+        };
+        let saved = if self.shared() {
+            let key = setting_key(control);
+            let p = &PRODUCTS[&self.unit.pid];
+            if super::power::shared_power(p, &key, target) {
+                // The editor already shares this value with compatible
+                // connections in this library. An older confirmation from
+                // the other transport must not undo it. Never grant that
+                // transport a new write, or touch a twin on the same PID.
+                for other in book.values_mut().filter(|d| d.pid != p.pid) {
+                    if let Some(saved) = &mut other.shared
+                        && PRODUCTS.get(&other.pid).is_some_and(|q| {
+                            q.model == p.model && super::power::shared_power(q, &key, target)
+                        })
+                        && saved.values.get(&key) != Some(&Target::Setting(target))
+                    {
+                        saved.values.remove(&key);
+                    }
+                }
+            }
+            let Some(d) = device(book, self.unit) else {
+                return;
+            };
+            // Older headset preferences used profile-specific records for
+            // every setting. Keep that narrower scope until a fresh edit
+            // replaces it. An old preset must never undo a new device edit.
+            for profile in d.profiles.values_mut() {
+                profile.values.remove(&key);
+            }
+            let shared = d.shared.get_or_insert_with(Saved::default);
+            // Preset surfaces and Smart Tracking select different modes of
+            // the same sensor. Retain only the last verified choice.
+            if matches!(
+                control,
+                Control::Surface | Control::Tracking | Control::SurfaceTracking
+            ) {
+                for &other in &PRODUCTS[&self.unit.pid].controls {
+                    if matches!(
+                        other,
+                        Control::Surface | Control::Tracking | Control::SurfaceTracking
+                    ) {
+                        shared.values.remove(&setting_key(other));
+                    }
+                }
+            }
+            shared
+        } else {
+            let Some(saved) = entry(book, self.unit, self.profile, self.slot) else {
+                return;
+            };
+            saved
+        };
+        if matches!(control, Control::Camera(super::camera::Property::Picture)) {
+            use super::camera::Property::*;
+            for component in [Brightness, Contrast, Saturation, Balance, Sharpness, Gain] {
+                saved
+                    .values
+                    .remove(&setting_key(Control::Camera(component)));
+            }
+        }
+        if let (Value::Polling(hz), Some(rule)) = (target, &mut saved.polling) {
+            rule.desktop = hz;
+        }
+        let key = setting_key(control);
+        if firmware_setting(PRODUCTS[&self.unit.pid].model, control)
+            && !matches!(target, Value::AudioMode(listening::Mode::Smart))
+        {
+            // Turning off an automatic latency rule must also disarm the
+            // saved copy. The manual mode itself now lives on the headset.
+            saved.values.remove(&key);
+            return;
+        }
+        let confirmed =
+            if let (Value::BandEq(old), Value::BandEq(bank)) = (self.change.previous, target) {
+                let (enabled, preset) = match saved.values.get(&key) {
+                    Some(Target::Equalizer { enabled, preset }) => (*enabled, *preset),
+                    _ => (None, None),
+                };
+                let switched = old.enabled != bank.enabled;
+                let edited = old.index != bank.index || old.gains != bank.gains;
+                Target::Equalizer {
+                    enabled: if switched { bank.enabled } else { enabled },
+                    preset: if edited || !switched {
+                        Some(bank)
+                    } else {
+                        preset
+                    },
+                }
+            } else {
+                Target::Setting(target)
+            };
+        saved.values.insert(key, confirmed);
+    }
+}
+
+fn reading(rows: &Readings, control: Control) -> Option<(Control, Value)> {
+    // A new read carries the *new* stored rate. The slot, protocol, receiver
+    // and live query size must still match. Never treat a fallback profile
+    // query as confirmation of a live receiver write.
+    let mut matches = rows.iter().filter(|(c, _)| {
+        let mut actual = *c;
+        if let (
+            Some((_, old)),
+            Control::FastPolling {
+                query: polling::Query::Both { saved, .. },
+                ..
+            },
+        ) = (control.saved_polling(), &mut actual)
+        {
+            *saved = old;
+        }
+        actual == control
+    });
+    let (c, v) = matches.next()?;
+    matches.next().is_none().then_some((*c, *v.as_ref().ok()?))
+}
+
+#[derive(Default, Clone)]
+pub struct Rules {
+    pub polling: Option<polling::Rule>,
+    pub lighting: Option<adaptive::Settings>,
+    pub game: Option<(Control, Value)>,
+    pub slot: Option<Slot>,
+}
+impl Rules {
+    fn any(&self) -> bool {
+        self.polling.is_some() || self.lighting.is_some() || self.game.is_some()
+    }
+}
+
+pub struct Request {
+    pub unit: Unit,
+    pub rules: Rules,
+    fields: Vec<(Control, Target)>,
+    buttons: Option<live::Plan>,
+    // The zone list and effect masks are discovered, never reconstructed
+    // from a profile. Only a fresh matching device row can authorize them.
+    zones: BTreeMap<String, Target>,
+    slot: Option<Slot>,
+}
+impl Request {
+    /// Drop dynamically discovered zones too. An external lighting owner
+    /// must not trigger extra reads or suppress non-lighting settings.
+    pub fn skip_lighting(&mut self) {
+        self.fields
+            .retain(|(control, _)| !control.device_lighting());
+        self.zones.clear();
+        self.rules.lighting = None;
+    }
+    pub fn from_device(unit: Unit, saved: &Saved) -> Option<Self> {
+        if saved.paused || !supported(unit.pid) {
+            return None;
+        }
+        let fields = saved.controls(unit.pid, true).collect();
+        Self::assemble(unit, fields, BTreeMap::new(), None)
+    }
+
+    pub fn from_profile(
+        unit: Unit,
+        saved: &Saved,
+        profiles: Option<&crate::product::Profiles>,
+        macros: &[crate::bindings::Sequence],
+        plate: Option<u8>,
+    ) -> Option<Self> {
+        if saved.paused || !supported(unit.pid) || multi_slot(unit.pid) != saved.slot.is_some() {
+            return None;
+        }
+        let Some(set) = profiles else {
+            return Self::new(unit, saved, None);
+        };
+        let mut fields = set
+            .settings
+            .get(&set.selected)
+            .and_then(|s| s.get(&unit.pid))
+            .cloned()
+            .unwrap_or_default();
+        if let Some(prefs) = set.preferences.get(&set.selected) {
+            let (level, effect) = super::onboard_settings::unified(&PRODUCTS[&unit.pid], prefs);
+            // Do not grant a newly discovered region permission from an old
+            // combined edit. Use the per-zone receipt, with unlinked edits
+            // taking precedence over the combined value.
+            for key in saved.values.keys() {
+                let value = if key.starts_with("zone-") {
+                    level.map(Value::Brightness)
+                } else if key.starts_with("effect-") {
+                    effect
+                } else {
+                    None
+                };
+                if let Some(v) = value {
+                    fields.entry(key.clone()).or_insert(v);
+                }
+            }
+        }
+        let mut result = Self::new(unit, saved, Some(&fields)).unwrap_or_else(|| Self {
+            unit,
+            buttons: None,
+            fields: Vec::new(),
+            zones: BTreeMap::new(),
+            slot: saved.slot.clone(),
+            rules: Rules {
+                slot: saved.slot.clone(),
+                ..Rules::default()
+            },
+        });
+        result.buttons = live::Plan::confirmed_buttons(
+            &PRODUCTS[&unit.pid],
+            set,
+            macros,
+            plate,
+            &saved.buttons,
+            saved.slot.as_ref(),
+        );
+        if let Some(prefs) = set.preferences.get(&set.selected) {
+            let p = &PRODUCTS[&unit.pid];
+            result.rules.polling = saved.polling.filter(|r| {
+                p.switching()
+                    && r.pid == unit.pid
+                    && r.fullscreen != r.desktop
+                    && prefs.get(&polling::preference(unit.pid))
+                        == Some(&crate::product::Preference::Number(i32::from(r.fullscreen)))
+                    && p.controls.iter().all(|c| {
+                        c.rates_for(unit.pid).is_empty()
+                            || fields
+                                .get(&setting_key(*c))
+                                .is_none_or(|v| *v == Value::Polling(r.desktop))
+                    })
+            });
+            if let Some(options) = saved
+                .lighting
+                .filter(|o| o.enabled() && adaptive::candidate(unit.pid))
+            {
+                // A direct edit may have enabled just one part of an imported
+                // lighting policy. Never arm the remaining draft switches.
+                let current = adaptive::options(p.model, prefs, true);
+                if (!options.display || current.display)
+                    && (options.minutes.is_none() || options.minutes == current.minutes)
+                    && (options.moving.is_none() || options.moving == current.moving)
+                {
+                    result.rules.lighting = Some(adaptive::Settings {
+                        profile: set.selected.clone(),
+                        slot: saved.slot.clone(),
+                        options,
+                    });
+                }
+            }
+        }
+        (result.rules.any()
+            || result.buttons.is_some()
+            || !result.fields.is_empty()
+            || !result.zones.is_empty())
+        .then_some(result)
+    }
+
+    fn new(unit: Unit, saved: &Saved, settings: Option<&BTreeMap<String, Value>>) -> Option<Self> {
+        if saved.paused || !supported(unit.pid) || multi_slot(unit.pid) != saved.slot.is_some() {
+            return None;
+        }
+        let matches = |k: &String, v: &Target| {
+            settings
+                .and_then(|s| s.get(k))
+                .copied()
+                .map(Target::Setting)
+                .as_ref()
+                == Some(v)
+        };
+        let zones: BTreeMap<_, _> = saved
+            .values
+            .iter()
+            .filter(|(k, v)| (k.starts_with("zone-") || k.starts_with("effect-")) && matches(k, v))
+            .map(|(k, v)| (k.clone(), *v))
+            .collect();
+        let fields = saved
+            .controls(unit.pid, false)
+            .filter(|&(c, value)| {
+                // The equalizer has its own preset editor. Ordinary settings
+                // must also still match the local copy for this connection.
+                matches!(c, Control::PlaybackEq | Control::MicEq)
+                    || matches(&setting_key(c), &value)
+            })
+            .collect();
+        Self::assemble(unit, fields, zones, saved.slot.clone())
+    }
+    fn assemble(
+        unit: Unit,
+        mut fields: Vec<(Control, Target)>,
+        zones: BTreeMap<String, Target>,
+        slot: Option<Slot>,
+    ) -> Option<Self> {
+        let mut rules = Rules {
+            slot: slot.clone(),
+            ..Rules::default()
+        };
+        fields.retain(|&(c, t)| match (c, t) {
+            (
+                Control::GameMode { .. } | Control::BladeGame,
+                Target::Setting(value @ Value::GameOnly),
+            )
+            | (
+                Control::Listening(listening::Field::Latency),
+                Target::Setting(value @ Value::AudioMode(listening::Mode::Smart)),
+            ) => {
+                rules.game = Some((c, value));
+                false
+            }
+            _ => true,
+        });
+        (rules.any() || !fields.is_empty() || !zones.is_empty()).then_some(Self {
+            unit,
+            buttons: None,
+            fields,
+            zones,
+            slot,
+            rules,
+        })
+    }
+
+    pub fn restore(
+        mut self,
+        master: Unit,
+        routes: &crate::pairing::radio::Routes,
+        busy: impl Fn(Control) -> bool,
+    ) -> Result<usize> {
+        let unit = self.unit;
+        ensure!(
+            master.endpoint(unit.pid) == unit
+                && routes.get(&unit.pid).copied().unwrap_or(unit.pid) == master.pid,
+            "Device connection changed"
+        );
+        let slot = self.slot.clone();
+        let buttons = self
+            .buttons
+            .take()
+            .filter(|b| b.button_control().is_some_and(|c| !busy(c)));
+        Scope::Device(master).run(|| {
+            // Never consume another editor's connection or its read baseline.
+            let mut session = Session::default();
+            let p = &PRODUCTS[&unit.pid];
+            let selected = self.fields.iter().map(|&(c, _)| c).collect::<Vec<_>>();
+            let count = self.run(busy, |edit| {
+                if let Some(change) = edit {
+                    if let Some(key) = &slot {
+                        ensure!(
+                            session.observed_key().as_ref() == Some(key),
+                            "Profile changed before restoring settings"
+                        );
+                    }
+                    session.apply(change)?;
+                }
+                // Avnera needs two feature transactions per field. Do not
+                // query unrelated lights or timers on every gain change.
+                if matches!(p.controls.first(), Some(Control::Sound(_))) {
+                    let (device, rows) = sound::open_selected(p, |c| selected.contains(&c))?;
+                    session.1 = Some(super::SpecialSession::Sound(device));
+                    return Ok(rows);
+                }
+                let rows = session.read_via(unit.pid, routes)?;
+                if let Some(key) = &slot {
+                    ensure!(
+                        session.observed_key().as_ref() == Some(key),
+                        "The active slot no longer matches this profile"
+                    );
+                }
+                Ok(rows)
+            })?;
+            let Some(buttons) = buttons else {
+                return Ok(count);
+            };
+            if session.0.is_none() {
+                session.read_via(unit.pid, routes)?;
+            }
+            if let Some(key) = &slot {
+                ensure!(
+                    session.observed_key().as_ref() == Some(key),
+                    "Profile changed before restoring buttons"
+                );
+            }
+            Ok(count + buttons.restore_buttons(&mut session)?)
+        })
+    }
+
+    fn run(
+        self,
+        busy: impl Fn(Control) -> bool,
+        mut exchange: impl FnMut(Option<Change>) -> Result<Readings>,
+    ) -> Result<usize> {
+        let pid = self.unit.pid;
+        let mut fields: Vec<_> = self.fields.into_iter().filter(|(c, _)| !busy(*c)).collect();
+        if fields.is_empty() && self.zones.is_empty() {
+            return Ok(0);
+        }
+        let mut rows = exchange(None)?;
+        let mut unreadable = Vec::new();
+        for (key, value) in self.zones {
+            let mut zones = rows.iter().map(|(c, _)| *c).filter(|c| {
+                matches!(c, Control::Effect { .. } | Control::Zone { .. }) && setting_key(*c) == key
+            });
+            match zones.next().filter(|_| zones.next().is_none()) {
+                Some(c) if !busy(c) => fields.push((c, value)),
+                Some(_) => (),
+                None => unreadable.push(key),
+            }
+        }
+        // A stage write can select new live DPI. An effect can reset its
+        // brightness. Resolve those dependent values from the new read.
+        fields.sort_by_key(|(c, _)| match c {
+            Control::Camera(super::camera::Property::Picture) => 0,
+            Control::Dpi { .. } | Control::Zone { .. } | Control::Brightness { .. } => 2,
+            _ => 1,
+        });
+        let mut writes = 0;
+        for (kind, target) in fields {
+            let key = setting_key(kind);
+            let mut available = rows
+                .iter()
+                .map(|(c, _)| *c)
+                .filter(|&c| eligible(pid, c) && setting_key(c) == key);
+            let Some(control) = available.next().filter(|_| available.next().is_none()) else {
+                unreadable.push(key);
+                continue;
+            };
+            if busy(control) || control.profile_polling_slot().is_some() {
+                continue;
+            }
+            // Re-read after each write. Several headsets pack related settings
+            // into one report, and a stale flag can undo the previous field.
+            let Some((mut control, mut previous)) = reading(&rows, control) else {
+                unreadable.push(key);
+                continue;
+            };
+            let target = target.resolve(control, previous)?;
+            if matches!(previous, Value::Effect(8, _))
+                || matches!(
+                    target,
+                    Value::Effect(8, _) | Value::GameOnly | Value::UsbMode(_)
+                )
+            {
+                continue;
+            }
+            for _ in 0..2 {
+                let Some(next) = difference(pid, control, previous, target)? else {
+                    break;
+                };
+                rows = exchange(Some(Change {
+                    pid,
+                    control,
+                    previous,
+                    next,
+                }))
+                .with_context(|| format!("Could not restore {}", control.label()))?;
+                writes += 1;
+                let (fresh, actual) = reading(&rows, control)
+                    .with_context(|| format!("Cannot verify {}", control.label()))?;
+                control = fresh;
+                ensure!(
+                    difference(pid, control, actual, next)?.is_none(),
+                    "{} was not confirmed",
+                    control.label()
+                );
+                previous = actual;
+            }
+            ensure!(
+                difference(pid, control, previous, target)?.is_none(),
+                "{} was not restored",
+                control.label()
+            );
+        }
+        ensure!(
+            unreadable.is_empty(),
+            "Could not check {}. Left those settings alone.",
+            unreadable.join(", ")
+        );
+        Ok(writes)
+    }
+}
+
+fn same_threshold(pid: u16, want: u8, have: u8) -> bool {
+    use super::power::*;
+    writable_threshold(pid, want)
+        && readable_threshold(pid, have)
+        && threshold_raw(pid, threshold_percent(have).into()) == Some(want)
+}
+
+fn difference(pid: u16, control: Control, live: Value, target: Value) -> Result<Option<Value>> {
+    if live == target {
+        if let (Some((_, saved)), Value::Polling(wanted)) = (control.saved_polling(), target)
+            && saved != wanted
+        {
+            return Ok(Some(target));
+        }
+        return Ok(None);
+    }
+    match (control, live, target) {
+        (
+            Control::Timer(super::timers::Field::GlobalDim, _),
+            Value::Toggle(_),
+            Value::Toggle(_),
+        ) if eligible(pid, control) => return Ok(Some(target)),
+        (Control::Dynamic, Value::Dynamic(a), Value::Dynamic(b)) if a.matches(b) => {
+            return Ok(None);
+        }
+        (Control::Threshold(_), Value::Threshold(a), Value::Threshold(b))
+            if same_threshold(pid, b, a) =>
+        {
+            return Ok(None);
+        }
+        (
+            Control::PlaybackEq,
+            Value::StoredEq(bank),
+            Value::StoreEq(bands::order::Edit::Activate(id)),
+        ) => {
+            ensure!(
+                bank.is_enabled(id),
+                "The saved EQ preset is no longer enabled"
+            );
+            return Ok((id != bank.active).then_some(target));
+        }
+        (Control::PlaybackEq, Value::BandEq(mut a), Value::BandEq(b)) => {
+            if a.enabled != b.enabled {
+                ensure!(
+                    a.enabled.is_some() && b.enabled.is_some(),
+                    "Unexpected EQ switch"
+                );
+                // Let bands::change validate the entire target before enabling
+                // the DSP and restore the switch if the curve cannot be applied.
+                if bands::audible_switch(pid) && b.enabled == Some(true) {
+                    return Ok(Some(target));
+                }
+                a.enabled = b.enabled;
+                return Ok(Some(Value::BandEq(a)));
+            }
+            if a.selection() == b {
+                return Ok(None);
+            }
+        }
+        (Control::PlaybackEq, Value::HeadphoneEq(a), Value::HeadphoneEq(b))
+            if a.selection() == b =>
+        {
+            return Ok(None);
+        }
+        (Control::MicEq, Value::MicEq(a), Value::MicEq(b)) if a.selection() == b => {
+            return Ok(None);
+        }
+        _ => {}
+    }
+    ensure!(
+        compatible(pid, target, live, control),
+        "Incompatible saved {}",
+        control.label()
+    );
+    Ok(Some(target))
+}
+
+#[cfg(test)]
+mod tests;

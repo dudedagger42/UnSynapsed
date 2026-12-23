@@ -1,0 +1,922 @@
+use super::*;
+const HAPTIC: Control = Control::Sound(sound::Setting::Haptic);
+fn nari() -> Unit {
+    Unit::new(0x51a, b"headset", 1)
+}
+fn intensity(level: u8) -> Value {
+    Value::Haptics {
+        enabled: true,
+        level,
+    }
+}
+fn haptics(level: u8) -> Readings {
+    vec![(HAPTIC, Ok(intensity(level)))]
+}
+fn edit() -> Edit {
+    Edit::new(
+        nari(),
+        "Gaming".into(),
+        Change {
+            pid: 0x51a,
+            control: HAPTIC,
+            previous: intensity(100),
+            next: intensity(40),
+        },
+    )
+    .unwrap()
+}
+#[test]
+fn receiver_confirmation_checks_both_rates_and_never_retries_a_partial_save() -> Result<()> {
+    let pid = 0x9f;
+    let unit = Unit::new(pid, b"radio", 5);
+    let value = Value::Polling(8000);
+    let fast = |slot, saved| Control::FastPolling {
+        tx: 0x1f,
+        max: 8000,
+        store_tx: Some(0x1f),
+        query: polling::Query::Both {
+            slot,
+            saved,
+            receiver: None,
+            live_size: 2,
+        },
+    };
+    let before = fast(1, 1000);
+    let request = || Request {
+        buttons: None,
+        unit,
+        rules: Rules::default(),
+        fields: vec![(before, Target::Setting(value))],
+        slot: None,
+        zones: BTreeMap::new(),
+    };
+    for (after, ok) in [
+        (fast(1, 8000), true),
+        (before, false),
+        (fast(2, 8000), false),
+    ] {
+        let mut writes = 0;
+        let r = request().run(
+            |_| false,
+            |change| {
+                let c = if let Some(change) = change {
+                    assert_eq!(
+                        (change.control, change.previous, change.next),
+                        (before, value, value)
+                    );
+                    writes += 1;
+                    after
+                } else {
+                    before
+                };
+                Ok(vec![(c, Ok(value))])
+            },
+        );
+        assert_eq!(r.is_ok(), ok);
+        assert_eq!(writes, 1);
+    }
+    assert_eq!(
+        request().run(
+            |_| false,
+            |change| {
+                assert!(change.is_none());
+                Ok(vec![(fast(1, 8000), Ok(value))])
+            }
+        )?,
+        0
+    );
+    Ok(())
+}
+
+#[test]
+fn nari_confirmed_intensity_survives_restart_and_only_writes_the_difference() -> Result<()> {
+    let mut book = Book::new();
+    edit().confirm(&haptics(100), &mut book);
+    assert!(book.is_empty());
+    edit().confirm(&haptics(40), &mut book);
+    let restored: Book = serde_json::from_slice(&serde_json::to_vec(&book)?)?;
+    let unit = Unit::new(nari().pid, b"headset", 2);
+    let saved = &restored[&unit.folder()].profiles["Gaming"];
+    assert!(!restored.contains_key(&Unit::new(nari().pid, b"other", 1).folder()));
+    let fields = BTreeMap::from([(setting_key(HAPTIC), intensity(40))]);
+    let request = || Request::new(unit, saved, Some(&fields)).unwrap();
+    let written = request().run(
+        |_| false,
+        |change| {
+            if let Some(c) = change {
+                assert_eq!(
+                    (c.pid, c.control, c.previous, c.next),
+                    (unit.pid, HAPTIC, intensity(100), intensity(40))
+                );
+                return Ok(haptics(40));
+            }
+            Ok(haptics(100))
+        },
+    )?;
+    assert_eq!(written, 1);
+    assert_eq!(
+        request().run(
+            |_| false,
+            |change| {
+                assert!(change.is_none());
+                Ok(haptics(40))
+            }
+        )?,
+        0
+    );
+    assert_eq!(
+        request().run(|_| true, |_| panic!("game owns this control"))?,
+        0
+    );
+    Ok(())
+}
+#[test]
+fn local_only_edits_missing_reads_and_failed_confirmations_do_not_start_or_repeat_writes() {
+    let mut book = Book::new();
+    edit().confirm(&haptics(40), &mut book);
+    let mut s = book[&nari().folder()].profiles["Gaming"].clone();
+    assert!(Request::new(nari(), &s, None).is_none());
+    let mut fields = BTreeMap::from([(setting_key(HAPTIC), intensity(30))]);
+    assert!(Request::new(nari(), &s, Some(&fields)).is_none());
+    fields.insert(setting_key(HAPTIC), intensity(40));
+    s.paused = true;
+    assert!(Request::new(nari(), &s, Some(&fields)).is_none());
+    s.paused = false;
+    let request = || Request::new(nari(), &s, Some(&fields)).unwrap();
+    assert!(
+        request()
+            .run(
+                |_| false,
+                |c| {
+                    assert!(c.is_none());
+                    Ok(vec![(HAPTIC, Err("offline".into()))])
+                }
+            )
+            .is_err()
+    );
+    let mut count = 0;
+    assert!(
+        request()
+            .run(
+                |_| false,
+                |c| {
+                    count += usize::from(c.is_some());
+                    Ok(haptics(100))
+                }
+            )
+            .is_err()
+    );
+    assert_eq!(count, 1);
+}
+#[test]
+fn eq_switch_and_preset_are_remembered_independently() -> Result<()> {
+    let unit = Unit::new(0x567, b"receiver", 1);
+    let control = Control::PlaybackEq;
+    let bank = |index, gain, on| {
+        Value::BandEq(bands::Bank {
+            index,
+            gains: Some([gain; 10]),
+            enabled: Some(on),
+        })
+    };
+    let mut book = Book::new();
+    let confirm = |book: &mut Book, previous, next| {
+        Edit::new(
+            unit,
+            "Gaming".into(),
+            Change {
+                pid: unit.pid,
+                control,
+                previous,
+                next,
+            },
+        )
+        .unwrap()
+        .confirm(&vec![(control, Ok(next))], book);
+    };
+    let resolve = |book: &Book, live| {
+        let saved = &book[&unit.folder()].profiles["Gaming"];
+        Request::new(unit, saved, None).unwrap().fields[0]
+            .1
+            .resolve(control, live)
+    };
+    confirm(&mut book, bank(7, 1, true), bank(7, 1, false));
+    assert_eq!(resolve(&book, bank(8, 2, true))?, bank(8, 2, false));
+    book.clear();
+    confirm(&mut book, bank(7, 1, true), bank(8, 2, true));
+    assert_eq!(resolve(&book, bank(9, 3, false))?, bank(8, 2, false));
+    confirm(&mut book, bank(9, 3, true), bank(9, 3, false));
+    assert_eq!(resolve(&book, bank(7, 1, true))?, bank(8, 2, false));
+    confirm(&mut book, bank(9, 3, false), bank(255, 5, true));
+    assert_eq!(resolve(&book, bank(7, 1, false))?, bank(255, 5, true));
+    let saved = &book[&unit.folder()].profiles["Gaming"];
+    let request = Request::new(unit, saved, None).unwrap();
+    let writes = request.run(
+        |_| false,
+        |change| {
+            let value = if let Some(c) = change {
+                assert_eq!(c.next, bank(255, 5, true));
+                c.next
+            } else {
+                bank(255, 1, false)
+            };
+            Ok(vec![(control, Ok(value))])
+        },
+    )?;
+    assert_eq!(writes, 1);
+    let current = Value::BandEq(bands::Bank {
+        enabled: None,
+        index: 7,
+        gains: None,
+    });
+    let obsolete = Target::Equalizer {
+        enabled: Some(false),
+        preset: None,
+    };
+    assert_eq!(obsolete.resolve(control, current)?, current);
+    Ok(())
+}
+#[test]
+fn headset_restore_scope_excludes_mixer_privacy_and_source_controls() {
+    let mut haptic = vec![];
+    for p in PRODUCTS.values().filter(|p| headset(p.pid)) {
+        let mut keys = std::collections::BTreeSet::new();
+        for c in p.controls.iter().copied().filter(|c| audio_setting(*c)) {
+            assert!(!c.live_only() && !c.read_only());
+            assert!(!c.device_lighting(), "{:04X} {c:?}", p.pid);
+            assert!(keys.insert(setting_key(c)), "{:04X} {c:?}", p.pid);
+            assert!(!matches!(
+                c,
+                Control::MicMute
+                    | Control::MicrophoneMute
+                    | Control::MicrophoneVolume
+                    | Control::Brightness { .. }
+            ));
+            if matches!(c, Control::Haptics | HAPTIC) {
+                haptic.push(p.pid);
+            }
+        }
+    }
+    haptic.sort_unstable();
+    assert_eq!(haptic, [0x51a, 0x52c, 0x52d, 0x533, 0x567, 0x568, 0x59f]);
+}
+#[test]
+fn bluetooth_brightness_follows_the_profile_after_a_scan_and_requires_the_same_scale() -> Result<()>
+{
+    use super::super::saved::accepts;
+    let control = Control::BluetoothLight;
+    let key = setting_key(control);
+    for p in PRODUCTS.values().filter(|p| p.controls.contains(&control)) {
+        let pid = p.pid;
+        let unit = Unit::paired(pid, b"paired accessory");
+        assert!(control.device_lighting() && eligible(pid, control));
+        assert!(!device_setting(pid, control));
+        assert!(accepts(pid, &key, Value::Brightness(207)));
+        assert_eq!(
+            accepts(pid, &key, Value::LimitedBrightness(153)),
+            pid == 0x562
+        );
+        assert!(!accepts(pid, &key, Value::LimitedBrightness(154)));
+        for (previous, next) in [
+            (Value::Brightness(95), Value::Brightness(207)),
+            (Value::LimitedBrightness(95), Value::LimitedBrightness(126)),
+        ] {
+            if !accepts(pid, &key, next) {
+                continue;
+            }
+            let mut book = Book::new();
+            let change = Change {
+                pid,
+                control,
+                previous,
+                next,
+            };
+            Edit::new(unit, "Home".into(), change)
+                .unwrap()
+                .confirm(&vec![(control, Ok(next))], &mut book);
+            let saved = &book[&unit.folder()].profiles["Home"];
+            let local = BTreeMap::from([(key.clone(), next)]);
+            let make = || Request::new(unit, saved, Some(&local)).unwrap();
+            let mut disabled = make();
+            disabled.skip_lighting();
+            assert_eq!(disabled.run(|_| false, |_| panic!("lighting is off"))?, 0);
+            assert_eq!(
+                make().run(
+                    |_| false,
+                    |edit| {
+                        if let Some(c) = edit {
+                            assert_eq!((c.previous, c.next), (previous, next));
+                            Ok(vec![(control, Ok(next))])
+                        } else {
+                            Ok(vec![(control, Ok(previous))])
+                        }
+                    }
+                )?,
+                1
+            );
+            let other = if matches!(next, Value::Brightness(_)) {
+                Value::LimitedBrightness(90)
+            } else {
+                Value::Brightness(90)
+            };
+            assert!(
+                make()
+                    .run(
+                        |_| false,
+                        |edit| {
+                            assert!(edit.is_none());
+                            Ok(vec![(control, Ok(other))])
+                        }
+                    )
+                    .is_err()
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn power_calibration_and_audio_follow_their_model_scope() {
+    let sleep = |pid| {
+        PRODUCTS[&pid]
+            .controls
+            .iter()
+            .copied()
+            .find(|c| matches!(c, Control::Sleep(_)))
+            .unwrap()
+    };
+    assert!(!eligible(0xa7, sleep(0xa7)));
+    assert!(eligible(0xe5, sleep(0xe5)) && device_setting(0xe5, sleep(0xe5)));
+    assert!(!eligible(0xa7, Control::Tracking));
+    assert!(device_setting(0x8f, Control::Tracking));
+    assert!(!device_setting(0x567, Control::MicEq));
+    assert!(device_setting(0x576, Control::MicEq));
+    assert!(!device_setting(0x51a, HAPTIC));
+    assert!(device_setting(0x567, Control::Haptics));
+    for &control in &PRODUCTS[&0x258].controls {
+        if matches!(control, Control::Timer(..)) {
+            assert!(device_setting(0x258, control));
+        }
+    }
+    use super::super::camera::{Feature, Property};
+    for property in [
+        Property::Pan,
+        Property::Tilt,
+        Property::Zoom,
+        Property::View,
+        Property::Isp(Feature::ViewAngle),
+        Property::Isp(Feature::Tracking),
+    ] {
+        assert!(!eligible(0xe0a, Control::Camera(property)));
+    }
+}
+
+#[test]
+fn firmware_first_controls_survive_moving_between_computers() {
+    for product in PRODUCTS.values() {
+        for &control in &product.controls {
+            if firmware_profiles(product.model) && !control.read_only() && !control.live_only() {
+                assert!(
+                    firmware_setting(product.model, control),
+                    "{:04X} {control:?}",
+                    product.pid
+                );
+            }
+            if firmware_setting(product.model, control)
+                && !matches!(control, Control::Listening(listening::Field::Latency))
+            {
+                assert!(!eligible(product.pid, control));
+            }
+        }
+    }
+    // The FW EQ and the software timer on the same speaker use different sources.
+    for pid in [0x5ab, 0x5ad] {
+        assert!(!eligible(pid, Control::PlaybackEq));
+        assert!(eligible(pid, Control::SilenceTimeout));
+    }
+    for pid in [0x576, 0x577, 0x579, 0x57a, 0x101b, 0x101e] {
+        for control in [Control::PlaybackEq, Control::MicEq, Control::SilenceTimeout] {
+            assert!(!eligible(pid, control));
+        }
+    }
+    assert!(eligible(0x587, Control::PlaybackEq));
+    assert!(!eligible(0x587, Control::GameChat));
+    for pid in [0x574, 0x57c, 0x57d, 0xa54, 0xa5b, 0x1021, 0x1022] {
+        assert!(PRODUCTS[&pid].controls.contains(&Control::PlaybackEq));
+        assert!(!eligible(pid, Control::PlaybackEq), "{pid:04X}");
+    }
+    for pid in [0x5a4, 0x5b6] {
+        assert!(eligible(pid, Control::PlaybackEq), "{pid:04X}");
+    }
+    for pid in [0x2e0, 0x2e1] {
+        let mut stored = 0;
+        for &control in &PRODUCTS[&pid].controls {
+            if matches!(
+                control,
+                Control::BladeBrightness
+                    | Control::FunctionRow { .. }
+                    | Control::System(crate::catalog::system::Field::Lid)
+            ) {
+                assert!(firmware_setting(pid, control));
+                assert!(!eligible(pid, control));
+                stored += 1;
+            }
+        }
+        assert_eq!(stored, 3);
+        assert!(eligible(pid, Control::BladeGame));
+    }
+}
+
+#[test]
+fn manual_latency_follows_the_headset_and_disarms_the_computers_smart_rule() {
+    use listening::Mode::*;
+    let pid = 0x576;
+    let unit = Unit::new(pid, b"wireless headset", 1);
+    let mut book = Book::new();
+    let control = Control::Listening(listening::Field::Latency);
+    let save = |book: &mut Book, before, after| {
+        let next = Value::AudioMode(after);
+        let change = Change {
+            pid,
+            control,
+            previous: Value::AudioMode(before),
+            next,
+        };
+        Edit::new(unit, "Local".into(), change)
+            .unwrap()
+            .confirm(&vec![(control, Ok(next))], book);
+    };
+    save(&mut book, Always, Smart);
+    let d = &book[&unit.folder()];
+    assert_eq!(d.shared.as_ref().unwrap().controls(pid, true).count(), 1);
+    let request = Request::from_device(unit, d.shared.as_ref().unwrap()).unwrap();
+    assert_eq!(request.rules.game, Some((control, Value::AudioMode(Smart))));
+    assert!(request.fields.is_empty());
+    save(&mut book, Smart, Range);
+    let saved = book
+        .get_mut(&unit.folder())
+        .unwrap()
+        .shared
+        .as_mut()
+        .unwrap();
+    assert!(Request::from_device(unit, saved).is_none());
+    saved.values.insert(
+        setting_key(control),
+        Target::Setting(Value::AudioMode(Always)),
+    );
+    assert_eq!(saved.controls(pid, true).count(), 0);
+    assert!(Request::from_device(unit, saved).is_none());
+}
+
+#[test]
+fn regional_haptics_and_dim_lighting_keep_distinct_scope() -> Result<()> {
+    let pid = 0xf66;
+    let unit = Unit::new(pid, b"cushion", 1);
+    for pid in [0xf66, 0xf6d] {
+        for &c in &PRODUCTS[&pid].controls {
+            if matches!(
+                c,
+                Control::HapticZone(_) | Control::Haptics | Control::HapticGain
+            ) {
+                assert!(eligible(pid, c) && !device_setting(pid, c));
+            }
+        }
+    }
+    let control = Control::Timer(super::super::timers::Field::GlobalDim, 0x1f);
+    let mut book = Book::new();
+    let previous = Value::Toggle(true);
+    let next = Value::Toggle(false);
+    let change = Change {
+        pid,
+        control,
+        previous,
+        next,
+    };
+    assert!(!eligible(0xf64, control));
+    Edit::new(unit, "Game".into(), change)
+        .unwrap()
+        .confirm(&vec![(control, Ok(next))], &mut book);
+    let saved = &book[&unit.folder()];
+    assert!(saved.profiles.is_empty());
+    let r = Request::from_device(unit, saved.shared.as_ref().unwrap()).unwrap();
+    assert_eq!(
+        r.run(
+            |_| false,
+            |edit| { Ok(vec![(control, Ok(edit.map_or(previous, |e| e.next)))]) }
+        )?,
+        1
+    );
+    Ok(())
+}
+
+#[test]
+fn a_confirmed_mouse_threshold_cancels_a_conflicting_restore_on_the_other_transport() {
+    let cable = Unit::new(0xaa, b"cable", 1);
+    let twin = Unit::new(0xaa, b"other cable", 2);
+    let radio = Unit::new(0xab, b"receiver", 3);
+    let other = Unit::new(0xcd, b"other model", 4);
+    let mut book = Book::new();
+    let save = |book: &mut Book, unit: Unit, want: u8, have: u8| {
+        let pid = unit.pid;
+        let control = PRODUCTS[&pid]
+            .controls
+            .iter()
+            .find(|c| matches!(c, Control::Threshold(_)))
+            .copied()
+            .unwrap();
+        let change = Change {
+            pid,
+            control,
+            previous: Value::Threshold(39),
+            next: Value::Threshold(want),
+        };
+        Edit::new(unit, "Desktop".into(), change)
+            .unwrap()
+            .confirm(&vec![(control, Ok(Value::Threshold(have)))], book);
+    };
+    let level = |book: &Book, unit: Unit| {
+        let saved = book[&unit.folder()].shared.as_ref().unwrap();
+        let request = Request::from_device(unit, saved)?;
+        let [(_, Target::Setting(Value::Threshold(raw)))] = request.fields.as_slice() else {
+            panic!("Expected only the confirmed battery threshold");
+        };
+        Some(*raw)
+    };
+    for unit in [cable, twin, radio, other] {
+        save(&mut book, unit, 13, 13);
+    }
+    let old = Some(13);
+    save(&mut book, cable, 26, 39);
+    assert_eq!(level(&book, radio), old);
+    save(&mut book, cable, 26, 26);
+    assert!(level(&book, radio).is_none());
+    assert_eq!(level(&book, twin), old);
+    assert_eq!(level(&book, other), old);
+    assert_eq!(level(&book, cable), Some(26));
+    save(&mut book, radio, 13, 13);
+    assert!(level(&book, cable).is_none());
+    assert_eq!(level(&book, twin), old);
+}
+
+#[test]
+fn a_fresh_device_timer_supersedes_legacy_profile_values_and_survives_reopen() -> Result<()> {
+    let pid = 0x587;
+    let unit = Unit::new(pid, b"headset", 1);
+    let control = Control::SilenceTimeout;
+    let key = setting_key(control);
+    let old = Value::Sleep(900);
+    let new = Value::Sleep(1800);
+    assert!(difference(pid, control, old, Value::Sleep(1200)).is_err());
+    let mut book = Book::new();
+    for name in ["Games", "Work"] {
+        entry(&mut book, unit, name.into(), None)
+            .unwrap()
+            .values
+            .insert(key.clone(), Target::Setting(old));
+    }
+    let save = || {
+        Edit::new(
+            unit,
+            "Work".into(),
+            Change {
+                pid,
+                control,
+                previous: old,
+                next: new,
+            },
+        )
+        .unwrap()
+    };
+    save().confirm(&vec![(control, Ok(old))], &mut book);
+    assert!(book[&unit.folder()].shared.is_none());
+    save().confirm(&vec![(control, Ok(new))], &mut book);
+    let reloaded: Book = serde_json::from_slice(&serde_json::to_vec(&book)?)?;
+    let d = &reloaded[&unit.folder()];
+    assert!(
+        d.profiles
+            .values()
+            .all(|saved| !saved.values.contains_key(&key))
+    );
+    let request = || Request::from_device(unit, d.shared.as_ref().unwrap()).unwrap();
+    assert_eq!(
+        request().run(
+            |_| false,
+            |change| {
+                if let Some(edit) = change {
+                    assert_eq!(
+                        (edit.control, edit.previous, edit.next),
+                        (control, old, new)
+                    );
+                    Ok(vec![(control, Ok(new))])
+                } else {
+                    Ok(vec![(control, Ok(old))])
+                }
+            }
+        )?,
+        1
+    );
+    assert_eq!(
+        request().run(|_| true, |_| panic!("An active owner takes precedence"))?,
+        0
+    );
+    Ok(())
+}
+
+#[test]
+fn each_confirmed_setting_has_one_unambiguous_profile_key_per_connection() {
+    for p in PRODUCTS.values().filter(|p| supported(p.pid)) {
+        let mut keys = std::collections::BTreeSet::new();
+        for &c in &p.controls {
+            if !eligible(p.pid, c) {
+                continue;
+            }
+            assert!(!c.read_only());
+            if c.live_only() {
+                assert_eq!(p.model, 0xf66);
+                assert!(matches!(
+                    c,
+                    Control::Timer(super::super::timers::Field::GlobalDim, _)
+                ));
+            }
+            assert!(
+                keys.insert(setting_key(c)),
+                "{:04X} {c:?} {}",
+                p.pid,
+                setting_key(c)
+            );
+        }
+    }
+}
+
+#[test]
+fn confirmed_catalog_controls_round_trip_without_writing_a_matching_device() -> Result<()> {
+    use super::super::saved::starting_value;
+    use crate::product::Profiles;
+    let mut checked = 0;
+    for p in PRODUCTS.values().filter(|p| supported(p.pid)) {
+        let pid = p.pid;
+        let unit = Unit::new(pid, b"first computer", 1);
+        for &control in &p.controls {
+            if !eligible(pid, control) {
+                continue;
+            }
+            // These controls intentionally have no editor default. Supply
+            // a simulated device reading instead of skipping their routes.
+            let value = match control {
+                Control::Stages { .. } => Value::Stages {
+                    count: 3,
+                    active: 2,
+                    dpi: [[800; 2], [1600; 2], [3200; 2], [0; 2], [0; 2]],
+                },
+                Control::Brightness { .. } => Value::Brightness(128),
+                _ => match starting_value(pid, control) {
+                    Some(value) => value,
+                    None => continue,
+                },
+            };
+            let mut profiles = Profiles::default();
+            let name = profiles.selected.clone();
+            let key = setting_key(control);
+            profiles
+                .settings
+                .entry(name.clone())
+                .or_default()
+                .entry(pid)
+                .or_default()
+                .insert(key.clone(), value);
+            let mut book = Book::new();
+            let slot = multi_slot(pid).then(|| Slot::named(1, &name));
+            let change = Change {
+                pid,
+                control,
+                previous: value,
+                next: value,
+            };
+            Edit::new(unit, name.clone(), change)
+                .unwrap()
+                .pin(slot.clone())
+                .unwrap()
+                .confirm(&vec![(control, Ok(value))], &mut book);
+            let reloaded: Book = serde_json::from_slice(&serde_json::to_vec(&book)?)?;
+            let record = &reloaded[&unit.folder()];
+            let request = if device_setting(pid, control) {
+                assert!(record.profiles.is_empty());
+                Request::from_device(unit, record.shared.as_ref().unwrap())
+            } else {
+                assert!(record.shared.is_none());
+                let saved = &record.profiles[&name];
+                assert_eq!(saved.slot, slot);
+                let request = Request::from_profile(unit, saved, Some(&profiles), &[], None);
+                profiles.settings.clear();
+                if !matches!(control, Control::PlaybackEq | Control::MicEq) {
+                    assert!(
+                        Request::from_profile(unit, saved, Some(&profiles), &[], None).is_none()
+                    );
+                }
+                request
+            }
+            .with_context(|| format!("Missing {pid:04X} {key}"))?;
+            let mut reads = 0;
+            let policy = matches!(
+                value,
+                Value::GameOnly | Value::AudioMode(listening::Mode::Smart)
+            );
+            assert_eq!(request.rules.game, policy.then_some((control, value)));
+            assert_eq!(
+                request.run(
+                    |_| false,
+                    |change| {
+                        assert!(change.is_none(), "{pid:04X} {key}");
+                        reads += 1;
+                        Ok(vec![(control, Ok(value))])
+                    }
+                )?,
+                0
+            );
+            assert_eq!(reads, usize::from(!policy), "{pid:04X} {key}");
+            checked += 1;
+        }
+    }
+    assert!(checked > 1000, "Only checked {checked} settings");
+    Ok(())
+}
+
+#[test]
+fn a_table_change_can_already_have_restored_the_active_dpi() -> Result<()> {
+    let pid = 0xaa;
+    let controls = &PRODUCTS[&pid].controls;
+    let &single = controls
+        .iter()
+        .find(|c| matches!(c, Control::Dpi { .. }))
+        .unwrap();
+    let &table = controls
+        .iter()
+        .find(|c| matches!(c, Control::Stages { .. }))
+        .unwrap();
+    let stages = |active| Value::Stages {
+        active,
+        count: 2,
+        dpi: [[800; 2], [1600; 2], [0; 2], [0; 2], [0; 2]],
+    };
+    let dpi = Value::Dpi(1600, 1600);
+    let request = Request::assemble(
+        Unit::new(pid, b"mouse", 1),
+        vec![
+            (single, Target::Setting(dpi)),
+            (table, Target::Setting(stages(2))),
+        ],
+        BTreeMap::new(),
+        Some(Slot::named(1, "Default")),
+    )
+    .unwrap();
+    let writes = request.run(
+        |_| false,
+        |change| {
+            if let Some(change) = change {
+                assert_eq!((change.control, change.next), (table, stages(2)));
+                Ok(vec![(table, Ok(stages(2))), (single, Ok(dpi))])
+            } else {
+                Ok(vec![
+                    (table, Ok(stages(1))),
+                    (single, Ok(Value::Dpi(800, 800))),
+                ])
+            }
+        },
+    )?;
+    assert_eq!(writes, 1);
+    Ok(())
+}
+
+#[test]
+fn quick_effect_and_level_resume_only_verified_zones_on_the_same_profile() -> Result<()> {
+    use crate::product::{Preference, Profiles, preference_key};
+    let pid = 0xa7;
+    let unit = Unit::new(pid, b"mouse", 4);
+    let mut profiles = Profiles::default();
+    let name = profiles.selected.clone();
+    let prefs = profiles.preferences.entry(name.clone()).or_default();
+    let key = |group: &str, field: &str| preference_key("Lighting", group, field);
+    let rgb = [6, 10, 30];
+    prefs.insert(key("Brightness", "Brightness"), Preference::Number(10));
+    prefs.insert(
+        key("Effects", "Quick Effect"),
+        Preference::Choice("Static".into()),
+    );
+    prefs.insert(key("Effects", "Color"), Preference::Color(rgb));
+    let level = Control::Zone { tx: 31, zone: 4 };
+    let other = Control::Zone { tx: 31, zone: 5 };
+    let effect = Control::Effect {
+        tx: 31,
+        zone: 4,
+        mask: 0x10f,
+    };
+    let new = Value::Effect(1, rgb);
+    let old = Value::Effect(0, [0; 3]);
+    let other_effect = Control::Effect {
+        tx: 31,
+        zone: 5,
+        mask: 0x10f,
+    };
+    let before = [
+        (level, Value::Brightness(1)),
+        (effect, old),
+        (other, Value::Brightness(26)),
+        (other_effect, new),
+    ];
+    let plan = super::super::quick_lighting::Plan::build(pid, &before, Some(26), Some(new))?;
+    let rows = |light, color| {
+        vec![
+            (level, Ok(Value::Brightness(light))),
+            (effect, Ok(color)),
+            (other, Ok(Value::Brightness(26))),
+            (other_effect, Ok(new)),
+            (
+                Control::Zone { tx: 31, zone: 6 },
+                Ok(Value::Brightness(200)),
+            ),
+        ]
+    };
+    let mut book = Book::new();
+    for &c in plan.live_edits() {
+        assert!(
+            Edit::new(unit, name.clone(), c)
+                .unwrap()
+                .pin(None)
+                .is_none()
+        );
+        Edit::new(unit, name.clone(), c)
+            .unwrap()
+            .pin(Some(Slot::named(2, &name)))
+            .unwrap()
+            .confirm(&rows(26, new), &mut book);
+    }
+    let book: Book = serde_json::from_slice(&serde_json::to_vec(&book)?)?;
+    let profiles: Profiles = serde_json::from_slice(&serde_json::to_vec(&profiles)?)?;
+    let saved = &book[&unit.folder()].profiles[&name];
+    let request = |p: &Profiles| Request::from_profile(unit, saved, Some(p), &[], None);
+    let mut disabled = request(&profiles).unwrap();
+    disabled.skip_lighting();
+    assert_eq!(
+        disabled.run(|_| false, |_| panic!("Lighting management is off"))?,
+        0
+    );
+    let missing = request(&profiles).unwrap().run(
+        |_| false,
+        |change| {
+            assert!(change.is_none());
+            Ok(vec![(level, Ok(Value::Brightness(26)))])
+        },
+    );
+    assert!(missing.is_err());
+    let mut changed = vec![];
+    let count = request(&profiles).unwrap().run(
+        |_| false,
+        |change| {
+            if let Some(c) = change {
+                changed.push((c.control, c.next));
+            }
+            Ok(match changed.len() {
+                0 => rows(1, old),
+                1 => rows(1, new),
+                _ => rows(26, new),
+            })
+        },
+    )?;
+    assert_eq!(count, 2);
+    assert_eq!(changed, [(effect, new), (level, Value::Brightness(26))]);
+    assert_eq!(
+        request(&profiles).unwrap().run(
+            |_| false,
+            |c| {
+                assert!(c.is_none());
+                Ok(rows(26, Value::Effect(8, [0; 3])))
+            }
+        )?,
+        0
+    );
+    let mut local = profiles.clone();
+    local
+        .settings
+        .entry(name.clone())
+        .or_default()
+        .entry(pid)
+        .or_default()
+        .insert(setting_key(level), Value::Brightness(50));
+    assert_eq!(request(&local).unwrap().zones.len(), 3);
+    local.selected = "Preview".into();
+    assert!(request(&local).is_none());
+    Ok(())
+}
+#[test]
+fn switching_eq_presets_does_not_authorize_writing_a_curve() {
+    let live = super::super::bands::Bank {
+        enabled: Some(true),
+        index: 1,
+        gains: Some([3; 10]),
+    };
+    let stored = Value::BandEq(live.selection());
+    assert_eq!(
+        difference(0x555, Control::PlaybackEq, Value::BandEq(live), stored).unwrap(),
+        None
+    );
+}

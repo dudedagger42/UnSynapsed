@@ -145,7 +145,7 @@ fn saving_one_restored_button_preserves_live_and_saved_settings_separately() {
     assert!(draft.maps.contains_key(&68));
     assert!(!draft.smart && draft.lights[&4].level == 10);
     assert_eq!(draft.macro_names, game.macro_names);
-    a.load_profile(Target::Mouse, Some(0));
+    a.load_local_profile(Target::Mouse, Some(0), false);
     assert_eq!(a.p, game);
     assert!(!a.save_as.contains_key(&Target::Mouse));
     let (_, next) = a.edited_assignment(65, None).unwrap();
@@ -161,7 +161,7 @@ fn explicit_live_edits_stay_local_to_the_editor_and_failed_saves_keep_the_drawer
         ..Default::default()
     };
     a.library.profiles.push(game.clone());
-    a.load_profile(Target::Mouse, None);
+    a.load_local_profile(Target::Mouse, None, false);
     assert_eq!(a.assignment_profile(), None);
     a.save_assignment(65, Some(Binding::default()));
     assert!(a.p.maps.contains_key(&65));
@@ -220,7 +220,7 @@ fn reconnect_prefers_onboard_settings_but_named_profiles_still_load() {
     std::mem::swap(&mut a.p, &mut a.desk.dock);
     assert!(!a.needs_apply(Section::Lights));
     std::mem::swap(&mut a.p, &mut a.desk.dock);
-    a.load_profile(Target::Mouse, Some(0));
+    a.load_local_profile(Target::Mouse, Some(0), false);
     assert_eq!(a.p.lights[&4].level, 1);
     assert!(a.needs_apply(Section::Lights));
     assert!(a.needs_apply(Section::Keys));
@@ -415,7 +415,7 @@ fn picker_distinguishes_live_settings_staged_profiles_and_missing_selections() {
     a.library.profiles.remove(0);
     assert_eq!(a.profile_label(Target::Mouse), "On mouse");
     a.library.selected.remove(&Target::Mouse);
-    a.load_profile(Target::Mouse, None);
+    a.load_local_profile(Target::Mouse, None, false);
     assert_eq!(a.profile_label(Target::Mouse), "On mouse");
 }
 
@@ -515,8 +515,12 @@ fn removing_loaded_profiles_resets_only_the_matching_editor_after_confirmation()
     assert!(a.removal_discards_edits(mouse, "Test"));
     assert!(!a.removal_discards_edits(dock, "Test"));
     assert_eq!(a.p.sleep, 600);
+    a.switching.local.insert(WIRED, "Test".into());
+    a.switching.local.insert(DOCK, "Test".into());
     assert!(mouse.remove(&mut a.library, "Test"));
     a.profile_removed(mouse, "Test", false);
+    assert!(!a.switching.local.contains_key(&WIRED));
+    assert_eq!(a.switching.local[&DOCK], "Test");
     assert_eq!(a.p, a.live_profile(Target::Mouse));
     assert_eq!(a.profile_label(Target::Mouse), "On mouse");
     assert!(a.local_macro.is_none());
@@ -525,8 +529,31 @@ fn removing_loaded_profiles_resets_only_the_matching_editor_after_confirmation()
     assert!(a.removal_discards_edits(dock, "Test"));
     assert!(dock.remove(&mut a.library, "Test"));
     a.profile_removed(dock, "Test", false);
+    assert!(!a.switching.local.contains_key(&DOCK));
     assert_eq!(a.desk.dock, a.live_profile(Target::Dock));
     assert_eq!(a.profile_label(Target::Dock), "On dock");
+}
+
+#[test]
+fn reusing_a_deleted_profile_name_does_not_reactivate_it_on_any_transport() {
+    let mut app = connected();
+    let receiver = 0x00a8;
+    let group = Group::Catalog(NAGA_V2);
+    let set = app.library.products.entry(NAGA_V2).or_default();
+    set.copy_active("Work".into(), false);
+    app.hardware.connected.push(receiver);
+    for pid in [NAGA_V2, receiver, WIRED] {
+        app.switching.local.insert(pid, "Work".into());
+    }
+    assert!(app.live_catalog_profile(receiver));
+    assert!(group.remove(&mut app.library, "Work"));
+    app.profile_removed(group, "Work", true);
+    group
+        .change(&mut app.library, names::Action::Rename, "Default", "Work")
+        .unwrap();
+    assert!(!app.live_catalog_profile(receiver));
+    assert!(!app.switching.local.contains_key(&NAGA_V2));
+    assert_eq!(app.switching.local[&WIRED], "Work");
 }
 
 #[test]

@@ -121,6 +121,9 @@ impl Transport for Device {
         }
         let data = match (class, op) {
             (0, 0x82) => vec![s.serial; 22],
+            (0, 0x84) if matches!(self.pid, 0x028d | 0x02b3 | 0x02b4) => {
+                vec![if s.driver { 3 } else { 0 }]
+            }
             (0, 0x84) => vec![if s.driver { 3 } else { 0 }, 0],
             (0, 4) => {
                 assert_eq!(a, [0, 0]);
@@ -357,6 +360,24 @@ fn trinity_reviews_both_slots_then_saves_only_the_confirmed_assignments() -> Res
     for id in [11, 52, 53] {
         assert_eq!(s.keys[&[2, id, 0]][2], 104);
         assert_eq!(s.keys[&[1, id, 0]], vec![0; 7]);
+    }
+    Ok(())
+}
+
+#[test]
+fn blackwidow_short_mode_allows_inspection_and_keeps_the_two_byte_set() -> Result<()> {
+    for pid in [0x028d, 0x02b3, 0x02b4] {
+        let (mut link, state) = device(pid);
+        let inv = inspect(&mut link)?;
+        assert_eq!(inv.active, 1);
+        assert!(inv.driver);
+        let mut session = crate::catalog::Session(Some((link, vec![])), None, Some(1));
+        assert_eq!(session.observed_key().unwrap().id, 1);
+        assert!(state.borrow().writes.is_empty());
+        let (mut link, _) = session.0.take().unwrap();
+        standalone(&mut link, *spec(pid).unwrap())?;
+        assert!(!inspect(&mut link)?.driver);
+        assert_eq!(state.borrow().writes, [(0, 4)]);
     }
     Ok(())
 }
@@ -994,6 +1015,7 @@ fn catalog_button_approval_pins_the_source_actions_and_original_button() -> Resu
             steps: vec![Step::Down(4), Step::Up(4)],
         }),
         profile: "Game".into(),
+        overlay: None,
         upload: None,
     };
     assert!(session.prepare_button(target, &mut edit)?);
@@ -1012,6 +1034,7 @@ fn catalog_button_approval_pins_the_source_actions_and_original_button() -> Resu
         sequence: edit.sequence.clone(),
         binding: edit.binding.clone(),
         profile: edit.profile.clone(),
+        overlay: None,
         upload: None,
         old: edit.old,
     };

@@ -1,5 +1,6 @@
 //! Local timeline operations. Contiguous selections can also be wrapped or retimed.
 use super::*;
+use crate::catalog::onboard::local::desktop;
 use std::ops::Range;
 #[cfg(test)]
 mod tests;
@@ -232,7 +233,7 @@ impl App {
     // Validating a nested timeline can expand thousands of actions. Reuse
     // the result until a row changes or a saved dependency is replaced.
     pub(super) fn playback_summary(&mut self) -> String {
-        if let Some((draft, status)) = &self.editor.playback_summary
+        if let Some((draft, status, _)) = &self.editor.playback_summary
             && *draft == self.seq
         {
             return status.clone();
@@ -240,18 +241,40 @@ impl App {
         let library = &self.library.macros;
         let status = match self.seq.encode_in(library) {
             Ok(bytes) => format!("Onboard format · {} bytes", bytes.len()),
-            Err(_) => {
-                match crate::catalog::onboard::local::desktop::check_draft(&self.seq, library) {
-                    Ok(()) => {
-                        "Local playback · Assign the saved macro in Key Binds or App Shortcuts."
-                            .into()
-                    }
-                    Err(issue) => format!("Draft only · {issue}"),
+            Err(_) => match desktop::check_draft(&self.seq, library) {
+                Ok(()) => {
+                    "Local playback · Assign the saved macro in Key Binds or App Shortcuts.".into()
                 }
-            }
+                Err(issue) => format!("Draft only · {issue}"),
+            },
         };
-        self.editor.playback_summary = Some((self.seq.clone(), status.clone()));
+        let can_hold = desktop::held_chord(&self.seq).is_some();
+        self.editor.playback_summary = Some((self.seq.clone(), status.clone(), can_hold));
         status
+    }
+
+    /// Return the previous draft so the caller can group the edit into its
+    /// undo history. Saving and assigning still require separate reviews.
+    pub(super) fn hold_action(&mut self, ui: &mut Ui) -> Option<Sequence> {
+        if self.recorder.is_some() || self.editor.loading || self.load_error.is_some() {
+            return None;
+        }
+        self.playback_summary();
+        if !matches!(self.editor.playback_summary, Some((_, _, true))) {
+            return None;
+        }
+        if !command(ui, "Hold until release")
+            .on_hover_text("Hold all keys and buttons in this macro until you release the assigned control. Requires UnSynapsed.")
+            .clicked()
+        {
+            return None;
+        }
+        let held = desktop::held_chord(&self.seq)?;
+        self.editor.clear_selection();
+        self.editor.phase = Default::default();
+        self.editor.reveal = true;
+        self.editor.view = 0;
+        Some(std::mem::replace(&mut self.seq, held))
     }
 
     pub(super) fn local_status(&mut self, ui: &mut Ui) {
@@ -304,6 +327,12 @@ impl App {
                             self.editor.view = 1;
                             self.editor.start_binding = Some(BindingStart::PickDevice);
                         }
+                    }
+                    if !self.editor.show_properties
+                        && let Some(before) = self.hold_action(ui)
+                    {
+                        self.editor.remember(before);
+                        return;
                     }
                 }
                 if count > 0 {
