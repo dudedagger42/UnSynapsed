@@ -12,9 +12,8 @@ use std::{
 
 const CHROMA: &str = "Razer Chroma";
 const SYNAPSE: &str = "Razer Synapse";
-const PROGRAMS: [(&str, &str); 7] = [
+const PROGRAMS: [(&str, &str); 6] = [
     ("RzSDKServer.exe", CHROMA),
-    ("RzSDKService.exe", CHROMA),
     ("RzChromaStreamServer.exe", CHROMA),
     ("RazerAppEngine.exe", SYNAPSE),
     ("Razer Synapse 3.exe", SYNAPSE),
@@ -50,8 +49,11 @@ fn scan() -> Found {
     }
     found
 }
-/// Other lighting programs worth naming in a device report.
-const OTHERS: [(&str, &str); 4] = [
+/// Other lighting programs worth naming in a device report. The Chroma SDK
+/// service only starts the SDK server when a game asks. It runs all the time
+/// once installed and sets no colors itself, so it is no reason to warn.
+const OTHERS: [(&str, &str); 5] = [
+    ("RzSDKService.exe", "Razer Chroma SDK Service"),
     ("OpenRGB.exe", "OpenRGB"),
     ("SignalRgb.exe", "SignalRGB"),
     ("iCUE.exe", "iCUE"),
@@ -118,6 +120,9 @@ mod tests {
         for own in ["UnSynapsed.exe", "unsynapsed.exe", "UnSynapsed"] {
             assert_eq!(matches(own), None);
         }
+        // Installed with Chroma and always running, even without Synapse.
+        assert_eq!(matches("RzSDKService.exe"), None);
+        assert_eq!(known("rzsdkservice.exe"), Some("Razer Chroma SDK Service"));
         assert_eq!(known("openrgb.exe"), Some("OpenRGB"));
         assert_eq!(known("SecretGame.exe"), None);
         assert_eq!(describe(&Found::new()), None);
