@@ -625,9 +625,17 @@ fn shortcuts_wait_for_an_open_menu() {
     Popup::open_id(&ctx, Id::new("a menu"));
     run(&ctx, &mut e, vec![key(Key::Delete, m)], m);
     assert_eq!(e.draft.layers.len(), 2);
+    let release = || Event::Key {
+        key: Key::Delete,
+        physical_key: Some(Key::Delete),
+        pressed: false,
+        repeat: false,
+        modifiers: m,
+    };
+    run(&ctx, &mut e, vec![release()], m);
     Popup::close_all(&ctx);
-    // The lights come first, then the layer.
-    run(&ctx, &mut e, vec![key(Key::Delete, m)], m);
+    // The lights come first, then the layer with a second press.
+    run(&ctx, &mut e, vec![key(Key::Delete, m), release()], m);
     assert_eq!(e.draft.layers.len(), 2);
     run(&ctx, &mut e, vec![key(Key::Delete, m)], m);
     assert_eq!(e.draft.layers.len(), 1);
