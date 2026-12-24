@@ -160,7 +160,6 @@ impl App {
         if self.studio_writing() {
             return;
         }
-        self.desk.prefs.lights = false;
         self.go(Screen::GamerRoom);
         let mut transfer = Transfer::picker(None);
         if let [path] = files {

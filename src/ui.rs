@@ -1100,8 +1100,7 @@ impl App {
                             } else if self.hardware.connected.is_empty()
                                 && self.hardware.units.is_empty()
                             {
-                                "No devices detected. Browse Devices & Modules to work offline."
-                                    .into()
+                                "No devices detected. Browse Devices to work offline.".into()
                             } else {
                                 "Device list refreshed.".into()
                             };
@@ -2058,7 +2057,15 @@ impl App {
         let ctx = root.ctx().clone();
         let r = root.max_rect();
         root.painter().rect_filled(r, 0, BG);
-        let mut header = child(root, r.with_max_y(r.top() + 126.), "header");
+        self.reopen_tab();
+        // The Studio has no row of sub-tabs and uses that space itself.
+        let top = r.top()
+            + if self.page == Screen::GamerRoom {
+                84.
+            } else {
+                126.
+            };
+        let mut header = child(root, r.with_max_y(top), "header");
         if self.import_modal() || self.updates.modal() || self.onboard.is_some() {
             header.disable();
         }
@@ -2070,7 +2077,7 @@ impl App {
         if dock {
             std::mem::swap(&mut self.p, &mut self.desk.dock);
         }
-        let mut body = child(root, r.with_min_y(r.top() + 126.), ("page", self.page));
+        let mut body = child(root, r.with_min_y(top), ("page", self.page));
         if self.import_modal() || self.updates.modal() || self.onboard.is_some() {
             body.disable();
         }
@@ -2088,6 +2095,7 @@ impl App {
                 |ui| match self.page {
                     Screen::Dashboard => self.overview(ui),
                     Screen::Devices => self.hardware_page(ui),
+                    Screen::Modules => self.modules(ui),
                     Screen::Product => self.product_page(ui),
                     Screen::Customize => self.buttons(ui),
                     Screen::Performance => self.sensor(ui),

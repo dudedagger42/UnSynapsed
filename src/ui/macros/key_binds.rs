@@ -861,9 +861,9 @@ impl App {
                                 if !mouse && products.is_empty() {
                                     caption(
                                         ui,
-                                        "Connect an assignable device or create a local profile in Devices & Modules.",
+                                        "Connect an assignable device or create a local profile in Devices.",
                                     );
-                                    if command(ui, "Devices & Modules").clicked() {
+                                    if command(ui, "Devices").clicked() {
                                         self.go(Screen::Devices);
                                         close = true;
                                     }

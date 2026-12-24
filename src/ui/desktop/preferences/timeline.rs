@@ -715,6 +715,44 @@ impl Editor {
         }
         asks
     }
+    /// Update the copy for the next start. True when it changed.
+    pub(super) fn keep(&self, p: &Preferences, kept: &mut Option<Draft>) -> bool {
+        if self.loaded.is_none() && !self.changed(p) {
+            return kept.take().is_some();
+        }
+        if let Some(d) = kept
+            && d.name == self.name
+            && d.loaded == self.loaded
+            && d.origin == self.origin
+            && d.selected == self.selected
+            && d.timeline == self.draft
+        {
+            return false;
+        }
+        *kept = Some(Draft {
+            name: self.name.clone(),
+            loaded: self.loaded.clone(),
+            origin: self.origin,
+            selected: self.selected,
+            timeline: self.draft.clone(),
+        });
+        true
+    }
+    /// Open that copy again. This never plays it.
+    pub(super) fn restore(&mut self, d: Draft, p: &Preferences, desk: &desk::Desk) {
+        if d.timeline.validate().is_err() {
+            return;
+        }
+        self.load(&d.name, d.timeline);
+        self.loaded = d.loaded.filter(|name| p.timelines.contains_key(name));
+        self.origin = d.origin;
+        self.selected = d.selected.min(self.draft.layers.len() - 1);
+        self.desk.clone_from(desk);
+    }
+    #[cfg(test)]
+    pub(super) fn kept_name(&self) -> &str {
+        &self.name
+    }
 }
 impl Editor {
     fn tracks(&mut self, ui: &mut Ui) {

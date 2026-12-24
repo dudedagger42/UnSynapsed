@@ -13,7 +13,7 @@ use timeline::desk::{self, Desk};
 // The first nine entries also define the default keyboard shortcuts.
 const DESTINATIONS: &[(Screen, &str)] = &[
     (Screen::Dashboard, "Dashboard"),
-    (Screen::Devices, "Devices & Modules"),
+    (Screen::Devices, "Devices"),
     (Screen::Macro, "Macro"),
     (Screen::Games, "Linked Games"),
     (Screen::Settings, "Settings"),
@@ -26,6 +26,7 @@ const DESTINATIONS: &[(Screen, &str)] = &[
     (Screen::Power, "Power"),
     (Screen::Shortcuts, "App shortcuts"),
     (Screen::General, "Connection status"),
+    (Screen::Modules, "Modules"),
 ];
 
 fn shortcut_screen(id: usize) -> Option<Screen> {
@@ -89,6 +90,8 @@ struct Preferences {
     closed_tabs: std::collections::BTreeSet<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     tab_order: Vec<String>,
+    #[serde(skip_serializing_if = "tabs::Memory::is_empty")]
+    tab_memory: tabs::Memory,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     desk: Desk,
     #[serde(skip_serializing_if = "macros::RecordSettings::is_default")]
@@ -142,6 +145,7 @@ impl Default for Preferences {
             game_lighting: false,
             closed_tabs: Default::default(),
             tab_order: Vec::new(),
+            tab_memory: Default::default(),
             desk: Default::default(),
             record: Default::default(),
             tutorials: Vec::new(),
@@ -241,6 +245,19 @@ impl Preferences {
     }
 }
 
+/// The lighting that is open in the Studio, kept for the next start.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub(super) struct Draft {
+    name: String,
+    #[serde(default)]
+    loaded: Option<String>,
+    #[serde(default)]
+    origin: Option<crate::studio::Output>,
+    #[serde(default)]
+    selected: usize,
+    timeline: crate::studio::Timeline,
+}
+
 #[derive(Default)]
 pub(super) struct State {
     data: Preferences,
@@ -251,8 +268,6 @@ pub(super) struct State {
     name: String,
     delete: bool,
     studio: timeline::Editor,
-    /// Show Wi-Fi lights and quick scenes instead of the Studio.
-    lights: bool,
     skipped: std::collections::BTreeSet<&'static str>,
 }
 
@@ -501,6 +516,7 @@ impl App {
         p.scenes
             .keys()
             .chain(p.timelines.keys())
+            .chain(p.tab_memory.studio.iter().map(|d| &d.name))
             .chain(p.games.keys())
             .chain(p.games.values().map(|g| &g.title))
             .chain(p.room.keys())
@@ -540,6 +556,7 @@ impl App {
                     self.desk.tabs.closed.clone_from(&data.closed_tabs);
                     self.desk.tabs.order.clone_from(&data.tab_order);
                     self.desk.places.desk.clone_from(&data.desk);
+                    self.restore_tabs(data.tab_memory.clone(), data.welcome_complete);
                 }
                 self.desk.hide_notices = data.hide_notices;
                 self.wifi.hue.presets = data.hue.clone();
@@ -552,6 +569,14 @@ impl App {
                     self.welcome = Some(welcome::Welcome::new());
                 }
                 self.desk.prefs.data = data;
+                if self.devices.current.is_none()
+                    && let Some(draft) = self.desk.tabs.memory.studio.clone()
+                {
+                    let prefs = &mut self.desk.prefs;
+                    prefs
+                        .studio
+                        .restore(draft, &prefs.data, &self.desk.places.desk);
+                }
             }
             Err(e) => {
                 self.set_lighting_management(false);
@@ -580,6 +605,34 @@ impl App {
         let saved = self.store_preferences(next);
         self.msg = previous;
         saved
+    }
+
+    /// Unlike a choice the user made, this fails silently.
+    pub(in crate::ui) fn save_tab_memory(&mut self, memory: tabs::Memory) -> bool {
+        let mut next = self.desk.prefs.data.clone();
+        next.tab_memory = memory;
+        let status = std::mem::take(&mut self.msg);
+        let dialog = self.desk.message.take();
+        let saved = self.store_preferences(next);
+        self.msg = status;
+        self.desk.message = dialog;
+        saved
+    }
+
+    /// Only the main library keeps its Studio for the next start.
+    pub(super) fn note_draft(&mut self) {
+        if self.devices.current.is_none() {
+            let prefs = &self.desk.prefs;
+            let tabs = &mut self.desk.tabs;
+            if prefs.studio.keep(&prefs.data, &mut tabs.memory.studio) {
+                tabs.unsaved = Some(std::time::Instant::now());
+            }
+        }
+    }
+    /// True when the open Studio lighting is safe on disk for the next start.
+    pub(in crate::ui) fn keep_draft(&mut self) -> bool {
+        self.note_draft();
+        self.devices.current.is_none() && self.save_tab_memory(self.desk.tabs.memory.clone())
     }
 
     pub(in crate::ui) fn save_desk(&mut self, desk: Desk) -> bool {
@@ -1125,7 +1178,7 @@ impl App {
         card(left, |ui| {
             heading(ui, "Device controls");
             ui.horizontal_wrapped(|ui| {
-                if command(ui, "Devices & Modules")
+                if command(ui, "Devices")
                     .on_hover_text("For supported devices, open the device page and choose … > Import Razer profiles.")
                     .clicked()
                 {
@@ -1141,7 +1194,6 @@ impl App {
                     self.go(Screen::General);
                 }
                 if command(ui, "Studio").clicked() {
-                    self.desk.prefs.lights = false;
                     self.go(Screen::GamerRoom);
                 }
                 if !self.desk.tabs.closed.is_empty() && command(ui, "Show all tabs").clicked() {
@@ -1311,36 +1363,12 @@ impl App {
     }
 
     pub(in crate::ui) fn open_wifi_lights(&mut self) {
-        self.desk.prefs.lights = true;
-        self.go(Screen::GamerRoom);
-    }
-    pub(super) fn studio_header(&mut self, ui: &mut Ui, o: Pos2, w: f32) {
-        let mut x = (w - 220.) / 2.;
-        for (lights, title, width) in [(false, "STUDIO", 80.), (true, "WI-FI LIGHTS", 120.)] {
-            let current = self.desk.prefs.lights == lights;
-            if tab(ui, rect(o, x, 87., width, 28.), title, current) {
-                self.desk.prefs.lights = lights;
-            }
-            x += width + 20.;
-        }
+        self.go(Screen::Modules);
     }
     pub(in crate::ui) fn gamer_room(&mut self, ui: &mut Ui) {
-        if self.desk.prefs.lights {
-            scroll_page(ui, "room-lights", |ui| {
-                ui.add_space(12.);
-                ui.horizontal_top(|ui| {
-                    ui.add_space(20.);
-                    ui.vertical(|ui| {
-                        ui.set_width(ui.available_width() - 20.);
-                        self.room_lights(ui);
-                    });
-                });
-            });
-        } else {
-            self.studio_editor(ui);
-        }
+        self.studio_editor(ui);
     }
-    fn room_lights(&mut self, ui: &mut Ui) {
+    pub(super) fn room_lights(&mut self, ui: &mut Ui) {
         card(ui, |ui| {
             heading(ui, "Wi-Fi lights");
             ui.horizontal_wrapped(|ui| {
@@ -1784,6 +1812,73 @@ mod tests {
     }
 
     #[test]
+    fn the_open_tab_its_section_and_the_studio_draft_survive_a_restart() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("desktop.json");
+        let done = Preferences {
+            welcome_complete: true,
+            ..Preferences::default()
+        };
+        done.save(&file, &Preferences::default())?;
+        assert!(!fs::read_to_string(&file)?.contains("tab_memory"));
+        let ctx = Context::default();
+        let draw = |app: &mut App| {
+            crate::ui::offscreen_frame(&ctx, RawInput::default(), |ui| {
+                app.workspace_tabs(ui, Pos2::ZERO, 1280.);
+            });
+        };
+        let mut app = App::workspace(&ctx);
+        app.test_desktop(&dir);
+        app.reopen_tab();
+        app.hardware.discovered(Ok(vec![0xc4]));
+        app.open_performance(&PRODUCTS[&0xc4]);
+        let place = app.product.position();
+        draw(&mut app);
+        app.desk.prefs.studio.restore(
+            Draft {
+                name: "Draft".into(),
+                loaded: None,
+                origin: None,
+                selected: 0,
+                timeline: Default::default(),
+            },
+            &Preferences::default(),
+            &Default::default(),
+        );
+        assert!(app.studio_dirty());
+        // Nothing is written until the changes pause, or the app closes.
+        assert!(app.take_tab_memory(&ctx, false).is_none());
+        let memory = app.take_tab_memory(&ctx, true).unwrap();
+        assert!(app.save_tab_memory(memory));
+        assert!(app.take_tab_memory(&ctx, true).is_none());
+
+        let mut next = App::workspace(&ctx);
+        next.test_desktop(&dir);
+        assert!(next.studio_dirty());
+        assert_eq!(next.desk.prefs.studio.kept_name(), "Draft");
+        assert!(!next.studio_live());
+        next.scan = None;
+        next.reopen_tab();
+        draw(&mut next);
+        assert_eq!(next.page, Screen::Dashboard);
+        next.hardware.discovered(Ok(vec![0xc4]));
+        next.reopen_tab();
+        assert_eq!(next.page, Screen::Product);
+        assert_eq!(next.product.position(), place);
+
+        // Never take the page from a user who already went somewhere.
+        let mut busy = App::workspace(&ctx);
+        busy.test_desktop(&dir);
+        busy.go(Screen::Macro);
+        busy.reopen_tab();
+        busy.go(Screen::Dashboard);
+        busy.hardware.discovered(Ok(vec![0xc4]));
+        busy.reopen_tab();
+        assert_eq!(busy.page, Screen::Dashboard);
+        Ok(())
+    }
+
+    #[test]
     fn the_desk_survives_a_preferences_round_trip_and_a_bad_one_is_refused() -> Result<()> {
         let tmp = tempfile::tempdir()?;
         let file = tmp.path().join("desktop.json");
@@ -1870,7 +1965,7 @@ mod tests {
         assert_eq!(app.shortcut_page(shortcut), Some(Screen::Product));
 
         let room = |app: &mut App| {
-            crate::ui::offscreen_frame(&ctx, RawInput::default(), |ui| app.gamer_room(ui))
+            crate::ui::offscreen_frame(&ctx, RawInput::default(), |ui| app.room_lights(ui))
                 .shapes
                 .iter()
                 .filter_map(|s| match &s.shape {
@@ -1879,7 +1974,6 @@ mod tests {
                 })
                 .collect::<Vec<_>>()
         };
-        app.desk.prefs.lights = true;
         let scenes = room(&mut app);
         assert!(scenes.iter().any(|s| s == "LIGHTING SCENES"));
         assert!(!scenes.iter().any(|s| s == "SYNC LIGHTING"));

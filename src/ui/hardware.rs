@@ -1483,7 +1483,7 @@ impl App {
                 let commit = ready && can_save && (committed || metadata || choice == Choice::Save);
                 let live_only = c.live_only();
                 // Keep the same profile for these controls on the device
-                // page and in Devices & Modules.
+                // page and in Devices.
                 if !c.read_only() && !live_only && commit {
                     sensor_edit = committed && matches!(*c, Control::Dpi { .. } | Control::Stages { .. });
                     save = Some((key, *edit, options.clone()));

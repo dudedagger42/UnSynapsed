@@ -287,7 +287,12 @@ impl App {
         let ctx = ui.ctx().clone();
         ui.painter().rect_filled(r, 0, BG);
         ui.painter().rect_filled(rect(o, 0., 0., w, 40.), 0, BLACK);
-        ui.painter().rect_filled(rect(o, 0., 124., w, 2.), 0, BLACK);
+        let line = if self.page == Screen::GamerRoom {
+            82.
+        } else {
+            124.
+        };
+        ui.painter().rect_filled(rect(o, 0., line, w, 2.), 0, BLACK);
         let x = self.workspace_tabs(ui, o, w);
         let max = ui.input(|i| i.viewport().maximized.unwrap_or(false));
         let drag = ui.interact(
@@ -399,7 +404,7 @@ impl App {
             .and_then(|pid| crate::catalog::PRODUCTS.get(&pid));
         let title = match self.page.group() {
             Workspace::Product => active.map_or_else(
-                || "DEVICES & MODULES".into(),
+                || "DEVICES".into(),
                 |p| {
                     #[cfg(target_os = "linux")]
                     if p.pid == crate::catalog::display::FAST
@@ -553,7 +558,7 @@ impl App {
                 Rect::from_center_size(c, Vec2::splat(29.)),
                 ("utility", i),
             )
-            .on_hover_text(["Devices & Modules", "Settings", "Local profiles"][i])
+            .on_hover_text(["Devices", "Settings", "Local profiles"][i])
             .clicked()
             {
                 self.go([Screen::Devices, Screen::Settings, Screen::Profiles][i]);
@@ -570,13 +575,11 @@ impl App {
             }
             Workspace::Dashboard => tabs.extend([
                 (Screen::Dashboard, "DASHBOARD", 90.),
-                (Screen::Devices, "DEVICES & MODULES", 136.),
+                (Screen::Devices, "DEVICES", 74.),
+                (Screen::Modules, "MODULES", 78.),
                 (Screen::Shortcuts, "APP SHORTCUTS", 120.),
             ]),
-            Workspace::Studio => {
-                self.studio_header(ui, o, w);
-                return;
-            }
+            Workspace::Studio => return,
             Workspace::Macros => {
                 self.macro_header(ui, o);
                 return;
@@ -745,6 +748,21 @@ impl App {
     }
 
     pub(super) fn overview(&mut self, ui: &mut Ui) {
+        self.cards(ui, 0);
+    }
+    /// The modules, then the saved Wi-Fi lights and quick scenes.
+    pub(super) fn modules(&mut self, ui: &mut Ui) {
+        self.cards(ui, 1);
+        ui.horizontal_top(|ui| {
+            ui.add_space(20.);
+            ui.vertical(|ui| {
+                ui.set_width(ui.available_width() - 20.);
+                self.room_lights(ui);
+            });
+        });
+    }
+    /// One section of cards, 0 for the devices and 1 for the modules.
+    fn cards(&mut self, ui: &mut Ui, shown: usize) {
         let w = ui.available_width();
         let tile = (w - 120.) / 4.;
         let o = ui.cursor().min;
@@ -764,7 +782,12 @@ impl App {
                 .map(|(i, light)| Tile::Product(light.pid, Some(i))),
         );
         let modules: [Tile; MODULES.len()] = std::array::from_fn(Tile::Module);
-        for (section, label) in ["DEVICES", "MODULES"].into_iter().enumerate() {
+        for (section, label) in ["DEVICES", "MODULES"]
+            .into_iter()
+            .enumerate()
+            .skip(shown)
+            .take(1)
+        {
             let b = rect(o, 30., y, 160., 27.);
             let at = b.left_center() + vec2(5., 0.);
             let open = !self.desk.collapsed[section];
@@ -792,7 +815,7 @@ impl App {
                 let hint = if self.scan.is_some() {
                     "Scanning for devices…"
                 } else {
-                    "No devices detected. Browse the catalog in Devices & Modules."
+                    "No devices detected. Browse the catalog in Devices."
                 };
                 label_at(ui, o, 50., y + 13., hint);
                 y += 44.;
@@ -919,7 +942,7 @@ impl App {
                 } else if let Tile::Module(i) = item {
                     let center = r.center_top() + vec2(0., 76.);
                     let (icon, page) = [
-                        ("wifi", Screen::GamerRoom),
+                        ("wifi", Screen::Modules),
                         ("profiles", Screen::Profiles),
                         ("games", Screen::Games),
                         ("macro", Screen::Macro),
@@ -1059,7 +1082,7 @@ impl App {
                     "Connect a device that supports switching polling rates for full-screen apps.",
                 );
             }
-            if command(ui, "Devices & Modules").clicked() {
+            if command(ui, "Devices").clicked() {
                 self.go(Screen::Devices);
             }
         });
@@ -1499,10 +1522,45 @@ mod tests {
                 .iter()
                 .any(|s| s == "GAMER ROOM" || s == "WI-FI LIGHTS")
         );
-        app.open_wifi_lights();
+        app.go(Screen::GamerRoom);
         let studio = labels(&ctx, &mut app);
-        assert!(studio.iter().any(|s| s == "WI-FI LIGHTS"));
+        assert!(!studio.iter().any(|s| s == "WI-FI LIGHTS"));
         assert!(!studio.iter().any(|s| s == "DASHBOARD"));
+    }
+
+    #[test]
+    fn modules_and_wifi_lights_share_their_own_page() {
+        let ctx = Context::default();
+        let mut app = App::workspace(&ctx);
+        let home = labels(&ctx, &mut app);
+        for name in ["DEVICES", "MODULES", "APP SHORTCUTS"] {
+            assert!(home.iter().any(|s| s == name), "{name}");
+        }
+        assert!(!home.iter().any(|s| s == "ADD WIFI DEVICE"));
+        app.open_wifi_lights();
+        assert_eq!(app.page, Screen::Modules);
+        let frame = crate::ui::offscreen_frame(
+            &ctx,
+            RawInput {
+                screen_rect: Some(rect(Pos2::ZERO, 0., 0., 1280., 1600.)),
+                ..Default::default()
+            },
+            |ui| app.modules(ui),
+        );
+        let texts: Vec<_> = frame
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                Shape::Text(t) => Some(t.galley.text()),
+                _ => None,
+            })
+            .collect();
+        for name in MODULES
+            .into_iter()
+            .chain(["WI-FI LIGHTS", "LIGHTING SCENES"])
+        {
+            assert!(texts.contains(&name), "{name}");
+        }
     }
 
     #[test]

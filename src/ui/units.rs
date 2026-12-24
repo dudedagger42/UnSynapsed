@@ -327,6 +327,10 @@ impl Window {
             a.tick(ctx);
             a.closing
         });
+        let leaving = closing || ctx.input(|i| i.viewport().close_requested());
+        if let Some(memory) = self.foreground(|a| a.take_tab_memory(ctx, leaving)) {
+            self.primary.run(|| self.main.save_tab_memory(memory));
+        }
         self.synchronize(ctx);
         if !closing {
             self.tray_choices();

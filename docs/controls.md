@@ -1,6 +1,6 @@
 # Daily controls and sessions
 
-Use [Devices & Modules](guide.md#device-support) to choose a specific connection. A receiver can expose different controls from a cable. Read the device first if the page offers **Read controls**. Close other controllers if a read fails or a setting changes back.
+Use [Devices](guide.md#device-support) to choose a specific connection. A receiver can expose different controls from a cable. Read the device first if the page offers **Read controls**. Close other controllers if a read fails or a setting changes back.
 
 | What you want | How to do it |
 | --- | --- |

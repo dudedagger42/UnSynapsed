@@ -21,6 +21,7 @@ pub(super) enum Screen {
     LinkedDevices = 16,
     General = 17,
     Product = 18,
+    Modules = 19,
 }
 
 /// The active top-level tab. These groups are UI state, never persisted IDs.
@@ -37,9 +38,37 @@ pub(super) enum Workspace {
 }
 
 impl Screen {
+    const ALL: [Self; 20] = [
+        Self::Dashboard,
+        Self::Customize,
+        Self::Macro,
+        Self::Performance,
+        Self::Scrolling,
+        Self::Lighting,
+        Self::Power,
+        Self::Profiles,
+        Self::Calibration,
+        Self::DockLighting,
+        Self::Games,
+        Self::Settings,
+        Self::GamerRoom,
+        Self::Devices,
+        Self::Shortcuts,
+        Self::Pairing,
+        Self::LinkedDevices,
+        Self::General,
+        Self::Product,
+        Self::Modules,
+    ];
+    pub(super) fn from_id(id: usize) -> Option<Self> {
+        Self::ALL.into_iter().find(|page| *page as usize == id)
+    }
+
     pub(super) fn group(self) -> Workspace {
         match self {
-            Self::Dashboard | Self::Devices | Self::Shortcuts => Workspace::Dashboard,
+            Self::Dashboard | Self::Devices | Self::Modules | Self::Shortcuts => {
+                Workspace::Dashboard
+            }
             Self::GamerRoom => Workspace::Studio,
             Self::Macro => Workspace::Macros,
             Self::Games | Self::LinkedDevices => Workspace::Games,

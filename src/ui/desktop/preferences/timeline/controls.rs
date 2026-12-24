@@ -86,7 +86,6 @@ impl App {
         self.desk.prefs.studio.changed(&self.desk.prefs.data)
     }
     pub(in crate::ui) fn open_studio(&mut self, target: Output) {
-        self.desk.prefs.lights = false;
         self.go(Screen::GamerRoom);
         let dirty = self.studio_dirty();
         let editor = &mut self.desk.prefs.studio;
@@ -507,7 +506,6 @@ mod tests {
     fn the_light_up_button_is_always_in_view_and_says_why_it_is_off() {
         let ctx = Context::default();
         let mut app = App::workspace(&ctx);
-        app.desk.prefs.lights = false;
         app.page = Screen::GamerRoom;
         let why = app.studio_blocked(&app.room_devices());
         assert!(why.is_some(), "nothing is connected");

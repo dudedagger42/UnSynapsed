@@ -950,7 +950,7 @@ impl App {
                     self.import_profiles();
                 }
                 self.profile_file_buttons(ui, None);
-                if command(ui, "Devices & Modules").clicked() {
+                if command(ui, "Devices").clicked() {
                     self.go(Screen::Devices);
                 }
             });

@@ -210,7 +210,8 @@ impl App {
     }
 
     pub(super) fn exit_after_macros(&mut self, ctx: &Context) {
-        if self.studio_dirty() {
+        // The next start opens unsaved lighting again, so there is no need to ask.
+        if self.studio_dirty() && !self.keep_draft() {
             self.confirm_studio_exit();
         } else {
             self.finish_exit(ctx);
@@ -225,6 +226,7 @@ impl App {
             ctx.request_repaint_after(Duration::from_millis(90));
             return;
         }
+        self.keep_draft();
         self.closing = true;
         ctx.send_viewport_cmd(ViewportCommand::Close);
     }

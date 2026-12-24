@@ -385,9 +385,7 @@ impl App {
             ui.label(p.name);
             ui.separator();
             if !connected {
-                ui.label(
-                    "Connect this device and refresh Devices & Modules to read onboard memory.",
-                );
+                ui.label("Connect this device and refresh Devices to read onboard memory.");
             } else if busy {
                 ui.horizontal(|ui| {
                     ui.spinner();
