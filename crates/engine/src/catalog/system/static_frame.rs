@@ -26,8 +26,8 @@ const FORMATS: [Format; 2] = [
         strict: true,
         live: false,
     },
-    // Confirmed on hardware with one color on the whole keyboard. Separate
-    // key columns are not confirmed.
+    // Confirmed on hardware with one color on the whole keyboard. The key
+    // columns are those of the compiled layout.
     Format {
         pid: 0x029f,
         tx: 0x1f,
@@ -48,7 +48,7 @@ pub fn supported(pid: u16) -> bool {
 pub(in crate::catalog) fn live(pid: u16, zone: Control) -> bool {
     zone == BACKLIGHT && format(pid).is_some_and(|f| f.live)
 }
-/// Studio plays on this keyboard with frames of one color.
+/// Studio plays on this keyboard with whole frames.
 pub(in crate::catalog) fn playable(pid: u16) -> bool {
     live(pid, BACKLIGHT)
 }
@@ -92,27 +92,40 @@ pub(in crate::catalog) fn sent(pid: u16) -> &'static str {
     }
 }
 
+pub(in crate::catalog) const ROWS: usize = 6;
+pub(in crate::catalog) const COLUMNS: usize = 16;
+
 /// One color for the whole keyboard, then a single activation.
 pub(in crate::catalog) fn send(
     link: &mut Link,
     color: [u8; 3],
     animated: bool,
 ) -> Result<Delivery> {
+    send_keys(link, &color.repeat(ROWS * COLUMNS), animated)
+}
+/// A color for every key, row by row, then a single activation.
+pub(in crate::catalog) fn send_keys(
+    link: &mut Link,
+    image: &[u8],
+    animated: bool,
+) -> Result<Delivery> {
     let f = format(link.pid).context("This keyboard has no known frame format")?;
-    let mut data = [0u8; 4 + 16 * 3];
+    ensure!(
+        image.len() == ROWS * COLUMNS * 3,
+        "Unexpected keyboard frame size"
+    );
+    let mut data = [0u8; 4 + COLUMNS * 3];
     data[0] = 0xff;
-    data[3] = 15;
-    for key in data[4..].chunks_exact_mut(3) {
-        key.copy_from_slice(&color);
-    }
+    data[3] = COLUMNS as u8 - 1;
     let (row_pace, commit_pace) = if animated {
         (Pace::Row, Pace::Commit)
     } else {
         (Pace::Still, Pace::Still)
     };
     let mut delivery = Delivery::Confirmed;
-    for row in 0..6 {
+    for (row, keys) in (0u8..).zip(image.chunks_exact(COLUMNS * 3)) {
         data[1] = row;
+        data[4..].copy_from_slice(keys);
         let sent = if f.strict {
             // The firmware requires a 70-byte report payload, padded after column 15.
             link.request(f.tx, 3, 11, f.len, &data)

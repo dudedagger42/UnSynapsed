@@ -18,13 +18,11 @@ use anyhow::{Context, Result, ensure};
 pub(crate) use passive::{Bus as MacBus, Hid as MacHid};
 use privacy::Identity;
 use std::{
-    cell::Cell,
     collections::BTreeSet,
     fmt::Write,
     path::PathBuf,
-    rc::Rc,
     sync::{
-        Arc,
+        Arc, Mutex, PoisonError,
         atomic::{AtomicBool, Ordering},
         mpsc::{Receiver, RecvTimeoutError, channel},
     },
@@ -65,12 +63,26 @@ struct Replies {
     answered: u32,
     busy: u32,
 }
+/// One value that a transport and its owner both change.
+#[derive(Clone)]
+struct Shared<T>(Arc<Mutex<T>>);
+impl<T: Copy> Shared<T> {
+    fn new(value: T) -> Self {
+        Self(Arc::new(Mutex::new(value)))
+    }
+    fn get(&self) -> T {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+    fn set(&self, value: T) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = value;
+    }
+}
 /// Stops a section at its deadline and counts what came back.
 struct Watched {
     io: ReadOnly,
-    until: Rc<Cell<Instant>>,
+    until: Shared<Instant>,
     stop: Arc<AtomicBool>,
-    replies: Rc<Cell<Replies>>,
+    replies: Shared<Replies>,
 }
 impl Watched {
     fn check(&self) -> Result<()> {
@@ -186,8 +198,8 @@ fn inspect(
     stop: Arc<AtomicBool>,
     emit: impl Fn(&'static str, String, &Findings) -> bool,
 ) {
-    let until = Rc::new(Cell::new(Instant::now() + OPEN));
-    let replies = Rc::new(Cell::new(Replies::default()));
+    let until = Shared::new(Instant::now() + OPEN);
+    let replies = Shared::new(Replies::default());
     let mut out = String::new();
     let guard = {
         let (until, replies) = (until.clone(), replies.clone());

@@ -4,7 +4,19 @@ use crate::model::*;
 use anyhow::Context;
 use anyhow::{Result, bail, ensure};
 use std::{thread, time::Duration};
-pub trait Transport {
+/// Lighting plays on every device at the same time, so a real transport must
+/// be able to move to another thread. Test doubles share their state with the
+/// test instead, and macOS keeps a device on the thread that opened it.
+#[cfg(not(any(test, feature = "test-support", target_os = "macos")))]
+pub trait Movable: Send {}
+#[cfg(not(any(test, feature = "test-support", target_os = "macos")))]
+impl<T: Send> Movable for T {}
+#[cfg(any(test, feature = "test-support", target_os = "macos"))]
+pub trait Movable {}
+#[cfg(any(test, feature = "test-support", target_os = "macos"))]
+impl<T> Movable for T {}
+
+pub trait Transport: Movable {
     fn mixer_effect(
         &mut self,
         _: crate::catalog::mixer::Effect,

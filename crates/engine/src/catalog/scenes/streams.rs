@@ -697,7 +697,7 @@ fn one_device_that_cannot_start_does_not_stop_the_others() -> Result<()> {
 
 #[test]
 fn only_smooth_models_get_fast_frames_and_the_others_keep_their_pace() -> Result<()> {
-    for (pid, setup, fast) in [(0x0226, &HUNTSMAN[..], true), (0x029f, &BLADE[..], false)] {
+    for (pid, setup, fast) in [(0x0226, &HUNTSMAN[..], true), (0x029f, &BLADE[..], true)] {
         let state = device(setup);
         let mut p = player(pid, &state, program(Kind::Wave, [0; 3]))?;
         assert_eq!(p.fast(), fast);

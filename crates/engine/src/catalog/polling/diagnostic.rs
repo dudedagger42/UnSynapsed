@@ -5,7 +5,7 @@ use super::{Control, Link, MOUSE, PRODUCTS, Product, Value, onboard};
 use crate::catalog::{Readings, firmware, verified_controls};
 use crate::link::{ReadOnly, Transport, valid_checksum};
 use anyhow::{Result, ensure};
-use std::{cell::RefCell, rc::Rc};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 pub fn direct(pid: u16) -> Option<&'static Product> {
     PRODUCTS.get(&pid).filter(|p| {
@@ -31,14 +31,17 @@ struct Trace {
 }
 struct Monitor {
     inner: ReadOnly,
-    trace: Rc<RefCell<Trace>>,
+    trace: Arc<Mutex<Trace>>,
+}
+fn lock(trace: &Mutex<Trace>) -> MutexGuard<'_, Trace> {
+    trace.lock().unwrap_or_else(PoisonError::into_inner)
 }
 impl Transport for Monitor {
     fn paired_receiver(&self) -> Option<(u16, bool)> {
         self.inner.paired_receiver()
     }
     fn send(&mut self, b: &[u8; 90]) -> Result<()> {
-        let mut log = self.trace.borrow_mut();
+        let mut log = lock(&self.trace);
         log.current = (b[1] == MOUSE && b[6..8] == [0, 0xc0]).then_some((b[5], b[8]));
         if let Some((len, slot)) = log.current {
             log.rows.push(format!(
@@ -49,7 +52,7 @@ impl Transport for Monitor {
     }
     fn recv(&mut self) -> Result<[u8; 90]> {
         let b = self.inner.recv()?;
-        let mut log = self.trace.borrow_mut();
+        let mut log = lock(&self.trace);
         if b[1] == MOUSE
             && b[6..8] == [0, 0xc0]
             && let Some((len, slot)) = log.current
@@ -72,7 +75,7 @@ pub fn read(p: &Product, mut link: Link) -> Result<(Readings, String)> {
         "Mouse connection changed"
     );
     let receiver = link.io.paired_receiver();
-    let trace = Rc::new(RefCell::new(Trace::default()));
+    let trace = Arc::new(Mutex::new(Trace::default()));
     link.io = Box::new(Monitor {
         inner: ReadOnly(link.io),
         trace: trace.clone(),
@@ -114,7 +117,7 @@ pub fn read(p: &Product, mut link: Link) -> Result<(Readings, String)> {
         link.io.paired_receiver() == receiver,
         "Receiver pairing changed during read."
     );
-    let mut log = trace.borrow_mut();
+    let mut log = lock(&trace);
     log.rows.dedup();
     lines.append(&mut log.rows);
     Ok((rows, lines.join("\n")))

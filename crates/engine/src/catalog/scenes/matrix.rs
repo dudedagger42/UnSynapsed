@@ -44,11 +44,15 @@ pub(super) fn probe(l: &mut Link, zones: &BTreeMap<u8, Region>) -> Option<Map> {
         .flatten()
         .filter(|p| p.limits(l.pid).is_ok() && p.total() > 0);
     let check = (|| {
-        ensure!(
-            zones.values().all(|z| !z.framed(l.pid)),
-            "Individual keys are untested on this model"
-        );
         ensure!(geometry.frames, "This model has no verified frame format");
+        if zones.values().any(|z| z.framed(l.pid)) {
+            ensure!(
+                usize::from(geometry.rows) == static_frame::ROWS
+                    && usize::from(geometry.cols) == static_frame::COLUMNS,
+                "Unexpected keyboard layout"
+            );
+            return Ok(());
+        }
         ensure!(
             !external
                 || ports.is_some_and(|p| {
@@ -134,6 +138,8 @@ pub(super) struct Stream {
     refresh: Option<Instant>,
     retry: Retry,
     turn: usize,
+    /// When a zone was last read to notice another controller.
+    looked: Option<Instant>,
 }
 /// Models that get custom mode (8) again after every changed frame, because
 /// they may keep the previous picture until then. Their replies are read too.
@@ -153,8 +159,9 @@ fn again(pid: u16) -> Option<(u8, u8)> {
     }
 }
 pub(super) fn fast(pid: u16) -> bool {
-    again(pid).is_some()
+    again(pid).is_some() || static_frame::playable(pid)
 }
+const ZONE_CHECK: Duration = Duration::from_millis(250);
 /// Fast frames need more misses for the same time without contact.
 pub(super) fn failures(pid: u16) -> u8 {
     if fast(pid) { 3 * FAILURES } else { FAILURES }
@@ -163,7 +170,11 @@ pub(super) fn failures(pid: u16) -> u8 {
 /// that select custom mode again read a zone before every changed frame, so
 /// another controller is still noticed and the full check can be rarer.
 pub(super) fn full_check(pid: u16) -> Duration {
-    Duration::from_secs(if again(pid).is_some() { 10 } else { 1 })
+    Duration::from_secs(if fast(pid) || firefly::supported(pid) {
+        10
+    } else {
+        1
+    })
 }
 pub(super) struct Levels {
     pub(super) override_level: Option<u8>,
@@ -227,6 +238,7 @@ impl Stream {
             refresh: None,
             retry: Retry::default(),
             turn: 0,
+            looked: None,
         })
     }
     pub(super) fn render(&mut self, t: &Timeline, ms: u32, peak: f32) -> Result<Vec<u8>> {
@@ -300,8 +312,8 @@ impl Stream {
     pub(super) fn unconfirmed(&self) -> bool {
         self.retry.unconfirmed
     }
-    /// Check one zone before custom mode is selected again, or it would
-    /// replace an effect that someone else chose since the last full check.
+    /// Check one zone now and then before custom mode is selected again, or it
+    /// would replace an effect that someone else chose.
     fn still_ours(&mut self, l: &mut Link, zones: &BTreeMap<u8, Zone>) -> Result<()> {
         self.turn = self.turn.wrapping_add(1);
         let zone = zones
@@ -329,6 +341,9 @@ impl Stream {
         level: Option<Levels>,
         full: bool,
     ) -> Result<()> {
+        if let Some(zone) = zones.values_mut().find(|z| z.region.framed(l.pid)) {
+            return self.keyboard(l, key, zone, image, level, full);
+        }
         let refresh = full
             || self
                 .refresh
@@ -383,6 +398,43 @@ impl Stream {
         }
         Ok(())
     }
+    /// A keyboard that takes whole frames and never reports its colors.
+    fn keyboard(
+        &mut self,
+        l: &mut Link,
+        key: &Profile,
+        zone: &mut Zone,
+        image: Vec<u8>,
+        level: Option<Levels>,
+        full: bool,
+    ) -> Result<()> {
+        let level = match level {
+            Some(level) => level.for_port(zone.saved.level)?,
+            None => zone.last.level,
+        };
+        let target = Frame {
+            level,
+            color: CUSTOM,
+        };
+        if full || zone.last != target {
+            zone.put(l, key, target)?;
+        }
+        if !full && self.last == image {
+            return Ok(());
+        }
+        key.check(l, false)?;
+        // The first frame and a still picture use the pace confirmed on a
+        // keyboard. Only a moving picture needs the fast one.
+        let moving = !self.last.is_empty() && self.last != image;
+        let sent = static_frame::send_keys(l, &image, moving);
+        if self.retry.accept(sent, failures(l.pid))? {
+            self.last = image;
+            zone.foreign = false;
+        } else {
+            self.last.clear();
+        }
+        Ok(())
+    }
     fn send(
         &mut self,
         l: &mut Link,
@@ -412,7 +464,12 @@ impl Stream {
             sent = sent.max(Some(delivery));
         }
         if let (Some((tx, len)), Some(rows)) = (again, sent) {
-            self.still_ours(l, zones)?;
+            // Each look costs several milliseconds. Once in a while is enough
+            // to notice another controller, and a full frame always looks.
+            if refresh || self.looked.is_none_or(|t| t.elapsed() >= ZONE_CHECK) {
+                self.still_ours(l, zones)?;
+                self.looked = Some(Instant::now());
+            }
             let shown = l
                 .lighting_report(tx, 15, 2, len, &[0, 0, 8], Pace::Commit)
                 .context("Lighting frame was not shown")?;
