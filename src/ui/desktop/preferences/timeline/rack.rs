@@ -259,7 +259,7 @@ fn row(
     } else {
         layer_label(layer)
     };
-    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 30.), Sense::hover());
+    let (r, whole) = ui.allocate_exact_size(vec2(ui.available_width(), 30.), Sense::hover());
     let eye_rect = Rect::from_min_size(r.min, vec2(30., r.height()));
     let mut area = r;
     area.min.x = eye_rect.right();
@@ -336,8 +336,8 @@ fn row(
         rack.closed.insert(name.to_owned());
     }
     body.dnd_set_drag_payload(item);
-    let entry = body.dnd_hover_payload::<Entry>().filter(|e| **e != item);
-    let effect = body.dnd_hover_payload::<Kind>();
+    let entry = whole.dnd_hover_payload::<Entry>().filter(|e| **e != item);
+    let effect = whole.dnd_hover_payload::<Kind>();
     if entry.is_some() || effect.is_some() {
         let below = ui.input(|i| i.pointer.hover_pos().is_some_and(|p| p.y > r.center().y));
         let y = if below { r.bottom() - 1. } else { r.top() + 1. };
@@ -347,12 +347,12 @@ fn row(
             ui.scroll_to_rect(r.expand(16.), None);
         }
         if let Some(entry) = entry
-            && body.dnd_release_payload::<Entry>().is_some()
+            && whole.dnd_release_payload::<Entry>().is_some()
         {
             action = Some(Action::Drop(*entry, below));
         }
         if let Some(kind) = effect
-            && body.dnd_release_payload::<Kind>().is_some()
+            && whole.dnd_release_payload::<Kind>().is_some()
         {
             action = Some(Action::Add(*kind, below));
         }

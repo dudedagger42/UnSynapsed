@@ -130,7 +130,7 @@ fn select_toggle_paint_undo_and_bucket_follow_rendered_keys() {
     run(&ctx, &mut e, vec![Event::PointerMoved(d)], plain);
     run(&ctx, &mut e, vec![pointer(d, false, plain)], plain);
     assert_eq!(covers(&e), [4, 22, 7]);
-    assert_eq!(selected(&e), [26]);
+    assert!(selected(&e).is_empty());
     run(
         &ctx,
         &mut e,
@@ -552,7 +552,8 @@ fn an_effect_can_be_dropped_on_a_device_the_selection_the_desk_or_a_layer() {
     r.press(Key::Escape, m);
     // Below the last layer, and between the rows.
     let row = label(&r.settle(), "Wave");
-    fire(&mut r, row + vec2(0., 8.));
+    // Also over the eye at the start of the row.
+    fire(&mut r, pos2(30., row.y + 8.));
     assert_eq!(r.e.draft.layers.len(), 5);
     assert_eq!(r.e.draft.layers[3], first);
     assert_eq!((r.e.selected, r.e.draft.layers[4].kind), (4, Kind::Fire));
@@ -565,6 +566,27 @@ fn an_effect_can_be_dropped_on_a_device_the_selection_the_desk_or_a_layer() {
     r.frame(vec![key(Key::Escape, m)], m);
     r.frame(vec![pointer(at, false, m)], m);
     assert_eq!(r.e.draft.layers.len(), 5);
+}
+#[test]
+fn painting_keeps_other_devices_and_delete_never_guesses() {
+    let m = Modifiers::NONE;
+    let mut r = Rig::new();
+    r.e.draft.layers[0].target = Some(MOUSE);
+    r.e.draft.layers.push(Layer::new(Kind::Static, 4000));
+    let mouse = r.e.draft.layers[0].clone();
+    let w = label(&r.settle(), "W");
+    // The selected key isn't lit by this effect, so there is nothing to clear.
+    r.drag(w, Vec2::ZERO, m);
+    r.press(Key::Delete, m);
+    assert_eq!(r.e.draft.layers[0], mouse);
+    assert_eq!(r.e.draft.layers.len(), 2);
+    r.press(Key::P, m);
+    assert!(!r.e.any_picks());
+    r.press(Key::Delete, m);
+    assert_eq!(r.e.draft.layers.len(), 2);
+    r.drag(w, Vec2::ZERO, m);
+    let parts = &r.e.draft.layers[0].parts;
+    assert!(parts.contains_key(&MOUSE) && parts.contains_key(&KEYS));
 }
 #[test]
 fn the_line_between_layers_and_effects_can_be_dragged() {

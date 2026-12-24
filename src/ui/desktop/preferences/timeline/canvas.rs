@@ -214,6 +214,11 @@ impl Canvas {
         if self.tool == Tool::Arrange && tool != Tool::Arrange {
             self.fit = None;
         }
+        // Painting shows what the effect covers, so nothing hidden may stay
+        // selected.
+        if matches!(tool, Tool::Pen | Tool::Bucket) {
+            self.picks.clear();
+        }
         self.tool = tool;
     }
     fn input(&mut self, ui: &mut Ui, t: &mut Timeline, active: &mut usize) {
@@ -263,7 +268,7 @@ impl Canvas {
                 self.picks.clear();
             }
         }
-        if !arranging
+        if self.tool == Tool::Select
             && !held
             && (key(Modifiers::NONE, Key::Delete) || key(Modifiers::NONE, Key::Backspace))
             && t.layers.len() > 1
@@ -480,7 +485,11 @@ fn covered(l: &Layer, boards: &[Board<'_>]) -> Picks {
 }
 /// Change which lights a layer covers. Without any it stays dark.
 fn cover(l: &mut Layer, op: Op, hits: &Picks, boards: &[Board<'_>]) {
-    let next = op.combine(&covered(l, boards), hits);
+    let now = covered(l, boards);
+    if op == Op::Remove && !overlap(&now, hits) {
+        return;
+    }
+    let next = op.combine(&now, hits);
     if next.is_empty() {
         deselect(l);
     } else {
@@ -817,6 +826,7 @@ impl Editor {
                                 })
                                 .collect();
                             let op = Op::from(ui.input(|i| i.modifiers), false);
+                            self.canvas.pick(Tool::Select);
                             self.canvas.picks = op.combine(&self.canvas.picks, &hits);
                             ui.close();
                         }
@@ -895,6 +905,7 @@ impl Editor {
         if let Some(b) = boards.iter().find(|b| b.target == target) {
             let hits = [(target, b.layout.all())].into();
             let c = &mut self.canvas;
+            c.pick(Tool::Select);
             c.picks = Op::from(op, false).combine(&c.picks, &hits);
         }
     }
@@ -1343,10 +1354,19 @@ impl Editor {
             let initial = if select {
                 c.picks.clone()
             } else {
-                // Painting an effect that covers whole devices starts over.
-                Some(covered(layer, boards))
-                    .filter(|all| op != Op::Add || !whole(all, boards))
-                    .unwrap_or_default()
+                let mut now = covered(layer, boards);
+                if op == Op::Add {
+                    // There is nothing to add to a device that is covered
+                    // completely, so painting it starts over there.
+                    if everything(layer) {
+                        now.clear();
+                    } else if let Some((b, _)) = hit_at(from)
+                        && now.get(&b.target) == Some(&b.layout.all())
+                    {
+                        now.remove(&b.target);
+                    }
+                }
+                now
             };
             c.drawing = Some(StrokeState {
                 origin: from,

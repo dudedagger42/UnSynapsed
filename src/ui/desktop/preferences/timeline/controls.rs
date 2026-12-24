@@ -121,6 +121,8 @@ impl App {
         if editor.loaded.is_none() && !dirty {
             editor.origin = Some(target);
             editor.draft.layers[0].target = Some(target);
+            // Not an edit, so Auto apply starts nothing.
+            editor.rested = None;
             editor.canvas.reset_view();
         } else if let Some(index) = editor
             .draft
@@ -418,6 +420,7 @@ impl App {
         if new.is_some() {
             self.take_over(old);
         }
+        self.desk.prefs.studio.rested = None;
         self.desk.prefs.studio.sent = new.or(old).map(|token| Sent {
             draft,
             at: Instant::now(),
@@ -425,6 +428,7 @@ impl App {
         });
     }
     pub(in crate::ui) fn studio_released(&mut self) {
+        self.desk.prefs.studio.rested = None;
         self.desk.prefs.studio.sent = None;
     }
 }
@@ -674,6 +678,14 @@ mod tests {
         let ctx = Context::default();
         let mut app = App::workspace(&ctx);
         app.open_studio(Output::Dock);
+        // Auto apply must not take it for one either.
+        let studio = &mut app.desk.prefs.studio;
+        studio.options.auto = true;
+        assert!(!studio.unsent_edit());
+        app.open_studio(Output::Mouse);
+        assert!(!app.desk.prefs.studio.unsent_edit());
+        app.open_studio(Output::Dock);
+        assert!(!app.desk.prefs.studio.unsent_edit());
         assert!(!app.studio_dirty());
         assert_eq!(
             app.desk.prefs.studio.draft.layers[0].target,
