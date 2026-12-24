@@ -371,7 +371,7 @@ impl Drawer<'_> {
             let lens = rect(o, 1., 1., 36., 34.);
             let find = hit(ui, lens, "find").on_hover_text("Search functions and commands");
             let c = lens.center() - vec2(2., 2.);
-            let stroke = Stroke::new(1.6, if find.hovered() { GREEN } else { INK });
+            let stroke = Stroke::new(1.6, if find.hovered() { accent() } else { INK });
             ui.painter().circle_stroke(c, 5.2, stroke);
             ui.painter()
                 .line_segment([c + vec2(4., 4.), c + vec2(9., 9.)], stroke);
@@ -454,10 +454,10 @@ impl Drawer<'_> {
                         ui.painter().rect_filled(
                             Rect::from_min_size(r.min, vec2(2., r.height())),
                             0,
-                            GREEN,
+                            accent(),
                         );
                     }
-                    let color = if selected { GREEN } else { INK };
+                    let color = if selected { accent() } else { INK };
                     let s = tab.icon();
                     let center = r.left_center() + vec2(19., 0.);
                     if matches!(
@@ -624,9 +624,9 @@ impl Navigator {
                     let selected = self.selected == index;
                     if selected || header {
                         ui.painter()
-                            .rect_filled(r, 0, if selected { SELECTED } else { BG });
+                            .rect_filled(r, 0, if selected { accent_fill() } else { BG });
                     }
-                    let color = if selected { GREEN } else { INK };
+                    let color = if selected { accent() } else { INK };
                     let offset = if header { 12. } else { 24. };
                     let title = if header {
                         row.group.label().to_uppercase()

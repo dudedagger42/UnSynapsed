@@ -87,7 +87,7 @@ impl Panel {
                                 ui.painter().rect_stroke(
                                     r.rect,
                                     3,
-                                    Stroke::new(1.4, GREEN),
+                                    Stroke::new(1.4, accent()),
                                     StrokeKind::Inside,
                                 );
                             }
@@ -222,7 +222,7 @@ impl Editor {
         ui.separator();
         let mut close = false;
         let top = ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new("Edit System Info").color(GREEN));
+            ui.label(RichText::new("Edit System Info").color(accent()));
             close = command(ui, "Close editor").clicked();
         });
         if self.jump {

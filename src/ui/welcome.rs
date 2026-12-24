@@ -166,7 +166,7 @@ impl Welcome {
                 ui.set_width((available.width() - 86.).clamp(270., 514.));
                 ui.horizontal(|ui| {
                     let (icon, _) = ui.allocate_exact_size(Vec2::splat(38.), Sense::hover());
-                    ui.painter().circle_filled(icon.center(), 18., GREEN);
+                    ui.painter().circle_filled(icon.center(), 18., accent());
                     text(ui, icon.center(), Align2::CENTER_CENTER, "US", 16., BLACK);
                     ui.add_space(4.);
                     ui.label(
@@ -322,7 +322,7 @@ impl Welcome {
     fn choose_source(&mut self, ui: &mut Ui) {
         if let Some(path) = &self.detected {
             ui.horizontal_wrapped(|ui| {
-                ui.colored_label(GREEN, "Synapse 4 database found")
+                ui.colored_label(accent(), "Synapse 4 database found")
                     .on_hover_text(path.display().to_string());
                 ui.separator();
                 if ui

@@ -156,7 +156,7 @@ impl App {
             let desc = format!("Local key playback · {title} · {} · {status}", s.profile);
             let mut stop = false;
             ui.horizontal_wrapped(|ui| {
-                ui.colored_label(GREEN, desc);
+                ui.colored_label(accent(), desc);
                 if command(ui, "Stop").clicked() {
                     stop = true;
                 }
@@ -178,7 +178,7 @@ impl App {
                         } else {
                             format!("{name}   {mm:.1} mm")
                         };
-                        ui.colored_label(if *verified { GREEN } else { SOFT }, text);
+                        ui.colored_label(if *verified { accent() } else { SOFT }, text);
                         ui.add_space(8.);
                     }
                 });

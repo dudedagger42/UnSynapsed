@@ -265,8 +265,8 @@ pub(super) fn bends(
                     pos2(15., 43.),
                     pos2(15., 19.),
                 ];
-                let col = if selected { GREEN } else { INK };
-                border(ui, r, 4, if selected { GREEN } else { EDGE });
+                let col = if selected { accent() } else { INK };
+                border(ui, r, 4, if selected { accent() } else { EDGE });
                 ui.painter().add(Shape::line(
                     points[..usize::from(count) + 2]
                         .iter()

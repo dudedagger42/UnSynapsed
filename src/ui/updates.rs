@@ -167,7 +167,7 @@ impl App {
             if downloading {
                 heading(ui, "Downloading update");
                 let fraction = self.updates.received as f32 / offer.size as f32;
-                ui.add(ProgressBar::new(fraction).show_percentage().fill(GREEN));
+                ui.add(ProgressBar::new(fraction).show_percentage().fill(accent()));
                 caption(ui, "UnSynapsed will restart after verifying the download.");
                 cancel = command(ui, "Cancel").clicked();
                 ctx.request_repaint_after(Duration::from_millis(100));

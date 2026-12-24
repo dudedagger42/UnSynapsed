@@ -1737,7 +1737,7 @@ impl App {
             };
             let save = Button::new(RichText::new(label).color(if valid { BLACK } else { SOFT }))
                 .min_size(vec2(99., 26.))
-                .fill(if valid { GREEN } else { TILE });
+                .fill(if valid { accent() } else { TILE });
             self.desk
                 .changes
                 .note(&self.action, self.local_macro.as_deref(), self.shortcuts.proposed(), valid);
@@ -2036,7 +2036,7 @@ impl App {
                             "Recording".to_owned()
                         })
                         .size(32.)
-                        .color(GREEN),
+                        .color(accent()),
                     );
                     ui.heading(format!("{} steps", self.seq.steps.len()));
                     ui.label("Press Esc to stop. Switching windows also stops recording.");
@@ -2055,8 +2055,10 @@ impl App {
 
         fit_window(root);
         let ctx = root.ctx().clone();
+        refresh_accent(&ctx);
         let r = root.max_rect();
         root.painter().rect_filled(r, 0, BG);
+        window::resize_edges(&ctx, r);
         self.reopen_tab();
         // The Studio has no row of sub-tabs and uses that space itself.
         let top = r.top()
@@ -2181,15 +2183,6 @@ impl App {
         {
             egui_toast(&ctx, &self.msg);
             ctx.request_repaint_after(Duration::from_millis(250));
-        }
-        if !ctx.input(|i| i.viewport().maximized.unwrap_or(false)) {
-            let b = Rect::from_min_size(r.max - Vec2::splat(15.), Vec2::splat(15.));
-            let handle = root
-                .interact(b, Id::new("resize"), Sense::drag())
-                .on_hover_cursor(CursorIcon::ResizeNwSe);
-            if handle.drag_started() {
-                ctx.send_viewport_cmd(ViewportCommand::BeginResize(ResizeDirection::SouthEast));
-            }
         }
         if let Some(upload) = &self.hardware.oled_progress {
             Modal::new(Id::new("oled-progress")).show(root.ctx(), |ui| {

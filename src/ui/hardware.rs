@@ -634,13 +634,13 @@ impl Browser {
                         ui.painter().rect_filled(r, 3, BG);
                     }
                     if selected {
-                        border(ui, r, 3, GREEN);
+                        border(ui, r, 3, accent());
                     }
                     let o = r.left_center();
                     ui.painter().circle_filled(
                         o + vec2(16., 0.),
                         3.5,
-                        if offline { EDGE } else { GREEN },
+                        if offline { EDGE } else { accent() },
                     );
                     let pictured = PRODUCTS.get(&pid).is_some_and(|p| {
                         photos.draw(
@@ -693,7 +693,7 @@ impl Browser {
                             format!("{pid:04X}")
                         },
                         13.,
-                        if selected { GREEN } else { SOFT },
+                        if selected { accent() } else { SOFT },
                     );
                     if response.on_hover_cursor(CursorIcon::PointingHand).clicked() {
                         self.select(pid)
@@ -2279,7 +2279,7 @@ pub(super) fn rate_button(ui: &mut Ui, rate: u16, active: bool) -> bool {
         Button::new(title)
             .min_size(vec2(62., 28.))
             .fill(BG)
-            .stroke(Stroke::new(1., if active { GREEN } else { EDGE }))
+            .stroke(Stroke::new(1., if active { accent() } else { EDGE }))
             .corner_radius(3.),
     )
     .on_hover_text(format!("{rate} Hz"))
@@ -2400,14 +2400,14 @@ fn trigger_range(ui: &mut Ui, start: &mut u8, end: &mut u8) {
     }
     let painter = ui.painter();
     let track = Rect::from_min_size(pos2(rect.left(), y - 3.), vec2(rect.width(), 6.));
-    painter.rect_filled(track, 3, SELECTED);
+    painter.rect_filled(track, 3, accent_fill());
     painter.rect_filled(
         track.with_min_x(pos(*start)).with_max_x(pos(*end)),
         3,
-        GREEN,
+        accent(),
     );
     for n in [*start, *end] {
-        painter.circle_filled(pos2(pos(n), y), 8., GREEN);
+        painter.circle_filled(pos2(pos(n), y), 8., accent());
     }
 }
 

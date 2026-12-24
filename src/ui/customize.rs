@@ -78,12 +78,17 @@ fn side_name(base: u8, n: u8, i: u8) -> String {
 }
 pub(super) fn keycap_overlay(custom: bool, hot: bool) -> (Color32, Stroke) {
     let fill = if custom {
-        Color32::from_rgba_unmultiplied(46, 217, 18, 91)
+        let [r, g, b, _] = accent().to_array();
+        if accent() == GREEN {
+            Color32::from_rgba_unmultiplied(46, 217, 18, 91)
+        } else {
+            Color32::from_rgba_unmultiplied(r, g, b, 91)
+        }
     } else {
         Color32::TRANSPARENT
     };
     let outline = if hot {
-        Stroke::new(1., GREEN)
+        Stroke::new(1., accent())
     } else {
         Stroke::NONE
     };
@@ -97,7 +102,7 @@ pub(super) fn leader(ui: &Ui, start: Pos2, elbow_x: f32, end: Pos2, ink: Color32
     for p in [start, end] {
         ui.painter().circle_filled(p, 2.5, ink);
     }
-    if ink == GREEN {
+    if ink == accent() {
         ui.painter().circle_stroke(end, 5.5, Stroke::new(1., ink));
     }
 }
@@ -372,7 +377,7 @@ impl App {
             let color = if disabled {
                 Color32::from_gray(54)
             } else if custom || (hot && side.is_none()) {
-                GREEN
+                accent()
             } else {
                 INK
             };
@@ -399,14 +404,14 @@ impl App {
                     at,
                     15.5,
                     PANEL,
-                    Stroke::new(1., if hot { GREEN } else { EDGE }),
+                    Stroke::new(1., if hot { accent() } else { EDGE }),
                 );
                 text(ui, at, Align2::CENTER_CENTER, i + 1, 12., INK);
             } else {
                 let ink = if disabled {
                     Color32::from_gray(47)
                 } else if hot {
-                    GREEN
+                    accent()
                 } else {
                     EDGE
                 };
@@ -952,7 +957,7 @@ mod tests {
             assert_eq!(normal, hovered);
             assert_eq!(normal != Color32::TRANSPARENT, custom);
             assert_eq!(edge, Stroke::NONE);
-            assert_eq!(outline.color, GREEN);
+            assert_eq!(outline.color, accent());
         }
     }
 }

@@ -860,7 +860,7 @@ impl App {
             ui.painter().circle_filled(
                 c + vec2(x, 0.),
                 2.,
-                if menu.hovered() { GREEN } else { INK },
+                if menu.hovered() { accent() } else { INK },
             );
         }
         Popup::from_toggle_button_response(&menu)
@@ -1303,7 +1303,7 @@ impl App {
                 ui.spacing_mut().scroll = eframe::egui::style::ScrollStyle::solid();
                 ui.spacing_mut().scroll.bar_width = 5.;
                 ui.spacing_mut().scroll.bar_inner_margin = 0.;
-                ui.visuals_mut().widgets.inactive.bg_fill = GREEN;
+                ui.visuals_mut().widgets.inactive.bg_fill = accent();
                 ScrollArea::vertical()
                     .id_salt("recorder")
                     .max_height(height)
@@ -1355,7 +1355,7 @@ impl App {
                 .collect();
                 ui.painter().add(Shape::line(
                     points,
-                    Stroke::new(1.6, if r.hovered() { GREEN } else { INK }),
+                    Stroke::new(1.6, if r.hovered() { accent() } else { INK }),
                 ));
                 if r.on_hover_text(if i == 0 { "Undo" } else { "Redo" })
                     .clicked()
@@ -1370,7 +1370,7 @@ impl App {
         let can_save = self.dirty() || self.editor.saved.is_none();
         let save = rect(o, 480., 14., 100., 26.);
         ui.painter()
-            .rect_filled(save, 2, if can_save { GREEN } else { SELECTED });
+            .rect_filled(save, 2, if can_save { accent() } else { accent_fill() });
         text(ui, save.center(), Align2::CENTER_CENTER, "SAVE", 12., BLACK);
         if (hit(ui, save, "save")
             .on_hover_text("Save to the local library")

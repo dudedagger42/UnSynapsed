@@ -534,7 +534,7 @@ impl Dialog {
                     ui.label(format!("· {name}"));
                 }
                 if inv.active == slot {
-                    ui.colored_label(GREEN, "Active");
+                    ui.colored_label(accent(), "Active");
                 }
                 if stored.is_some()
                     && inv.capacity > 1
@@ -588,7 +588,7 @@ impl Dialog {
                                 caption(ui, format!("· {name}"));
                             }
                             if entry.id == maps.active {
-                                ui.colored_label(GREEN, "Active");
+                                ui.colored_label(accent(), "Active");
                             } else if !inv.driver && ui.button("Switch keymap").clicked() {
                                 request = Some(Request::Keymaps(inv.clone(), Some((maps.clone(), entry.id))));
                             }
@@ -667,7 +667,7 @@ pub(in crate::ui) fn summary(ui: &mut Ui, p: &Product, review: &Review) -> bool 
     }
     let missing = review.missing().cloned().collect::<Vec<_>>();
     if !missing.is_empty() {
-        ui.colored_label(GREEN, format!("Upload {} new macros", missing.len()));
+        ui.colored_label(accent(), format!("Upload {} new macros", missing.len()));
         for name in &missing {
             ui.label(name);
             let keep = review.earlier_copies(name);

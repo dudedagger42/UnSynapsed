@@ -68,7 +68,7 @@ pub(super) fn paint(ctx: &Context) {
         return;
     }
     let painter = ctx.layer_painter(r.layer_id);
-    for (width, color) in [(3., BLACK), (1.5, GREEN)] {
+    for (width, color) in [(3., BLACK), (1.5, accent())] {
         painter.rect_stroke(
             rect.expand(1.5),
             4,

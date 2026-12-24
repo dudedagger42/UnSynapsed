@@ -44,7 +44,7 @@ impl Target {
                         .as_deref()
                         .unwrap_or("Press the destination key in this window."),
                 )
-                .color(GREEN),
+                .color(accent()),
             );
             ui.ctx()
                 .request_repaint_after(std::time::Duration::from_millis(250));
@@ -173,7 +173,7 @@ impl App {
                 if a.started.is_some() {
                     ui.heading(
                         RichText::new(format!("Recording  ·  {} events", a.events.len()))
-                            .color(GREEN),
+                            .color(accent()),
                     );
                     ui.label(format!(
                         "Press {key} to stop, then choose the destination key."

@@ -222,7 +222,7 @@ impl Editor {
                     &b.label,
                     shape.width(),
                     true,
-                    if hover || checked { GREEN } else { INK },
+                    if hover || checked { accent() } else { INK },
                 );
                 ui.painter()
                     .with_clip_rect(ui.clip_rect().intersect(shape))
@@ -290,7 +290,7 @@ impl Editor {
                 ui.painter().line_segment([c - vec2(104., 0.), c + vec2(104., 0.)], Stroke::new(2., EDGE));
                 for n in 1..=3 {
                     let pt = c + vec2((n as f32 - 2.) * 104., 0.);
-                    ui.painter().circle_filled(pt, 13., if step >= n { GREEN } else { SOFT });
+                    ui.painter().circle_filled(pt, 13., if step >= n { accent() } else { SOFT });
                     text(ui, pt, Align2::CENTER_CENTER, n, 14., BG);
                 }
                 if completed {
@@ -304,7 +304,7 @@ impl Editor {
                     self.monitor(ui, p, images, true, true);
                 }
                 let name = self.selected_label(p);
-                ui.label(RichText::new(if name.is_empty() { "—" } else { name }).color(GREEN).size(28.));
+                ui.label(RichText::new(if name.is_empty() { "—" } else { name }).color(accent()).size(28.));
                 ui.label(if selecting {
                     "Press the key you want to calibrate or click it on the keyboard. Then select Next."
                 } else if self.stopping {

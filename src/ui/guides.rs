@@ -159,7 +159,8 @@ impl Guide {
                 pos(x as f32, ratio(x) as f32)
             })
             .collect();
-        ui.painter().add(Shape::line(curve, Stroke::new(2., GREEN)));
+        ui.painter()
+            .add(Shape::line(curve, Stroke::new(2., accent())));
         if let Some(p) = r.hover_pos() {
             self.probe = ((p.x - area.left()) / area.width() * 100.).clamp(0., 100.);
         }
@@ -174,7 +175,7 @@ impl Guide {
                     Sense::drag(),
                 );
                 ui.painter()
-                    .circle_filled(p, 5., if response.hovered() { INK } else { GREEN });
+                    .circle_filled(p, 5., if response.hovered() { INK } else { accent() });
                 if response.dragged()
                     && let Some(at) = response.interact_pointer_pos()
                 {
@@ -200,7 +201,7 @@ impl Guide {
         line(ui, pos(self.probe, 1.), p, INK);
         ui.painter().circle_filled(p, 4., INK);
         ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new(format!("{:.0} IPS   ·   {y:.2}×", self.probe)).color(GREEN));
+            ui.label(RichText::new(format!("{:.0} IPS   ·   {y:.2}×", self.probe)).color(accent()));
             caption(ui, "Preview only");
             if custom && small(ui, "Reset curve").clicked() {
                 self.custom = Points::preset(0);
@@ -225,7 +226,7 @@ impl Guide {
                 ui.set_width((screen.width() - 48.).clamp(250., 465.));
                 if let Some(b) = spot {
                     let paint = ui.painter().with_clip_rect(screen);
-                    paint.rect_stroke(b, 4, Stroke::new(1.5, GREEN), StrokeKind::Inside);
+                    paint.rect_stroke(b, 4, Stroke::new(1.5, accent()), StrokeKind::Inside);
                 }
                 ui.add_space(8.);
                 heading(ui, title);
@@ -252,7 +253,7 @@ impl Guide {
                         ui.painter().circle_filled(
                             b.center(),
                             3.5,
-                            if i == self.step { GREEN } else { EDGE },
+                            if i == self.step { accent() } else { EDGE },
                         );
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {

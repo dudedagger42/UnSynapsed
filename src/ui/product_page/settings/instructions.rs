@@ -235,7 +235,7 @@ fn line(ui: &mut Ui, data: &[&str], title: bool) {
         for (col, &cell) in columns.iter_mut().zip(data) {
             col.add(
                 Label::new(if title {
-                    RichText::new(cell.to_uppercase()).size(13.).color(GREEN)
+                    RichText::new(cell.to_uppercase()).size(13.).color(accent())
                 } else {
                     RichText::new(cell)
                 })

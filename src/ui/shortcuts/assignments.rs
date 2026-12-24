@@ -654,7 +654,7 @@ impl App {
         self.shortcuts.inline.mouse6_target =
             (!local && playback::Session::supports_button6()).then_some(model);
         if let Some(l) = &self.shortcuts.inline.link {
-            ui.colored_label(GREEN, self.shortcut_title(&l.action));
+            ui.colored_label(accent(), self.shortcut_title(&l.action));
             #[cfg(target_os = "linux")]
             if crate::hotkeys::wayland::session()
                 && l.action.portal_kind().is_some()
@@ -860,11 +860,11 @@ impl App {
             match layout(&seq.steps) {
                 Ok(Layout::Sequence) => {
                     *method = Playback::Once;
-                    ui.colored_label(GREEN, "One command per press");
+                    ui.colored_label(accent(), "One command per press");
                 }
                 Ok(Layout::Phased) => {
                     *method = Playback::Once;
-                    ui.colored_label(GREEN, "Press, hold and release");
+                    ui.colored_label(accent(), "Press, hold and release");
                     if !can_hold {
                         caption(ui, "Choose a control that can be held.");
                         return None;

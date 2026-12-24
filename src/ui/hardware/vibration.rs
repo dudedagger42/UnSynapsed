@@ -68,15 +68,15 @@ pub(super) fn editor(ui: &mut Ui, pid: u16, p: &mut Profile) {
         }
     }
     let at = pt((f32::from(*upper) - 20.) / 180., f32::from(*gain) / 100.);
-    let green = egui::Color32::from_rgb(68, 214, 44);
+    let ink = accent();
     painter.rect_filled(
         egui::Rect::from_two_pos(b.left_bottom(), at),
         0.,
-        green.gamma_multiply(0.24),
+        ink.gamma_multiply(0.24),
     );
-    painter.line_segment([b.left_top() + vec2(0., at.y - b.top()), at], (2., green));
-    painter.line_segment([at, egui::pos2(at.x, b.bottom())], (2., green));
-    painter.circle_filled(at, 5., green);
+    painter.line_segment([b.left_top() + vec2(0., at.y - b.top()), at], (2., ink));
+    painter.line_segment([at, egui::pos2(at.x, b.bottom())], (2., ink));
+    painter.circle_filled(at, 5., ink);
     ui.add_space(8.);
     ui.label("Upper frequency");
     amount(ui, "upper", upper, 20..=200, 1, " Hz", true);

@@ -40,6 +40,8 @@ pub(super) struct Navigation {
     pub lighting_request: Option<bool>,
     pub game_lighting: bool,
     pub game_request: Option<bool>,
+    /// A new accent color to save. The inner `None` is the default.
+    pub accent_request: Option<Option<[u8; 3]>>,
     next: Option<Destination>,
 }
 impl Navigation {
@@ -377,7 +379,7 @@ impl crate::soft::Shell for Window {
 impl Window {
     fn frame_ui(&mut self, root: &mut Ui) {
         let start = Instant::now();
-        let (next, lighting, games, tabs, order, places) = self.foreground(|a| {
+        let (next, lighting, games, accent, tabs, order, places) = self.foreground(|a| {
             if let Some((unit, _)) = a.devices.current {
                 root.push_id(unit, |ui| a.frame_ui(ui));
             } else {
@@ -387,6 +389,7 @@ impl Window {
                 a.devices.next.take(),
                 a.devices.lighting_request.take(),
                 a.devices.game_request.take(),
+                a.devices.accent_request.take(),
                 a.desk.tabs.take_changes(),
                 a.desk.tabs.take_order(),
                 a.desk.places.take_changes(),
@@ -438,6 +441,12 @@ impl Window {
             if !self.primary.run(|| self.main.save_game_lighting(enabled)) && self.active.is_some()
             {
                 self.foreground(|app| app.info("Could not save the game lighting preference."));
+            }
+            root.ctx().request_repaint();
+        }
+        if let Some(rgb) = accent {
+            if !self.primary.run(|| self.main.save_accent(rgb)) && self.active.is_some() {
+                self.foreground(|app| app.info("Could not save the accent color."));
             }
             root.ctx().request_repaint();
         }

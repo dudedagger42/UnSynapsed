@@ -27,9 +27,9 @@ pub(super) fn rotation(ui: &mut Ui, on: &mut bool, degrees: &mut i8) {
         painter.arrow(
             origin,
             Vec2::angled((f32::from(*degrees) - 90.).to_radians()) * 78.,
-            Stroke::new(2., GREEN),
+            Stroke::new(2., accent()),
         );
-        painter.circle_filled(origin, 4., GREEN);
+        painter.circle_filled(origin, 4., accent());
     });
 }
 
@@ -159,7 +159,7 @@ pub(super) fn dynamic(ui: &mut Ui, v: &mut Dynamic) {
                 pos(x, f(x.into()) as f32)
             })
             .collect();
-        let color = if v.enabled && ui.is_enabled() { GREEN } else { SOFT };
+        let color = if v.enabled && ui.is_enabled() { accent() } else { SOFT };
         paint
             .with_clip_rect(graph.expand(1.))
             .add(Shape::line(line, Stroke::new(2., color)));

@@ -218,7 +218,7 @@ fn routing(
             Align2::LEFT_CENTER,
             "ROUTING",
             FontId::proportional(15.),
-            GREEN,
+            accent(),
         );
     }
     for bus in 0..2 {
@@ -292,7 +292,7 @@ pub(super) fn meter(ui: &mut Ui, peak: u8) {
             if peak >= 99 {
                 Color32::LIGHT_RED
             } else {
-                GREEN
+                accent()
             },
         );
     }
