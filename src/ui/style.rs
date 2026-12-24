@@ -34,14 +34,19 @@ pub(super) fn workspace_rect(bounds: Rect) -> Rect {
 
 pub(super) fn scroll_page(ui: &mut Ui, id: impl AsIdSalt, contents: impl FnOnce(&mut Ui)) {
     // Keep the scrollbar and scroll input at window size, even in the gutters.
+    // Only the strip that resizes the window lies outside the scrollbar.
+    let margin = ui.spacing().scroll.bar_outer_margin;
+    ui.spacing_mut().scroll.bar_outer_margin = super::window::RESIZE_EDGE;
     ScrollArea::vertical()
         .id_salt(id)
         .auto_shrink([false, false])
         .show(ui, |ui| {
+            ui.spacing_mut().scroll.bar_outer_margin = margin;
             let bounds = workspace_rect(ui.max_rect());
             ui.scope_builder(UiBuilder::new().max_rect(bounds), contents);
             super::focus::reveal(ui);
         });
+    ui.spacing_mut().scroll.bar_outer_margin = margin;
 }
 
 pub(super) const BG: Color32 = Color32::from_gray(34);

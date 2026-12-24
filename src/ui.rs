@@ -2057,6 +2057,7 @@ impl App {
         let ctx = root.ctx().clone();
         let r = root.max_rect();
         root.painter().rect_filled(r, 0, BG);
+        window::resize_edges(&ctx, r);
         self.reopen_tab();
         // The Studio has no row of sub-tabs and uses that space itself.
         let top = r.top()
@@ -2181,15 +2182,6 @@ impl App {
         {
             egui_toast(&ctx, &self.msg);
             ctx.request_repaint_after(Duration::from_millis(250));
-        }
-        if !ctx.input(|i| i.viewport().maximized.unwrap_or(false)) {
-            let b = Rect::from_min_size(r.max - Vec2::splat(15.), Vec2::splat(15.));
-            let handle = root
-                .interact(b, Id::new("resize"), Sense::drag())
-                .on_hover_cursor(CursorIcon::ResizeNwSe);
-            if handle.drag_started() {
-                ctx.send_viewport_cmd(ViewportCommand::BeginResize(ResizeDirection::SouthEast));
-            }
         }
         if let Some(upload) = &self.hardware.oled_progress {
             Modal::new(Id::new("oled-progress")).show(root.ctx(), |ui| {
