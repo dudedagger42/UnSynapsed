@@ -225,7 +225,11 @@ impl App {
         }
         let editing = matches!(
             self.page,
-            Screen::GamerRoom | Screen::Shortcuts | Screen::Games | Screen::LinkedDevices
+            Screen::GamerRoom
+                | Screen::Modules
+                | Screen::Shortcuts
+                | Screen::Games
+                | Screen::LinkedDevices
         ) || self.desk.games_open;
         for &pid in &self.hardware.connected {
             if self.studio.panels.contains_key(&pid)
