@@ -163,7 +163,7 @@ pub(super) fn failures(pid: u16) -> u8 {
 /// that select custom mode again read a zone before every changed frame, so
 /// another controller is still noticed and the full check can be rarer.
 pub(super) fn full_check(pid: u16) -> Duration {
-    Duration::from_secs(if again(pid).is_some() { 4 } else { 1 })
+    Duration::from_secs(if again(pid).is_some() { 10 } else { 1 })
 }
 pub(super) struct Levels {
     pub(super) override_level: Option<u8>,

@@ -16,6 +16,15 @@ use windows_sys::Win32::{
     Foundation::DEVPROPKEY,
 };
 
+/// Windows gives this container to everything built into the computer, such as
+/// a laptop's own keyboard.
+const BUILT_IN: [u8; 16] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255,
+];
+
+pub(super) fn interface_location(path: &str) -> Result<[u8; 16]> {
+    Node::locate(&instance_id(path)?)?.location()
+}
 pub(super) fn interface_container(path: &str) -> Result<[u8; 16]> {
     Node::locate(&instance_id(path)?)?.container()
 }
@@ -117,15 +126,16 @@ impl Node {
         Ok(u64::from_le_bytes(date))
     }
     pub(super) fn container(&self) -> Result<[u8; 16]> {
+        let id = self.location()?;
+        ensure!(id != BUILT_IN, "Missing physical device identity");
+        Ok(id)
+    }
+    /// The container, or [`BUILT_IN`] for a device inside the computer.
+    /// Tells one product from another only together with its product ID.
+    pub(super) fn location(&self) -> Result<[u8; 16]> {
         let (id, n) = self.property::<16>(&DEVPKEY_Device_ContainerId, DEVPROP_TYPE_GUID)?;
         ensure!(
-            n == 16
-                && id != [0; 16]
-                && id != [255; 16]
-                && id
-                    != [
-                        0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255
-                    ],
+            n == 16 && id != [0; 16] && id != [255; 16],
             "Missing physical device identity"
         );
         Ok(id)

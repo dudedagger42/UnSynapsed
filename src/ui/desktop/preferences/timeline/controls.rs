@@ -503,7 +503,7 @@ mod tests {
     }
 
     #[test]
-    fn the_light_up_button_is_always_in_view_and_says_why_it_is_off() {
+    fn the_apply_button_is_always_in_view_and_says_why_it_is_off() {
         let ctx = Context::default();
         let mut app = App::workspace(&ctx);
         app.page = Screen::GamerRoom;
@@ -578,7 +578,7 @@ mod tests {
                     })
                 };
                 let case = format!("{w}x{h} live {live} {blocked:?}");
-                let (button, clip) = find("Light up devices").expect(&case);
+                let (button, clip) = find("Apply").expect(&case);
                 assert!(
                     size.contains_rect(button) && clip.contains_rect(button),
                     "{case}"

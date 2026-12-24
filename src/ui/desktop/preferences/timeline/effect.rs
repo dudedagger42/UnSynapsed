@@ -90,7 +90,7 @@ impl Editor {
                     }
                 });
             }
-            self.colors.show(ui, l, self.position);
+            self.colors.show(ui, l);
             ui.add_space(6.);
         }
         if !matches!(k, Kind::Static | Kind::Battery) {

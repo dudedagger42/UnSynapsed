@@ -1,5 +1,5 @@
-//! Layer controls and a draggable, time-scaled preview. Playing the timeline
-//! in the editor only repaints the swatches. Live output is an explicit action.
+//! Layer controls and a preview that always plays. The preview only repaints
+//! the swatches. Live output is an explicit action.
 use super::*;
 mod art;
 mod canvas;
@@ -14,72 +14,21 @@ use crate::ui::studio::{RoomDevice, RoomState, UNSUPPORTED};
 type Zones = BTreeMap<Output, Vec<(u8, &'static str)>>;
 use std::time::Instant;
 
-#[derive(Clone, Copy, PartialEq)]
-enum Handle {
-    Start,
-    End,
-    Slide,
-    Order,
-}
-impl Handle {
-    fn hit(pos: Pos2, clip: Rect, left: Rect) -> Option<Self> {
-        if left.contains(pos) {
-            return Some(Self::Order);
-        }
-        if !clip.expand(2.).contains(pos) {
-            return None;
-        }
-        let grip = (clip.width() * 0.28).min(6.);
-        Some(if pos.x <= clip.left() + grip {
-            Self::Start
-        } else if pos.x >= clip.right() - grip {
-            Self::End
-        } else {
-            Self::Slide
-        })
-    }
-    fn cursor(self, drag: bool) -> CursorIcon {
-        match self {
-            Self::Start | Self::End => CursorIcon::ResizeHorizontal,
-            _ if drag => CursorIcon::Grabbing,
-            _ => CursorIcon::Grab,
-        }
-    }
-}
-#[derive(Clone, Copy)]
-struct Drag {
-    source: usize,
-    start: u32,
-    end: u32,
-    mode: Handle,
-}
-impl Drag {
-    fn apply(self, l: &mut Layer, dx: f32, length: u32) {
-        let shift = |point: u32| (point as f32 + dx).round().clamp(0., length as f32) as u32;
-        match self.mode {
-            Handle::Start => l.start = shift(self.start).min(self.end - 1),
-            Handle::End => l.end = shift(self.end).max(self.start + 1),
-            Handle::Slide => {
-                let duration = self.end - self.start;
-                l.start = shift(self.start).min(length - duration);
-                l.end = l.start + duration;
-            }
-            Handle::Order => {}
-        }
-    }
-}
+/// How often the preview moves, in front of other windows or behind them.
+const PREVIEW: Duration = Duration::from_millis(33);
+
 pub(super) struct Editor {
     name: String,
     selected: usize,
     position: u32,
     draft: Timeline,
-    animation: Option<(Instant, u32)>,
+    /// When the preview began.
+    since: Instant,
     loaded: Option<String>,
     origin: Option<Output>,
     pending: Option<controls::Intent>,
     leave: bool,
     files: Option<Box<files::Transfer>>,
-    moving: Option<Drag>,
     history: Vec<Edit>,
     redo: Vec<Edit>,
     edit_start: Option<Edit>,
@@ -92,7 +41,6 @@ pub(super) struct Editor {
     canvas: canvas::Canvas,
     rack: rack::Rack,
     colors: colors::Stops,
-    tracks: bool,
     /// What the devices were last asked to play from here.
     sent: Option<Sent>,
     /// The draft that waits for the user to allow a takeover.
@@ -224,7 +172,7 @@ fn power(ui: &mut Ui, label: &str, width: f32, enabled: bool) -> Response {
 fn power_bar(ui: &mut Ui, bar: Rect, room: &Room<'_>, asks: &mut Vec<Ask>) -> f32 {
     let mut ui = child(ui, bar, "studio-power");
     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-        let play = power(ui, "Light up devices", 146., room.blocked.is_none());
+        let play = power(ui, "Apply", 110., room.blocked.is_none());
         if play
             .on_hover_text("Play this on every device marked Ready. Stored lighting isn't changed.")
             .clicked()
@@ -272,13 +220,12 @@ impl Default for Editor {
             selected: 0,
             position: 0,
             draft: Self::blank(),
-            animation: Some((Instant::now(), 0)),
+            since: Instant::now(),
             loaded: None,
             origin: None,
             pending: None,
             leave: false,
             files: None,
-            moving: None,
             history: Vec::new(),
             redo: Vec::new(),
             edit_start: None,
@@ -288,7 +235,6 @@ impl Default for Editor {
             canvas: Default::default(),
             rack: Default::default(),
             colors: Default::default(),
-            tracks: false,
             sent: None,
             asked: None,
             wanted: false,
@@ -311,7 +257,6 @@ impl Editor {
             name: name.into(),
             loaded: (!name.is_empty()).then(|| name.to_owned()),
             draft: t,
-            tracks: self.tracks,
             sent: self.sent.take(),
             canvas: std::mem::take(&mut self.canvas),
             desk: std::mem::take(&mut self.desk),
@@ -332,15 +277,6 @@ impl Editor {
             self.history.push(old);
             self.redo.clear();
         }
-    }
-    fn resize(&mut self, length: u32) {
-        let old = self.draft.length;
-        for l in &mut self.draft.layers {
-            let scaled = |x: u32| (u64::from(x) * u64::from(length) / u64::from(old)) as u32;
-            l.start = scaled(l.start).min(length - 1);
-            l.end = scaled(l.end).clamp(l.start + 1, length);
-        }
-        self.draft.length = length;
     }
     /// True when the draft was replaced from the history.
     fn step(&mut self, undo: bool, redo: bool) -> bool {
@@ -419,7 +355,7 @@ impl Editor {
     fn edit_bar(&mut self, ui: &mut Ui) -> (bool, bool) {
         let mut step = (false, false);
         ui.add_space(8.);
-        let free = self.moving.is_none() && self.edit_start.is_none() && keys_free(ui);
+        let free = self.edit_start.is_none() && keys_free(ui);
         let keys = |ui: &Ui, m, k| free && ui.input_mut(|i| i.consume_key(m, k));
         let redo = keys(ui, Modifiers::COMMAND | Modifiers::SHIFT, Key::Z)
             || keys(ui, Modifiers::COMMAND, Key::Y);
@@ -507,98 +443,13 @@ impl Editor {
             self.aim(target, room);
         }
     }
-    fn play_bar(&mut self, ui: &mut Ui) {
-        let playing = self.animation.is_some();
-        let (r, hit) = ui.allocate_exact_size(vec2(30., 26.), Sense::click());
-        let p = ui.painter();
-        let ink = if hit.hovered() { Color32::WHITE } else { INK };
-        if hit.hovered() {
-            p.rect_filled(r, 6, Color32::from_gray(46));
-        }
-        let c = r.center();
-        if playing {
-            for x in [-3.5, 3.5] {
-                let bar = Rect::from_center_size(c + vec2(x, 0.), vec2(3.5, 12.));
-                p.rect_filled(bar, 1, ink);
-            }
-        } else {
-            let points = vec![c + vec2(-4., -6.5), c + vec2(7., 0.), c + vec2(-4., 6.5)];
-            p.add(Shape::convex_polygon(points, ink, Stroke::NONE));
-        }
-        if hit
-            .on_hover_text(if playing {
-                "Pause the preview"
-            } else {
-                "Play the preview"
-            })
-            .clicked()
-        {
-            self.animation = (!playing).then(|| (Instant::now(), self.position));
-        }
-        ui.label(
-            RichText::new(format!(
-                "{:.1} / {:.1} s",
-                self.position as f32 / 1000.,
-                self.draft.length as f32 / 1000.
-            ))
-            .size(12.5)
-            .color(SOFT),
-        );
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let label = if self.tracks {
-                "Hide timeline"
-            } else {
-                "Timeline"
-            };
-            if ui.button(label).clicked() {
-                self.tracks = !self.tracks;
-            }
-            if self.tracks {
-                let mut seconds = f64::from(self.draft.length) / 1000.;
-                if ui
-                    .add(
-                        DragValue::new(&mut seconds)
-                            .range(0.1..=300.)
-                            .speed(0.05)
-                            .fixed_decimals(1)
-                            .suffix(" s"),
-                    )
-                    .changed()
-                {
-                    self.resize((seconds * 1000.).round() as u32);
-                }
-                ui.label(RichText::new("Loop length").size(13.).color(SOFT));
-                return;
-            }
-            let (r, hit) = ui.allocate_exact_size(
-                vec2((ui.available_width() - 6.).max(16.), 26.),
-                Sense::click_and_drag(),
-            );
-            let track = Rect::from_center_size(r.center(), vec2(r.width() - 12., 4.));
-            let last = self.draft.length - 1;
-            if (hit.dragged() || hit.clicked())
-                && let Some(at) = hit.interact_pointer_pos()
-            {
-                let part = ((at.x - track.left()) / track.width()).clamp(0., 1.);
-                self.animation = None;
-                self.position = (part * last as f32).round() as u32;
-            }
-            let x = lerp(track.x_range(), self.position as f32 / last.max(1) as f32);
-            let p = ui.painter();
-            p.rect_filled(track, 2, Color32::from_gray(48));
-            p.rect_filled(track.with_max_x(x), 2, GREEN.gamma_multiply(0.7));
-            p.circle_filled(pos2(x, track.center().y), 5., INK);
-        });
-    }
     fn draw(&mut self, ui: &mut Ui, room: &Room<'_>) -> Vec<Ask> {
         soften(ui);
         let mut asks = Vec::new();
-        if let Some((since, at)) = self.animation {
-            self.position = ((u128::from(at) + since.elapsed().as_millis())
-                % u128::from(self.draft.length)) as u32;
-            // Nobody watches the preview closely behind another window.
-            let wait = if ui.input(|i| i.focused) { 50 } else { 250 };
-            ui.ctx().request_repaint_after(Duration::from_millis(wait));
+        self.position = (self.since.elapsed().as_millis() % u128::from(self.draft.length)) as u32;
+        // Nobody sees a minimized or hidden window.
+        if ui.input(|i| i.viewport().visible() != Some(false)) {
+            ui.ctx().request_repaint_after(PREVIEW);
         }
         let frame = ui.ctx().cumulative_frame_nr();
         if frame > self.seen + 1 {
@@ -667,21 +518,7 @@ impl Editor {
         let (left, rest) = rest.split_left_right_at_x(rest.left() + 236.);
         let (middle, right) = rest.split_left_right_at_x(rest.right() - 262.);
         let middle = middle.shrink2(vec2(gap, 0.));
-        let low = if self.tracks {
-            (74. + self.draft.layers.len() as f32 * 41.).min(all.height() * 0.42)
-        } else {
-            30.
-        };
-        let (stage, strip) = middle.split_top_bottom_at_y(middle.bottom() - low);
-        self.canvas(
-            &mut child(ui, stage.with_max_y(stage.bottom() - gap), "studio-stage"),
-            room,
-        );
-        let mut strip = child(ui, strip, "studio-time");
-        strip.horizontal(|ui| self.play_bar(ui));
-        if self.tracks {
-            self.tracks(&mut strip);
-        }
+        self.canvas(&mut child(ui, middle, "studio-stage"), room);
         side(ui, left, "studio-left", |ui| {
             ScrollArea::vertical()
                 .id_salt("rack")
@@ -754,278 +591,59 @@ impl Editor {
         &self.name
     }
 }
-impl Editor {
-    fn tracks(&mut self, ui: &mut Ui) {
-        let length = self.draft.length;
-        let to_time = |fraction: f32| (fraction.clamp(0., 1.) * length as f32).round() as u32;
-        let rows = self.draft.layers.len();
-        let label = (ui.available_width() * 0.24).clamp(92., 210.);
-        let (r, s) =
-            ui.allocate_exact_size(vec2(ui.available_width(), 28.), Sense::click_and_drag());
-        let range = (r.left() + label)..=r.right().max(r.left() + label + 8.);
-        let x = |ms: u32| lerp(range.clone(), ms as f32 / length as f32);
-        if (s.dragged() || s.clicked())
-            && let Some(p) = s.interact_pointer_pos()
-        {
-            self.animation = None;
-            self.position = to_time((p.x - x(0)) / (x(length) - x(0))).min(length - 1);
-        }
-        ui.painter().text(
-            r.left_center(),
-            Align2::LEFT_CENTER,
-            "",
-            FontId::proportional(13.),
-            SOFT,
-        );
-        for i in 0..=4 {
-            let pos = pos2(x(i * length / 4), r.center().y);
-            ui.painter().text(
-                pos,
-                if i == 4 {
-                    Align2::RIGHT_CENTER
-                } else {
-                    Align2::LEFT_CENTER
-                },
-                format!("{:.2}s", i as f32 * length as f32 / 4000.),
-                FontId::proportional(12.),
-                SOFT,
-            );
-        }
-        let mut reorder = None;
-        let pointer = ui.input(|i| i.pointer.interact_pos());
-        ScrollArea::vertical()
-            .id_salt("tracks")
-            .max_height(240.)
-            .show(ui, |ui| {
-                for (i, l) in self.draft.layers.iter_mut().enumerate() {
-                    ui.push_id(i, |ui| {
-                        let (r, s) = ui.allocate_exact_size(
-                            vec2(ui.available_width(), 35.),
-                            Sense::click_and_drag(),
-                        );
-                        let painter = ui.painter();
-                        painter.rect_filled(
-                            r,
-                            6,
-                            Color32::from_gray(if self.selected == i { 44 } else { 27 }),
-                        );
-                        let left = Rect::from_min_max(r.min, pos2(x(0) - 5., r.bottom()));
-                        for col in [6., 10.] {
-                            for dy in [-6., -2., 2., 6.] {
-                                painter.circle_filled(
-                                    left.left_center() + vec2(col, dy),
-                                    1.35,
-                                    SOFT,
-                                );
-                            }
-                        }
-                        let color = if l.enabled() { INK } else { SOFT };
-                        let name = input_line(ui, &l.name, 14., left.width() - 22., color);
-                        painter.galley(
-                            left.left_center() + vec2(18., -name.size().y / 2.),
-                            name,
-                            color,
-                        );
-                        let clip = Rect::from_min_max(
-                            pos2(x(l.start), r.top() + 4.),
-                            pos2(x(l.end).max(x(l.start) + 1.), r.bottom() - 4.),
-                        );
-                        // Share each edge between its two triangles so anti-aliasing
-                        // never reveals the track beneath the gradient.
-                        let pieces = if l.kind == Kind::Static {
-                            1
-                        } else {
-                            clip.width().clamp(1., 90.) as u32
-                        };
-                        let mut strip = Mesh::default();
-                        for n in 0..=pieces {
-                            let phase = n as f32 / pieces as f32;
-                            let x = clip.left() + clip.width() * phase;
-                            let col = l
-                                .sample(phase, 0, Some((phase * 100.) as u8), phase)
-                                .unwrap_or_default();
-                            let color =
-                                swatch(col).gamma_multiply(if l.enabled() { 0.83 } else { 0.20 });
-                            strip.colored_vertex(pos2(x, clip.top()), color);
-                            strip.colored_vertex(pos2(x, clip.bottom()), color);
-                            if n != 0 {
-                                let i = n * 2;
-                                strip.indices.extend([i - 2, i, i + 1, i - 2, i + 1, i - 1]);
-                            }
-                        }
-                        painter.add(Shape::mesh(strip));
-                        if self.selected == i {
-                            painter.rect_stroke(
-                                clip,
-                                2,
-                                Stroke::new(1., GREEN),
-                                StrokeKind::Inside,
-                            );
-                        }
-                        if self.selected == i && clip.width() > 16. {
-                            for x in [clip.left() + 3., clip.right() - 3.] {
-                                painter.line_segment(
-                                    [pos2(x, clip.top() + 6.), pos2(x, clip.bottom() - 6.)],
-                                    Stroke::new(1.5, Color32::WHITE),
-                                );
-                            }
-                        }
-                        let cursor = x(self.position);
-                        line(
-                            ui,
-                            pos2(cursor, r.top()),
-                            pos2(cursor, r.bottom()),
-                            Color32::WHITE,
-                        );
-                        if s.clicked() || s.drag_started() {
-                            self.selected = i;
-                        }
-                        if let Some(handle) = s.hover_pos().and_then(|p| Handle::hit(p, clip, left))
-                        {
-                            ui.ctx().set_cursor_icon(handle.cursor(false));
-                        }
-                        if s.drag_started_by(PointerButton::Primary)
-                            && let Some(mode) = ui
-                                .input(|input| input.pointer.press_origin())
-                                .and_then(|p| Handle::hit(p, clip, left))
-                        {
-                            self.moving = Some(Drag {
-                                source: i,
-                                start: l.start,
-                                end: l.end,
-                                mode,
-                            });
-                            self.animation = None;
-                        }
-                        if let Some(drag) = self.moving {
-                            if drag.mode == Handle::Order
-                                && let Some(p) = pointer
-                            {
-                                let half = ui.spacing().item_spacing.y * 0.5;
-                                if (p.y >= r.top() - half || i == 0)
-                                    && (p.y < r.bottom() + half || i + 1 == rows)
-                                {
-                                    let below = p.y > r.center().y;
-                                    let y = if below { r.bottom() - 1. } else { r.top() + 1. };
-                                    let gap = i + usize::from(below);
-                                    line(ui, pos2(r.left(), y), pos2(r.right(), y), GREEN);
-                                    reorder =
-                                        Some((drag.source, gap - usize::from(gap > drag.source)));
-                                    let scroll = ui.clip_rect();
-                                    if scroll.intersects(r)
-                                        && (p.y < scroll.top() + 8. || p.y > scroll.bottom() - 8.)
-                                    {
-                                        ui.scroll_to_rect(r.expand(22.), None);
-                                    }
-                                }
-                            }
-                            if drag.source == i && s.dragged() {
-                                if let Some((origin, p)) =
-                                    ui.input(|i| i.pointer.press_origin()).zip(pointer)
-                                {
-                                    drag.apply(
-                                        l,
-                                        (p.x - origin.x) / (x(length) - x(0)) * length as f32,
-                                        length,
-                                    );
-                                }
-                                ui.ctx().set_cursor_icon(drag.mode.cursor(true));
-                            }
-                        }
-                        if s.hovered() && s.hover_pos().is_some_and(|p| left.contains(p)) {
-                            s.on_hover_text(format!("{} · Drag to reorder layers", l.name));
-                        }
-                    });
-                }
-            });
-        if !ui.input(|i| i.pointer.primary_down()) {
-            if let Some((source, dest)) = reorder
-                && ui.input(|i| i.pointer.button_released(PointerButton::Primary))
-                && source != dest
-                && source < rows
-                && dest < rows
-            {
-                let folder = self.draft.layers[dest].folder.clone();
-                self.selected = self.draft.move_layers(
-                    source..source + 1,
-                    dest + usize::from(dest > source),
-                    folder,
-                );
-            }
-            self.moving = None;
-        }
-    }
-}
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn scrubbing_and_dragging_are_local_and_use_the_same_scale() {
-        let mut s = Editor::default();
-        s.draft.layers[0].end = 2000;
-        let ctx = eframe::egui::Context::default();
-        let run = |s: &mut Editor, events: Vec<Event>| {
-            let input = RawInput {
-                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800., 480.))),
-                events,
+    /// Draws the Studio in a window and returns when it wants to draw again.
+    fn wait(e: &mut Editor, focused: bool, minimized: bool) -> Duration {
+        let ctx = Context::default();
+        let mut wait = Duration::MAX;
+        // The first frames of a new window always ask for another one.
+        for _ in 0..8 {
+            let mut input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280., 784.))),
+                focused,
                 ..Default::default()
             };
-            crate::ui::offscreen_frame(&ctx, input, |ui| {
-                ui.set_width(800.);
-                s.tracks(ui);
+            let window = input.viewports.entry(ViewportId::ROOT).or_default();
+            window.minimized = Some(minimized);
+            window.occluded = Some(false);
+            let out = crate::ui::offscreen_frame(&ctx, input, |ui| {
+                let room = Room {
+                    zones: &Zones::new(),
+                    maps: &Default::default(),
+                    devices: &[],
+                    battery: None,
+                    blocked: None,
+                    rivals: None,
+                    live: false,
+                    prefs: &Preferences::default(),
+                    desk: &Default::default(),
+                };
+                e.draw(ui, &room);
             });
-        };
-        let down = |pos, pressed| Event::PointerButton {
-            pos,
-            button: PointerButton::Primary,
-            pressed,
-            modifiers: Modifiers::NONE,
-        };
-        run(&mut s, vec![]);
-        let p = pos2(496., 14.);
-        run(&mut s, vec![Event::PointerMoved(p), down(p, true)]);
-        run(&mut s, vec![down(p, false)]);
-        assert!(s.position.abs_diff(2000) < 100, "{}", s.position);
-        let (p, q) = (pos2(300., 48.), pos2(452., 48.));
-        run(&mut s, vec![Event::PointerMoved(p), down(p, true)]);
-        run(&mut s, vec![Event::PointerMoved(q)]);
-        run(&mut s, vec![down(q, false)]);
-        assert_eq!(
-            (s.draft.layers[0].start, s.draft.layers[0].end),
-            (1000, 3000)
-        );
-    }
-    #[test]
-    fn clips_cannot_be_trimmed_to_zero_or_slid_past_the_loop() {
-        let mut layer = Layer::new(Kind::Wave, 2000);
-        layer.start = 1000;
-        for (mode, delta, start, end) in [
-            (Handle::Start, 2000., 1999, 2000),
-            (Handle::End, -2000., 1000, 1001),
-            (Handle::Slide, -2000., 0, 1000),
-            (Handle::Slide, 4000., 3000, 4000),
-        ] {
-            let mut l = layer.clone();
-            Drag {
-                source: 0,
-                start: layer.start,
-                end: layer.end,
-                mode,
-            }
-            .apply(&mut l, delta, 4000);
-            assert_eq!((l.start, l.end), (start, end));
+            wait = out.viewport_output[&ViewportId::ROOT].repaint_delay;
         }
+        wait
     }
     #[test]
-    fn resizing_to_a_short_loop_keeps_even_tiny_layers_editable() {
-        let mut s = Editor::default();
-        s.draft.layers.push(Layer::new(Kind::Wave, s.draft.length));
-        s.draft.layers[1].start = s.draft.length - 1;
-        let old = s.now();
-        s.resize(100);
-        s.draft.validate().unwrap();
-        assert_eq!(s.draft.layers[1].start, 99);
-        s.remember(old);
-        assert_eq!(s.history.len(), 1);
+    fn the_preview_is_as_smooth_behind_other_windows_and_rests_when_minimized() {
+        for focused in [true, false] {
+            let next = wait(&mut Editor::default(), focused, false);
+            assert!(next <= PREVIEW, "{focused} {next:?}");
+        }
+        assert!(wait(&mut Editor::default(), false, true) > PREVIEW);
+    }
+    #[test]
+    fn stored_clip_times_and_length_survive_the_preview() {
+        let mut t = Editor::blank();
+        t.length = 2500;
+        t.layers[0].start = 300;
+        t.layers[0].end = 1700;
+        let mut e = Editor::default();
+        e.load("Saved", t.clone());
+        wait(&mut e, true, false);
+        assert_eq!(e.draft, t);
+        assert!(e.position < t.length);
     }
 }
