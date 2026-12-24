@@ -486,6 +486,7 @@ impl Drop for Worker {
 const PAIR_POLL: Duration = Duration::from_millis(40);
 const TICK: Duration = Duration::from_secs(1);
 const PRESENCE_INTERVAL: Duration = Duration::from_secs(2);
+const PRESENCE_LIMIT: Duration = Duration::from_secs(10);
 const POWER_INTERVAL: Duration = Duration::from_secs(5);
 const INVENTORY_INTERVAL: Duration = Duration::from_secs(20);
 
@@ -1398,7 +1399,13 @@ impl Session {
     fn background_scan(&mut self) -> Option<Result<Inventory>> {
         let found = if let Some(answer) = &self.presence {
             let found = match answer.try_recv() {
-                Err(TryRecvError::Empty) => return None,
+                Err(TryRecvError::Empty) => {
+                    // A driver that never answers must not end device detection.
+                    if self.last_presence?.elapsed() > PRESENCE_LIMIT {
+                        self.presence = None;
+                    }
+                    return None;
+                }
                 Err(TryRecvError::Disconnected) => {
                     Err(anyhow::anyhow!("USB inventory unavailable"))
                 }

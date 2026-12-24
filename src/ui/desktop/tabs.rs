@@ -312,6 +312,10 @@ impl App {
         Some(self.desk.tabs.memory.clone())
     }
 
+    pub(in crate::ui) fn retry_tab_memory(&mut self) {
+        self.desk.tabs.unsaved = Some(Instant::now());
+    }
+
     fn device_key(&self, pid: u16) -> String {
         let model = PRODUCTS[&pid].model;
         if let Some((unit, _)) = self.devices.current {
@@ -379,7 +383,9 @@ impl App {
         if let Some(destination) = found {
             self.desk.tabs.reopen = None;
             self.open_tab(destination);
-        } else if self.scan.is_none() && idle && since.elapsed() > Duration::from_secs(5) {
+        } else if since.elapsed() > Duration::from_secs(15)
+            || self.scan.is_none() && idle && since.elapsed() > Duration::from_secs(5)
+        {
             self.desk.tabs.reopen = None;
         }
     }

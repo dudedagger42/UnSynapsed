@@ -328,8 +328,11 @@ impl Window {
             a.closing
         });
         let leaving = closing || ctx.input(|i| i.viewport().close_requested());
-        if let Some(memory) = self.foreground(|a| a.take_tab_memory(ctx, leaving)) {
-            self.primary.run(|| self.main.save_tab_memory(memory));
+        if let Some(memory) = self.foreground(|a| a.take_tab_memory(ctx, leaving))
+            && !self.primary.run(|| self.main.save_tab_memory(memory))
+        {
+            // Try again after the usual pause.
+            self.foreground(|a| a.retry_tab_memory());
         }
         self.synchronize(ctx);
         if !closing {

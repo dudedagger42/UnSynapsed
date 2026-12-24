@@ -560,7 +560,7 @@ fn an_unexpected_effect_reply_is_quoted() -> Result<()> {
         .borrow_mut()
         .live
         .insert(5, vec![0, 5, 8, 0, 0, 1, 7, 7, 7]);
-    p.verified = Instant::now() - Duration::from_secs(5);
+    p.verified = Instant::now() - matrix::full_check(0x0226);
     let error = format!("{:#}", p.frame().unwrap_err());
     assert!(error.contains("Zone 5 changed"), "{error}");
     assert!(error.contains("00 05 08 00 00 01 07 07 07"), "{error}");

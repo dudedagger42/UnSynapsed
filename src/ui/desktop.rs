@@ -287,12 +287,13 @@ impl App {
         let ctx = ui.ctx().clone();
         ui.painter().rect_filled(r, 0, BG);
         ui.painter().rect_filled(rect(o, 0., 0., w, 40.), 0, BLACK);
-        let line = if self.page == Screen::GamerRoom {
+        let bottom = if self.page == Screen::GamerRoom {
             82.
         } else {
             124.
         };
-        ui.painter().rect_filled(rect(o, 0., line, w, 2.), 0, BLACK);
+        ui.painter()
+            .rect_filled(rect(o, 0., bottom, w, 2.), 0, BLACK);
         let x = self.workspace_tabs(ui, o, w);
         let max = ui.input(|i| i.viewport().maximized.unwrap_or(false));
         let drag = ui.interact(

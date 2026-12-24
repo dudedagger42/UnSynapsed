@@ -632,7 +632,16 @@ impl App {
     /// True when the open Studio lighting is safe on disk for the next start.
     pub(in crate::ui) fn keep_draft(&mut self) -> bool {
         self.note_draft();
-        self.devices.current.is_none() && self.save_tab_memory(self.desk.tabs.memory.clone())
+        // A draft that cannot be opened again still needs the question.
+        self.devices.current.is_none()
+            && self
+                .desk
+                .tabs
+                .memory
+                .studio
+                .as_ref()
+                .is_none_or(|d| d.timeline.validate().is_ok())
+            && self.save_tab_memory(self.desk.tabs.memory.clone())
     }
 
     pub(in crate::ui) fn save_desk(&mut self, desk: Desk) -> bool {
