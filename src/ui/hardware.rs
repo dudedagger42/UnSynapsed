@@ -729,6 +729,10 @@ impl App {
             Job::Cooling(request) => request.pid,
             Job::Fans(request) => request.pid,
             Job::Boss(_) => crate::product::boss::MODEL,
+            Job::Button(target, Some(_)) => target.pid,
+            Job::Polling(rule) => rule.pid,
+            Job::SampleRate(request, _) => request.pid,
+            Job::Wheel(pid, Some(_)) => *pid,
             _ => return false,
         };
         self.hardware.selected == Some(pid) && self.hardware.recalled()

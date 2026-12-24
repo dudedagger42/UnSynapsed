@@ -909,6 +909,8 @@ pub struct Bank(
     Option<meter::Meter>,
 );
 
+/// How far apart smooth devices may be and still draw in the same round.
+const TOGETHER: Duration = Duration::from_millis(10);
 /// Devices that share one receiver. They take turns, or their replies could
 /// be mistaken for each other.
 struct Line<'a>(Vec<(Output, &'a mut Player)>);
@@ -1233,8 +1235,16 @@ impl Bank {
         }
         self.listen();
         let mut lines = BTreeMap::<u16, Line>::new();
+        // Devices that are almost due join this round. Alone, they would miss
+        // it by a moment and wait for a whole frame more.
+        let soon = Instant::now() + TOGETHER;
         for (&t, p) in &mut self.0 {
-            if !waits(p.due) {
+            let ready = if p.fast() {
+                p.due.is_none_or(|due| due <= soon)
+            } else {
+                !waits(p.due)
+            };
+            if ready {
                 let port = p.link.io.paired_receiver().map_or(p.link.pid, |r| r.0);
                 let line = lines.entry(port).or_insert_with(|| Line(Vec::new()));
                 line.0.push((t, p));

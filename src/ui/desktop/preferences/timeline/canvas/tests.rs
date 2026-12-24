@@ -389,6 +389,13 @@ fn deselecting_lights_nothing_until_lights_are_picked() {
         run(&ctx, &mut e, vec![key(k, m)], m);
         assert_eq!(e.draft.layers.len(), 2, "the layer stays");
         assert!(nothing(&e.draft.layers[0]));
+        // The key is still down.
+        let mut held = key(k, m);
+        if let eframe::egui::Event::Key { repeat, .. } = &mut held {
+            *repeat = true;
+        }
+        run(&ctx, &mut e, vec![held], m);
+        assert_eq!(e.draft.layers.len(), 2);
     }
     for kind in Kind::ALL {
         let mut e = Editor::default();

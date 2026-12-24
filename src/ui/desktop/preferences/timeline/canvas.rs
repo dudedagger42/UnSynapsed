@@ -196,6 +196,19 @@ impl Canvas {
         }
         let ctrl = Modifiers::COMMAND;
         let both = ctrl | Modifiers::SHIFT;
+        // Holding the key after deselecting must not remove the layer too.
+        let held = ui.input(|i| {
+            i.events.iter().any(|e| {
+                matches!(
+                    e,
+                    eframe::egui::Event::Key {
+                        key: Key::Delete | Key::Backspace,
+                        repeat: true,
+                        ..
+                    }
+                )
+            })
+        });
         let key = |m, k| ui.input_mut(|i| i.consume_key(m, k));
         if key(both, Key::F) {
             self.reset_view();
@@ -228,6 +241,7 @@ impl Canvas {
             deselect(layer);
         }
         if !arranging
+            && !held
             && (key(Modifiers::NONE, Key::Delete) || key(Modifiers::NONE, Key::Backspace))
             && t.layers.len() > 1
         {

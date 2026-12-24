@@ -73,6 +73,8 @@ impl Player {
         }
         if let Some(stream) = self.stream.as_mut().or(game.stream.as_mut()) {
             let data = stream.game_image(frame)?;
+            // The scene must send its own color again after the game.
+            self.keyboard.color = None;
             return stream.update(&mut self.link, &self.key, &mut self.zones, data, None, full);
         }
         let count = self.zones.len();
