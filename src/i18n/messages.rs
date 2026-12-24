@@ -1281,4 +1281,45 @@ mod tests {
         assert_eq!(pattern.captures("Other text “Save” (0D/90)!"), None);
         assert!(Pattern::parse("{0}: {1}").is_none());
     }
+
+    #[test]
+    fn studio_messages_translate_around_device_and_effect_names() {
+        Language::German.activate();
+        let device = "Razer BlackWidow V4 Tenkeyless";
+        for (text, expected) in [
+            (
+                format!("Playing “Save”. Not playing on {device}"),
+                trf!("Playing “{0}”. Not playing on {1}", "Save", device),
+            ),
+            (
+                format!("Playing “Save”, but not on every device.\n{device}"),
+                trf!(
+                    "Playing “{0}”, but not on every device.\n{1}",
+                    "Save",
+                    device
+                ),
+            ),
+            (
+                format!("Playing “Save”. Not confirmed by {device}. Check its lights"),
+                trf!(
+                    "Playing “{0}”. Not confirmed by {1}. Check its lights",
+                    "Save",
+                    device
+                ),
+            ),
+        ] {
+            assert_eq!(notice(&text), expected);
+            assert_ne!(expected, text);
+            assert!(expected.contains("Save") && expected.contains(device));
+        }
+        for text in [
+            "This model can't play effects yet.",
+            "Press Apply in Studio to replace its current lighting.",
+            "Razer Chroma is running and can replace these colors. Close Razer software if effects do not stay.",
+            "Apply lighting to Razer Blade (1532:029F)?\n\nSend #FF0000 to the entire keyboard? This replaces the current live effect. The color cannot be read back or restored automatically and may reset on sleep or reconnect. Brightness and onboard profiles stay unchanged.",
+        ] {
+            assert_ne!(notice(text), text);
+        }
+        Language::English.activate();
+    }
 }

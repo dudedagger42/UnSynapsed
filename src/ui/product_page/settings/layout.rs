@@ -387,7 +387,7 @@ pub(super) fn switch_title(ui: &mut Ui, name: &str, on: &mut bool) -> Response {
             ui.label(
                 RichText::new(crate::i18n::uppercase(tr(name)))
                     .size(15.)
-                    .color(GREEN),
+                    .color(accent()),
             );
             field_switch(ui, on, "").on_hover_text(tr(name))
         })

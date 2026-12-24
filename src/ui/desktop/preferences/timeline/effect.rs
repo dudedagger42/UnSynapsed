@@ -27,12 +27,12 @@ fn compass(ui: &mut Ui, angle: &mut u16) {
             let tick = Vec2::angled(std::f32::consts::TAU * i as f32 / 8.) * 21.;
             p.circle_filled(c + tick, 1.2, Color32::from_gray(80));
         }
-        p.line_segment([c - way * 12., c + way * 14.], Stroke::new(2., GREEN));
+        p.line_segment([c - way * 12., c + way * 14.], Stroke::new(2., accent()));
         let tip = c + way * 20.;
         let across = vec2(-way.y, way.x) * 5.;
         p.add(Shape::convex_polygon(
             vec![tip, c + way * 11. + across, c + way * 11. - across],
-            GREEN,
+            accent(),
             Stroke::NONE,
         ));
         hit.on_hover_and_drag_cursor(CursorIcon::PointingHand)
@@ -48,7 +48,7 @@ impl Editor {
     pub(super) fn inspector(&mut self, ui: &mut Ui, room: &Room<'_>) {
         let l = &mut self.draft.layers[self.selected];
         ui.horizontal(|ui| {
-            ui.label(RichText::new(l.kind.label()).size(19.).color(GREEN));
+            ui.label(RichText::new(tr(l.kind.label())).size(19.).color(accent()));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui
                     .small_button(tr("Reset"))
@@ -61,10 +61,13 @@ impl Editor {
         });
         ui.spacing_mut().combo_width = 80.;
         ComboBox::from_id_salt("kind")
-            .selected_text(l.kind.label())
+            .selected_text(tr(l.kind.label()))
             .show_ui(ui, |ui| {
                 for kind in rack::choices() {
-                    if ui.selectable_label(l.kind == kind, kind.label()).clicked() {
+                    if ui
+                        .selectable_label(l.kind == kind, tr(kind.label()))
+                        .clicked()
+                    {
                         l.change(kind);
                         ui.close();
                     }
@@ -205,7 +208,11 @@ impl Editor {
         let length = self.draft.length;
         let l = &mut self.draft.layers[self.selected];
         ui.label(RichText::new(tr("Name")).size(13.).color(SOFT));
-        let name = title_field(ui, &mut l.name, "Layer name", ui.available_width() - 12.);
+        let mut label = layer_label(l).to_owned();
+        let name = title_field(ui, &mut label, "Layer name", ui.available_width() - 12.);
+        if name.changed() {
+            l.name = label;
+        }
         if std::mem::take(&mut self.canvas.rename) {
             name.request_focus();
         }
@@ -215,10 +222,10 @@ impl Editor {
         ui.horizontal(|ui| {
             ui.label(RichText::new(tr("Blend")).size(13.).color(SOFT));
             ComboBox::from_id_salt("blend")
-                .selected_text(format!("{:?}", l.blend))
+                .selected_text(blend_label(l.blend))
                 .show_ui(ui, |ui| {
                     for b in Blend::ALL {
-                        ui.selectable_value(&mut l.blend, b, format!("{b:?}"));
+                        ui.selectable_value(&mut l.blend, b, blend_label(b));
                     }
                 });
         });

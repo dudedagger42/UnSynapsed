@@ -121,7 +121,7 @@ impl App {
                                         ui.label(
                                             RichText::new(tr("SMART DIMMING"))
                                                 .size(15.)
-                                                .color(GREEN),
+                                                .color(accent()),
                                         );
                                         field_switch(ui, &mut on, "").changed()
                                     })
@@ -197,7 +197,7 @@ impl App {
             let free = self.pending.is_none() && !self.stopped;
             let mut change = None;
             if let Some(running) = &current {
-                ui.colored_label(GREEN, trf!("Running · {0}", running.profile));
+                ui.colored_label(accent(), trf!("Running · {0}", running.profile));
                 if ui
                     .add_enabled(free, Button::new(tr("Stop rules")))
                     .clicked()

@@ -161,7 +161,7 @@ impl App {
             }
             for rule in &s.rules {
                 ui.colored_label(
-                    if s.playing() { GREEN } else { SOFT },
+                    if s.playing() { accent() } else { SOFT },
                     playback_label(p, rule),
                 );
             }

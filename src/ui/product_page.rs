@@ -859,7 +859,7 @@ impl App {
                 .width(256.)
                 .selected_text(
                     RichText::new(crate::i18n::uppercase(tr(tabs[self.product.section])))
-                        .color(GREEN),
+                        .color(accent()),
                 )
                 .show_ui(&mut menu, |ui| {
                     for (i, &t) in visible.iter().enumerate() {
@@ -904,7 +904,7 @@ impl App {
             ("product-overview", p.pid),
         );
         let ink = if self.product.section == overview || info.hovered() {
-            GREEN
+            accent()
         } else {
             INK
         };
@@ -1794,15 +1794,15 @@ impl App {
             let col = if !enabled {
                 EDGE
             } else if changed || hover {
-                GREEN
+                accent()
             } else {
                 INK
             };
             if grid {
                 if !shaped {
                     ui.painter()
-                        .rect_filled(r, 3, if changed { SELECTED } else { PANEL });
-                    border(ui, r, 3, if hover { GREEN } else { EDGE });
+                        .rect_filled(r, 3, if changed { accent_fill() } else { PANEL });
+                    border(ui, r, 3, if hover { accent() } else { EDGE });
                 }
                 if !shaped || board.as_ref().is_some_and(boards::Board::labels) {
                     let galley = keycap_line(
@@ -1821,7 +1821,7 @@ impl App {
                     let ink = if !enabled {
                         Color32::from_gray(47)
                     } else if hover {
-                        GREEN
+                        accent()
                     } else {
                         EDGE
                     };
@@ -2724,7 +2724,7 @@ impl App {
                     return;
                 }
                 if let Some(rule) = saved {
-                    ui.colored_label(GREEN, rule.summary());
+                    ui.colored_label(accent(), rule.summary());
                     caption(ui, tr("Saving another assignment here will replace this local action."));
                 }
                 ui.separator();
@@ -2828,7 +2828,7 @@ impl App {
                         enabled,
                         Button::new(RichText::new(label).color(if enabled { BLACK } else { SOFT }))
                             .min_size(vec2(121., 26.))
-                            .fill(if enabled { GREEN } else { TILE }),
+                            .fill(if enabled { accent() } else { TILE }),
                     )
                 }).inner;
                 let save_button = if let Some(reason) = blocked {
@@ -3706,7 +3706,7 @@ mod tests {
                 .shapes
                 .iter()
                 .find_map(|s| match &s.shape {
-                    Shape::Rect(r) if r.fill == GREEN => Some(r.rect),
+                    Shape::Rect(r) if r.fill == accent() => Some(r.rect),
                     _ => None,
                 })
                 .unwrap();

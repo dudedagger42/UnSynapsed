@@ -75,10 +75,10 @@ impl App {
         };
         let r = bounds(right, width);
         let highlight = open || button.hovered() || button.has_focus();
-        let ink = if highlight { GREEN } else { INK };
+        let ink = if highlight { accent() } else { INK };
         ui.painter()
-            .rect_filled(r, 2, if open { SELECTED } else { BG });
-        border(ui, r, 2, if highlight { GREEN } else { EDGE });
+            .rect_filled(r, 2, if open { accent_fill() } else { BG });
+        border(ui, r, 2, if highlight { accent() } else { EDGE });
         if open {
             label(ui, &self.artwork, current, r.left_center(), ink);
         } else {
@@ -138,7 +138,7 @@ impl App {
                                     ui.painter().rect_filled(
                                         row,
                                         2,
-                                        if selected { SELECTED } else { BG },
+                                        if selected { accent_fill() } else { BG },
                                     );
                                 }
                                 let left = pos2(r.left(), row.center().y);
@@ -147,7 +147,7 @@ impl App {
                                     &self.artwork,
                                     lang,
                                     left,
-                                    if selected || active { GREEN } else { INK },
+                                    if selected || active { accent() } else { INK },
                                 );
                                 if response.clicked() {
                                     if !selected {

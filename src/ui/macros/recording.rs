@@ -188,7 +188,7 @@ impl App {
                                     if take.active() {
                                         Color32::LIGHT_RED
                                     } else {
-                                        GREEN
+                                        accent()
                                     },
                                     "●",
                                 );

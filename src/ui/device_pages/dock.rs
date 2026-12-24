@@ -39,7 +39,7 @@ impl App {
                 let left = |ui: &mut Ui, light: &mut Light, p: &mut crate::model::LightOptions| {
                     card(ui, |ui| {
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new(tr("BRIGHTNESS")).size(15.).color(GREEN));
+                            ui.label(RichText::new(tr("BRIGHTNESS")).size(15.).color(accent()));
                             let mut on = !light.disabled;
                             field_switch(ui, &mut on, "");
                             light.disabled = !on;

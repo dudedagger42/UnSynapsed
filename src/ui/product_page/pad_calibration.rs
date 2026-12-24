@@ -181,7 +181,7 @@ impl Editor {
                 let step = rect.width() / last as f32;
                 for i in 0..last {
                     let pos = rect.left_center() + vec2((i as f32 + 0.5) * step, 0.);
-                    let color = if i <= s.step { GREEN } else { EDGE };
+                    let color = if i <= s.step { accent() } else { EDGE };
                     if i != 0 {
                         ui.painter()
                             .line_segment([pos - vec2(step - 12., 0.), pos - vec2(12., 0.)], Stroke::new(1., color));
@@ -269,7 +269,7 @@ fn stick(ui: &mut Ui, pos: Option<[f32; 2]>, step: Option<usize>) {
         }
     }
     if let Some([x, y]) = pos {
-        p.circle_filled(c + vec2(x, y) * (69. / x.hypot(y).max(1.)), 5., GREEN);
+        p.circle_filled(c + vec2(x, y) * (69. / x.hypot(y).max(1.)), 5., accent());
     }
 }
 fn trigger_meter(ui: &mut Ui, s: State) {
@@ -281,7 +281,7 @@ fn trigger_meter(ui: &mut Ui, s: State) {
         (0..=48).map(|i| point(i as f32 / 48.)).collect(),
         Stroke::new(10., EDGE),
     ));
-    p.circle_filled(point(s.pressure), 6., GREEN);
+    p.circle_filled(point(s.pressure), 6., accent());
     let secs = if s.step == 0 { 2. } else { 3. };
     text(
         ui,
@@ -289,6 +289,6 @@ fn trigger_meter(ui: &mut Ui, s: State) {
         Align2::CENTER_CENTER,
         format!("{:.1} s", secs * (1. - s.progress)),
         19.,
-        if s.progress > 0. { GREEN } else { INK },
+        if s.progress > 0. { accent() } else { INK },
     );
 }

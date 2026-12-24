@@ -169,7 +169,7 @@ impl Welcome {
                 let (header, _) =
                     ui.allocate_exact_size(vec2(ui.available_width(), 38.), Sense::hover());
                 let icon = header.left_center() + vec2(19., 0.);
-                ui.painter().circle_filled(icon, 18., GREEN);
+                ui.painter().circle_filled(icon, 18., accent());
                 text(ui, icon, Align2::CENTER_CENTER, "US", 16., BLACK);
                 let picker = app.language_menu(ui, header.right_center());
                 let title = trf!("Welcome to {0}", crate::APP_NAME);
@@ -333,7 +333,7 @@ impl Welcome {
     fn choose_source(&mut self, ui: &mut Ui) {
         if let Some(path) = &self.detected {
             ui.horizontal_wrapped(|ui| {
-                ui.colored_label(GREEN, tr("Synapse 4 database found"))
+                ui.colored_label(accent(), tr("Synapse 4 database found"))
                     .on_hover_text(path.display().to_string());
                 ui.separator();
                 if ui

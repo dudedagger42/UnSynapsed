@@ -618,7 +618,7 @@ impl App {
                 Align2::CENTER_CENTER,
                 tr("MOUSE MAT SURFACE CALIBRATION"),
                 25.,
-                GREEN,
+                accent(),
             );
             fit_label(
                 ui,

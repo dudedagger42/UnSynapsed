@@ -249,7 +249,7 @@ fn line(ui: &mut Ui, data: &[&str], title: bool) {
                 Label::new(if title {
                     RichText::new(crate::i18n::uppercase(tr(cell)))
                         .size(13.)
-                        .color(GREEN)
+                        .color(accent())
                 } else {
                     RichText::new(tr(cell))
                 })

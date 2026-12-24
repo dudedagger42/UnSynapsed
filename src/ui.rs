@@ -1800,7 +1800,7 @@ impl App {
             };
             let save = Button::new(RichText::new(tr(label)).color(if valid { BLACK } else { SOFT }))
                 .min_size(vec2(99., 26.))
-                .fill(if valid { GREEN } else { TILE });
+                .fill(if valid { accent() } else { TILE });
             self.desk
                 .changes
                 .note(&self.action, self.local_macro.as_deref(), self.shortcuts.proposed(), valid);
@@ -2124,7 +2124,7 @@ impl App {
                             tr("Recording").to_owned()
                         })
                         .size(32.)
-                        .color(GREEN),
+                        .color(accent()),
                     );
                     ui.heading(trf!("{0} steps", self.seq.steps.len()));
                     ui.label(tr(
@@ -2518,7 +2518,7 @@ impl App {
                 Job::Change(c) => crate::catalog::system::static_frame::confirmation(
                     c.pid, c.control, c.next,
                 )
-                .map(|text| notice(text))
+                .map(notice)
                 .unwrap_or_else(|| trf!(
                     "Change {0} on {1} ({2}) from {3} to {4}? This experimental control can persist after you disconnect the device.",
                     notice(c.control.label()),

@@ -61,8 +61,8 @@ fn draw_preview(ui: &Ui, images: &mut photos::Photos, b: Rect, f: pad::Frame) {
         let center = b.min + b.size() * pos / SIZE;
         let end = center + b.size() * offset / SIZE;
         if offset.length_sq() > 0. {
-            line(ui, center, end, GREEN);
-            ui.painter().circle_filled(end, 4., GREEN);
+            line(ui, center, end, accent());
+            ui.painter().circle_filled(end, 4., accent());
         }
     }
     for (i, level) in f.triggers.into_iter().enumerate() {
@@ -70,7 +70,7 @@ fn draw_preview(ui: &Ui, images: &mut photos::Photos, b: Rect, f: pad::Frame) {
             let start = b.min + b.size() * vec2(if i == 0 { 48. } else { 215. }, 1.) / SIZE;
             let amount = b.width() * 55. / SIZE.x * f32::from(level) / 255.;
             ui.painter()
-                .rect_filled(Rect::from_min_size(start, vec2(amount, 3.)), 1, GREEN);
+                .rect_filled(Rect::from_min_size(start, vec2(amount, 3.)), 1, accent());
         }
     }
 }
@@ -130,7 +130,7 @@ impl Palette {
                     Align2::LEFT_CENTER,
                     tr("CONTROLLER"),
                     14.,
-                    GREEN,
+                    accent(),
                 );
                 let x =
                     Rect::from_center_size(head.right_center() - vec2(12., 0.), Vec2::splat(22.));
@@ -141,7 +141,7 @@ impl Palette {
                     Align2::CENTER_CENTER,
                     "×",
                     21.,
-                    if exit.hovered() { GREEN } else { INK },
+                    if exit.hovered() { accent() } else { INK },
                 );
                 close = exit.clicked();
                 let (b, r) = ui.allocate_exact_size(size, Sense::click_and_drag());
@@ -275,7 +275,7 @@ impl App {
                     if highlight.is_some() { BLACK } else { INK },
                 );
                 let tip = Rect::from_min_size(pos + vec2(16., 10.), line.size() + vec2(18., 14.));
-                painter.rect_filled(tip, 3, if highlight.is_some() { GREEN } else { PANEL });
+                painter.rect_filled(tip, 3, if highlight.is_some() { accent() } else { PANEL });
                 painter.galley(tip.min + vec2(9., 7.), line, INK);
             }
         }
@@ -325,7 +325,7 @@ impl App {
         let r = hit(ui, b, ("controller", p.pid));
         let on = self.product.controller.open;
         ui.painter().rect_filled(b, 14, PANEL);
-        border(ui, b, 14, if on || r.hovered() { GREEN } else { EDGE });
+        border(ui, b, 14, if on || r.hovered() { accent() } else { EDGE });
         self.artwork.symbol(ui, "games", mid, 19.);
         if r.on_hover_text(if on {
             tr("Hide controller")
@@ -382,7 +382,7 @@ impl App {
                                 Quick::Triggers => ("Q / E", tr("Left and right triggers")),
                             };
                             ui.horizontal_wrapped(|ui| {
-                                ui.add_sized([54., 22.], Label::new(RichText::new(id).color(if enabled { GREEN } else { INK })));
+                                ui.add_sized([54., 22.], Label::new(RichText::new(id).color(if enabled { accent() } else { INK })));
                                 ui.label("→");
                                 ui.label(label);
                                 if ui.add_enabled(self.pending.is_none(), Button::new(if enabled { tr("Unbind") } else { tr("Bind") })).clicked() {

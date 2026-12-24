@@ -162,7 +162,7 @@ impl App {
             );
             let mut stop = false;
             ui.horizontal_wrapped(|ui| {
-                ui.colored_label(GREEN, desc);
+                ui.colored_label(accent(), desc);
                 if command(ui, tr("Stop")).clicked() {
                     stop = true;
                 }
@@ -186,7 +186,7 @@ impl App {
                         } else {
                             format!("{name}   {mm:.1} mm")
                         };
-                        ui.colored_label(if *verified { GREEN } else { SOFT }, text);
+                        ui.colored_label(if *verified { accent() } else { SOFT }, text);
                         ui.add_space(8.);
                     }
                 });

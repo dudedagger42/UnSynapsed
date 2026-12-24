@@ -137,7 +137,8 @@ impl Choice {
         ui.horizontal_wrapped(|ui| {
             if self.press.is_some() {
                 ui.label(
-                    RichText::new(tr("Press one key in this window · Esc to cancel")).color(GREEN),
+                    RichText::new(tr("Press one key in this window · Esc to cancel"))
+                        .color(accent()),
                 );
                 if small(ui, tr("Cancel")).clicked() {
                     self.press = None;
@@ -188,7 +189,7 @@ fn assignment_tile(
         (65., trf!("Profile · {0}", profile), 12., SOFT),
         (83., label.to_owned(), 12., SOFT),
     ] {
-        let ink = if response.hovered() { GREEN } else { color };
+        let ink = if response.hovered() { accent() } else { color };
         let row = input_line(ui, &s, size, tile.width() - 22., ink);
         painter.galley(
             c + vec2(-row.size().x / 2., y - row.size().y / 2.),
@@ -452,12 +453,12 @@ impl App {
         if let Some(Step::Part(first)) = self.seq.steps.first() {
             method = Playback::Once;
             if *first == MacroPart::Sequence {
-                ui.colored_label(GREEN, tr("One command per press"));
+                ui.colored_label(accent(), tr("One command per press"));
             } else if !hold {
                 caption(ui, tr("Choose a control that can be held."));
                 return false;
             } else {
-                ui.colored_label(GREEN, tr("Press, hold and release"));
+                ui.colored_label(accent(), tr("Press, hold and release"));
             }
         } else {
             if !hold && matches!(method, Playback::Held | Playback::Toggle) {
@@ -499,7 +500,7 @@ impl App {
         }
         if required || self.seq.encode_in(&self.library.macros).is_err() {
             *desktop = true;
-            ui.colored_label(GREEN, tr("Play in UnSynapsed"));
+            ui.colored_label(accent(), tr("Play in UnSynapsed"));
         } else {
             ui.checkbox(desktop, tr("Play in UnSynapsed"));
         }
@@ -693,11 +694,11 @@ impl App {
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = vec2(20., 20.);
                 let (r, add) = ui.allocate_exact_size(vec2(290., 230.), Sense::click());
-                let ink = if add.hovered() { GREEN } else { SOFT };
+                let ink = if add.hovered() { accent() } else { SOFT };
                 let path = [r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom(), r.left_top()];
                 ui.painter().extend(Shape::dashed_line(
                     &path,
-                    Stroke::new(2., if add.hovered() { GREEN } else { EDGE }),
+                    Stroke::new(2., if add.hovered() { accent() } else { EDGE }),
                     7.,
                     5.,
                 ));

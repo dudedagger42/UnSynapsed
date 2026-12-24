@@ -58,12 +58,12 @@ impl List {
     pub(in crate::ui) fn control(&mut self, ui: &mut Ui, pid: u16, b: Rect) {
         let response = hit(ui, b, ("button-panel", pid));
         let color = if self.open(pid) || response.hovered() {
-            GREEN
+            accent()
         } else {
             INK
         };
         ui.painter().rect_filled(b, 14, PANEL);
-        border(ui, b, 14, if self.open(pid) { GREEN } else { EDGE });
+        border(ui, b, 14, if self.open(pid) { accent() } else { EDGE });
         let inner = b.shrink2(vec2(11., 7.));
         border(ui, inner, 1, color);
         ui.painter().rect_filled(
@@ -173,14 +173,17 @@ impl List {
                             }
                             let active = selected == Some(row.key);
                             if active || r.hovered() {
-                                ui.painter()
-                                    .rect_filled(b, 0, if active { SELECTED } else { BG });
+                                ui.painter().rect_filled(
+                                    b,
+                                    0,
+                                    if active { accent_fill() } else { BG },
+                                );
                             }
                             if active {
                                 ui.painter().rect_filled(
                                     Rect::from_min_size(b.min, vec2(2., b.height())),
                                     0,
-                                    GREEN,
+                                    accent(),
                                 );
                             }
                             let w = 67.;
@@ -199,7 +202,7 @@ impl List {
                                 SOFT,
                             );
                             let color = if row.custom || r.hovered() {
-                                GREEN
+                                accent()
                             } else {
                                 INK
                             };

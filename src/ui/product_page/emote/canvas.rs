@@ -168,7 +168,7 @@ impl Pen {
             ui.painter().rect_stroke(
                 r.shrink(0.5),
                 4.,
-                Stroke::new(1.5, GREEN),
+                Stroke::new(1.5, accent()),
                 StrokeKind::Inside,
             );
         }

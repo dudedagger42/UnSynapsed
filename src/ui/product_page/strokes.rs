@@ -82,9 +82,9 @@ impl Editor {
             }
             let active = self.selected == Some(i);
             ui.painter()
-                .rect_filled(b, 3, if active { SELECTED } else { BG });
+                .rect_filled(b, 3, if active { accent_fill() } else { BG });
             if active || hit.hovered() {
-                border(ui, b, 3, GREEN);
+                border(ui, b, 3, accent());
             }
             text(
                 ui,
@@ -100,7 +100,7 @@ impl Editor {
                 Align2::CENTER_CENTER,
                 distance(self.rule.levels[i]),
                 14.,
-                GREEN,
+                accent(),
             );
             hit.on_hover_text(tr("Adjust this trigger point"));
         }
@@ -162,7 +162,7 @@ impl Editor {
                 Align2::CENTER_CENTER,
                 "×",
                 19.,
-                if del.hovered() { GREEN } else { SOFT },
+                if del.hovered() { accent() } else { SOFT },
             );
             if del.clicked() {
                 *row = Row::default();
@@ -200,7 +200,7 @@ impl Editor {
             let active = row.points[i] == Trigger::Hold;
             paint.line_segment(
                 [point(i), point(i + 1)],
-                if active { (5., GREEN) } else { (1., EDGE) },
+                if active { (5., accent()) } else { (1., EDGE) },
             );
         }
         if let Some((idx, i)) = self.drag
@@ -214,14 +214,14 @@ impl Editor {
         for i in 0..4 {
             let p = point(i);
             let hot = hovered == Some(i);
-            let ring = if hot { GREEN } else { EDGE };
+            let ring = if hot { accent() } else { EDGE };
             let active =
                 row.points[i] == Trigger::Hold || i > 0 && row.points[i - 1] == Trigger::Hold;
             if row.points[i] == Trigger::Tap {
-                paint.circle(p, 9., GREEN, (1., if hot { INK } else { GREEN }));
+                paint.circle(p, 9., accent(), (1., if hot { INK } else { accent() }));
                 paint.circle_filled(p, 3., PANEL);
             } else if active {
-                paint.circle(p, 6., GREEN, (1., if hot { INK } else { GREEN }));
+                paint.circle(p, 6., accent(), (1., if hot { INK } else { accent() }));
             } else {
                 paint.circle(p, 10., PANEL, (1., ring));
                 paint.line_segment([p - vec2(4., 0.), p + vec2(4., 0.)], (1., ring));
@@ -257,7 +257,7 @@ impl Editor {
                 tr("Drag the preview slider to test the stroke without sending any keys."),
             );
         } else {
-            ui.colored_label(GREEN, self.last.join("    ·    "));
+            ui.colored_label(accent(), self.last.join("    ·    "));
         }
     }
     fn body(&mut self, ui: &mut Ui, model: u16) {

@@ -223,7 +223,7 @@ impl Form {
         let mut value = stored.unwrap_or(33);
         let toggled = ui
             .horizontal(|ui| {
-                ui.label(RichText::new(tr("BRIGHTNESS")).size(15.).color(GREEN));
+                ui.label(RichText::new(tr("BRIGHTNESS")).size(15.).color(accent()));
                 field_switch(ui, &mut enabled, "").changed()
             })
             .inner;

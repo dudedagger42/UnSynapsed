@@ -56,8 +56,10 @@ pub(super) const TILE: Color32 = BG;
 pub(super) const EDGE: Color32 = Color32::from_gray(88);
 pub(super) const INK: Color32 = Color32::from_gray(204);
 pub(super) const SOFT: Color32 = Color32::from_gray(154);
+/// The default accent. Batteries and other states that mean "good" always use
+/// it. Everything else uses `accent`.
 pub(super) const GREEN: Color32 = Color32::from_rgb(68, 214, 44);
-pub(super) const SELECTED: Color32 = Color32::from_rgb(32, 74, 24);
+const SELECTED: Color32 = Color32::from_rgb(32, 74, 24);
 pub(super) const BLACK: Color32 = Color32::BLACK;
 /// The highlight color of the interface.
 pub(super) fn accent() -> Color32 {
@@ -212,10 +214,10 @@ pub(super) fn configure(ctx: &Context) {
         v.window_stroke = Stroke::new(1., EDGE);
         v.window_corner_radius = CornerRadius::ZERO;
         v.menu_corner_radius = CornerRadius::ZERO;
-        v.selection.bg_fill = SELECTED;
-        v.selection.stroke = Stroke::new(1., GREEN);
-        v.hyperlink_color = GREEN;
-        v.warn_fg_color = GREEN;
+        v.selection.bg_fill = accent_fill();
+        v.selection.stroke = Stroke::new(1., accent());
+        v.hyperlink_color = accent();
+        v.warn_fg_color = accent();
         v.error_fg_color = INK;
         v.weak_text_color = Some(SOFT);
         v.slider_trailing_fill = true;
@@ -224,9 +226,9 @@ pub(super) fn configure(ctx: &Context) {
         for (state, fill, edge, text) in [
             (&mut w.noninteractive, PANEL, Color32::from_gray(67), INK),
             (&mut w.inactive, TILE, EDGE, INK),
-            (&mut w.hovered, Color32::from_gray(63), GREEN, GREEN),
-            (&mut w.active, SELECTED, GREEN, GREEN),
-            (&mut w.open, SELECTED, GREEN, GREEN),
+            (&mut w.hovered, Color32::from_gray(63), accent(), accent()),
+            (&mut w.active, accent_fill(), accent(), accent()),
+            (&mut w.open, accent_fill(), accent(), accent()),
         ] {
             state.corner_radius = CornerRadius::same(2);
             state.bg_fill = fill;
@@ -279,20 +281,20 @@ pub(super) fn product_heading(ui: &mut Ui, name: &str) {
     draw_heading(ui, name.to_uppercase());
 }
 fn draw_heading(ui: &mut Ui, title: String) {
-    ui.label(RichText::new(title).size(15.).color(GREEN));
+    ui.label(RichText::new(title).size(15.).color(accent()));
     ui.add_space(6.);
 }
 pub(super) fn caption(ui: &mut Ui, t: impl Into<String>) {
     ui.label(RichText::new(t).size(13.).color(SOFT));
 }
 pub(super) fn overline(ui: &mut Ui, t: &str) {
-    ui.label(RichText::new(t).size(14.).color(GREEN));
+    ui.label(RichText::new(t).size(14.).color(accent()));
 }
 pub(super) struct Raised<'a>(pub(super) Button<'a>, pub(super) bool);
 impl Widget for Raised<'_> {
     fn ui(self, ui: &mut Ui) -> Response {
         ui.add(if self.1 {
-            self.0.stroke(Stroke::new(1., GREEN))
+            self.0.stroke(Stroke::new(1., accent()))
         } else {
             self.0
         })
@@ -310,7 +312,7 @@ pub(super) fn primary(ui: &mut Ui, t: &str, enabled: bool) -> bool {
             .strong()
             .color(if enabled { BG } else { INK }),
     )
-    .fill(if enabled { GREEN } else { TILE })
+    .fill(if enabled { accent() } else { TILE })
     .min_size(vec2(130., 32.));
     ui.add_enabled(enabled, Raised(b, false)).clicked()
 }
@@ -399,7 +401,7 @@ pub(super) fn panel_at(ui: &mut Ui, r: Rect, title: &str, tip: &str) -> Rect {
         Align2::LEFT_CENTER,
         title,
         15.,
-        GREEN,
+        accent(),
     );
     help(ui, r.right_top() + vec2(-17., 17.), tip);
     bounds
@@ -411,7 +413,7 @@ pub(super) fn toggle(ui: &mut Ui, at: Pos2, id: &str, value: &mut bool) {
         *value = !*value
     }
     ui.painter()
-        .rect_filled(r, 9, if *value { GREEN } else { EDGE });
+        .rect_filled(r, 9, if *value { accent() } else { EDGE });
     ui.painter().circle_filled(
         r.center() + vec2(if *value { 7. } else { -7. }, 0.),
         7.,
@@ -437,7 +439,7 @@ pub(super) fn check(ui: &mut Ui, at: Pos2, t: &str, v: &mut bool) {
         r,
         2,
         if res.hovered() || *v {
-            GREEN
+            accent()
         } else {
             Color32::from_gray(112)
         },
@@ -446,8 +448,8 @@ pub(super) fn check(ui: &mut Ui, at: Pos2, t: &str, v: &mut bool) {
         let a = r.center();
         for i in 0..2 {
             let b = a + vec2(-2., 5. - i as f32);
-            line(ui, a + vec2(-6., -i as f32), b, GREEN);
-            line(ui, b, a + vec2(6., -5. - i as f32), GREEN)
+            line(ui, a + vec2(-6., -i as f32), b, accent());
+            line(ui, b, a + vec2(6., -5. - i as f32), accent())
         }
     }
     label_at(ui, at, 30., 10., t);
@@ -556,17 +558,17 @@ pub(super) fn state_strip(
                 .on_hover_text(tip);
         }
         if filled == Some(i) {
-            ui.painter().rect_filled(cell, 14, GREEN);
+            ui.painter().rect_filled(cell, 14, accent());
         } else if hovered {
             ui.painter().rect_filled(cell, 14, BG);
         }
         if outlined == Some(i) {
-            border(ui, cell, 14, GREEN);
+            border(ui, cell, 14, accent());
         }
         let ink = if filled == Some(i) {
             BLACK
         } else if outlined == Some(i) {
-            GREEN
+            accent()
         } else if item.enabled {
             INK
         } else {
@@ -656,7 +658,7 @@ pub(super) fn selectable_segments(
         }
         if *value == i || res.as_ref().is_some_and(Response::hovered) {
             ui.painter()
-                .rect_filled(b, 14, if *value == i { GREEN } else { BG });
+                .rect_filled(b, 14, if *value == i { accent() } else { BG });
         }
         text(
             ui,
@@ -718,16 +720,19 @@ pub(super) fn rail(
         track,
         3,
         if active {
-            SELECTED
+            accent_fill()
         } else {
             accent_shade(Color32::from_rgb(20, 36, 17), 0.11, 12.)
         },
     );
     if active {
-        ui.painter().rect_filled(track.with_max_x(x), 3, GREEN);
+        ui.painter().rect_filled(track.with_max_x(x), 3, accent());
     }
-    ui.painter()
-        .circle_filled(pos2(x, center), 8., if active { GREEN } else { SELECTED });
+    ui.painter().circle_filled(
+        pos2(x, center),
+        8.,
+        if active { accent() } else { accent_fill() },
+    );
     changed
 }
 pub(super) fn slider(
@@ -767,7 +772,7 @@ pub(super) fn link_at(ui: &mut Ui, o: Pos2, t: &str) -> bool {
         ui,
         r.left_bottom(),
         r.right_bottom(),
-        if res.hovered() { GREEN } else { INK },
+        if res.hovered() { accent() } else { INK },
     );
     res.clicked()
 }

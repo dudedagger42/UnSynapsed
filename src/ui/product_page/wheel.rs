@@ -308,7 +308,7 @@ fn stages(ui: &mut Ui, w: &mut Wheel) {
                     }
                     let selected = w.active == id;
                     let label =
-                        RichText::new(tr(NAMES[i])).color(if selected { GREEN } else { INK });
+                        RichText::new(tr(NAMES[i])).color(if selected { accent() } else { INK });
                     if ui
                         .add_enabled(
                             w.enabled[i],
@@ -547,7 +547,7 @@ fn preset(ui: &mut Ui, id: u8, c: Curve) {
                 [pt(arc[0]), pt(arc[1]), pt(arc[2])],
                 false,
                 Color32::TRANSPARENT,
-                Stroke::new(2., GREEN),
+                Stroke::new(2., accent()),
             ),
         );
     }
@@ -602,12 +602,12 @@ fn graph(ui: &mut Ui, c: &mut Curve) {
                 [p[i], p[i + 1], p[i + 2]],
                 false,
                 Color32::TRANSPARENT,
-                Stroke::new(2., GREEN),
+                Stroke::new(2., accent()),
             ),
         );
     }
     for (i, point) in p.iter().enumerate() {
-        paint.circle_filled(*point, 5., if i == 0 || i == 4 { SOFT } else { GREEN });
+        paint.circle_filled(*point, 5., if i == 0 || i == 4 { SOFT } else { accent() });
         paint.circle_stroke(*point, 5., Stroke::new(1., BLACK));
     }
 }

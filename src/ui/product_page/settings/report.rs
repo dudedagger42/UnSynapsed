@@ -258,11 +258,11 @@ fn plot(ui: &mut Ui, points: &[(usize, f64)], row: &mut Option<usize>) {
     }
     ui.painter().add(Shape::line(
         points.iter().map(position).collect(),
-        Stroke::new(1.6, GREEN),
+        Stroke::new(1.6, accent()),
     ));
     if points.len() < 80 {
         for p in points {
-            ui.painter().circle_filled(position(p), 2.5, GREEN);
+            ui.painter().circle_filled(position(p), 2.5, accent());
         }
     }
     let nearest = response.hover_pos().and_then(|cursor| {

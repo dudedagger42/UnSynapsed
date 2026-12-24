@@ -127,7 +127,7 @@ pub(super) fn picker(ui: &mut Ui, value: &mut u8) {
                     [w, w * 0.25 + 8.],
                     Button::new("")
                         .fill(Color32::BLACK)
-                        .stroke(Stroke::new(1., if *value == id { GREEN } else { EDGE })),
+                        .stroke(Stroke::new(1., if *value == id { accent() } else { EDGE })),
                 )
                 .on_hover_text(&label);
             if response.clicked() {

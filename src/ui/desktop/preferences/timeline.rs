@@ -111,7 +111,7 @@ fn soften(ui: &mut Ui) {
     for (state, fill, ink) in [
         (&mut w.inactive, Color32::from_gray(41), INK),
         (&mut w.hovered, Color32::from_gray(56), Color32::WHITE),
-        (&mut w.active, SELECTED, GREEN),
+        (&mut w.active, accent_fill(), accent()),
         (&mut w.open, Color32::from_gray(56), Color32::WHITE),
     ] {
         state.corner_radius = CornerRadius::same(6);
@@ -123,7 +123,7 @@ fn soften(ui: &mut Ui) {
     // Checkboxes and sliders use this one. Buttons use the weaker fill.
     w.inactive.bg_fill = Color32::from_gray(62);
     w.noninteractive.bg_stroke = Stroke::new(1., Color32::from_gray(42));
-    s.visuals.selection.stroke = Stroke::new(1., GREEN);
+    s.visuals.selection.stroke = Stroke::new(1., accent());
 }
 /// Shortcuts belong to an open menu, dialog or text field first.
 fn keys_free(ui: &Ui) -> bool {
@@ -161,7 +161,11 @@ fn swatch(rgb: Rgb) -> Color32 {
 fn power(ui: &mut Ui, label: &str, width: f32, enabled: bool) -> Response {
     let stop = label == tr("Stop");
     let ink = if stop { INK } else { Color32::BLACK };
-    let fill = if stop { Color32::from_gray(46) } else { GREEN };
+    let fill = if stop {
+        Color32::from_gray(46)
+    } else {
+        accent()
+    };
     let button = Button::new(RichText::new(label).size(14.5).strong().color(ink))
         .fill(fill)
         .corner_radius(8)

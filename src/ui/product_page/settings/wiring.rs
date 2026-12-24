@@ -91,7 +91,7 @@ fn rename_icon(ui: &mut Ui) -> Response {
     let color = if response.hovered() {
         Color32::WHITE
     } else {
-        GREEN
+        accent()
     };
     let c = r.center();
     let p = ui.painter();
@@ -312,7 +312,7 @@ fn wireless_outline(ui: &mut Ui, port: &Port) {
         .map(|[x, y]| r.center() + (pos2(x, y) - b.center()) * scale);
     for (i, c) in coords.enumerate() {
         ui.painter()
-            .circle_filled(c, radius, if i == 0 { Color32::WHITE } else { GREEN });
+            .circle_filled(c, radius, if i == 0 { Color32::WHITE } else { accent() });
     }
 }
 fn edit_wireless_port(ui: &mut Ui, entry: &mut Port, n: u8, limit: u8) {

@@ -332,7 +332,7 @@ fn shortcut(ui: &mut Ui, key: Rect, ed: &mut Editor) {
     }
     if show_clear {
         let remove = hit(ui, clear, "clear_shortcut").on_hover_text(tr("Clear shortcut"));
-        let color = if remove.hovered() { GREEN } else { SOFT };
+        let color = if remove.hovered() { accent() } else { SOFT };
         let c = clear.center();
         ui.painter().circle_stroke(c, 7., Stroke::new(1., color));
         for dy in [-3., 3.] {
@@ -372,7 +372,7 @@ fn shortcut(ui: &mut Ui, key: Rect, ed: &mut Editor) {
         key,
         0,
         if ed.listening || response.hovered() {
-            GREEN
+            accent()
         } else {
             EDGE
         },
@@ -401,10 +401,10 @@ fn indicator(ui: &Ui, center: Pos2, active: bool, hovered: bool) {
     ui.painter().circle_stroke(
         center,
         9.5,
-        Stroke::new(1., if hovered { GREEN } else { EDGE }),
+        Stroke::new(1., if hovered { accent() } else { EDGE }),
     );
     if active {
-        ui.painter().circle_filled(center, 5., GREEN);
+        ui.painter().circle_filled(center, 5., accent());
     }
 }
 

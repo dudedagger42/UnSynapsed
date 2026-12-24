@@ -59,14 +59,14 @@ pub(in crate::ui) fn frequency_chart(ui: &mut Ui, bands: &[(&str, i32, i32)], ga
         let y = chart.center().y - chart.height() * (val as f32) / (2. * max);
         let dot = pos2(x, y);
         ui.painter()
-            .vline(x, chart.y_range(), Stroke::new(4., SELECTED));
+            .vline(x, chart.y_range(), Stroke::new(4., accent_fill()));
         ui.painter().circle_filled(
             dot,
             7.,
             if res.hovered() || res.dragged() || res.has_focus() {
                 INK
             } else {
-                GREEN
+                accent()
             },
         );
         let label = if width < 45. {
@@ -88,7 +88,7 @@ pub(in crate::ui) fn frequency_chart(ui: &mut Ui, bands: &[(&str, i32, i32)], ga
             Align2::CENTER_CENTER,
             format!("{val:+}"),
             12.,
-            if val == 0 { SOFT } else { GREEN },
+            if val == 0 { SOFT } else { accent() },
         );
         res.on_hover_text(trf!(
             "{0}   {1} dB · Double-click to reset",

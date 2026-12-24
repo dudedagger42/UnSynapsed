@@ -19,7 +19,7 @@ fn screen_region_icon(ui: &mut Ui, selected: bool, label: &str, region: [i32; 4]
     let response = response.on_hover_text(label);
     let painter = ui.painter();
     let fg = if selected {
-        GREEN
+        accent()
     } else {
         ui.visuals().text_color()
     };
@@ -28,7 +28,7 @@ fn screen_region_icon(ui: &mut Ui, selected: bool, label: &str, region: [i32; 4]
             bounds,
             3.,
             if selected {
-                GREEN.gamma_multiply(0.18)
+                accent().gamma_multiply(0.18)
             } else {
                 Color32::from_gray(55)
             },
@@ -36,7 +36,7 @@ fn screen_region_icon(ui: &mut Ui, selected: bool, label: &str, region: [i32; 4]
         painter.rect_stroke(
             bounds,
             3.,
-            Stroke::new(1., if selected { GREEN } else { fg }),
+            Stroke::new(1., if selected { accent() } else { fg }),
             StrokeKind::Inside,
         );
     }
@@ -119,9 +119,9 @@ fn additional(ui: &mut Ui, edit: &mut Editor, fill: bool) {
             };
             let area = Rect::from_two_pos(pos(0), pos(2));
             ui.painter()
-                .rect_filled(area, 2., GREEN.gamma_multiply(0.22));
+                .rect_filled(area, 2., accent().gamma_multiply(0.22));
             ui.painter()
-                .rect_stroke(area, 2., Stroke::new(1., GREEN), StrokeKind::Inside);
+                .rect_stroke(area, 2., Stroke::new(1., accent()), StrokeKind::Inside);
             if rect != before {
                 for (k, v) in SIZE_KEYS.into_iter().zip(rect) {
                     edit.0.insert(k, Preference::Number(v));
