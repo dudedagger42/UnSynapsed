@@ -103,7 +103,6 @@ pub(super) struct Canvas {
     pub(super) moved: bool,
     /// An arrow key is still down.
     pub(super) nudging: bool,
-    hinted: bool,
     /// A drag that began on the empty desk, so it moves the view.
     sweep: bool,
     pub(super) rename: bool,
@@ -169,7 +168,6 @@ impl Canvas {
     pub(super) fn renew(&mut self) {
         *self = Self {
             extra: std::mem::take(&mut self.extra),
-            hinted: self.hinted,
             ..Default::default()
         };
     }
@@ -184,7 +182,6 @@ impl Canvas {
             self.fit = None;
         }
         self.tool = tool;
-        self.hinted |= tool == Tool::Arrange;
     }
     fn input(&mut self, ui: &mut Ui, t: &mut Timeline, active: &mut usize) {
         self.save = false;
@@ -879,7 +876,7 @@ impl Editor {
         if self.stage(ui, &p, response, &mut boards, room) {
             self.keep_desk(&boards);
         }
-        self.desk_bar(ui, frame, boards.len(), room);
+        self.desk_bar(ui, frame, room);
     }
     /// Move the chosen device with the arrow keys. One press or hold is one
     /// undo step and one save.
@@ -913,10 +910,8 @@ impl Editor {
         }
     }
     /// What Arrange offers, drawn over the top of the canvas.
-    fn desk_bar(&mut self, ui: &mut Ui, frame: Rect, count: usize, room: &Room<'_>) {
-        let arranging = self.canvas.tool == Tool::Arrange;
-        let hint = count > 1 && self.desk.is_empty() && !self.canvas.hinted;
-        if !arranging && !hint {
+    fn desk_bar(&mut self, ui: &mut Ui, frame: Rect, room: &Room<'_>) {
+        if self.canvas.tool != Tool::Arrange {
             return;
         }
         let row = Rect::from_min_size(
@@ -925,23 +920,6 @@ impl Editor {
         );
         let ui = &mut child(ui, row, "desk-bar");
         ui.horizontal_wrapped(|ui| {
-            if !arranging {
-                if ui
-                    .button("Arrange your desk")
-                    .on_hover_text(
-                        "Place your devices the way they stand, so effects flow between them",
-                    )
-                    .clicked()
-                {
-                    self.canvas.pick(Tool::Arrange);
-                }
-                let close = ui.button("×").on_hover_text("Not now");
-                close.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, "Not now"));
-                if close.clicked() {
-                    self.canvas.hinted = true;
-                }
-                return;
-            }
             caption(ui, "Drag devices to match your desk.");
             if ui
                 .add_enabled(!self.desk.is_empty(), Button::new("Reset layout"))
