@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 #[cfg(any(not(windows), test))]
 use std::fs;
 use std::{collections::BTreeMap, io, path::Path};
+pub(super) use timeline::Options as StudioOptions;
 pub(in crate::ui) use timeline::desk::Places;
 use timeline::desk::{self, Desk};
 
@@ -617,6 +618,7 @@ impl App {
                     self.welcome = Some(welcome::Welcome::new());
                 }
                 self.desk.prefs.data = data;
+                self.desk.prefs.studio.options = self.desk.tabs.memory.studio_options;
                 if self.devices.current.is_none()
                     && let Some(draft) = self.desk.tabs.memory.studio.clone()
                 {
@@ -700,7 +702,9 @@ impl App {
         if self.devices.current.is_none() {
             let prefs = &self.desk.prefs;
             let tabs = &mut self.desk.tabs;
-            if prefs.studio.keep(&prefs.data, &mut tabs.memory.studio) {
+            let options = prefs.studio.options;
+            let changed = std::mem::replace(&mut tabs.memory.studio_options, options) != options;
+            if prefs.studio.keep(&prefs.data, &mut tabs.memory.studio) || changed {
                 tabs.unsaved = Some(std::time::Instant::now());
             }
         }
@@ -2144,6 +2148,8 @@ mod tests {
             &Default::default(),
         );
         assert!(app.studio_dirty());
+        app.desk.prefs.studio.options = serde_json::from_str(r#"{"auto":true,"effects":180}"#)?;
+        let options = app.desk.prefs.studio.options;
         // Nothing is written until the changes pause, or the app closes.
         assert!(app.take_tab_memory(&ctx, false).is_none());
         let memory = app.take_tab_memory(&ctx, true).unwrap();
@@ -2155,6 +2161,7 @@ mod tests {
         assert!(next.studio_dirty());
         assert_eq!(next.desk.prefs.studio.kept_name(), "Draft");
         assert!(!next.studio_live());
+        assert!(next.desk.prefs.studio.options == options);
         next.scan = None;
         next.reopen_tab();
         draw(&mut next);

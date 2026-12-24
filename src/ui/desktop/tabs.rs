@@ -1,7 +1,7 @@
 //! The window strip follows the dashboard inventory, including devices
 //! reached through a paired receiver. Keep an offline editor reachable
 //! while it is open. Overflow never competes with the window buttons.
-use super::preferences::Draft;
+use super::preferences::{Draft, StudioOptions};
 use super::*;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -20,6 +20,8 @@ pub(in crate::ui) struct Memory {
     spots: BTreeMap<String, Spot>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) studio: Option<Draft>,
+    #[serde(skip_serializing_if = "StudioOptions::is_default")]
+    pub(super) studio_options: StudioOptions,
 }
 impl Memory {
     pub(super) fn is_empty(&self) -> bool {

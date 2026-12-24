@@ -62,14 +62,21 @@ fn click(ctx: &Context, e: &mut Editor, p: Pos2, m: Modifiers) {
     run(ctx, e, vec![Event::PointerMoved(p), pointer(p, true, m)], m);
     run(ctx, e, vec![pointer(p, false, m)], m);
 }
-fn selected(e: &Editor) -> Vec<u8> {
+fn keys_of(mask: &Set) -> Vec<u8> {
     let map = layout::find(619, 1).unwrap();
-    let layer = &e.draft.layers[e.selected];
-    let mask = &layer.pixels.as_ref().unwrap().cells;
     map.visible()
         .filter(|c| mask.contains(&c.id))
         .filter_map(|c| c.key)
         .collect()
+}
+/// The keys that the effect covers.
+fn covers(e: &Editor) -> Vec<u8> {
+    let layer = &e.draft.layers[e.selected];
+    keys_of(&layer.pixels.as_ref().unwrap().cells)
+}
+fn selected(e: &Editor) -> Vec<u8> {
+    let picks = e.canvas.picks.get(&Output::Product(619));
+    picks.map(keys_of).unwrap_or_default()
 }
 #[test]
 fn saved_led_selection_warns_only_for_a_different_map_or_unverified_frames() {
@@ -110,6 +117,8 @@ fn select_toggle_paint_undo_and_bucket_follow_rendered_keys() {
     assert_eq!(selected(&e), [26, 4]);
     click(&ctx, &mut e, a, Modifiers::COMMAND);
     assert_eq!(selected(&e), [26]);
+    assert_eq!(e.draft, keyboard().draft, "selecting is not an edit");
+    assert!(e.history.is_empty());
     run(&ctx, &mut e, vec![key(Key::P, plain)], plain);
     assert_eq!(e.canvas.tool, Tool::Pen);
     run(
@@ -120,18 +129,22 @@ fn select_toggle_paint_undo_and_bucket_follow_rendered_keys() {
     );
     run(&ctx, &mut e, vec![Event::PointerMoved(d)], plain);
     run(&ctx, &mut e, vec![pointer(d, false, plain)], plain);
-    assert_eq!(selected(&e), [26, 4, 22, 7]);
+    assert_eq!(covers(&e), [4, 22, 7]);
+    assert_eq!(selected(&e), [26]);
     run(
         &ctx,
         &mut e,
         vec![key(Key::Z, Modifiers::COMMAND)],
         Modifiers::COMMAND,
     );
-    assert_eq!(selected(&e), [26]);
+    assert_eq!(e.draft, keyboard().draft);
+    click(&ctx, &mut e, a, plain);
     run(&ctx, &mut e, vec![key(Key::B, plain)], plain);
     assert_eq!(e.canvas.tool, Tool::Bucket);
     click(&ctx, &mut e, d, plain);
-    assert_eq!(selected(&e), [26, 4, 22, 7]);
+    assert_eq!(covers(&e), [26, 4, 22, 7]);
+    click(&ctx, &mut e, d, Modifiers::ALT);
+    assert!(nothing(&e.draft.layers[0]));
 }
 #[test]
 fn reactive_can_be_added_previewed_and_edited_without_opening_the_keyboard() {
@@ -160,6 +173,9 @@ fn reactive_can_be_added_previewed_and_edited_without_opening_the_keyboard() {
     let frame = run(&ctx, &mut e, vec![], m);
     click(&ctx, &mut e, label(&frame, "Fast"), m);
     assert_eq!(e.draft.layers[e.selected].motion.period, Some(500));
+    let frame = run(&ctx, &mut e, vec![], m);
+    click(&ctx, &mut e, label(&frame, "Only here"), m);
+    assert_eq!(covers(&e), [26]);
     let frame = run(&ctx, &mut e, vec![], m);
     click(&ctx, &mut e, label(&frame, "Everything"), m);
     assert!(e.draft.layers[e.selected].pixels.is_none());
@@ -426,8 +442,6 @@ fn clearing_turns_an_effect_off_only_on_the_selected_lights() {
         run(&ctx, &mut e, vec![], m);
         let clear = |e: &mut Editor| match k {
             Some(k) => {
-                run(&ctx, e, vec![key(k, m)], m);
-                // The key is still down.
                 let mut held = key(k, m);
                 let mut up = key(k, m);
                 if let Event::Key { repeat, .. } = &mut held {
@@ -436,8 +450,9 @@ fn clearing_turns_an_effect_off_only_on_the_selected_lights() {
                 if let Event::Key { pressed, .. } = &mut up {
                     *pressed = false;
                 }
-                run(&ctx, e, vec![held], m);
-                run(&ctx, e, vec![up], m);
+                for event in [key(k, m), held, up] {
+                    run(&ctx, e, vec![event], m);
+                }
             }
             None => {
                 let f = run(&ctx, e, vec![], m);
@@ -446,50 +461,128 @@ fn clearing_turns_an_effect_off_only_on_the_selected_lights() {
         };
         let f = run(&ctx, &mut e, vec![], m);
         click(&ctx, &mut e, label(&f, "W"), m);
-        assert_eq!(lit_cells(&e), w);
         clear(&mut e);
         assert_eq!(lit_cells(&e), all.difference(&w).copied().collect());
-        // What is left is not a selection, so a second press changes nothing.
+        // The lights stay selected, so a second press changes nothing.
         clear(&mut e);
+        assert_eq!(selected(&e), [26]);
         assert_eq!(lit_cells(&e), all.difference(&w).copied().collect());
         assert_eq!(e.draft.layers.len(), 2, "the layer stays");
-        // The next selection comes off as well.
         click(&ctx, &mut e, label(&f, "E"), m);
-        assert_eq!(lit_cells(&e), e_key);
         clear(&mut e);
         let off: Set = w.union(&e_key).copied().collect();
         assert_eq!(lit_cells(&e), all.difference(&off).copied().collect());
-        // After Apply, the selection is all that the effect covers.
-        click(&ctx, &mut e, label(&f, "W"), m);
-        e.canvas.settle();
-        click(&ctx, &mut e, label(&f, "E"), Modifiers::SHIFT);
-        clear(&mut e);
-        assert!(nothing(&e.draft.layers[0]));
         e.draft.validate().unwrap();
     }
 }
 #[test]
-fn escape_forgets_a_selection_and_a_toggled_off_one_keeps_its_place() {
+fn selecting_changes_nothing_until_a_button_uses_the_selection() {
     let ctx = Context::default();
     let m = Modifiers::NONE;
-    let all = layout::find(619, 1).unwrap().all();
-    let [w, _] = marks();
+    let [w, e_key] = marks();
     let mut e = keyboard();
-    let before = lights(&e.draft.layers[0]);
+    // The upper of two effects is open, as in the report.
+    e.draft.layers.push(Layer::new(Kind::Static, 4000));
+    let before = e.draft.clone();
     run(&ctx, &mut e, vec![], m);
     let f = run(&ctx, &mut e, vec![], m);
-    click(&ctx, &mut e, label(&f, "W"), m);
+    let (kw, ke) = (label(&f, "W"), label(&f, "E"));
+    click(&ctx, &mut e, kw, m);
+    click(&ctx, &mut e, ke, Modifiers::SHIFT);
+    // Another layer keeps the selection.
+    e.selected = 1;
+    run(&ctx, &mut e, vec![], m);
+    assert_eq!(selected(&e), [26, 8]);
     run(&ctx, &mut e, vec![key(Key::Escape, m)], m);
-    assert_eq!(lights(&e.draft.layers[0]), before);
-    // Take the only key out of the selection, then pick it again.
-    click(&ctx, &mut e, label(&f, "W"), m);
-    click(&ctx, &mut e, label(&f, "W"), Modifiers::COMMAND);
-    assert!(nothing(&e.draft.layers[0]));
-    click(&ctx, &mut e, label(&f, "W"), m);
-    run(&ctx, &mut e, vec![key(Key::Delete, m)], m);
-    assert_eq!(lit_cells(&e), all.difference(&w).copied().collect());
-    click(&ctx, &mut e, label(&f, "Everything"), m);
-    assert!(everything(&e.draft.layers[0]));
+    assert!(e.canvas.picks.is_empty());
+    assert_eq!(e.draft, before);
+
+    e.selected = 0;
+    click(&ctx, &mut e, kw, m);
+    let f = run(&ctx, &mut e, vec![], m);
+    click(&ctx, &mut e, label(&f, "Only here"), m);
+    assert_eq!(lit_cells(&e), w);
+    click(&ctx, &mut e, ke, m);
+    assert_eq!(lit_cells(&e), w);
+    click(&ctx, &mut e, label(&f, "Add here"), m);
+    assert_eq!(lit_cells(&e), w.union(&e_key).copied().collect());
+    // A new effect goes where the lights are selected.
+    click(&ctx, &mut e, label(&f, "Fire"), m);
+    assert_eq!(e.draft.layers.len(), 3);
+    assert_eq!(e.draft.layers[0].kind, Kind::Fire);
+    assert_eq!(lit_cells(&e), e_key);
+    e.draft.validate().unwrap();
+}
+#[test]
+fn an_effect_can_be_dropped_on_a_device_the_selection_the_desk_or_a_layer() {
+    let m = Modifiers::NONE;
+    let mut r = Rig::new();
+    let first = r.e.draft.layers[0].clone();
+    let fire = |r: &mut Rig, to: Pos2| {
+        let f = r.settle();
+        let title = label(&f, "ADD EFFECT");
+        let from = f.shapes.iter().find_map(|s| match &s.shape {
+            Shape::Text(t) if t.galley.text() == "Fire" => {
+                Some(t.visual_bounding_rect().center()).filter(|c| c.y > title.y)
+            }
+            _ => None,
+        });
+        let from = from.unwrap();
+        r.drag(from, to - from, m);
+    };
+    let at = r.spot(MOUSE);
+    fire(&mut r, at);
+    assert_eq!(r.e.draft.layers.len(), 2);
+    let top = &r.e.draft.layers[0];
+    assert_eq!((top.kind, top.target), (Kind::Fire, Some(MOUSE)));
+    assert_eq!(r.e.draft.layers[1], first);
+    assert_eq!(r.e.history.len(), 1, "one undo step");
+    // On the empty desk it plays everywhere.
+    fire(&mut r, pos2(270., 640.));
+    assert_eq!(r.e.draft.layers.len(), 3);
+    assert!(everything(&r.e.draft.layers[0]));
+    // On a selected key it takes the selection.
+    let f = r.settle();
+    let w = label(&f, "W");
+    r.drag(w, Vec2::ZERO, m);
+    fire(&mut r, w);
+    let top = &r.e.draft.layers[0];
+    assert_eq!(top.target, Some(KEYS));
+    assert_eq!(top.pixels.as_ref().unwrap().cells, marks()[0]);
+    r.press(Key::Escape, m);
+    // Below the last layer, and between the rows.
+    let row = label(&r.settle(), "Wave");
+    fire(&mut r, row + vec2(0., 8.));
+    assert_eq!(r.e.draft.layers.len(), 5);
+    assert_eq!(r.e.draft.layers[3], first);
+    assert_eq!((r.e.selected, r.e.draft.layers[4].kind), (4, Kind::Fire));
+    assert!(everything(&r.e.draft.layers[4]));
+    r.e.draft.validate().unwrap();
+    // Escape cancels a drop.
+    let from = label(&r.settle(), "Tidal");
+    r.frame(vec![Event::PointerMoved(from), pointer(from, true, m)], m);
+    r.frame(vec![Event::PointerMoved(at)], m);
+    r.frame(vec![key(Key::Escape, m)], m);
+    r.frame(vec![pointer(at, false, m)], m);
+    assert_eq!(r.e.draft.layers.len(), 5);
+}
+#[test]
+fn the_line_between_layers_and_effects_can_be_dragged() {
+    let m = Modifiers::NONE;
+    let mut r = Rig::new();
+    let title = |r: &mut Rig| label(&r.settle(), "ADD EFFECT");
+    let start = title(&mut r);
+    let grip = start - vec2(0., 16.);
+    r.drag(grip, vec2(0., -80.), m);
+    let up = title(&mut r);
+    assert!((start.y - up.y - 80.).abs() < 8., "{start:?} {up:?}");
+    // It stops before either side is gone, and a new lighting keeps it.
+    r.drag(up - vec2(0., 16.), vec2(0., 900.), m);
+    let low = title(&mut r);
+    assert!(low.y > start.y && low.y < 784., "{low:?}");
+    r.e.load("", Editor::blank());
+    assert_eq!(title(&mut r), low);
+    assert!(r.e.history.is_empty(), "not an edit");
 }
 #[test]
 fn a_body_moves_in_arrange_but_selects_lights_in_select() {
@@ -499,7 +592,8 @@ fn a_body_moves_in_arrange_but_selects_lights_in_select() {
     r.drag(body, vec2(50., 30.), Modifiers::NONE);
     assert_eq!(r.center(KEYS), before);
     assert_eq!(r.saves, 0);
-    assert_ne!(r.e.draft.layers, Editor::blank().layers);
+    assert!(r.e.canvas.has_picks(KEYS));
+    assert_eq!(r.e.draft.layers, Editor::blank().layers);
 
     let mut r = Rig::new();
     r.press(Key::A, Modifiers::NONE);
@@ -707,9 +801,7 @@ fn shortcuts_wait_for_an_open_menu() {
     };
     run(&ctx, &mut e, vec![release()], m);
     Popup::close_all(&ctx);
-    // The lights come first, then the layer with a second press.
-    run(&ctx, &mut e, vec![key(Key::Delete, m), release()], m);
-    assert_eq!(e.draft.layers.len(), 2);
+    // Without a selection it deletes the layer.
     run(&ctx, &mut e, vec![key(Key::Delete, m)], m);
     assert_eq!(e.draft.layers.len(), 1);
 }

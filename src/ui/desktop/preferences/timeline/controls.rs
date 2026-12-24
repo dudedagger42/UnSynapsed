@@ -87,25 +87,28 @@ fn lit(draft: &Timeline) -> Timeline {
     draft.layers.retain(|l| !canvas::nothing(l));
     draft
 }
-/// Other lights were picked than the ones that play. Picking is only
-/// preparation, so nothing reaches the devices before Apply.
-fn picking(playing: &Timeline, draft: &Timeline) -> bool {
-    let lights = |t: &Timeline| t.layers.iter().map(canvas::lights).collect::<Vec<_>>();
-    let mut free = lights(playing);
-    let new = lights(draft);
-    if new.len() == free.len() {
-        // The order may change, but each selection belongs to one effect.
-        new.iter()
-            .any(|l| match free.iter().position(|old| old == l) {
-                Some(i) => {
-                    free.swap_remove(i);
-                    false
-                }
-                None => true,
-            })
-    } else {
-        new.iter().any(|l| !free.contains(l))
+impl Editor {
+    /// Auto apply is on and the devices don't have the last edit yet.
+    fn unsent_edit(&mut self) -> bool {
+        if !self.options.auto {
+            self.rested = None;
+            return false;
+        }
+        match &self.sent {
+            Some(sent) => sent.draft != self.draft,
+            // Opening lighting is not an edit, so nothing starts by itself.
+            None => {
+                let rested = self.rested.get_or_insert_with(|| self.draft.clone());
+                edited(rested, &self.draft)
+            }
+        }
     }
+}
+/// The lighting itself changed. Arranging the desk is not an edit.
+fn edited(old: &Timeline, new: &Timeline) -> bool {
+    let mut new = new.clone();
+    new.positions.clone_from(&old.positions);
+    *old != new
 }
 impl App {
     pub(in crate::ui) fn studio_dirty(&self) -> bool {
@@ -286,27 +289,30 @@ impl App {
                 ui.ctx().request_repaint_after(Duration::from_millis(60));
             }
         }
-        // While live, an edit reaches the devices once it settles.
-        let settled = !ui.input(|i| i.pointer.any_down());
-        let state = &self.desk.prefs.studio;
-        if let Some(sent) = &state.sent
+        self.follow_edits(ui);
+    }
+    /// With Auto apply on, an edit reaches the devices once it settles.
+    /// Otherwise it waits for the button.
+    fn follow_edits(&mut self, ui: &Ui) {
+        if let Some(sent) = &self.desk.prefs.studio.sent
             && self.starting().is_none()
             && !self.plays(sent.token)
         {
             // It was stopped or replaced elsewhere.
             self.studio_released();
-        } else if settled
-            && let Some(sent) = &state.sent
-            && sent.draft != state.draft
-            && !picking(&sent.draft, &state.draft)
-            // With every effect hidden there is nothing to send.
-            && !self.studio_dark()
-        {
-            if sent.at.elapsed() >= Duration::from_millis(250) && self.scene_ready() {
-                self.send_studio(true);
-            } else {
-                ui.ctx().request_repaint_after(Duration::from_millis(60));
-            }
+        }
+        let state = &mut self.desk.prefs.studio;
+        let new = state.unsent_edit();
+        let since = state.sent.as_ref().map(|s| s.at.elapsed());
+        // With every effect hidden there is nothing to send.
+        if !new || ui.input(|i| i.pointer.any_down()) || self.studio_dark() {
+            return;
+        }
+        if since.is_none_or(|t| t >= Duration::from_millis(250)) && self.scene_ready() {
+            self.send_studio(true);
+            self.desk.prefs.studio.rested = None;
+        } else {
+            ui.ctx().request_repaint_after(Duration::from_millis(60));
         }
     }
     /// The device list for this draft. Say which device can't play it.
@@ -403,7 +409,6 @@ impl App {
             self.update_scene(title, targets);
         } else {
             self.request_scene(title, targets);
-            self.desk.prefs.studio.canvas.settle();
         }
         self.studio_sent(draft);
     }
@@ -507,37 +512,46 @@ mod tests {
     }
 
     #[test]
-    fn picking_lights_waits_for_apply_and_other_edits_do_not() {
-        use crate::studio::layout::Part;
-        let keys = Output::Product(0x0226);
-        let mut playing = Editor::blank();
-        playing
-            .layers
+    fn edits_wait_for_apply_unless_auto_apply_is_on() {
+        type Change = fn(&mut Timeline);
+        let changes: [Change; 5] = [
+            |t| t.layers.swap(0, 1),
+            |t| t.layers[0].change(crate::studio::Kind::Fire),
+            |t| t.level = 20,
+            |t| t.layers.truncate(1),
+            |t| t.layers[0].target = Some(Output::Product(0x0226)),
+        ];
+        let mut two = Editor::blank();
+        two.layers
             .push(crate::studio::Layer::new(crate::studio::Kind::Static, 4000));
-        let waits = |change: &dyn Fn(&mut Timeline)| {
-            let mut draft = playing.clone();
-            change(&mut draft);
-            picking(&playing, &draft)
-        };
-        assert!(!waits(&|_| ()));
-        // Colors, effects, order and more or fewer layers follow at once.
-        assert!(!waits(&|t| t.layers[0].change(crate::studio::Kind::Fire)));
-        assert!(!waits(&|t| t.level = 20));
-        assert!(!waits(&|t| t.layers.swap(0, 1)));
-        assert!(!waits(&|t| t.layers.push(t.layers[0].clone())));
-        assert!(!waits(&|t| t.layers.truncate(1)));
-        // Every way to pick or drop lights waits, also with a color after it.
-        assert!(waits(&|t| t.layers[0].target = Some(keys)));
-        assert!(waits(&|t| t.layers[0].mask = [5].into()));
-        assert!(waits(&|t| {
-            t.layers[0].cover([(keys, Part::Zones([5].into()))].into())
-        }));
-        assert!(waits(&|t| canvas::deselect(&mut t.layers[1])));
-        assert!(waits(&|t| {
-            t.layers[0].target = Some(keys);
-            t.level = 20;
-            t.layers.push(t.layers[0].clone());
-        }));
+        for change in changes {
+            for playing in [true, false] {
+                let mut e = Editor::default();
+                e.load("Two", two.clone());
+                if playing {
+                    e.sent = Some(Sent {
+                        draft: two.clone(),
+                        at: Instant::now(),
+                        token: 1,
+                    });
+                }
+                assert!(!e.unsent_edit());
+                change(&mut e.draft);
+                assert!(!e.unsent_edit(), "off by default");
+                e.load("Two", two.clone());
+                e.options.auto = true;
+                assert!(!e.unsent_edit(), "opening lighting is not an edit");
+                change(&mut e.draft);
+                assert!(e.unsent_edit());
+                assert!(e.unsent_edit(), "until it was sent");
+            }
+        }
+        // Moving a device around starts nothing.
+        let mut e = Editor::default();
+        e.options.auto = true;
+        assert!(!e.unsent_edit());
+        e.draft.positions = [(Output::Mouse, [0, 0])].into();
+        assert!(!e.unsent_edit());
     }
 
     #[test]

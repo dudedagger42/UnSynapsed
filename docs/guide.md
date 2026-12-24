@@ -469,6 +469,8 @@ On supported BlackWidow Chroma and Blade keyboards, choose **Lighting** and read
 
 If your mouse returns to Spectrum Cycling, refresh **Lighting**. Where available, **Restore saved static color** reapplies just the saved color. **Review static color for onboard slot** checks whether you can save it to the active slot. Confirm only after checking the slot and color. Refreshing alone never changes the lights.
 
+In the Studio, click an effect to add it, or drag it to a layer, a device or the empty desk. Selecting lights never changes an effect. Use **Only here**, **Add here** or **Clear selection** to change where the open effect plays. Edits reach your devices when you press **Apply**, or right away with **Auto apply** on. Drag the line above the effects to give them more or less room.
+
 Under **Lighting → Open Studio**, add **Reactive** and hover over a key on the canvas to preview its fade. Fast, Medium and Slow last 0.5, 1.5 and 2 seconds. For the device’s own Reactive effect, use one visible layer at full opacity for the entire timeline, a fixed color and all the lights in a supported zone.
 
 Individual keys, random colors and layered fades use live frames on compatible keyboards and keypads. While the scene runs, UnSynapsed samples the selected keys without recording text or blocking input. A very short tap between frames can be missed. Windows and macOS combine keyboard state, so the same key on another keyboard can trigger the effect. macOS needs Input Monitoring. Linux uses the selected USB device and needs read access to its keyboard input or a matching local X11 device.

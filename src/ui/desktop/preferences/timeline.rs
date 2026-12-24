@@ -47,6 +47,23 @@ pub(super) struct Editor {
     sent: Option<Sent>,
     /// The button was pressed while the last edit was still on its way.
     wanted: bool,
+    pub(super) options: Options,
+    /// With Auto apply on, an edit since then starts the lighting.
+    rested: Option<Timeline>,
+}
+/// How the user set up the Studio. Kept for the next start.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub(in crate::ui::desktop) struct Options {
+    /// Edits reach the devices without Apply.
+    auto: bool,
+    /// How tall the effect list is, once the user changed it.
+    effects: Option<u16>,
+}
+impl Options {
+    pub(in crate::ui::desktop) fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 /// Undo covers the lighting and the place of each device together.
@@ -173,12 +190,14 @@ fn power(ui: &mut Ui, label: &str, width: f32, enabled: bool) -> Response {
     ui.add_enabled(enabled, button)
 }
 /// Play and Stop, always in the top right corner. Returns their left edge.
-fn power_bar(ui: &mut Ui, bar: Rect, room: &Room<'_>, asks: &mut Vec<Ask>) -> f32 {
+fn power_bar(ui: &mut Ui, bar: Rect, room: &Room<'_>, auto: &mut bool, asks: &mut Vec<Ask>) -> f32 {
     let mut ui = child(ui, bar, "studio-power");
     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
         let play = power(ui, tr("Apply"), 110., room.blocked.is_none());
         if play
-            .on_hover_text(tr("Play this on every device marked Ready. Stored lighting isn't changed."))
+            .on_hover_text(tr(
+                "Play this on every device marked Ready. Stored lighting isn't changed.",
+            ))
             .clicked()
         {
             asks.push(Ask::Play);
@@ -191,16 +210,23 @@ fn power_bar(ui: &mut Ui, bar: Rect, room: &Room<'_>, asks: &mut Vec<Ask>) -> f3
             {
                 asks.push(Ask::Stop);
             }
-            if bar.width() > 1100. {
-                let (dot, _) = ui.allocate_exact_size(vec2(12., 34.), Sense::hover());
-                ui.painter().circle_filled(dot.center(), 4., GREEN);
-                ui.label(RichText::new(tr("Live")).color(GREEN).strong())
-                    .on_hover_text(tr("Edits reach your devices as you make them. Selected lights wait for Apply."));
-            }
+        }
+        if roomy(bar) {
+            ui.add_space(4.);
+            auto_apply(ui, auto);
         }
         ui.min_rect().left()
     })
     .inner
+}
+/// A narrow window has this switch in the menu instead.
+fn roomy(bar: Rect) -> bool {
+    bar.width() > 760.
+}
+fn auto_apply(ui: &mut Ui, on: &mut bool) {
+    ui.checkbox(on, tr("Auto apply")).on_hover_text(tr(
+        "Edits reach your devices right away. When off, they wait for Apply.",
+    ));
 }
 /// Why the devices can't be lit, right under the button. The line is always
 /// there, so the page doesn't jump while a device is busy.
@@ -241,6 +267,8 @@ impl Default for Editor {
             colors: Default::default(),
             sent: None,
             wanted: false,
+            options: Default::default(),
+            rested: None,
         }
     }
 }
@@ -284,6 +312,7 @@ impl Editor {
             sent: self.sent.take(),
             canvas: std::mem::take(&mut self.canvas),
             desk: std::mem::take(&mut self.desk),
+            options: self.options,
             ..Default::default()
         };
     }
@@ -327,9 +356,20 @@ impl Editor {
         self.position = self.position.min(self.draft.length - 1);
         true
     }
-    fn title_bar(&mut self, ui: &mut Ui, room: &Room<'_>, asks: &mut Vec<Ask>, width: f32) {
+    fn title_bar(
+        &mut self,
+        ui: &mut Ui,
+        room: &Room<'_>,
+        asks: &mut Vec<Ask>,
+        width: f32,
+        wide: bool,
+    ) {
         ui.menu_button("☰", |ui| {
             ui.set_min_width(210.);
+            if !wide {
+                auto_apply(ui, &mut self.options.auto);
+                ui.separator();
+            }
             if ui.button(tr("New lighting")).clicked() {
                 asks.push(Ask::Switch(controls::Intent::New(None)));
                 ui.close();
@@ -404,8 +444,6 @@ impl Editor {
         if room.devices.is_empty() {
             caption(ui, tr("No lighting devices connected"));
         }
-        let layer = &self.draft.layers[self.selected];
-        let own = layer.target;
         let mut aim = None;
         let mut retry = false;
         for d in room.devices {
@@ -419,8 +457,9 @@ impl Editor {
             let size = vec2(ui.available_width(), if tall { 38. } else { 26. });
             let (r, hit) = ui.allocate_exact_size(size, Sense::click());
             let p = ui.painter();
-            if own == Some(d.output) || hit.hovered() {
-                let shade = if own == Some(d.output) { 46 } else { 36 };
+            let chosen = self.canvas.has_picks(d.output);
+            if chosen || hit.hovered() {
+                let shade = if chosen { 46 } else { 36 };
                 p.rect_filled(r, 6, Color32::from_gray(shade));
             }
             let dot = pos2(r.left() + 11., r.top() + 13.);
@@ -447,8 +486,8 @@ impl Editor {
                 let mut reason = None;
                 ui.set_max_width(300.);
                 ui.label(match &d.state {
-                    RoomState::Live => tr("Playing now. Click to light only this device."),
-                    RoomState::Ready => tr("Ready. Click to light only this device."),
+                    RoomState::Live => tr("Playing now. Click to select its lights."),
+                    RoomState::Ready => tr("Ready. Click to select its lights."),
                     RoomState::Checking => tr("Reading what this device supports."),
                     RoomState::Unavailable(why) => reason.insert(notice(why)),
                 });
@@ -465,7 +504,7 @@ impl Editor {
             asks.push(Ask::Check);
         }
         if let Some(target) = aim {
-            self.aim(target, room);
+            self.aim(target, ui.input(|i| i.modifiers), room);
         }
     }
     fn draw(&mut self, ui: &mut Ui, room: &Room<'_>) -> Vec<Ask> {
@@ -508,7 +547,7 @@ impl Editor {
         let gap = 8.;
         let (top, rest) = all.split_top_bottom_at_y(all.top() + 38.);
         // The button is placed first. Everything else gets what is left.
-        let edge = power_bar(ui, top, room, &mut asks);
+        let edge = power_bar(ui, top, room, &mut self.options.auto, &mut asks);
         let note = power_note(ui, top, room.blocked);
         let mut rest = rest.with_min_y(rest.top() + note);
         let title = top.with_max_x(edge - 8.);
@@ -520,7 +559,7 @@ impl Editor {
         };
         let (undo, redo) = child(ui, title, "studio-top")
             .horizontal_centered(|ui| {
-                self.title_bar(ui, room, &mut asks, field);
+                self.title_bar(ui, room, &mut asks, field, roomy(top));
                 if two_rows {
                     (false, false)
                 } else {
@@ -545,13 +584,20 @@ impl Editor {
         let middle = middle.shrink2(vec2(gap, 0.));
         self.canvas(&mut child(ui, middle, "studio-stage"), room);
         side(ui, left, "studio-left", |ui| {
+            let (upper, lower) = self.divide(ui);
             ScrollArea::vertical()
                 .id_salt("rack")
                 .auto_shrink([false, false])
-                .show(ui, |ui| {
+                .show(&mut child(ui, upper, "studio-rack"), |ui| {
                     self.device_list(ui, room, &mut asks);
                     ui.add_space(8.);
-                    self.layer_panel(ui);
+                    self.layer_panel(ui, room);
+                });
+            ScrollArea::vertical()
+                .id_salt("effects")
+                .auto_shrink([false, false])
+                .show(&mut child(ui, lower, "studio-effects"), |ui| {
+                    self.palette(ui, room);
                 });
         });
         side(ui, right, "studio-right", |ui| {
@@ -576,6 +622,43 @@ impl Editor {
             self.remember(old);
         }
         asks
+    }
+    /// Share the left side between the layers and the effects. Drag the line
+    /// between them, or double-click it to start over.
+    fn divide(&mut self, ui: &Ui) -> (Rect, Rect) {
+        const GRIP: f32 = 13.;
+        const LEAST: f32 = 64.;
+        let all = ui.available_rect_before_wrap();
+        let most = (all.height() - GRIP - 110.).max(LEAST);
+        let fit = |height: f32| height.min(most).max(LEAST);
+        let chosen = self.options.effects.map(f32::from);
+        let place = |height: f32| {
+            let line = all.bottom() - height;
+            Rect::from_x_y_ranges(all.x_range(), line - GRIP..=line)
+        };
+        let mut grip = place(fit(chosen.unwrap_or_else(rack::palette_height)));
+        let hit = ui
+            .interact(grip, ui.id().with("effects-grip"), Sense::click_and_drag())
+            .on_hover_and_drag_cursor(CursorIcon::ResizeVertical);
+        if hit.double_clicked() {
+            self.options.effects = None;
+        } else if hit.dragged()
+            && let Some(at) = hit.interact_pointer_pos()
+        {
+            let height = fit(all.bottom() - at.y - GRIP / 2.);
+            self.options.effects = Some(height as u16);
+            grip = place(height);
+        }
+        let ink = if hit.hovered() || hit.dragged() {
+            accent()
+        } else {
+            Color32::from_gray(58)
+        };
+        let p = ui.painter();
+        p.hline(all.x_range(), grip.center().y, Stroke::new(1., ink));
+        let knob = Rect::from_center_size(grip.center(), vec2(34., 4.));
+        p.rect_filled(knob, 2, ink);
+        (all.with_max_y(grip.top()), all.with_min_y(grip.bottom()))
     }
     /// Update the copy for the next start. True when it changed.
     pub(super) fn keep(&self, p: &Preferences, kept: &mut Option<Draft>) -> bool {

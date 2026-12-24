@@ -23,6 +23,7 @@ enum Action {
     Ungroup,
     Leave,
     Drop(Entry, bool),
+    Add(Kind, bool),
 }
 pub(super) fn choices() -> impl Iterator<Item = Kind> {
     Kind::ALL
@@ -128,8 +129,7 @@ fn color_wheel(p: &Painter, center: Pos2, ink: Color32) {
         .collect();
     p.add(Shape::line(curve, Stroke::new(1.2, ink)));
 }
-fn badge(ui: &Ui, center: Pos2, kind: Kind) {
-    let p = ui.painter();
+fn badge(p: &Painter, center: Pos2, kind: Kind) {
     let col = match kind {
         Kind::Fire => [255, 112, 28],
         Kind::Tidal => [60, 173, 241],
@@ -208,6 +208,22 @@ fn badge(ui: &Ui, center: Pos2, kind: Kind) {
             }
         }
     }
+}
+/// The effect under the pointer while it is dragged.
+fn ghost(ui: &Ui, kind: Kind) {
+    let Some(at) = ui.input(|i| i.pointer.interact_pos()) else {
+        return;
+    };
+    ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
+    let p = ui
+        .ctx()
+        .layer_painter(LayerId::new(Order::Tooltip, Id::new("effect-drag")));
+    let font = FontId::proportional(13.);
+    let name = p.layout_no_wrap(tr(kind.label()).to_owned(), font, INK);
+    let r = Rect::from_min_size(at + vec2(10., 6.), vec2(name.size().x + 34., 28.));
+    p.rect_filled(r, 6, Color32::from_gray(52));
+    badge(&p, r.left_center() + vec2(14., 0.), kind);
+    p.galley(r.left_center() + vec2(26., -name.size().y / 2.), name, INK);
 }
 fn eye(ui: &Ui, rect: Rect, visible: bool) {
     let p = ui.painter();
@@ -303,7 +319,7 @@ fn row(
         if group.is_some() {
             start.x += 16.;
         }
-        badge(ui, start, layer.kind);
+        badge(p, start, layer.kind);
     }
     let galley = input_line(ui, name, 14., area.right() - start.x - 33., color);
     p.galley(start + vec2(15., -galley.size().y / 2.), galley, color);
@@ -320,9 +336,9 @@ fn row(
         rack.closed.insert(name.to_owned());
     }
     body.dnd_set_drag_payload(item);
-    if let Some(drag) = body.dnd_hover_payload::<Entry>()
-        && *drag != item
-    {
+    let entry = body.dnd_hover_payload::<Entry>().filter(|e| **e != item);
+    let effect = body.dnd_hover_payload::<Kind>();
+    if entry.is_some() || effect.is_some() {
         let below = ui.input(|i| i.pointer.hover_pos().is_some_and(|p| p.y > r.center().y));
         let y = if below { r.bottom() - 1. } else { r.top() + 1. };
         line(ui, pos2(r.left(), y), pos2(r.right(), y), accent());
@@ -330,8 +346,15 @@ fn row(
         if r.top() < clip.top() + 8. || r.bottom() > clip.bottom() - 8. {
             ui.scroll_to_rect(r.expand(16.), None);
         }
-        if body.dnd_release_payload::<Entry>().is_some() {
-            action = Some(Action::Drop(*drag, below));
+        if let Some(entry) = entry
+            && body.dnd_release_payload::<Entry>().is_some()
+        {
+            action = Some(Action::Drop(*entry, below));
+        }
+        if let Some(kind) = effect
+            && body.dnd_release_payload::<Kind>().is_some()
+        {
+            action = Some(Action::Add(*kind, below));
         }
     }
     let select = !item.folder && (body.clicked() || body.secondary_clicked() || more.clicked());
@@ -387,8 +410,22 @@ fn row(
     ));
     (select, action)
 }
+/// Where something dropped on this row goes, and in which folder.
+fn beside(item: Entry, below: bool, group: Option<Folder>) -> (usize, Option<Folder>) {
+    match (item.folder, below) {
+        (true, false) => (item.index, None),
+        (true, true) => (item.index, group),
+        (false, _) => (item.index + usize::from(below), group),
+    }
+}
+/// Tall enough for every effect.
+pub(super) fn palette_height() -> f32 {
+    choices().count().div_ceil(2) as f32 * (ROW + GAP.y) + 30.
+}
+const GAP: Vec2 = vec2(7., 7.);
+const ROW: f32 = 31.;
 impl Editor {
-    fn act(&mut self, item: Entry, action: Action) {
+    fn act(&mut self, item: Entry, action: Action, room: &Room<'_>) {
         let i = item.index;
         let t = &mut self.draft;
         let range = if item.folder {
@@ -416,22 +453,20 @@ impl Editor {
                         if below { other.end } else { other.start },
                         t.layers[src.index].folder.clone(),
                     )
-                } else if item.folder && !below {
-                    (i, None)
                 } else {
-                    (
-                        if item.folder {
-                            i
-                        } else {
-                            i + usize::from(below)
-                        },
-                        group,
-                    )
+                    beside(item, below, group)
                 };
                 if let Some(f) = &into {
                     self.rack.closed.remove(&f.name);
                 }
                 self.selected = t.move_layers(moved, gap, into);
+            }
+            Action::Add(kind, below) => {
+                let (gap, into) = beside(item, below, group);
+                if let Some(f) = &into {
+                    self.rack.closed.remove(&f.name);
+                }
+                self.place_on_selection(kind, gap, into, room);
             }
             Action::Leave => self.selected = t.move_layers(range, t.folder_range(i).end, None),
             Action::Ungroup => t.group(range, None),
@@ -512,8 +547,7 @@ impl Editor {
             ui.weak(tr("Choose a unique folder name."));
         }
     }
-    pub(super) fn layer_panel(&mut self, ui: &mut Ui) {
-        const GAP: Vec2 = vec2(7., 7.);
+    pub(super) fn layer_panel(&mut self, ui: &mut Ui, room: &Room<'_>) {
         let n = self.draft.layers.len();
         let active = Entry {
             index: self.selected,
@@ -555,12 +589,11 @@ impl Editor {
             });
         });
         self.rename_group(ui);
-        let rows = choices().count().div_ceil(2) as f32;
-        let palette = rows * (31. + GAP.y) + 30.;
+        let mut last = None;
         ScrollArea::vertical()
             .id_salt("layers")
             .auto_shrink([false, false])
-            .max_height((ui.clip_rect().bottom() - ui.cursor().top() - palette).max(66.))
+            .max_height((ui.clip_rect().bottom() - ui.cursor().top()).max(66.))
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 2.;
                 let mut prior = None;
@@ -588,22 +621,40 @@ impl Editor {
                         }
                     }
                 }
+                // Below the last layer.
+                let rest = ui.available_rect_before_wrap();
+                if rest.height() > 4. {
+                    let below = ui.interact(rest, ui.id().with("end"), Sense::hover());
+                    if below.dnd_hover_payload::<Kind>().is_some() {
+                        line(ui, rest.left_top(), rest.right_top(), accent());
+                        last = below.dnd_release_payload::<Kind>();
+                    }
+                }
             });
         if let Some((item, a)) = action {
-            self.act(item, a);
+            self.act(item, a, room);
+        } else if let Some(kind) = last {
+            self.place_on_selection(*kind, self.draft.layers.len(), None, room);
         }
-        ui.add_space(4.);
+    }
+    /// Click an effect to add it, or drag it to a layer or a device.
+    pub(super) fn palette(&mut self, ui: &mut Ui, room: &Room<'_>) {
         section(ui, tr("ADD EFFECT"));
         ui.add_enabled_ui(self.draft.layers.len() < 32, |ui| {
             ui.spacing_mut().item_spacing = GAP;
             let col = ((ui.available_width() - ui.spacing().item_spacing.x) * 0.5).floor() - 1.;
             ui.horizontal_wrapped(|ui| {
                 for kind in choices() {
-                    let (r, response) = ui.allocate_exact_size(vec2(col, 31.), Sense::click());
+                    let (r, response) =
+                        ui.allocate_exact_size(vec2(col, ROW), Sense::click_and_drag());
+                    response.dnd_set_drag_payload(kind);
                     if response.hovered() {
                         ui.painter().rect_filled(r, 2, Color32::from_gray(46));
                     }
-                    badge(ui, r.left_center() + vec2(10., 0.), kind);
+                    badge(ui.painter(), r.left_center() + vec2(10., 0.), kind);
+                    if response.dragged() {
+                        ghost(ui, kind);
+                    }
                     fit_label(
                         ui,
                         Rect::from_min_max(r.min + vec2(22., 0.), r.max),
@@ -613,9 +664,20 @@ impl Editor {
                         INK,
                     );
                     if response
-                        .on_hover_text(trf!("Add {0}", tr(kind.label())))
+                        .on_hover_text(trf!(
+                            "Add {0}. Or drag it to a layer or device",
+                            tr(kind.label())
+                        ))
                         .clicked()
                     {
+                        if self.any_picks() {
+                            let folder = self.draft.layers[self.selected].folder.clone();
+                            if let Some(f) = &folder {
+                                self.rack.closed.remove(&f.name);
+                            }
+                            self.place_on_selection(kind, self.selected, folder, room);
+                            continue;
+                        }
                         let mut l = Layer::new(kind, self.draft.length);
                         let current = &self.draft.layers[self.selected];
                         l.target = current.target;
@@ -640,6 +702,32 @@ impl Editor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn empty_room<'a>(
+        zones: &'a Zones,
+        maps: &'a canvas::Maps,
+        prefs: &'a Preferences,
+        desk: &'a desk::Desk,
+    ) -> Room<'a> {
+        Room {
+            zones,
+            maps,
+            devices: &[],
+            battery: None,
+            blocked: None,
+            rivals: None,
+            live: false,
+            prefs,
+            desk,
+        }
+    }
+    fn panels(e: &mut Editor, ui: &mut Ui) {
+        let (zones, prefs, desk) = Default::default();
+        let maps = Default::default();
+        let room = empty_room(&zones, &maps, &prefs, &desk);
+        let (upper, lower) = e.divide(ui);
+        e.layer_panel(&mut child(ui, upper, "upper"), &room);
+        e.palette(&mut child(ui, lower, "lower"), &room);
+    }
     #[test]
     fn filled_icons_are_whole_and_fit_their_place() {
         for shape in [&FLAME[..], &FLAME_CORE[..], &star()[..]] {
@@ -672,7 +760,7 @@ mod tests {
                     events,
                     ..Default::default()
                 };
-                let shown = crate::ui::offscreen_frame(&ctx, input, |ui| e.layer_panel(ui));
+                let shown = crate::ui::offscreen_frame(&ctx, input, |ui| panels(&mut e, ui));
                 let mut circles = vec![];
                 let mut words = vec![];
                 for s in &shown.shapes {
@@ -733,7 +821,7 @@ mod tests {
                 events,
                 ..Default::default()
             };
-            crate::ui::offscreen_frame(&ctx, input, |ui| e.layer_panel(ui))
+            crate::ui::offscreen_frame(&ctx, input, |ui| panels(&mut e, ui))
         };
         frame(vec![]);
         let shown = frame(vec![]);
@@ -770,6 +858,9 @@ mod tests {
     }
     #[test]
     fn group_operations_keep_selected_layer_and_valid_timing() {
+        let (zones, prefs, desk) = Default::default();
+        let maps = Default::default();
+        let room = empty_room(&zones, &maps, &prefs, &desk);
         let mut e = Editor::default();
         let group = Entry {
             index: 0,
@@ -780,17 +871,17 @@ mod tests {
             name: "Group".into(),
             visible: true,
         });
-        e.act(layer, Action::Duplicate);
-        e.act(group, Action::Duplicate);
+        e.act(layer, Action::Duplicate, &room);
+        e.act(group, Action::Duplicate, &room);
         assert_eq!(e.draft.folder_range(0), 0..2);
-        e.act(group, Action::Toggle);
+        e.act(group, Action::Toggle, &room);
         assert!(!e.draft.layers[1].enabled());
         assert!(e.draft.layers[2].enabled());
-        e.act(group, Action::Delete);
-        e.act(layer, Action::Leave);
+        e.act(group, Action::Delete, &room);
+        e.act(layer, Action::Leave, &room);
         assert_eq!(e.selected, 1);
         assert_eq!(e.draft.layers[1].folder, None);
-        e.act(group, Action::Ungroup);
+        e.act(group, Action::Ungroup, &room);
         assert_eq!(e.draft.layers[0].folder, None);
         e.draft.validate().unwrap();
     }
