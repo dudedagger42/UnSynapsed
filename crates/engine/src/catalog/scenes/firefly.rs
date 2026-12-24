@@ -122,7 +122,7 @@ impl Stream {
         }
         if full || self.last.as_ref() != Some(rgb) {
             let moving = self.last.as_ref().is_some_and(|last| last != rgb);
-            let shown = self.retry.accept(send(l, rgb, moving))?;
+            let shown = self.retry.accept(send(l, rgb, moving), FAILURES)?;
             self.last = shown.then_some(*rgb);
         }
         Ok(())

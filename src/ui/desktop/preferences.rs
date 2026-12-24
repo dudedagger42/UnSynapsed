@@ -87,6 +87,8 @@ struct Preferences {
     game_lighting: bool,
     #[serde(skip_serializing_if = "std::collections::BTreeSet::is_empty")]
     closed_tabs: std::collections::BTreeSet<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    tab_order: Vec<String>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     desk: Desk,
     #[serde(skip_serializing_if = "macros::RecordSettings::is_default")]
@@ -139,6 +141,7 @@ impl Default for Preferences {
             manage_lighting: true,
             game_lighting: false,
             closed_tabs: Default::default(),
+            tab_order: Vec::new(),
             desk: Default::default(),
             record: Default::default(),
             tutorials: Vec::new(),
@@ -535,6 +538,7 @@ impl App {
                 if self.devices.current.is_none() {
                     self.set_lighting_management(data.manage_lighting);
                     self.desk.tabs.closed.clone_from(&data.closed_tabs);
+                    self.desk.tabs.order.clone_from(&data.tab_order);
                     self.desk.places.desk.clone_from(&data.desk);
                 }
                 self.desk.hide_notices = data.hide_notices;
@@ -563,6 +567,15 @@ impl App {
     ) -> bool {
         let mut next = self.desk.prefs.data.clone();
         next.closed_tabs = closed;
+        let previous = std::mem::take(&mut self.msg);
+        let saved = self.store_preferences(next);
+        self.msg = previous;
+        saved
+    }
+
+    pub(in crate::ui) fn save_tab_order(&mut self, order: Vec<String>) -> bool {
+        let mut next = self.desk.prefs.data.clone();
+        next.tab_order = order;
         let previous = std::mem::take(&mut self.msg);
         let saved = self.store_preferences(next);
         self.msg = previous;
@@ -1760,10 +1773,12 @@ mod tests {
         assert!(original.closed_tabs.is_empty());
         let mut next = original.clone();
         next.closed_tabs.insert("device-1234".into());
+        next.tab_order = vec!["module-2".into(), "device-1234".into()];
         std::fs::write(&file, serde_json::to_vec(&original)?)?;
         next.save(&file, &original)?;
         let loaded = Preferences::read(&file)?;
         assert_eq!(loaded.closed_tabs, next.closed_tabs);
+        assert_eq!(loaded.tab_order, next.tab_order);
         assert_eq!(loaded.extensions, original.extensions);
         Ok(())
     }

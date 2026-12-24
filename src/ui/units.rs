@@ -370,7 +370,7 @@ impl crate::soft::Shell for Window {
 impl Window {
     fn frame_ui(&mut self, root: &mut Ui) {
         let start = Instant::now();
-        let (next, lighting, games, tabs, places) = self.foreground(|a| {
+        let (next, lighting, games, tabs, order, places) = self.foreground(|a| {
             if let Some((unit, _)) = a.devices.current {
                 root.push_id(unit, |ui| a.frame_ui(ui));
             } else {
@@ -381,6 +381,7 @@ impl Window {
                 a.devices.lighting_request.take(),
                 a.devices.game_request.take(),
                 a.desk.tabs.take_changes(),
+                a.desk.tabs.take_order(),
                 a.desk.places.take_changes(),
             )
         });
@@ -390,6 +391,14 @@ impl Window {
             {
                 self.foreground(|app| {
                     app.info("Could not save tab visibility for the next launch.")
+                });
+            }
+            root.ctx().request_repaint();
+        }
+        if let Some(order) = order {
+            if !self.primary.run(|| self.main.save_tab_order(order)) && self.active.is_some() {
+                self.foreground(|app| {
+                    app.info("Could not save the tab order for the next launch.")
                 });
             }
             root.ctx().request_repaint();

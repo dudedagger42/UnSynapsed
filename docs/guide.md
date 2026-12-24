@@ -10,7 +10,7 @@
 
 ## Device support
 
-Hover over a tab and click **×**, or middle-click it to close it. The dashboard stays open. Closing a tab keeps the device connected and the app remembers your choice. Select **+** after the last tab, or right-click the tab bar, to choose which of Studio, Macro, Linked Games and Settings to show and to bring back a hidden device. Hidden tabs keep working in the background: linked game rules still run, macros on your buttons still work and lighting keeps playing. Opening a hidden page from the dashboard or a shortcut shows its tab again. **Settings → Device controls → Show all tabs** restores everything.
+Click **×** on a tab, or middle-click it, to close it. The dashboard stays open. Select **+** after the last tab to reopen a closed one. Drag a tab to move it. The app remembers which tabs are open and their order. Closing a tab keeps the device connected, and linked game rules, macros on your buttons and lighting keep working. Opening a closed page from the dashboard or a shortcut shows its tab again. **Settings → Device controls → Show all tabs** restores everything.
 
 Open **UnSynapsed → Devices & Modules**, search for a product or connection ID and choose **Open device page**. **Connected** filters by the latest hardware scan. A verified mouse connected through a supported dock appears alongside the dock. **Via dock** identifies the receiver. **With controls** filters by registered hardware support. The **Overview** tab lists controls for the selected connection. Settings marked local only stay on this computer.
 

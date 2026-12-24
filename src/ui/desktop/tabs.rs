@@ -10,9 +10,19 @@ use std::collections::BTreeSet;
 pub(in crate::ui) struct Visibility {
     pub(super) closed: BTreeSet<String>,
     changed: bool,
+    /// Every tab that was ever arranged, also while its device is away.
+    /// Empty until the first drag. A new tab goes to the end.
+    pub(super) order: Vec<String>,
+    moved: bool,
+    drag: Option<Drag>,
     menu: Menu,
 }
 
+/// The tab being dragged, and how far from its left edge it was grabbed.
+struct Drag {
+    key: String,
+    grab: f32,
+}
 /// Where the tab menu opened, and the tab that was right-clicked.
 #[derive(Default)]
 struct Menu {
@@ -20,25 +30,10 @@ struct Menu {
     tab: Option<(String, String)>,
 }
 enum Change {
-    Show(String),
-    Hide(String),
+    Reopen(String, Open),
+    Close(String),
     All,
 }
-// Name, page, and what carries on while the tab is hidden.
-const MODULE_TABS: [(&str, Screen, &str); 4] = [
-    ("Studio", Screen::GamerRoom, "Lighting keeps playing."),
-    ("Macro", Screen::Macro, "Macros on your buttons still work."),
-    (
-        "Linked Games",
-        Screen::Games,
-        "Rules still run when a game starts. Pause them on the Linked Games page.",
-    ),
-    (
-        "Settings",
-        Screen::Settings,
-        "The gear still opens Settings.",
-    ),
-];
 fn module_key(page: Screen) -> String {
     format!("module-{}", page as usize)
 }
@@ -54,6 +49,34 @@ impl Visibility {
 
     pub(in crate::ui) fn take_changes(&mut self) -> Option<BTreeSet<String>> {
         std::mem::take(&mut self.changed).then(|| self.closed.clone())
+    }
+    pub(in crate::ui) fn take_order(&mut self) -> Option<Vec<String>> {
+        // Save once, after the tab was dropped.
+        (self.drag.is_none() && std::mem::take(&mut self.moved)).then(|| self.order.clone())
+    }
+    /// The dashboard has no key and always comes first.
+    fn sort(&self, items: &mut [Item]) {
+        items.sort_by_key(|item| {
+            item.key.as_ref().map(|key| {
+                let at = self.order.iter().position(|k| k == key);
+                at.unwrap_or(usize::MAX)
+            })
+        });
+    }
+    /// Put a tab right after another one, or first. `all` has every tab in
+    /// its present order, so hidden and closed ones keep their neighbors.
+    fn move_after(&mut self, all: Vec<String>, key: &str, after: Option<&str>) {
+        for known in all {
+            if !self.order.contains(&known) {
+                self.order.push(known);
+            }
+        }
+        self.order.retain(|k| k != key);
+        let at = after
+            .and_then(|after| self.order.iter().position(|k| k == after))
+            .map_or(0, |i| i + 1);
+        self.order.insert(at, key.into());
+        self.moved = true;
     }
     /// Open the tab menu under the pointer, for one tab or for the whole bar.
     pub(super) fn open_menu(&mut self, ui: &Ui, tab: Option<(String, String)>) {
@@ -205,6 +228,7 @@ impl App {
 
     fn window_items(&mut self) -> Vec<Item> {
         let mut items = self.all_items();
+        self.desk.tabs.sort(&mut items);
         items.retain(|item| self.desk.tabs.visible(item));
         items
     }
@@ -350,23 +374,18 @@ impl App {
         items
     }
 
-    /// Draw the tab menu while it is open. The change is applied after the
-    /// bar is drawn, because hiding the open tab also leaves its page.
+    /// Draw the menu of closed tabs while it is open. The change is applied
+    /// after the bar is drawn, because closing the open tab leaves its page.
     fn tab_menu(&mut self, ui: &mut Ui, plus: &Response, keyboard: bool) -> Option<Change> {
         if !Popup::is_id_open(ui.ctx(), menu_id()) {
             return None;
         }
         let closed = &self.desk.tabs.closed;
-        let hidden = self
+        let rows = self
             .all_items()
             .into_iter()
-            .filter(|item| {
-                !MODULE_TABS
-                    .iter()
-                    .any(|m| item.destination == Open::Module(m.1))
-            })
-            .filter_map(|item| Some((item.key?, item.text)))
-            .filter(|(key, _)| closed.contains(key))
+            .filter_map(|item| Some((item.key?, item.text, item.destination)))
+            .filter(|(key, ..)| closed.contains(key))
             .collect::<Vec<_>>();
         let menu = &self.desk.tabs.menu;
         let anchor = menu
@@ -376,69 +395,84 @@ impl App {
             .open_memory(None)
             .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
             .show(|ui| {
-                ui.set_width(272.);
+                ui.set_width(232.);
                 let mut change = None;
                 if let Some((key, name)) = &menu.tab
                     && !closed.contains(key)
                 {
-                    if ui.button(format!("Hide {name}")).clicked() {
-                        change = Some(Change::Hide(key.clone()));
-                        ui.close();
+                    if ui.button(format!("Close {name}")).clicked() {
+                        change = Some(Change::Close(key.clone()));
                     }
                     ui.separator();
                 }
-                overline(ui, "Tabs");
-                for (i, (name, page, hint)) in MODULE_TABS.into_iter().enumerate() {
-                    let key = module_key(page);
-                    let mut on = !closed.contains(&key);
-                    let row = ui.checkbox(&mut on, name).on_hover_text(hint);
-                    if i == 0 && keyboard {
-                        row.request_focus();
-                    }
-                    if row.changed() {
-                        change = Some(if on {
-                            Change::Show(key)
-                        } else {
-                            Change::Hide(key)
-                        });
-                    }
+                if rows.is_empty() {
+                    caption(ui, "All tabs are open.");
                 }
-                if !hidden.is_empty() {
-                    ui.add_space(6.);
-                    overline(ui, "Hidden devices");
-                    ScrollArea::vertical().max_height(220.).show(ui, |ui| {
-                        for (key, name) in hidden {
-                            ui.horizontal(|ui| {
-                                let show = ui.small_button("Show");
-                                show.widget_info(|| {
-                                    WidgetInfo::labeled(
-                                        WidgetType::Button,
-                                        true,
-                                        format!("Show {name}"),
-                                    )
-                                });
-                                ui.add(Label::new(&name).truncate());
-                                if show.clicked() {
-                                    change = Some(Change::Show(key));
-                                }
-                            });
+                let several = rows.len() > 1;
+                ScrollArea::vertical().max_height(320.).show(ui, |ui| {
+                    for (i, (key, name, destination)) in rows.into_iter().enumerate() {
+                        let row = ui.selectable_label(false, name);
+                        if i == 0 && keyboard {
+                            row.request_focus();
                         }
-                    });
+                        if row.clicked() {
+                            change = Some(Change::Reopen(key, destination));
+                        }
+                    }
+                });
+                if several {
+                    ui.separator();
+                    if ui.selectable_label(false, "Reopen all").clicked() {
+                        change = Some(Change::All);
+                    }
                 }
-                ui.separator();
-                if ui
-                    .add_enabled(!closed.is_empty(), Button::new("Show all tabs"))
-                    .clicked()
-                {
-                    change = Some(Change::All);
+                if change.is_some() {
+                    ui.close();
                 }
-                caption(ui, "Hidden tabs keep working in the background.");
                 change
             });
         if ui.input(|i| i.key_pressed(Key::Escape)) {
             plus.request_focus();
         }
         shown?.inner
+    }
+
+    /// Move the dragged tab as soon as it passes the middle of a neighbor.
+    /// Returns its key and left edge while it follows the pointer.
+    fn drag_tab(&mut self, ui: &Ui, tabs: &mut Vec<Item>, start: f32) -> Option<(String, f32)> {
+        let Drag { key, grab } = self.desk.tabs.drag.as_ref()?;
+        let from = tabs.iter().position(|t| t.key.as_ref() == Some(key));
+        let pointer = ui.input(|i| i.pointer.primary_down().then(|| i.pointer.latest_pos())?);
+        let (Some(from), Some(pointer)) = (from, pointer) else {
+            self.desk.tabs.drag = None;
+            ui.ctx().request_repaint();
+            return None;
+        };
+        let (key, grab) = (key.clone(), *grab);
+        let item = tabs.remove(from);
+        let fixed = tabs.iter().take_while(|t| t.key.is_none()).count();
+        let wide = |list: &[Item]| list.iter().map(|t| t.width + 3.).sum::<f32>();
+        let left = (pointer.x - grab).clamp(start + wide(&tabs[..fixed]), start + wide(tabs));
+        let mut x = start;
+        let to = tabs
+            .iter()
+            .take_while(|t| {
+                let middle = x + t.width / 2.;
+                x += t.width + 3.;
+                t.key.is_none() || middle < left
+            })
+            .count();
+        tabs.insert(to, item);
+        if to != from {
+            let mut all = self.all_items();
+            self.desk.tabs.sort(&mut all);
+            let all = all.into_iter().filter_map(|t| t.key).collect();
+            let after = to.checked_sub(1).and_then(|i| tabs[i].key.as_deref());
+            self.desk.tabs.move_after(all, &key, after);
+        }
+        ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
+        ui.ctx().request_repaint();
+        Some((key, left))
     }
 
     pub(super) fn workspace_tabs(&mut self, ui: &mut Ui, o: Pos2, w: f32) -> f32 {
@@ -454,11 +488,26 @@ impl App {
             item.width = item.width.max(width.ceil() + padding);
         }
         let mut x = 7.;
-        let (visible, hidden) = split(items, (w - x - 182. - PLUS).max(0.));
+        let (mut visible, hidden) = split(items, (w - x - 182. - PLUS).max(0.));
+        let dragged = self.drag_tab(ui, &mut visible, o.x + x);
         let mut action = None;
         let mut closing = None;
         let mut menu = None;
+        let mut places = Vec::new();
         for item in visible {
+            let width = item.width;
+            places.push((item, x));
+            x += width + 3.;
+        }
+        if let Some((key, left)) = &dragged
+            && let Some(i) = places.iter().position(|(t, _)| t.key.as_ref() == Some(key))
+        {
+            // Drawn last, so that it stays above the tabs it passes.
+            let (item, _) = places.remove(i);
+            places.push((item, left - o.x));
+        }
+        let end = x;
+        for (item, x) in places {
             let b = rect(o, x, 6., item.width, 35.);
             let mut body = b;
             let close = item.key.as_ref().map(|_| {
@@ -469,12 +518,23 @@ impl App {
                     ("close-tab", item.destination),
                 )
             });
-            let response = hit(ui, body, ("tab", item.destination));
+            let mut response = hit(ui, body, ("tab", item.destination));
+            if let Some(key) = &item.key {
+                response = response.interact(Sense::click_and_drag());
+                if response.drag_started_by(PointerButton::Primary)
+                    && let Some(at) = ui.input(|i| i.pointer.press_origin())
+                {
+                    self.desk.tabs.drag = Some(Drag {
+                        key: key.clone(),
+                        grab: at.x - b.left(),
+                    });
+                }
+            }
             let name = item.text.clone();
             response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, &name));
             if let Some(close) = &close {
                 close.widget_info(|| {
-                    WidgetInfo::labeled(WidgetType::Button, true, format!("Hide {name}"))
+                    WidgetInfo::labeled(WidgetType::Button, true, format!("Close {name}"))
                 });
             }
             if response.secondary_clicked()
@@ -506,18 +566,16 @@ impl App {
             let at = o + vec2(x + 43., 23. - title.size().y / 2.);
             ui.painter().with_clip_rect(body).galley(at, title, color);
             if let Some(close) = close {
-                if hovering || close.has_focus() {
-                    let c = close.rect.center() - vec2(1.5, 0.);
-                    let color = if close.hovered() || close.has_focus() {
-                        GREEN
-                    } else {
-                        SOFT
-                    };
-                    for y in [-4., 4.] {
-                        let d = vec2(4., y);
-                        ui.painter()
-                            .line_segment([c - d, c + d], Stroke::new(1.35, color));
-                    }
+                let c = close.rect.center() - vec2(1.5, 0.);
+                let on = close.hovered() || close.has_focus();
+                if on {
+                    ui.painter().circle_filled(c, 9., Color32::from_gray(70));
+                }
+                let color = if on { INK } else { SOFT };
+                for y in [-3.5, 3.5] {
+                    let d = vec2(3.5, y);
+                    ui.painter()
+                        .line_segment([c - d, c + d], Stroke::new(1.35, color));
                 }
                 if close.clicked() || close.middle_clicked() || response.middle_clicked() {
                     closing = item.key.map(|key| (key, item.selected));
@@ -532,8 +590,8 @@ impl App {
             } else {
                 item.text
             });
-            x += item.width + 3.;
         }
+        x = end;
         if !hidden.is_empty() {
             let mut menu = child(ui, rect(o, x, 6., 41., 35.), "overflow-products");
             menu.menu_button(RichText::new("•••").size(14.), |ui| {
@@ -565,7 +623,7 @@ impl App {
             x += 42.;
         }
         let plus = hit(ui, rect(o, x, 8., 30., 30.), "choose-tabs");
-        plus.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, "Choose tabs"));
+        plus.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, "Reopen a tab"));
         let color = if plus.hovered() || plus.has_focus() {
             GREEN
         } else {
@@ -587,10 +645,13 @@ impl App {
         if let Some(tab) = menu {
             self.desk.tabs.open_menu(ui, tab);
         }
-        plus.on_hover_text("Choose tabs");
+        plus.on_hover_text("Reopen a tab");
         match change {
-            Some(Change::Show(key)) => self.desk.tabs.open(&key),
-            Some(Change::Hide(key)) => {
+            Some(Change::Reopen(key, destination)) => {
+                self.desk.tabs.open(&key);
+                action = Some(destination);
+            }
+            Some(Change::Close(key)) => {
                 let selected = self
                     .all_items()
                     .iter()
@@ -731,33 +792,86 @@ mod tests {
     }
 
     #[test]
-    fn the_tab_menu_hides_and_shows_tabs_without_opening_them() {
+    fn the_plus_lists_only_closed_tabs_and_opens_the_chosen_one() {
         let ctx = Context::default();
         let mut app = App::workspace(&ctx);
         app.hardware.discovered(Ok(vec![0xc0]));
+        let plus = |app: &mut App| pos2(bar(&ctx, app, 1280., vec![]).1 - 21., 23.);
+        let at = plus(&mut app);
+        click(&ctx, &mut app, at, PointerButton::Primary);
+        assert!(find(&ctx, &mut app, "All tabs are open.").is_some());
+        click(&ctx, &mut app, at, PointerButton::Primary);
+
         let device = Item::device(0xc0, false);
         app.desk.tabs.close(device.key.clone().unwrap());
-        app.desk.tabs.close("device-ffff".into());
-        app.desk.tabs.take_changes();
-        let (_, x) = bar(&ctx, &mut app, 1280., vec![]);
-        click(&ctx, &mut app, pos2(x - 21., 23.), PointerButton::Primary);
-        let row = find(&ctx, &mut app, "Macro").unwrap();
-        click(&ctx, &mut app, row, PointerButton::Primary);
-        assert!(app.desk.tabs.take_changes().unwrap().contains("module-2"));
+        app.desk.tabs.close(module_key(Screen::Macro));
+        app.desk.tabs.close(module_key(Screen::Games));
         assert!(find(&ctx, &mut app, "MACRO").is_none());
-        let row = find(&ctx, &mut app, "Macro").expect("the menu stays open");
+        let at = plus(&mut app);
+        click(&ctx, &mut app, at, PointerButton::Primary);
+        assert!(find(&ctx, &mut app, &device.text).is_some());
+        let row = find(&ctx, &mut app, "MACRO").unwrap();
         click(&ctx, &mut app, row, PointerButton::Primary);
-        assert!(!app.desk.tabs.take_changes().unwrap().contains("module-2"));
-        assert!(find(&ctx, &mut app, "MACRO").is_some());
-        assert!(app.desk.tabs.take_changes().is_none());
+        assert_eq!(app.page, Screen::Macro);
+        assert!(!Popup::is_id_open(&ctx, menu_id()));
+        assert!(!app.desk.tabs.closed.contains(&module_key(Screen::Macro)));
+        assert_eq!(app.desk.tabs.closed.len(), 2);
 
-        let show = find(&ctx, &mut app, "Show").unwrap();
-        click(&ctx, &mut app, show, PointerButton::Primary);
-        assert_eq!(app.desk.tabs.closed, BTreeSet::from(["device-ffff".into()]));
-        let all = find(&ctx, &mut app, "Show all tabs").unwrap();
+        let at = plus(&mut app);
+        click(&ctx, &mut app, at, PointerButton::Primary);
+        let all = find(&ctx, &mut app, "Reopen all").unwrap();
         click(&ctx, &mut app, all, PointerButton::Primary);
         assert!(app.desk.tabs.closed.is_empty());
+        assert_eq!(app.page, Screen::Macro);
+    }
+
+    #[test]
+    fn dragging_a_tab_moves_it_without_opening_it_and_the_order_is_kept() {
+        let ctx = Context::default();
+        let mut app = App::workspace(&ctx);
+        app.hardware.discovered(Ok(vec![0xc0]));
+        // A closed tab keeps its place among the others.
+        app.desk.tabs.close(module_key(Screen::Games));
+        let names = |app: &mut App| {
+            let items = app.window_items();
+            items.into_iter().map(|i| i.text).collect::<Vec<_>>()
+        };
+        let before = names(&mut app);
+        assert_eq!(before[1..4], ["STUDIO", "MACRO", "SETTINGS"]);
+        let from = find(&ctx, &mut app, "STUDIO").unwrap();
+        let to = find(&ctx, &mut app, "SETTINGS").unwrap();
+        let press = |pos, pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        bar(&ctx, &mut app, 1280., vec![Event::PointerMoved(from)]);
+        bar(&ctx, &mut app, 1280., vec![press(from, true)]);
+        for i in 1..=10 {
+            let at = from + (to - from) * (i as f32 / 10.);
+            bar(&ctx, &mut app, 1280., vec![Event::PointerMoved(at)]);
+            assert!(app.desk.tabs.take_order().is_none());
+        }
+        bar(&ctx, &mut app, 1280., vec![press(to, false)]);
+        bar(&ctx, &mut app, 1280., vec![]);
         assert_eq!(app.page, Screen::Dashboard);
+        assert_eq!(names(&mut app)[1..4], ["MACRO", "SETTINGS", "STUDIO"]);
+        let order = app.desk.tabs.take_order().unwrap();
+        assert!(app.desk.tabs.take_order().is_none());
+
+        let mut restored = workspace();
+        restored.desk.tabs.order = order;
+        assert_eq!(
+            names(&mut restored)[1..],
+            ["MACRO", "LINKED GAMES", "SETTINGS", "STUDIO"]
+        );
+        // A tab without a saved place goes to the end, the dashboard never moves.
+        restored.hardware.discovered(Ok(vec![0xc0, 0xbe]));
+        let list = names(&mut restored);
+        assert_eq!(list[0], before[0]);
+        assert_eq!(list[5], before[4]);
+        assert_eq!(list.len(), 7);
     }
 
     #[test]
@@ -769,16 +883,16 @@ mod tests {
         assert_eq!(app.page.group(), Workspace::Studio);
         let at = find(&ctx, &mut app, "STUDIO").unwrap();
         click(&ctx, &mut app, at, PointerButton::Secondary);
-        let hide = find(&ctx, &mut app, "Hide STUDIO").unwrap();
+        let hide = find(&ctx, &mut app, "Close STUDIO").unwrap();
         click(&ctx, &mut app, hide, PointerButton::Primary);
         assert_eq!(app.page, Screen::Dashboard);
         assert_eq!(app.desk.tabs.closed, BTreeSet::from(["module-12".into()]));
-        assert!(find(&ctx, &mut app, "Tabs").is_none());
+        assert!(!Popup::is_id_open(&ctx, menu_id()));
         // A second right-click moves the menu instead of only closing it.
         for tab in ["MACRO", "SETTINGS"] {
             let at = find(&ctx, &mut app, tab).unwrap();
             click(&ctx, &mut app, at, PointerButton::Secondary);
-            assert!(find(&ctx, &mut app, &format!("Hide {tab}")).is_some());
+            assert!(find(&ctx, &mut app, &format!("Close {tab}")).is_some());
         }
         app.go(Screen::GamerRoom);
         assert!(app.window_items().iter().any(|i| i.selected));
@@ -805,6 +919,8 @@ mod tests {
             );
             id
         };
+        app.desk.tabs.close(module_key(Screen::GamerRoom));
+        app.desk.tabs.close(module_key(Screen::Macro));
         let plus = frame(&mut app, vec![]);
         ctx.memory_mut(|m| m.request_focus(plus));
         frame(&mut app, vec![]);
@@ -812,12 +928,18 @@ mod tests {
         for _ in 0..3 {
             frame(&mut app, vec![]);
         }
-        frame(&mut app, key(Key::Space));
-        assert!(app.desk.tabs.closed.contains("module-12"));
         frame(&mut app, key(Key::ArrowDown));
         frame(&mut app, vec![]);
-        frame(&mut app, key(Key::Space));
-        assert!(app.desk.tabs.closed.contains("module-2"));
+        frame(&mut app, key(Key::Enter));
+        assert_eq!(app.page, Screen::Macro);
+        assert_eq!(app.desk.tabs.closed.len(), 1);
+        frame(&mut app, vec![]);
+        ctx.memory_mut(|m| m.request_focus(plus));
+        frame(&mut app, vec![]);
+        frame(&mut app, key(Key::Enter));
+        for _ in 0..3 {
+            frame(&mut app, vec![]);
+        }
         frame(&mut app, key(Key::Escape));
         frame(&mut app, vec![]);
         assert!(!Popup::is_id_open(&ctx, menu_id()));
