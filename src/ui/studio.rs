@@ -617,12 +617,12 @@ impl App {
             run.targets.remove(&t);
             run.skipped.insert(
                 t,
-                "Press Light up devices in Studio to replace its current lighting.".into(),
+                "Press Apply in Studio to replace its current lighting.".into(),
             );
         }
         if run.targets.is_empty() && !run.skipped.is_empty() {
             self.msg =
-                "The current lighting cannot be restored. Press Light up devices in Studio to replace it."
+                "The current lighting cannot be restored. Press Apply in Studio to replace it."
                     .into();
             return;
         }
