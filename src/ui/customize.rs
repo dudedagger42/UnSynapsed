@@ -78,7 +78,12 @@ fn side_name(base: u8, n: u8, i: u8) -> String {
 }
 pub(super) fn keycap_overlay(custom: bool, hot: bool) -> (Color32, Stroke) {
     let fill = if custom {
-        Color32::from_rgba_unmultiplied(46, 217, 18, 91)
+        let [r, g, b, _] = accent().to_array();
+        if accent() == GREEN {
+            Color32::from_rgba_unmultiplied(46, 217, 18, 91)
+        } else {
+            Color32::from_rgba_unmultiplied(r, g, b, 91)
+        }
     } else {
         Color32::TRANSPARENT
     };

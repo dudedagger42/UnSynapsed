@@ -178,7 +178,8 @@ fn number_badge(ui: &mut Ui, badge: Rect, id: &str, n: i32, active: bool) -> Opt
     {
         let mut field = child(ui, badge, badge_id);
         field.spacing_mut().interact_size = badge.size();
-        field.visuals_mut().selection.bg_fill = Color32::from_rgb(142, 255, 123);
+        field.visuals_mut().selection.bg_fill =
+            accent_shade(Color32::from_rgb(142, 255, 123), 0.45, 140.);
         field.visuals_mut().selection.stroke = Stroke::new(1., BLACK);
         let response = field.add_sized(
             badge.size(),

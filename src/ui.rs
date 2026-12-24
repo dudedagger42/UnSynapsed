@@ -2055,6 +2055,7 @@ impl App {
 
         fit_window(root);
         let ctx = root.ctx().clone();
+        refresh_accent(&ctx);
         let r = root.max_rect();
         root.painter().rect_filled(r, 0, BG);
         window::resize_edges(&ctx, r);

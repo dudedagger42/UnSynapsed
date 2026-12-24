@@ -62,11 +62,72 @@ const SELECTED: Color32 = Color32::from_rgb(32, 74, 24);
 pub(super) const BLACK: Color32 = Color32::BLACK;
 /// The highlight color of the interface.
 pub(super) fn accent() -> Color32 {
-    GREEN
+    ACCENT.get().1
 }
 /// A dark fill in the accent color.
 pub(super) fn accent_fill() -> Color32 {
-    SELECTED
+    accent_shade(SELECTED, 0.29, 12.)
+}
+/// `original` belongs to the default accent. Other accents get a similar shade.
+pub(super) fn accent_shade(original: Color32, amount: f32, base: f32) -> Color32 {
+    let accent = accent();
+    if accent == GREEN {
+        return original;
+    }
+    let [r, g, b, _] = accent.to_array();
+    let [r, g, b] = [r, g, b].map(|c| (f32::from(c) * amount + base).round() as u8);
+    Color32::from_rgb(r, g, b)
+}
+thread_local! {
+    /// The chosen color and the one shown. Only the interface thread paints.
+    static ACCENT: std::cell::Cell<(Option<[u8; 3]>, Color32)> =
+        const { std::cell::Cell::new((None, GREEN)) };
+}
+pub(super) fn chosen_accent() -> Option<[u8; 3]> {
+    ACCENT.get().0
+}
+/// `None` restores the default.
+pub(super) fn set_accent(rgb: Option<[u8; 3]>) {
+    ACCENT.set((rgb, rgb.map_or(GREEN, readable)));
+}
+fn luminance(rgb: [u8; 3]) -> f32 {
+    let [r, g, b] = rgb.map(|c| Rgba::from(Color32::from_gray(c)).r());
+    0.2126 * r + 0.7152 * g + 0.0722 * b
+}
+/// Accents are ink on dark panels and fills under black ink. Lighten a dark
+/// one until both can be read.
+fn readable(rgb: [u8; 3]) -> Color32 {
+    let mut shown = rgb;
+    for step in 1..=20 {
+        if luminance(shown) >= 0.25 {
+            break;
+        }
+        let white = step as f32 / 20.;
+        shown = rgb.map(|c| (f32::from(c) + (255. - f32::from(c)) * white).round() as u8);
+    }
+    Color32::from_rgb(shown[0], shown[1], shown[2])
+}
+/// Brings egui's own widgets in line after the accent changed.
+pub(super) fn refresh_accent(ctx: &Context) {
+    if ctx.global_style().visuals.hyperlink_color != accent() {
+        ctx.global_style_mut(|s| accent_visuals(&mut s.visuals));
+        ctx.request_repaint();
+    }
+}
+fn accent_visuals(v: &mut Visuals) {
+    v.selection.bg_fill = accent_fill();
+    v.selection.stroke = Stroke::new(1., accent());
+    v.hyperlink_color = accent();
+    v.warn_fg_color = accent();
+    let w = &mut v.widgets;
+    for state in [&mut w.hovered, &mut w.active, &mut w.open] {
+        state.bg_stroke.color = accent();
+        state.fg_stroke.color = accent();
+    }
+    for state in [&mut w.active, &mut w.open] {
+        state.bg_fill = accent_fill();
+        state.weak_bg_fill = accent_fill();
+    }
 }
 pub(super) fn configure(ctx: &Context) {
     #[cfg(windows)]
@@ -577,7 +638,7 @@ pub(super) fn rail(
         if active {
             accent_fill()
         } else {
-            Color32::from_rgb(20, 36, 17)
+            accent_shade(Color32::from_rgb(20, 36, 17), 0.11, 12.)
         },
     );
     if active {
@@ -635,6 +696,40 @@ pub(super) fn link_at(ui: &mut Ui, o: Pos2, t: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn any_accent_stays_readable_and_reaches_the_widgets() {
+        let contrast = |a: Color32, b: Color32| {
+            let light = |c: Color32| luminance([c.r(), c.g(), c.b()]) + 0.05;
+            light(a).max(light(b)) / light(a).min(light(b))
+        };
+        let ctx = Context::default();
+        configure(&ctx);
+        assert_eq!(accent(), GREEN);
+        assert_eq!(accent_fill(), SELECTED);
+        for rgb in [
+            [0, 0, 0],
+            [0, 0, 255],
+            [90, 0, 0],
+            [0, 200, 190],
+            [255, 255, 255],
+        ] {
+            set_accent(Some(rgb));
+            refresh_accent(&ctx);
+            assert_eq!(chosen_accent(), Some(rgb));
+            assert!(contrast(accent(), BG) >= 4.5, "{rgb:?}");
+            assert!(contrast(accent(), BLACK) >= 4.5, "{rgb:?}");
+            assert!(contrast(accent_fill(), INK) >= 4., "{rgb:?}");
+            let style = ctx.global_style();
+            assert_eq!(style.visuals.selection.bg_fill, accent_fill());
+            assert_eq!(style.visuals.widgets.hovered.fg_stroke.color, accent());
+        }
+        assert_eq!(accent(), Color32::WHITE);
+        set_accent(None);
+        refresh_accent(&ctx);
+        assert_eq!(accent(), GREEN);
+        assert_eq!(ctx.global_style().visuals.selection.bg_fill, SELECTED);
+    }
 
     #[test]
     fn every_segment_keeps_text_inside_the_selected_pill_at_display_scales() {

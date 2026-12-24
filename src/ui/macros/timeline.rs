@@ -433,7 +433,11 @@ impl App {
                 let partner = pairs.other[i].is_some_and(|j| self.editor.selected(j));
                 let hot = self.editor.drag.is_none() && ui.rect_contains_pointer(r);
                 let origin = matches!(self.editor.drag,Some(Drag::Row{index,..}) if index==i);
-                let base = if active || partner { CHECKED } else { PANEL };
+                let base = if active || partner {
+                    accent_shade(CHECKED, 0.2, 13.)
+                } else {
+                    PANEL
+                };
                 ui.painter().rect_filled(r, 0, base);
                 line(ui, r.left_top(), r.right_top(), BG);
                 if hot {
