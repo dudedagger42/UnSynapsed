@@ -528,9 +528,9 @@ fn fans(
                 #[cfg(not(any(windows, target_os = "linux")))]
                 caption(
                     ui,
-                    tr(tr(
+                    tr(
                         "Curve editing is available offline. Live monitoring requires Windows or Linux.",
-                    )),
+                    ),
                 );
             }
         }

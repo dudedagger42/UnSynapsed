@@ -1151,7 +1151,7 @@ impl App {
                 ),
             );
         }
-        if command(ui, "Report a problem").clicked() {
+        if command(ui, tr("Report a problem")).clicked() {
             self.report_problem(Some(p.pid));
         }
         for (i, &section) in tabs.iter().enumerate() {

@@ -326,11 +326,12 @@ impl Plan {
             control.change(l, old, new)
         }
     }
+    /// A preset with its own result text. A frame reports `outcome` instead.
     pub fn keyboard_command(&self) -> bool {
-        self.keyboard.is_some()
+        matches!(self.keyboard, Some(Keyboard::Standard(_)))
     }
     pub fn external(&self) -> bool {
-        self.keyboard_command()
+        self.keyboard.is_some()
             || self
                 .edits
                 .iter()

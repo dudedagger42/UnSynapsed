@@ -746,7 +746,7 @@ impl App {
     /// Whether this write relies on a reading from before the last switch.
     pub(super) fn remembered_write(&self, job: &Job) -> bool {
         let pid = match job {
-            Job::Change(change) => change.pid,
+            Job::Change(change) | Job::ManualRate(change, _) => change.pid,
             Job::QuickLighting(plan) => plan.pid,
             Job::PowerLight(request) => request.pid,
             Job::Cooling(request) => request.pid,

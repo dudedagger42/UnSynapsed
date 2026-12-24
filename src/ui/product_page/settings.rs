@@ -437,6 +437,14 @@ pub(crate) fn superseded(p: &Product, name: &str, label: &str, fast: bool) -> bo
             )
 }
 
+/// Whether the shared lighting card draws this group.
+fn quick_card(pid: u16, g: &Group, has_zones: bool) -> bool {
+    // The Firefly has no readable zones. Studio sends its colors.
+    crate::catalog::scenes::candidate(pid)
+        && !crate::catalog::scenes::firefly::supported(pid)
+        && lighting::combined(g, has_zones)
+}
+
 fn matrix_editor(pid: u16, section: &str, name: &str) -> bool {
     section == "Lighting"
         && name == "Effects"
@@ -1090,10 +1098,9 @@ impl App {
                     .iter()
                     .any(|f| f.label == "Enabled" && f.kind == "toggle"))
                 || (g.name == "Brightness"
-                    && crate::catalog::scenes::candidate(p.pid)
                     && !power_sources::panel(p.pid, g.name)
                     && !special_brightness
-                    && lighting::combined(g, has_zones)));
+                    && quick_card(p.pid, g, has_zones)));
         if !inline_lighting_heading {
             heading(ui, tr(title));
         }
@@ -1215,12 +1222,8 @@ impl App {
                 return;
             }
         }
-        // The Firefly has no readable zones. Studio sends its colors.
         if matrix_editor(p.pid, section, g.name)
-            || (section == "Lighting"
-                && crate::catalog::scenes::candidate(p.pid)
-                && !crate::catalog::scenes::firefly::supported(p.pid)
-                && lighting::combined(g, has_zones))
+            || (section == "Lighting" && quick_card(p.pid, g, has_zones))
         {
             if g.name == "Effects" {
                 let id = ui.id().with("lighting-effect-view");
@@ -1439,12 +1442,11 @@ impl App {
         let mut groups = groups(self, p, section);
         let has_zones = self.live_lighting_zones(p.pid);
         let studio_in_card = section == "Lighting"
-            && crate::catalog::scenes::candidate(p.pid)
             && !crate::studio::quick::handles(p.pid)
             && groups.iter().any(|g| {
                 g.name == "Effects"
                     && !power_sources::panel(p.pid, g.name)
-                    && lighting::combined(g, has_zones)
+                    && quick_card(p.pid, g, has_zones)
             });
         let studio_action =
             section == "Lighting" && crate::catalog::scenes::candidate(p.pid) && !studio_in_card;
@@ -2342,5 +2344,16 @@ mod tests {
             ));
         }
         assert!(!PRODUCTS[&680].matches_setting("brightness"));
+    }
+
+    #[test]
+    fn the_firefly_opens_studio_instead_of_the_shared_lighting_card() {
+        let ctx = Context::default();
+        let app = App::workspace(&ctx);
+        let cards = groups(&app, &PRODUCTS[&0x0c00], "Lighting");
+        assert!(!cards.is_empty());
+        assert!(cards.iter().all(|g| !quick_card(0x0c00, g, false)));
+        let mouse = groups(&app, &PRODUCTS[&0x00aa], "Lighting");
+        assert!(mouse.iter().any(|g| quick_card(0x00aa, g, true)));
     }
 }
