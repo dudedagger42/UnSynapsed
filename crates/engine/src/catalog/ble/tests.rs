@@ -89,6 +89,14 @@ fn select_supported_write_mode_before_dispatch() {
 }
 
 #[test]
+fn naga_v3_pro_bluetooth_vendor_source_is_model_specific() {
+    let naga = [2, 0x8e, 0x06, 0xe9, 0, 1, 0];
+    assert_eq!(parse_pnp(&naga, Family::Rz30).unwrap(), 0xe9);
+    assert!(parse_pnp(&naga, Family::Pod).is_err());
+    assert!(parse_pnp(&[2, 0x8e, 0x06, 0x66, 5, 1, 0], Family::Pod).is_err());
+}
+
+#[test]
 fn require_vendor_and_service_specific_identity() {
     assert_eq!(
         parse_pnp(&[2, 50, 21, 102, 5, 1, 0], Family::Pod).unwrap(),

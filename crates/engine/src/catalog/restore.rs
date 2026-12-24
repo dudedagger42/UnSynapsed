@@ -167,6 +167,33 @@ impl Edit {
         Some(self)
     }
 
+    /// A manual SET can succeed even if the acknowledgement was lost.
+    /// Never replay its old desktop rate over that uncertain result.
+    pub fn revoke_rate(&self, book: &mut Book) {
+        if !self.change.control.polling_control() {
+            return;
+        }
+        let Some(saved) = book
+            .get_mut(&self.unit.folder())
+            .filter(|d| d.pid == self.unit.pid)
+            .and_then(|d| d.profiles.get_mut(&self.profile))
+            .filter(|s| s.slot == self.slot)
+        else {
+            return;
+        };
+        let key = setting_key(self.change.control);
+        if let Some(Target::Setting(Value::Polling(hz))) = saved.values.get(&key)
+            && (Value::Polling(*hz) == self.change.previous
+                || self
+                    .change
+                    .control
+                    .saved_polling()
+                    .is_some_and(|(_, old)| *hz == old))
+        {
+            saved.values.remove(&key);
+        }
+    }
+
     pub fn confirm(self, rows: &Readings, book: &mut Book) {
         let control = self.change.control;
         if multi_slot(self.unit.pid)
@@ -332,6 +359,9 @@ fn reading(rows: &Readings, control: Control) -> Option<(Control, Value)> {
 #[derive(Default, Clone)]
 pub struct Rules {
     pub polling: Option<polling::Rule>,
+    // Explicit profile selection (including a profile with switching off).
+    pub activate_polling: bool,
+    pub desktop_polling: Option<u16>,
     pub lighting: Option<adaptive::Settings>,
     pub game: Option<(Control, Value)>,
     pub slot: Option<Slot>,
@@ -340,6 +370,32 @@ impl Rules {
     fn any(&self) -> bool {
         self.polling.is_some() || self.lighting.is_some() || self.game.is_some()
     }
+}
+
+// Both reconnect and selection use the same receipt. A stale draft or
+// a rate that is no longer supported cannot silently arm a policy.
+fn confirmed_polling(
+    pid: u16,
+    saved: &Saved,
+    set: &crate::product::Profiles,
+) -> Option<polling::Rule> {
+    let p = PRODUCTS.get(&pid)?;
+    let prefs = set.preferences.get(&set.selected)?;
+    saved.polling.filter(|r| {
+        !saved.paused
+            && p.switching()
+            && r.pid == pid
+            && r.fullscreen != r.desktop
+            && prefs.get(&polling::preference(pid))
+                == Some(&crate::product::Preference::Number(i32::from(r.fullscreen)))
+            && p.controls.iter().any(|c| {
+                c.switchable_polling(pid)
+                    && [r.desktop, r.fullscreen]
+                        .into_iter()
+                        .all(|hz| c.rates_for(pid).contains(&hz) || polling::saved_rate(pid, hz))
+            })
+            && r.matches_desktop(set)
+    })
 }
 
 pub struct Request {
@@ -353,6 +409,15 @@ pub struct Request {
     slot: Option<Slot>,
 }
 impl Request {
+    /// Polling is already handled by the dedicated profile activation.
+    pub fn skip_polling(&mut self) {
+        self.fields
+            .retain(|(control, _)| !control.polling_control());
+        self.rules.polling = None;
+        self.rules.desktop_polling = None;
+        self.rules.activate_polling = false;
+    }
+
     /// Drop dynamically discovered zones too. An external lighting owner
     /// must not trigger extra reads or suppress non-lighting settings.
     pub fn skip_lighting(&mut self) {
@@ -367,6 +432,62 @@ impl Request {
         }
         let fields = saved.controls(unit.pid, true).collect();
         Self::assemble(unit, fields, BTreeMap::new(), None)
+    }
+
+    /// A narrow polling-only activation for a genuinely selected profile.
+    /// Other settings and imported/local preview drafts remain untouched.
+    /// An absent/paused/mismatched approval can stop the previous rule but
+    /// cannot authorize new rates.
+    pub fn polling_activation(
+        unit: Unit,
+        slot: Option<Slot>,
+        saved: Option<&Saved>,
+        profiles: Option<&crate::product::Profiles>,
+    ) -> Option<Self> {
+        let p = PRODUCTS.get(&unit.pid)?;
+        if !p.switching() || multi_slot(unit.pid) != slot.is_some() {
+            return None;
+        }
+        let mut rules = Rules {
+            activate_polling: true,
+            slot: slot.clone(),
+            ..Rules::default()
+        };
+        if let (Some(saved), Some(set)) = (saved, profiles)
+            && !saved.paused
+            && saved.slot == slot
+        {
+            let fields = set
+                .settings
+                .get(&set.selected)
+                .and_then(|s| s.get(&unit.pid));
+            let mut rates = p.controls.iter().copied().filter_map(|c| {
+                if !c.switchable_polling(unit.pid) {
+                    return None;
+                }
+                let key = setting_key(c);
+                let Value::Polling(hz) = *fields?.get(&key)? else {
+                    return None;
+                };
+                (saved.values.get(&key) == Some(&Target::Setting(Value::Polling(hz)))
+                    && (c.rates_for(unit.pid).contains(&hz) || polling::saved_rate(unit.pid, hz)))
+                .then_some(hz)
+            });
+            if let Some(hz) = rates.next()
+                && rates.all(|other| other == hz)
+            {
+                rules.desktop_polling = Some(hz);
+            }
+            rules.polling = confirmed_polling(unit.pid, saved, set);
+        }
+        Some(Self {
+            unit,
+            rules,
+            fields: Vec::new(),
+            buttons: None,
+            zones: BTreeMap::new(),
+            slot,
+        })
     }
 
     pub fn from_profile(
@@ -427,19 +548,15 @@ impl Request {
         );
         if let Some(prefs) = set.preferences.get(&set.selected) {
             let p = &PRODUCTS[&unit.pid];
-            result.rules.polling = saved.polling.filter(|r| {
-                p.switching()
-                    && r.pid == unit.pid
-                    && r.fullscreen != r.desktop
-                    && prefs.get(&polling::preference(unit.pid))
-                        == Some(&crate::product::Preference::Number(i32::from(r.fullscreen)))
-                    && p.controls.iter().all(|c| {
-                        c.rates_for(unit.pid).is_empty()
-                            || fields
-                                .get(&setting_key(*c))
-                                .is_none_or(|v| *v == Value::Polling(r.desktop))
-                    })
-            });
+            result.rules.polling = confirmed_polling(unit.pid, saved, set);
+            if let Some(rule) = result.rules.polling
+                && result.fields.iter().any(|(c, value)| {
+                    c.switchable_polling(unit.pid)
+                        && *value == Target::Setting(Value::Polling(rule.desktop))
+                })
+            {
+                result.rules.desktop_polling = Some(rule.desktop);
+            }
             if let Some(options) = saved
                 .lighting
                 .filter(|o| o.enabled() && adaptive::candidate(unit.pid))
@@ -448,6 +565,7 @@ impl Request {
                 // lighting policy. Never arm the remaining draft switches.
                 let current = adaptive::options(p.model, prefs, true);
                 if (!options.display || current.display)
+                    && (!options.sleep() || current.sleep())
                     && (options.minutes.is_none() || options.minutes == current.minutes)
                     && (options.moving.is_none() || options.moving == current.moving)
                 {

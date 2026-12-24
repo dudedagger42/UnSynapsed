@@ -6,15 +6,15 @@ use crate::catalog::usb_windows::{nodes, paths_for, product};
 use anyhow::{Context, Result, ensure};
 use windows_sys::{
     Win32::Devices::Properties::{
-        DEVPKEY_Device_Service, DEVPKEY_Device_UpperFilters, DEVPROP_TYPE_STRING,
-        DEVPROP_TYPE_STRING_LIST,
+        DEVPKEY_Device_LowerFilters, DEVPKEY_Device_Parent, DEVPKEY_Device_Service,
+        DEVPKEY_Device_UpperFilters, DEVPROP_TYPE_STRING, DEVPROP_TYPE_STRING_LIST,
     },
     core::GUID,
 };
 
 const CONTROL: GUID = GUID::from_u128(0xe3be005d_d130_4910_88ff_09ae02f680e9);
 const ACCESSORY: GUID = GUID::from_u128(0x601d9c3d_bc56_47bb_afcc_bc3809858d98);
-const MISSING: &str = "No compatible filter found. Replacing the original action on Windows requires a compatible device filter. UnSynapsed Controls is still in development.";
+const MISSING: &str = "No compatible filter found. This remap needs an installed Razer filter. UnSynapsed Controls is not available for download.";
 const NO_CONTROL: &str = "The Razer input filter is installed, but its control interface is missing. Reconnect the device and check again.";
 
 fn exact(id: &str, bus: &str, pid: u16, ports: &[&str]) -> bool {
@@ -73,10 +73,30 @@ fn filter_ids(pid: u16) -> impl Iterator<Item = u16> {
     std::iter::once(pid).chain(wired.map(|p| p.model))
 }
 
+// Some Tartarus Pro installations put RzDev_0244 below HidUsb on
+// MI_01, leaving its first HID collection with just kbdhid. Neither
+// the boot keyboard nor the wheel can borrow that filter.
+fn extended_parent(
+    pid: u16,
+    index: usize,
+    children: impl FnOnce() -> Result<Vec<String>>,
+) -> Result<Option<String>> {
+    if (pid, index) != (0x0244, 1) {
+        return Ok(None);
+    }
+    let mut interfaces = children()?
+        .into_iter()
+        .filter(|id| exact(id, "USB", pid, &["01"]));
+    let parent = interfaces.next();
+    ensure!(interfaces.next().is_none(), "Ambiguous input interface");
+    Ok(parent)
+}
+
 fn check_filters(pid: u16, present: u8, filtered: u8) -> Result<()> {
     // The Tartarus V2 exposes a generic MI_00 boot keyboard alongside
     // RzDev_022b on MI_01&Col01. Its wheel is a separate MI_02 filter.
     // This exception applies only to the existing vendor backend.
+    // https://us.forums.blizzard.com/en/d2r/t/bottom-half-of-the-screen-darkens-when-moving/129935
     let required = if pid == 0x022b && present & 0b010 != 0 {
         present & !0b001
     } else {
@@ -100,7 +120,8 @@ pub(super) fn route(pid: u16, mask: u32) -> Result<Route> {
         "Connect the device or its USB receiver and try again.",
         |id| product(id, |_| true) == Some((pid, false)) && crate::catalog::units::node(pid, id),
     )?;
-    let parent = Node::locate(&usb)?.container()?;
+    let device = Node::locate(&usb)?;
+    let parent = device.container()?;
     let hids = nodes("HID")?;
     let mut ports = Vec::new();
     let mut inputs = Vec::new();
@@ -156,7 +177,7 @@ pub(super) fn route(pid: u16, mask: u32) -> Result<Route> {
     let (mut present, mut filtered) = (0, 0);
     for (index, input) in inputs {
         present |= 1 << index;
-        if filter_ids(pid).any(|id| {
+        let upper = filter_ids(pid).any(|id| {
             input
                 .contains(
                     &DEVPKEY_Device_UpperFilters,
@@ -164,8 +185,31 @@ pub(super) fn route(pid: u16, mask: u32) -> Result<Route> {
                     &format!("RzDev_{id:04x}"),
                 )
                 .unwrap_or(false)
-        }) {
+        });
+        if upper {
             filtered |= 1 << index;
+        } else if let Some(id) = extended_parent(pid, index, || device.children())? {
+            let interface = Node::locate(&id)?;
+            ensure!(
+                interface.container()? == parent
+                    && input.contains(&DEVPKEY_Device_Parent, DEVPROP_TYPE_STRING, &id)?
+                    && interface.contains(
+                        &DEVPKEY_Device_Service,
+                        DEVPROP_TYPE_STRING,
+                        "HidUsb"
+                    )?,
+                "Unexpected input interface. Reconnect this device and retry."
+            );
+            if interface
+                .contains(
+                    &DEVPKEY_Device_LowerFilters,
+                    DEVPROP_TYPE_STRING_LIST,
+                    &format!("RzDev_{pid:04x}"),
+                )
+                .unwrap_or(false)
+            {
+                filtered |= 1 << index;
+            }
         }
     }
     check_filters(pid, present, filtered)?;
@@ -209,6 +253,7 @@ fn describe_support(pid: u16, lookup: impl Fn(u16, u32) -> Result<Route>) -> Str
         format!("{label}\n{status}")
     };
     let found = lookup(pid, mask);
+    let mut can_test = found.is_ok();
     let status = if keys == 0 {
         report(
             if wheel & KEYPAD_WHEEL != 0 {
@@ -223,6 +268,7 @@ fn describe_support(pid: u16, lookup: impl Fn(u16, u32) -> Result<Route>) -> Str
     } else {
         let pad = lookup(pid, keys);
         let dial = lookup(pid, wheel);
+        can_test = pad.is_ok() || dial.is_ok();
         if let (Err(a), Err(b)) = (&pad, &dial)
             && format!("{a:#}") == format!("{b:#}")
         {
@@ -240,9 +286,13 @@ fn describe_support(pid: u16, lookup: impl Fn(u16, u32) -> Result<Route>) -> Str
             )
         }
     };
-    format!(
-        "{status}\n\nThis check reads device information only. Use Test replacement to verify your selected controls."
-    )
+    if can_test {
+        format!(
+            "{status}\n\nThis check reads device information only. Use Test replacement to verify your selected controls."
+        )
+    } else {
+        status
+    }
 }
 
 #[cfg(test)]
@@ -268,6 +318,12 @@ mod tests {
         assert!(!existing.contains("private path"));
         let missing = describe_support(0x0244, |_, _| anyhow::bail!(MISSING));
         assert!(missing.contains("No compatible filter"));
+        assert!(!missing.contains("Test replacement"));
+        assert!(missing.contains("not available for download"));
+        assert!(existing.contains("Test replacement"));
+        let missing = describe_support(0x0226, |_, _| anyhow::bail!(NO_CONTROL));
+        assert!(!missing.contains("Test replacement"));
+        assert!(missing.contains("Reconnect"));
         let unrelated = describe_support(0x02eb, |_, _| panic!("unexpected PnP scan"));
         assert!(unrelated.contains("no local assignments"));
     }
@@ -290,7 +346,36 @@ mod tests {
         });
         assert!(message.contains("Keypad and thumbstick\nRazer filter detected"));
         assert!(message.contains("Wheel\nNo compatible filter"));
+        assert!(message.contains("Test replacement"));
         assert!(!message.contains("private path"));
+    }
+
+    #[test]
+    fn tartarus_pro_extended_keyboard_can_have_a_usb_lower_filter() -> Result<()> {
+        // Public PnP tree, RzDev_0244 on HID 00, USB 01 and HID 02.
+        // https://us.forums.blizzard.com/en/wow/t/langren-game-crashing/1011887
+        let extended = r"USB\VID_1532&PID_0244&MI_01\port";
+        let interfaces = || {
+            Ok(vec![
+                extended.replace("MI_01", "MI_00"),
+                extended.replace("MI_01", "MI_02"),
+                extended.replace("0244", "022B"),
+                extended.replace("USB", "HID"),
+                extended.into(),
+            ])
+        };
+        assert_eq!(
+            extended_parent(0x0244, 1, interfaces)?.as_deref(),
+            Some(extended)
+        );
+        for (pid, index) in [(0x0244, 0), (0x0244, 2), (0x022b, 1), (0x53, 1)] {
+            assert!(extended_parent(pid, index, || panic!("wrong source"))?.is_none());
+        }
+        assert!(extended_parent(0x0244, 1, || Ok(vec![]))?.is_none());
+        assert!(extended_parent(0x0244, 1, || Ok(vec![extended.into(), extended.into()])).is_err());
+        assert!(check_filters(0x0244, 0b111, 0b101).is_err());
+        assert!(check_filters(0x0244, 0b111, 0b011).is_err());
+        check_filters(0x0244, 0b111, 0b111)
     }
 
     #[test]

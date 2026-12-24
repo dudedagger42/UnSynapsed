@@ -84,14 +84,16 @@ impl Stops {
         }
         response
             .on_hover_and_drag_cursor(CursorIcon::PointingHand)
-            .on_hover_text("Click to add a color stop. Drag an interior stop to move it.");
+            .on_hover_text(tr(
+                "Click to add a color stop. Drag an interior stop to move it.",
+            ));
     }
 
     pub(super) fn show(&mut self, ui: &mut Ui, l: &mut Layer) {
         if l.kind == Kind::Reactive {
             ui.add_enabled_ui(!l.motion.random_color, |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    ui.label("Color");
+                    ui.label(tr("Color"));
                     let mut color = l.gradient(0);
                     if ui.color_edit_button_srgb(&mut color).changed() {
                         l.stops = BTreeMap::from([(0, color), (1000, color)]);
@@ -142,7 +144,10 @@ impl Stops {
             {
                 self.move_to(l, (value * 10.).round() as u16);
             }
-            if ui.add_enabled(editable, Button::new("Remove")).clicked() {
+            if ui
+                .add_enabled(editable, Button::new(tr("Remove")))
+                .clicked()
+            {
                 l.stops.remove(&self.selected);
                 self.selected = 0;
             }
@@ -151,7 +156,7 @@ impl Stops {
         if ui
             .add_enabled(
                 l.stops.len() < 64 && gap.is_some(),
-                Button::new("Add color"),
+                Button::new(tr("Add color")),
             )
             .clicked()
             && let Some(t) = gap

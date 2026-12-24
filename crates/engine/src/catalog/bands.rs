@@ -1,7 +1,8 @@
 //! The protocolAudio family numbers its preset groups separately from
 //! Valkyrie, and uses ten signed two's-complement gains. Preset selection
 //! and band writes are distinct gestures: switching must not overwrite a
-//! curve someone previously stored in the destination bank.
+//! curve someone previously stored in the destination bank. With Kraken
+//! V4 Pro the host also supplies the bands on explicit preset edits.
 pub mod mic;
 pub mod order;
 pub mod v4;
@@ -25,6 +26,37 @@ pub(super) fn modern(pid: u16) -> bool {
 pub fn audible_switch(pid: u16) -> bool {
     matches!(pid, 0x565 | 0x56e | 0x567 | 0x568)
 }
+
+// Billie T1 sends 93 (name) and 95 (signed levels) even for Game, Movie
+// and Music. A selector alone may leave the old bands. See Synapse 1383 and
+// https://github.com/RGBLizard/razer-kraken-v4-pro-linux/blob/main/captures/B-eq-sound.hid-out.tsv
+pub fn host_curves(pid: u16) -> bool {
+    matches!(pid, 0x567 | 0x568)
+}
+
+// Use the same signed dB table as the editor. Never accept arbitrary
+// levels under a factory name, including from a saved profile.
+fn factory_curve(pid: u16, index: u8) -> Option<[i8; 10]> {
+    if !host_curves(pid) || !matches!(index, 7..=9) {
+        return None;
+    }
+    let (_, title) = PRESETS.iter().find(|(i, _)| *i == index)?;
+    let (_, panel) = super::game_audio::equalizer(super::PRODUCTS.get(&pid)?.model)?;
+    let (_, curve) = panel
+        .equalizer
+        .as_ref()?
+        .modes
+        .iter()
+        .flat_map(|mode| &mode.curves)
+        .find(|(name, _)| name == title)?;
+    let gains: [i32; 10] = curve.as_slice().try_into().ok()?;
+    let range = gain_range(pid)?;
+    gains
+        .iter()
+        .all(|n| range.contains(n))
+        .then(|| gains.map(|n| n as i8))
+}
+
 fn valid_index(pid: u16, index: u8) -> bool {
     supports(pid)
         && (matches!(index, 7..=9 | CUSTOM) || pid == 0x555 && (250..=254).contains(&index))
@@ -123,7 +155,13 @@ impl Bank {
         Some(Self {
             index,
             enabled: self.enabled,
-            gains: editable(pid, index).then_some(gains.map(|n| n as i8)),
+            gains: if editable(pid, index) {
+                Some(gains.map(|n| n as i8))
+            } else if host_curves(pid) {
+                Some(factory_curve(pid, index)?)
+            } else {
+                None
+            },
         })
     }
 }
@@ -243,7 +281,7 @@ pub(super) fn read(io: &mut impl Io) -> Result<Bank> {
     } else {
         None
     };
-    let gains = if editable(pid, index) {
+    let gains = if editable(pid, index) || host_curves(pid) {
         let data: [u8; 10] = io
             .run(Op::Bands)?
             .as_slice()
@@ -369,7 +407,8 @@ pub(super) fn change(io: &mut impl Io, old: Bank, new: Bank) -> Result<()> {
     );
     if let Some(g) = new.gains {
         ensure!(
-            editable(pid, new.index) && Op::SetBands(g).valid(pid),
+            (editable(pid, new.index) || factory_curve(pid, new.index) == Some(g))
+                && Op::SetBands(g).valid(pid),
             "Invalid equalizer gains"
         );
     } else {
@@ -387,16 +426,21 @@ pub(super) fn change(io: &mut impl Io, old: Bank, new: Bank) -> Result<()> {
     }
     let mut destination = None;
     let attempt = (|| -> Result<()> {
-        if old.index != new.index {
+        // Synapse reselects Custom before a band edit even if it was
+        // already active. Linked Games and legacy selectors have no
+        // curve and must never trigger an inferred upload. Some hubs
+        // load the bands on selection alone. Always check before writing.
+        // https://github.com/Sebax95/Razer-Kraken-V4-Pro-Battery-Detector-Linux#protocol
+        let apply_curve = host_curves(pid) && new.gains.is_some();
+        let selecting = old.index != new.index || apply_curve;
+        if selecting {
             select(io, old.index, new.index)?;
         }
-        let before = if old.index == new.index {
-            start
-        } else {
-            read(io)?
-        };
+        let before = if selecting { read(io)? } else { start };
         ensure!(
-            before.index == new.index && before.enabled == new.enabled,
+            before.index == new.index
+                && before.enabled == new.enabled
+                && (!apply_curve || before.gains == start.gains || before == new),
             "Preset changed. Read the headset again."
         );
         destination = Some(before);
@@ -446,6 +490,7 @@ mod tests {
         gains: [i8; 10],
         audible: [i8; 10],
         recalled: Option<u8>,
+        changed_bands: Option<[i8; 10]>,
         lost_ack: Option<Op>,
         enabled: bool,
         ignore: bool,
@@ -458,6 +503,7 @@ mod tests {
             gains: [0; 10],
             audible: [0; 10],
             recalled: None,
+            changed_bands: None,
             lost_ack: None,
             enabled: true,
             ignore: false,
@@ -477,6 +523,9 @@ mod tests {
                 Enabled => return Ok(vec![self.enabled.into()]),
                 SetPreset(i) => {
                     self.index = self.recalled.take().unwrap_or(i);
+                    if let Some(g) = self.changed_bands.take() {
+                        self.gains = g;
+                    }
                     self.audible = self.gains;
                 }
                 SetGroup(_) => {}
@@ -538,6 +587,95 @@ mod tests {
             assert!(old.target(pid, "Music", [13; 10], true).is_none());
         }
         assert_eq!(count, 10);
+    }
+    #[test]
+    fn kraken_named_curves_match_synapse_and_keep_the_local_custom_curve() -> Result<()> {
+        use crate::{catalog::game_audio, equalizer::Editor};
+        use Op::*;
+        // B-eq-sound, requests 2773/2813, 11979/12015, 23279/23315.
+        let custom = [3, -4, 5, 0, 0, 0, 0, 0, 0, 0];
+        for pid in [0x567, 0x568] {
+            let mut io = fake(pid);
+            io.index = CUSTOM;
+            io.gains = custom;
+            let (section, panel) = game_audio::equalizer(0x567).unwrap();
+            let mut eq = Editor::open(section, panel, |_| None).unwrap();
+            assert!(eq.select("Standard", "Custom"));
+            eq.edit(custom.map(i32::from).to_vec());
+            assert_eq!(eq.title(), "Custom");
+            for (name, index, levels) in [
+                ("Game", 7, [-4, -1, 1, 2, 3, 3, 3, 3, 3, 2]),
+                ("Movie", 9, [5, 5, 0, -2, -2, 1, 4, 5, 4, 2]),
+                ("Music", 8, [4, 3, 2, 1, 1, 1, 2, 2, 1, 0]),
+                ("Custom", CUSTOM, custom),
+            ] {
+                let saved = eq.preferences();
+                eq = Editor::open(section, panel, |k| saved.get(k)).unwrap();
+                assert!(eq.select("Standard", name));
+                let before = read(&mut io)?;
+                let after = before
+                    .target(pid, name, eq.gains().try_into()?, eq.changed())
+                    .unwrap();
+                assert_eq!(after.gains, Some(levels));
+                io.sets.clear();
+                io.lost_ack = Some(SetBands(levels));
+                change(&mut io, before, after)?;
+                assert_eq!(io.sets, [SetPreset(index), SetBands(levels)]);
+                assert_eq!(read(&mut io)?, after);
+            }
+            let before = read(&mut io)?;
+            // Local edits can also keep a factory label. They still
+            // travel as Custom, without replacing the user's Custom row.
+            assert!(eq.select("Standard", "Game"));
+            eq.edit(vec![2; 10]);
+            let saved = eq.preferences();
+            let mut eq = Editor::open(section, panel, |k| saved.get(k)).unwrap();
+            assert_eq!(eq.title(), "Game");
+            let adjust = before
+                .target(pid, eq.title(), eq.gains().try_into()?, eq.changed())
+                .unwrap();
+            assert!(eq.select("Standard", "Custom"));
+            assert_eq!(eq.gains(), custom.map(i32::from));
+            io.sets.clear();
+            change(&mut io, before, adjust)?;
+            assert_eq!(io.sets, [SetPreset(CUSTOM), SetBands([2; 10])]);
+        }
+        Ok(())
+    }
+    #[test]
+    fn kraken_recalled_levels_need_no_upload_and_links_only_select() -> Result<()> {
+        for pid in [0x567, 0x568] {
+            let mut io = fake(pid);
+            let old = read(&mut io)?;
+            let movie = old.target(pid, "Movie", [0; 10], false).unwrap();
+            io.changed_bands = movie.gains;
+            change(&mut io, old, movie)?;
+            assert_eq!(read(&mut io)?, movie);
+            // A temporary selector can recall a bank that was edited
+            // outside the app. Do not "correct" its levels to defaults.
+            io.changed_bands = Some([3; 10]);
+            change(&mut io, movie, old.selection())?;
+            assert_eq!(io.gains, [3; 10]);
+            assert_eq!(io.sets, [Op::SetPreset(9), Op::SetPreset(7)]);
+        }
+        Ok(())
+    }
+    #[test]
+    fn shared_eq_rejects_mislabeled_levels_and_external_changes() -> Result<()> {
+        let mut io = fake(0x568);
+        let old = read(&mut io)?;
+        let target = old.target(io.pid, "Music", [0; 10], false).unwrap();
+        let invalid = Bank {
+            gains: Some([4; 10]),
+            ..target
+        };
+        assert!(change(&mut io, old, invalid).is_err());
+        assert!(io.sets.is_empty());
+        io.changed_bands = Some([2; 10]);
+        assert!(change(&mut io, old, target).is_err());
+        assert_eq!(io.sets, [Op::SetPreset(8)]);
+        assert_eq!(io.gains, [2; 10]);
+        Ok(())
     }
     #[test]
     fn a_switch_cannot_overwrite_the_curve_and_a_failed_custom_edit_restores_the_preset() {
@@ -612,7 +750,7 @@ mod tests {
             let mut io = fake(pid);
             io.enabled = false;
             let old = read(&mut io).unwrap();
-            assert_eq!(old.gains, None);
+            assert_eq!(old.gains, host_curves(pid).then_some([0; 10]));
             let mut target = old.target(pid, "Game", [-4; 10], true).unwrap();
             target.enabled = Some(true);
             assert_eq!(target.index, CUSTOM);

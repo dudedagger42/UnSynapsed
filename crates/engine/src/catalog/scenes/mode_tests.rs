@@ -6,8 +6,10 @@ use std::{cell::RefCell, rc::Rc};
 
 struct State {
     mode: Vec<u8>,
+    edition: u8,
     slot: u8,
     identity: u8,
+    reject_default_name: bool,
     lose_ack: bool,
     writes: Vec<Vec<u8>>,
 }
@@ -59,7 +61,7 @@ impl Transport for Device {
                 }
                 header
             }
-            (0, 0x86) => vec![1, 0, 0],
+            (0, 0x86) => vec![s.edition, 0, 0],
             (15, 0x80) => vec![zone, 1, 3, 22, 6],
             (15, 0x81) => vec![zone, 0, 1, 3, 5, 8],
             // BlackWidow V4 Pro startup reports, through the first edit of
@@ -72,7 +74,11 @@ impl Transport for Device {
             }
             _ => return self.lights.io.recv(),
         };
-        b[0] = 2;
+        b[0] = if s.reject_default_name && b[6..11] == [5, 0x88, 1, 0, 0] {
+            3
+        } else {
+            2
+        };
         b[5] = data.len() as u8;
         b[8..8 + data.len()].copy_from_slice(&data);
         b[88] = b[2..88].iter().fold(0, |a, v| a ^ v);
@@ -82,8 +88,10 @@ impl Transport for Device {
 fn device(pid: u16, mode: &[u8]) -> (Link, Rc<RefCell<State>>) {
     let state = Rc::new(RefCell::new(State {
         mode: mode.to_vec(),
+        edition: 1,
         slot: 1,
         identity: 7,
+        reject_default_name: false,
         lose_ack: false,
         writes: Vec::new(),
     }));
@@ -257,6 +265,134 @@ fn blackwidow_short_mode_is_checked_for_every_lighting_session() -> Result<()> {
 }
 
 #[test]
+fn single_byte_keyboard_modes_allow_lighting_and_stay_bound_to_the_full_reply() -> Result<()> {
+    for pid in [0x026b, 0x026c, 0x0228, 0x0295] {
+        let (mut link, state) = device(pid, &[3]);
+        let (_, panel, _) = Panel::capture(&mut link, &Default::default())?;
+        panel.check(&mut link, true)?;
+        assert!(onboard::driver_mode(&mut link, 0).is_err());
+        state.borrow_mut().mode = vec![3, 0];
+        assert!(panel.check(&mut link, true).is_err());
+        state.borrow_mut().mode = vec![2];
+        assert!(Profile::current(&mut link).is_err());
+        assert!(state.borrow().writes.is_empty());
+    }
+    let (mut link, _) = device(0xa7, &[0]);
+    assert!(Profile::current(&mut link).is_err());
+    Ok(())
+}
+
+#[test]
+fn huntsman_studio_uses_the_connected_edition_only_for_identical_led_maps() -> Result<()> {
+    use crate::studio::{Layer, Timeline, layout};
+
+    let pid = 0x026c;
+    let (mut link, state) = device(pid, &[3]);
+    let mut layer = Layer::new(Kind::Static, 4000);
+    layer.target = Some(Output::Product(pid));
+    let map = layout::find(pid, 1).unwrap();
+    let key = map.visible().find(|c| c.key == Some(4)).unwrap();
+    layer.pixels = Some(layout::Selection {
+        layout: 1,
+        cells: [key.id].into(),
+    });
+    layer.stops.insert(0, [12, 34, 56]);
+    let timeline = Timeline {
+        layers: vec![layer],
+        ..Default::default()
+    };
+    let program = Program::Layers(timeline.clone());
+    for edition in [1, 5, 8, 9] {
+        state.borrow_mut().edition = edition;
+        let (mut panel, profile, original) = Panel::capture(&mut link, &Default::default())?;
+        assert_eq!(panel.lighting_map(), Some((edition, true)));
+        assert!(panel.supports(&program), "edition {edition}");
+        assert_eq!(panel.stream_layout(&timeline)?, Some(edition));
+        let mut stream = matrix::Stream::create(&panel, &program)?.unwrap();
+        let frame = stream.render(&timeline, 0, 0.)?;
+        for &led in &key.leds {
+            let offset = usize::from(led / 32 * u16::from(map.cols) + led % 32) * 3;
+            assert_eq!(frame[offset..offset + 3], [12, 34, 56]);
+        }
+        // Even a compatible replacement must not inherit a running stream.
+        state.borrow_mut().edition = if edition == 1 { 5 } else { 1 };
+        let zone = Zone {
+            region: panel.zones[&5],
+            saved: original[&5],
+            last: original[&5],
+            foreign: false,
+        };
+        let mut zones = BTreeMap::from([(5, zone)]);
+        let error = stream
+            .update(&mut link, &profile, &mut zones, frame, None, true)
+            .unwrap_err();
+        assert_eq!(error.to_string(), "Lighting layout changed");
+        panel.map.as_mut().unwrap().frames = false;
+        assert!(!panel.supports(&program));
+        assert!(matrix::Stream::create(&panel, &program).is_err());
+    }
+    // The same 6 × 22 grid can have different keys. Unknown editions also stay offline.
+    for edition in [6, 12, 99] {
+        state.borrow_mut().edition = edition;
+        let (panel, _, _) = Panel::capture(&mut link, &Default::default())?;
+        assert!(!panel.supports(&program));
+        assert!(matrix::Stream::create(&panel, &program).is_err());
+    }
+    assert!(state.borrow().writes.is_empty());
+    Ok(())
+}
+
+#[test]
+fn battery_effect_follows_one_live_mouse_then_restores_without_a_brightness_write() -> Result<()> {
+    let pid = 0x7e;
+    let (mut link, state) = device(pid, &[0, 0]);
+    let routes = radio::Routes::new();
+    let (panel, _, _) = Panel::capture(&mut link, &routes)?;
+    let mut program = panel.battery_level(None).unwrap();
+    let target = Output::Product(pid);
+    let group = Group {
+        pid: 0,
+        slot: 0,
+        token: 91,
+        targets: Default::default(),
+        panels: Default::default(),
+        replacing: Default::default(),
+        takeover: false,
+        start: Instant::now(),
+    };
+    let mut bank = Bank::default();
+    assert!(bank.prepare_dock(pid, &mut program.clone()).is_err());
+    let mut devices = BTreeMap::from([
+        (pid, Unit::new(pid, b"dock", 0)),
+        (0x7b, Unit::new(0x7b, b"mouse", 0)),
+    ]);
+    let mut levels = BTreeMap::from([(0x7b, (4, false))]);
+    bank.dock_levels(&devices, &[], &routes, &levels);
+    bank.prepare_dock(pid, &mut program)?;
+    let player = Player::prepare(link, &routes, &panel, &group, program, None)?;
+    bank.0.insert(target, player);
+    bank.tick_all()?;
+    bank.tick_all()?;
+    levels.insert(0x7b, (45, true));
+    bank.dock_levels(&devices, &[], &routes, &levels);
+    bank.tick_all()?;
+    // A different arrival at the same port is not the selected device.
+    devices.insert(0x7b, Unit::new(0x7b, b"mouse", 1));
+    bank.dock_levels(&devices, &[], &routes, &levels);
+    assert!(bank.tick_all().is_err());
+    assert!(bank.0.is_empty());
+    assert_eq!(
+        state.borrow().writes,
+        [
+            vec![15, 2, 0, 5, 1, 0, 0, 1, 255, 0, 0],
+            vec![15, 2, 0, 5, 1, 0, 0, 1, 255, 180, 0],
+            vec![15, 2, 0, 5, 1, 0, 0, 1, 0, 255, 0],
+        ]
+    );
+    Ok(())
+}
+
+#[test]
 fn linked_profiles_switch_live_effects_and_restore_omitted_fields_and_original_levels() -> Result<()>
 {
     use crate::product::{Preference, Profiles, preference_key};
@@ -265,6 +401,7 @@ fn linked_profiles_switch_live_effects_and_restore_omitted_fields_and_original_l
     for (pid, zone) in [(0xa7, 5), (0x28d, 5), (0xa4, 10)] {
         let mode: &[u8] = if pid == 0x028d { &[0] } else { &[0, 0] };
         let (mut link, state) = device(pid, mode);
+        state.borrow_mut().reject_default_name = pid == 0x028d;
         let routes = radio::Routes::new();
         let (panel, _, _) = Panel::capture(&mut link, &routes)?;
         let group = Group {
@@ -344,9 +481,17 @@ fn invalid_mode_and_stale_slot_or_identity_block_live_writes() -> Result<()> {
         last: frames[&5],
         foreign: false,
     };
+    // Even a valid short reply cannot replace the long reply captured
+    // above. A fresh lighting session has to observe the same shape twice.
+    state.borrow_mut().mode = vec![0];
+    assert!(key.check(&mut l, true).is_err());
+    assert!(
+        zone.put(&mut l, &key, Frame::from_light(Light::default()))
+            .is_err()
+    );
     for invalid in [
         &[][..],
-        &[0],
+        &[2],
         &[0, 0, 0],
         &[1, 0],
         &[2, 0],

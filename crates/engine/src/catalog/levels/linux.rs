@@ -43,7 +43,7 @@ fn pactl(args: &[&str]) -> Result<Vec<u8>> {
             .args(args),
     )
 }
-fn run_mixer(command: &mut Command) -> Result<Vec<u8>> {
+pub(super) fn run_mixer(command: &mut Command) -> Result<Vec<u8>> {
     let mut child = command
         .env_remove("PULSE_SERVER")
         .env("LC_ALL", "C")

@@ -58,26 +58,29 @@ impl Report {
     fn contents(&mut self, ui: &mut Ui) -> Option<Action> {
         let mut action = None;
         ui.set_width((ui.ctx().content_rect().width() - 80.).clamp(280., 640.));
-        heading(ui, "Report a problem");
+        heading(ui, tr("Report a problem"));
         match self {
             Self::Closed => {}
             Self::Waiting(_) | Self::Reading(..) => {
                 ui.horizontal(|ui| {
                     ui.spinner();
-                    ui.label("Checking your devices. This can take about a minute.");
+                    ui.label(tr("Checking your devices. This can take about a minute."));
                 });
-                caption(ui, "The app only reads. Your devices keep their settings.");
-                if command(ui, "Cancel").clicked() {
+                caption(
+                    ui,
+                    tr("The app only reads. Your devices keep their settings."),
+                );
+                if command(ui, tr("Cancel")).clicked() {
                     action = Some(Action::Close);
                 }
             }
             Self::Failed(_, error) => {
-                ui.colored_label(Color32::LIGHT_RED, error.as_str());
+                ui.colored_label(Color32::LIGHT_RED, notice(error.as_str()));
                 ui.horizontal(|ui| {
-                    if primary(ui, "Try again", true) {
+                    if primary(ui, tr("Try again"), true) {
                         action = Some(Action::Retry);
                     }
-                    if command(ui, "Close").clicked() {
+                    if command(ui, tr("Close")).clicked() {
                         action = Some(Action::Close);
                     }
                 });
@@ -85,7 +88,9 @@ impl Report {
             Self::Ready { text, note, .. } => {
                 caption(
                     ui,
-                    "Check the text, save it, then attach the file to a GitHub issue. The app sends nothing.",
+                    tr(
+                        "Check the text, save it, then attach the file to a GitHub issue. The app sends nothing.",
+                    ),
                 );
                 let height = (ui.ctx().content_rect().height() - 280.).clamp(120., 420.);
                 Frame::new()
@@ -109,25 +114,25 @@ impl Report {
                         ui.colored_label(GREEN, done.as_str());
                     }
                     Some(Err(e)) => {
-                        ui.colored_label(Color32::LIGHT_RED, e.as_str());
+                        ui.colored_label(Color32::LIGHT_RED, notice(e.as_str()));
                     }
                     None => {}
                 }
                 ui.horizontal_wrapped(|ui| {
-                    if primary(ui, "Save", true) {
+                    if primary(ui, tr("Save"), true) {
                         action = Some(Action::Save);
                     }
-                    if command(ui, "Copy").clicked() {
+                    if command(ui, tr("Copy")).clicked() {
                         ui.ctx().copy_text(text.clone());
-                        *note = Some(Ok("Copied.".into()));
+                        *note = Some(Ok(tr("Copied.").into()));
                     }
-                    if command(ui, "Open GitHub issue")
-                        .on_hover_text("Opens your browser. Drag the saved file onto the page.")
+                    if command(ui, tr("Open GitHub issue"))
+                        .on_hover_text(tr("Opens your browser. Drag the saved file onto the page."))
                         .clicked()
                     {
                         action = Some(Action::Issue);
                     }
-                    if command(ui, "Close").clicked() {
+                    if command(ui, tr("Close")).clicked() {
                         action = Some(Action::Close);
                     }
                 });
@@ -172,7 +177,7 @@ impl App {
                 if let Report::Ready { text, note, .. } = &mut self.report {
                     *note = Some(
                         report::save(text, pid)
-                            .map(|path| format!("Saved to {}", path.display()))
+                            .map(|path| trf!("Saved to {0}", path.display()))
                             .map_err(|e| format!("{e:#}")),
                     );
                 }

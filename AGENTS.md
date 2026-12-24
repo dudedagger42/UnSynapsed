@@ -2,11 +2,11 @@
 
 UnSynapsed is a Rust desktop app built with egui for Windows, Linux and macOS. Device configuration works offline without Synapse, an account or telemetry. Keep network features such as update checks and LAN discovery user-initiated.
 
-Read [CONTRIBUTING.md](CONTRIBUTING.md) and the `//!` headers of the modules you touch. Check related issues, pull requests and existing tests. For device changes, start with the [catalog audit](docs/catalog-audit.md) and [device implementation guide](docs/adding-a-mouse.md).
+Read [CONTRIBUTING.md](CONTRIBUTING.md) and the `//!` headers of the modules you touch. Check related issues, pull requests and existing tests. For UI changes, follow the [translation guide](locales/README.md). For device changes, start with the [catalog audit](docs/catalog-audit.md) and [device implementation guide](docs/adding-a-mouse.md).
 
 ## Protect real hardware
 
-**Start with a simulation.** Launching the desktop app can resume saved automations. Use `ui::offscreen_frame` for UI work and a mock transport for protocol tests. Automated tests must never open physical devices or modify a user's library.
+**Start with a simulation.** Launching the desktop app can restore settings and resume saved automations. Use `ui::offscreen_frame` for UI work and a mock transport for protocol tests. Automated tests must never open physical devices or modify a user's library.
 
 - **Identify the target.** A product ID (PID) selects a protocol. Two identical devices can share it. Check the physical unit, connection, interface and receiver child. Reject ambiguous matches.
 - **Require evidence for each connection.** Cite protocol documentation or capture observed behavior in a sanitized test. Never infer write support from a related model or another control. Start with identification only when evidence is missing.
@@ -22,11 +22,12 @@ Use the hexadecimal **connection PID** for device commands. In PowerShell, pipe 
 | --- | --- | --- |
 | What does this build support? | `--catalog [FILTER]`, `--audit-catalog` | Offline list or JSON. No device or profile access. |
 | What is connected? | `--inventory` | Enumerates IDs, interfaces and usages. |
-| Which controls respond? | `--read-controls PID` | Reads a catalog connection. |
+| Which controls respond? | `--read-controls PID [--via RECEIVER]` | Reads a catalog connection. For a supported pair, give the child PID first and the receiver PID after `--via`. |
 | How often does Windows receive mouse reports? | `--test-polling PID` | Foreground measurement using the connected USB mouse, receiver or dock ID. Requires motion. Leaves settings alone. |
 | Does a dedicated route work? | `--check-device PID` | Checks settings, bindings and macro references with writes blocked. |
 | Will a draft encode? | `--check-drafts FILE` | Checks local data without opening a mouse. |
-| What would an import change? | `--check-buttons PID [DB]`, `--check-profiles [DB]`, `--check-macros [PATH...]` | Previews without saving. |
+| What would an import change? | `--check-buttons PID [DB]`, `--check-profiles [DB]` | Previews without saving. |
+| Do imported macros encode for onboard use? | `--check-macros [PATH...]` | Checks encoding without a device. A local-only macro can fail this check. Pass explicit samples to avoid reading the default Synapse store. |
 
 **The corresponding `--import-*` commands modify the local library.** Test with isolated copies. Back up the [whole data folder](docs/guide.md#separate-device-libraries), including `devices/`, before a migration.
 
@@ -46,12 +47,21 @@ The app at the root owns the UI. Keep `import`, `runtime` and `wifi` independent
 | Desktop | Follow an action from `src/ui/` through `Job` and `Reply` in `crates/runtime/src/worker.rs` and back to `src/ui.rs`. Check `src/ui/automatic.rs` for edit-triggered writes. |
 | Profiles | `crates/engine/src/model.rs` and `crates/engine/src/product.rs` hold saved data. `src/ui/switching.rs` and `crates/runtime/src/worker/profiles.rs` handle selection and activation. `crates/engine/src/catalog/onboard.rs` handles catalog storage. |
 | Assignments | `crates/engine/src/bindings.rs` and `crates/engine/src/bindings/` encode actions and macros. See `crates/engine/src/game_keys/` for foreground mappings and `crates/engine/src/catalog/onboard/local.rs` for local playback. |
-| Imports and files | `crates/import/src/synapse/` reads Synapse data. `crates/base/src/storage.rs` provides file locks and checked replacement. |
+| Imports and files | `src/ui/imports/` handles selection and review. In `crates/import/src/synapse/`, see `sources.rs` for discovery and `vendors/` for other manufacturers' formats. `crates/base/src/storage.rs` provides file locks and checked replacement. |
 | Lighting | `crates/engine/src/studio.rs` and `crates/engine/src/studio/` sample the timeline without I/O. `crates/engine/src/live_effects.rs` handles live device effects. |
+
+## Localize desktop changes
+
+- Use `tr("Settings")` for a label and `trf!("{0} · Slot {1}", name, slot)` for a complete phrase. Translate tooltips, empty states, errors, confirmations and tray items too. Add the exact English key and real translations to **every** `locales/*.json` file. For a single-language correction, edit only its value. Preserve numbered fields and line breaks.
+- Translate at display time. Keep product names, user text, paths, action IDs and storage keys unchanged. Use `input_caption` for controls, `heading` with translated text for section titles and `product_heading` for models. Never match application logic against a translation.
+- Keep worker diagnostics, logs and CLI output in English. Translate worker messages once with `notice` at the UI boundary. Test the complete formatted message in [messages.rs](src/i18n/messages.rs), including any user data.
+- [Language selection](src/i18n.rs) is thread-local. Detect only when there is no saved preference. Save the initial choice, share it across device editors and pass it explicitly to menus on other threads. Check switching without restarting and persistence after restart.
+- The build compares dictionaries. It cannot catch a label missing from all of them. Search [desktop.rs](src/ui/desktop.rs) for `dashboard_localizes` to see an offscreen test across `Language::ALL`. Assert a known translation and unchanged names such as `Save`. Check narrow layouts, display scaling and offline font coverage.
 
 ## Keep changes compatible
 
 - **Check every affected model and transport.** Share fixes by capability. Derive device and profile names from the catalog and library. Keep general settings device-neutral.
+- Keep matching [device file fixtures](docs/device-files.md) in sync with the compiled catalog. The app and site still use the catalog. The [public site](.github/workflows/pages.yml) follows the latest stable release, which can lag behind `main`.
 - **Trace inputs and outputs separately.** The live mouse path maps left tilt to switch 52 in `crates/engine/src/catalog/buttons.rs`. Scroll left is output 104 in `crates/engine/src/bindings.rs`. Never derive either from the diagram order.
 - Keep blocking I/O off the UI thread. Recheck the target, slot, layer and old values before writing. Discard stale replies after reconnects, profile changes or plate swaps.
 - Validate lengths, echoed fields and firmware limits. Preserve unrelated register bits. Explain errors with `anyhow`, `ensure!` and `.context()`. Show failed reads as unknown and never write a fallback value.
@@ -59,13 +69,16 @@ The app at the root owns the UI. Keep `import`, `runtime` and `wifi` independent
 ### Profiles, macros and imports
 
 - Separate editor drafts, saved profiles, live overrides and onboard slots. Preview and refresh must leave hardware unchanged. Preserve confirmation for full writes and new onboard macro uploads. Respect the lighting opt-out.
+- For [reconnects](docs/guide.md#what-happens-on-reconnect), restore only confirmed settings in their original scope. Check `src/ui/automatic/remember.rs` and `crates/engine/src/catalog/restore/scope.rs`. Test the same unit after restart, a different slot and a second unit of the same model. Keep saved polling rates, live receiver settings and measured report rates separate.
 - Slot IDs and names can be reused. Verify macro metadata and events. Keep dedicated recovery in `crates/engine/src/device/flash.rs` separate from `crates/engine/src/catalog/onboard/macros.rs`. After [interrupted uploads](docs/guide.md#interrupted-onboard-writes), leave uncertain slots intact and report their IDs.
 - `product::preference_key` uses section, title and label text. Preserve storage keys and serialized IDs across renames or migrate them and test older files. Use `storage::persist_checked` under the file lock to catch concurrent edits.
-- Treat imported commands as data. Never launch a program, arm playback or write to hardware during import.
+- Discover [installed macro libraries](docs/guide.md#supported-macro-sources) by path. Read contents only after selection. Treat files as untrusted data. Never launch a program, arm playback or write to hardware during import. Test installed libraries and exports for names, event order, delays, loops, profile references and repeated imports.
 
 ## Run the checks
 
-Use the Rust version pinned in [CI](.github/workflows/ci.yml) and the [platform prerequisites](docs/guide.md#building). From the repository root, fetch missing dependencies once with `cargo fetch --locked`. Start with a focused test such as `cargo test --locked --offline -p unsynapsed-runtime worker::preflight_tests`. Then check the whole workspace, including the normal app without test features.
+For documentation alone, check links, examples and `git diff --check`. For app changes, use the Rust version pinned in [CI](.github/workflows/ci.yml) and the [platform prerequisites](docs/guide.md#building). From the repository root, fetch missing dependencies once with `cargo fetch --locked`.
+
+Start with a focused test. Use `cargo test --locked -p unsynapsed` for UI or dictionary edits, `cargo test --locked -p unsynapsed-engine catalog::device_files` for the model fixtures or `cargo test --locked -p unsynapsed-runtime worker::preflight_tests` for write guards. Check that the filter ran the intended tests. Then check the whole workspace, including the normal app without test features.
 
 ```sh
 cargo fmt --all -- --check

@@ -112,12 +112,16 @@ impl Movie {
     }
 }
 pub(super) fn picker(ui: &mut Ui, value: &mut u8) {
-    caption(ui, "Choose what appears after the OLED display dims.");
-    let w = ((ui.available_width() - 10.) / 2.).clamp(110., 212.);
+    caption(ui, tr("Choose what appears after the OLED display dims."));
+    let w = ((ui.available_width() - 10.) / 2.).clamp(110., 260.);
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 8.;
         for id in 0..4u8 {
-            let label = crate::catalog::oled::Setting::Saver.describe(id);
+            let label = if id == 0 {
+                tr("(No screensaver)").to_owned()
+            } else {
+                crate::catalog::oled::Setting::Saver.describe(id)
+            };
             let response = ui
                 .add_sized(
                     [w, w * 0.25 + 8.],

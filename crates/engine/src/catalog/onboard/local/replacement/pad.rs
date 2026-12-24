@@ -51,7 +51,7 @@ impl Native {
 }
 
 impl<S: Sink> Board<S> {
-    fn new(plan: keypad::Plan, sink: S) -> Self {
+    pub(super) fn new(plan: keypad::Plan, sink: S) -> Self {
         Self {
             plan,
             held: [0; 3],
@@ -157,6 +157,72 @@ mod tests {
             self.0.borrow_mut().push((key, down));
             Ok(())
         }
+    }
+
+    #[test]
+    fn saved_tartarus_assignment_replaces_one_key_across_both_reports() -> Result<()> {
+        use crate::{
+            bindings::{ActionKind, Binding},
+            catalog::onboard::local::{
+                Automatic, Control, Gate, PRODUCTS, Selection, dispatch, selected_rules,
+            },
+            model::Library,
+            product::Assignment,
+        };
+        use std::sync::atomic::Ordering;
+
+        for (pid, size) in [(0x244, 24), (0x22b, 16)] {
+            let p = &PRODUCTS[&pid];
+            let mut lib = Library::default();
+            let set = lib.products.entry(pid).or_default();
+            set.entries.get_mut(&set.selected).unwrap()[0].insert(
+                "KEY_1".into(),
+                Assignment {
+                    binding: Binding {
+                        value: 9,
+                        ..Binding::new(ActionKind::Shortcut)
+                    },
+                    name: None,
+                },
+            );
+            let mut auto = Automatic::default();
+            auto.record(p, &lib, false, &["KEY_1"])?;
+            let (rules, warnings, _) = selected_rules(p, &lib, false, Some(&auto));
+            assert!(warnings.is_empty() && rules.len() == 1);
+            let ctl = Control::automatic(1);
+            ctl.select_auto(0, None);
+            let selection = Selection::new(&rules, 1, &ctl, false)?;
+            let plan = keypad::Plan {
+                pid,
+                buttons: selection.keypad_buttons,
+                stick: None,
+            };
+            assert!(plan.valid_for(pid) && plan.takes(0));
+            let (original, mapped) = (Log::default(), Log::default());
+            let mut board = Board::new(plan, &original);
+            let mut player = Player::new(&mapped, 1);
+            let mut gates = [Gate::default()];
+            ctl.isolated.store(true, Ordering::Release);
+            ctl.activate_auto();
+            // Key 01 (USB usage 30) on both interfaces, Key 02 on boot only.
+            for (source, a, b) in [(0, 30, 31), (1, 30, 0), (0, 0, 0), (1, 0, 0)] {
+                let mut data = vec![0; if source == 0 { 8 } else { size }];
+                data[0] = source as u8;
+                data[2..4].copy_from_slice(&[a, b]);
+                board.update(source, hid::decode(pid, source, &data)?, |kind, sample| {
+                    dispatch(&rules, &mut gates, &ctl, Some(&mut player), kind, sample)
+                })?;
+            }
+            assert_eq!(
+                *mapped.0.borrow(),
+                [(Key::Keyboard(9), true), (Key::Keyboard(9), false)]
+            );
+            assert_eq!(
+                *original.0.borrow(),
+                [(Key::Keyboard(31), true), (Key::Keyboard(31), false)]
+            );
+        }
+        Ok(())
     }
 
     #[test]

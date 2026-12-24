@@ -16,6 +16,19 @@ use pulseaudio::{
 use std::{ffi::CString, os::unix::net::UnixStream};
 const RATE: u32 = 48000;
 const TIMEOUT: Duration = Duration::from_secs(2);
+const CHECK_AUDIO: &str = "Check the selected audio device and levels.";
+
+// Do not expose Tokio's bare "deadline has elapsed" when the audio
+// server stops responding, either during setup or while monitoring.
+async fn audio_request<T, E: Into<anyhow::Error>>(
+    limit: Duration,
+    request: impl Future<Output = Result<T, E>>,
+) -> Result<T> {
+    tokio::time::timeout(limit, request)
+        .await
+        .map_err(|_| anyhow::Error::msg(CHECK_AUDIO))?
+        .map_err(Into::into)
+}
 
 fn spec(channels: u8) -> p::SampleSpec {
     p::SampleSpec {
@@ -334,15 +347,12 @@ pub(super) fn spectrum(id: String, bus: &Shared, worker: &mut spectrum::Worker) 
         .enable_time()
         .build()?;
     let tap = Tap::new(RATE);
-    let stream = runtime.block_on(async {
-        tokio::time::timeout(
-            TIMEOUT,
-            capture(&client, &Source::Monitor(id), bus, vec![tap.clone()]),
-        )
-        .await
-    })??;
+    let stream = runtime.block_on(audio_request(
+        TIMEOUT,
+        capture(&client, &Source::Monitor(id), bus, vec![tap.clone()]),
+    ))?;
     worker.follow(&tap, || {
-        runtime.block_on(async { tokio::time::timeout(TIMEOUT, stream.timing_info()).await })??;
+        runtime.block_on(audio_request(TIMEOUT, stream.timing_info()))?;
         Ok(())
     })
 }
@@ -353,8 +363,7 @@ pub(super) fn play(devices: Endpoints, bus: Shared, mode: Mode) -> Result<()> {
         .build()?
         .block_on(async {
             let streams =
-                tokio::time::timeout(TIMEOUT, Streams::open(&client, devices, &bus, mode))
-                    .await??;
+                audio_request(TIMEOUT, Streams::open(&client, devices, &bus, mode)).await?;
             run(streams, bus, mode).await
         })
 }
@@ -365,11 +374,11 @@ pub(super) fn broadcast(wires: broadcast::Wiring, live: broadcast::Live) -> Resu
         .enable_time()
         .build()?
         .block_on(async {
-            let streams = tokio::time::timeout(
+            let streams = audio_request(
                 Duration::from_secs(6),
                 Streams::broadcast(&client, wires, &live),
             )
-            .await??;
+            .await?;
             run(streams, live.bus, Mode::Live).await
         })
 }
@@ -391,7 +400,7 @@ async fn run(streams: Streams, bus: Shared, mode: Mode) -> Result<()> {
     let mut checked = start;
     while !bus.stopped() && mode.duration().is_none_or(|end| start.elapsed() < end) {
         if checked.elapsed() >= Duration::from_secs(1) {
-            tokio::time::timeout(TIMEOUT, streams.check()).await??;
+            audio_request(TIMEOUT, streams.check()).await?;
             checked = Instant::now();
         }
         thread::park_timeout(Duration::from_millis(20));

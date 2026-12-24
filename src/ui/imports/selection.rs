@@ -85,13 +85,13 @@ impl Selection {
         }
         let n = added.iter().filter(|s| self.includes(&s.name)).count();
         ui.horizontal_wrapped(|ui| {
-            ui.strong(format!("{n} of {} new macros", added.len()));
-            if ui.link("Select all").clicked() {
+            ui.strong(trf!("{0} of {1} new macros", n, added.len()));
+            if ui.link(tr("Select all")).clicked() {
                 self.chosen = None;
                 self.original = None;
                 self.required.clear();
             }
-            if ui.link("Clear").clicked() {
+            if ui.link(tr("Clear")).clicked() {
                 self.chosen = Some(BTreeSet::new());
                 self.original = None;
                 self.required.clear();
@@ -100,7 +100,7 @@ impl Selection {
         if added.len() > 6 || !self.search.is_empty() {
             ui.add(
                 TextEdit::singleline(&mut self.search)
-                    .hint_text("Find a macro")
+                    .hint_text(tr("Find a macro"))
                     .desired_width(f32::INFINITY),
             );
         }
@@ -110,7 +110,7 @@ impl Selection {
             .filter(|s| search.is_empty() || s.name.to_lowercase().contains(&search))
             .collect();
         if rows.is_empty() {
-            caption(ui, "No matching macros.");
+            caption(ui, tr("No matching macros."));
         }
         ScrollArea::vertical()
             .id_salt("macro-selection")
@@ -131,9 +131,9 @@ impl Selection {
                             )
                         })
                         .count();
-                    let label = format!("{} · {} rows", seq.name, seq.steps.len());
+                    let label = trf!("{0} · {1} rows", seq.name, seq.steps.len());
                     let label = if passive > 0 {
-                        format!("{label} · {passive} inactive")
+                        trf!("{0} · {1} inactive", label, passive)
                     } else {
                         label
                     };
@@ -144,8 +144,9 @@ impl Selection {
                             self.select(added, &seq.name, checked);
                         }
                         if locked {
-                            response
-                                .on_disabled_hover_text("Another selected macro calls this one.");
+                            response.on_disabled_hover_text(tr(
+                                "Another selected macro calls this one.",
+                            ));
                         } else {
                             response.on_hover_text(label);
                         }
@@ -155,7 +156,9 @@ impl Selection {
         if !self.required.is_empty() {
             caption(
                 ui,
-                "Calls include the macros they need. Deselect the caller to remove a required macro.",
+                tr(
+                    "Calls include the macros they need. Deselect the caller to remove a required macro.",
+                ),
             );
         }
         ui.separator();

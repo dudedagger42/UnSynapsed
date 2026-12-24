@@ -13,19 +13,66 @@ use crate::{
     ui::preset::Editor,
 };
 
+// Paint the monitor and its sampled area instead of relying on font glyphs.
+fn screen_region_icon(ui: &mut Ui, selected: bool, label: &str, region: [i32; 4]) -> bool {
+    let (bounds, response) = ui.allocate_exact_size(vec2(42., 34.), Sense::click());
+    let response = response.on_hover_text(label);
+    let painter = ui.painter();
+    let fg = if selected {
+        GREEN
+    } else {
+        ui.visuals().text_color()
+    };
+    if selected || response.hovered() || response.has_focus() {
+        painter.rect_filled(
+            bounds,
+            3.,
+            if selected {
+                GREEN.gamma_multiply(0.18)
+            } else {
+                Color32::from_gray(55)
+            },
+        );
+        painter.rect_stroke(
+            bounds,
+            3.,
+            Stroke::new(1., if selected { GREEN } else { fg }),
+            StrokeKind::Inside,
+        );
+    }
+    let screen = Rect::from_center_size(bounds.center() - vec2(0., 2.), vec2(30., 20.));
+    painter.rect_stroke(screen, 1., Stroke::new(1., fg), StrokeKind::Inside);
+    let inner = screen.shrink(3.);
+    let point = |i: usize| {
+        inner.left_top() + inner.size() * vec2(region[i] as f32 / 100., region[i + 1] as f32 / 100.)
+    };
+    painter.rect_filled(Rect::from_two_pos(point(0), point(2)), 0., fg);
+    let foot = screen.center_bottom();
+    painter.line_segment([foot, foot + vec2(0., 4.)], Stroke::new(1., fg));
+    painter.line_segment(
+        [foot + vec2(-5., 4.), foot + vec2(5., 4.)],
+        Stroke::new(1., fg),
+    );
+    response.clicked()
+}
+
 fn additional(ui: &mut Ui, edit: &mut Editor, fill: bool) {
     match edit.name() {
         "Tidal" => {
-            edit.color(ui, "Color", [0, 255, 255], fill);
-            edit.color(ui, "Second Color", [0, 0, 255], fill);
+            ui.horizontal_wrapped(|ui| {
+                ui.vertical(|ui| edit.color(ui, "Color", [0, 255, 255], fill));
+                ui.vertical(|ui| edit.color(ui, "Second Color", [0, 0, 255], fill));
+            });
         }
         "Audio Meter" => {
-            edit.color(ui, "Color", [0, 255, 0], fill);
+            ui.collapsing(tr("Additional effect settings"), |ui| {
+                edit.color(ui, "Color", [0, 255, 0], fill)
+            });
             let mut gain = value(edit, "Color boost", 100);
             if ui
                 .add(
                     Slider::new(&mut gain, 1..=200)
-                        .text("Color boost")
+                        .text(tr("Color boost"))
                         .suffix("%"),
                 )
                 .changed()
@@ -34,26 +81,28 @@ fn additional(ui: &mut Ui, edit: &mut Editor, fill: bool) {
             }
         }
         "Ambient" => {
-            ui.label("Screen region");
+            ui.label(tr("Screen region"));
             let mut rect = std::array::from_fn::<_, 4, _>(|i| {
                 value(edit, SIZE_KEYS[i], if i < 2 { 0 } else { 100 }).clamp(0, 100)
             });
             let before = rect;
             ui.horizontal_wrapped(|ui| {
-                for (label, r) in [
+                for (label, region) in [
                     ("Full screen", [0, 0, 100, 100]),
                     ("Left half", [0, 0, 50, 100]),
+                    ("Top half", [0, 0, 100, 50]),
                     ("Right half", [50, 0, 100, 100]),
+                    ("Bottom half", [0, 50, 100, 100]),
                     ("Center", [25, 25, 75, 75]),
                 ] {
-                    if ui.selectable_label(rect == r, label).clicked() {
-                        rect = r
+                    if screen_region_icon(ui, rect == region, tr(label), region) {
+                        rect = region;
                     }
                 }
             });
             ui.horizontal_wrapped(|ui| {
                 for (i, label) in SIZE_KEYS.iter().enumerate() {
-                    ui.label(*label);
+                    ui.label(tr(label));
                     let range = if i < 2 {
                         0..=(rect[i + 2] - 1).max(0)
                     } else {
@@ -97,7 +146,7 @@ fn fields(ui: &mut Ui, p: &Product, form: &mut Form, ids: &[(u8, String)]) {
     } else {
         LINK_PORTS
     };
-    if ui.checkbox(&mut global, link_label).changed() {
+    if ui.checkbox(&mut global, tr(link_label)).changed() {
         form.set(k, Preference::Toggle(global));
     }
     let mut zone = None;
@@ -125,9 +174,11 @@ fn fields(ui: &mut Ui, p: &Product, form: &mut Form, ids: &[(u8, String)]) {
     }
     let old = ed.clone();
     ui.push_id(zone, |ui| {
-        ed.show(ui, presets::quick_field(p.pid), None, false);
+        ed.show_port(ui, presets::quick_field(p.pid));
         let fill = old.name() != ed.name();
-        additional(ui, &mut ed, fill);
+        if presets::quick_field(p.pid).is_some_and(|f| f.options.iter().any(|v| v == ed.name())) {
+            additional(ui, &mut ed, fill);
+        }
     });
     if old != ed {
         for (k, v) in ed.0 {
@@ -141,13 +192,16 @@ fn zones(
     active: Option<&crate::studio::layout::Layout>,
 ) -> Vec<(u8, String)> {
     if v2::lighting(p.pid) {
-        return vec![(17, "Left speaker".into()), (16, "Right speaker".into())];
+        return vec![
+            (17, tr("Left speaker").into()),
+            (16, tr("Right speaker").into()),
+        ];
     }
     if p.pid == hanbo::PID {
         return vec![
-            (4, "Pump cap".into()),
-            (129, "Fan 1".into()),
-            (130, "Fan 2".into()),
+            (4, tr("Pump cap").into()),
+            (129, tr("Fan 1").into()),
+            (130, tr("Fan 2").into()),
         ];
     }
     let Some((_, count, _)) = strips::spec(p.pid) else {
@@ -163,7 +217,7 @@ fn zones(
             (
                 26 + i,
                 if name.is_empty() {
-                    format!("Port {}", i + 1)
+                    trf!("Port {0}", i + 1)
                 } else {
                     name
                 },
@@ -179,7 +233,7 @@ impl App {
             .and_then(|(_, frames, m)| frames.then_some(m).flatten());
         let items = zones(p, form, map.as_ref());
         if items.is_empty() {
-            caption(ui, "Connect a strip or fan to edit effects.");
+            caption(ui, tr("Connect a strip or fan to edit effects."));
             return;
         }
         let before = form.saved.clone();
@@ -187,7 +241,7 @@ impl App {
         let started = self.playing_on(target);
         let ready = self.scene_ready();
         let can_play = self.can_play_target(target) && !self.catalog_preview(p.pid);
-        if started && primary(ui, "Stop live effect", ready) {
+        if started && primary(ui, tr("Stop live effect"), ready) {
             self.stop_playing_on(target);
             return;
         }
@@ -195,7 +249,7 @@ impl App {
         let program = match quick::make(p.pid, &ids, map.as_ref(), |k| form.get(k)) {
             Ok(prog) => prog,
             Err(err) => {
-                caption(ui, err.to_string());
+                caption(ui, notice(err.to_string()));
                 return;
             }
         };
@@ -203,40 +257,48 @@ impl App {
         if ambient {
             caption(
                 ui,
-                "Ambient samples the selected area of your primary display while the effect runs, including in the tray. Only the average color is used. No images are saved.",
+                tr(
+                    "Ambient samples the selected area of your primary display while the effect runs, including in the tray. Only the average color is used. No images are saved.",
+                ),
             );
         } else if v2::lighting(p.pid) {
             caption(
                 ui,
-                "Keep UnSynapsed open to stream colors. Stop to return to the built-in cycle. Colors cannot be read back. Close other RGB apps first.",
+                tr(
+                    "Keep UnSynapsed open to stream colors. Stop to return to the built-in cycle. Colors cannot be read back. Close other RGB apps first.",
+                ),
             );
         } else {
             caption(
                 ui,
-                "Live effects run while UnSynapsed is open. Stop to restore the previous lighting.",
+                tr(
+                    "Live effects run while UnSynapsed is open. Stop to restore the previous lighting.",
+                ),
             );
         }
         if !can_play {
             caption(
                 ui,
-                "Connect the device and refresh its lighting controls to start playback.",
+                tr("Connect the device and refresh its lighting controls to start playback."),
             );
             return;
         }
         if strips::spec(p.pid).is_some() && map.is_none() {
             caption(
                 ui,
-                "Check the connected strips and refresh to confirm the LED layout first.",
+                tr("Check the connected strips and refresh to confirm the LED layout first."),
             );
             return;
         }
         if !self.scene_supported(&program, target) {
             if program.audio() && !crate::meter::AVAILABLE {
-                caption(ui, "Audio Meter needs a compatible system audio meter.");
+                caption(ui, tr("Audio Meter needs a compatible system audio meter."));
             } else {
                 caption(
                     ui,
-                    "The current device layout can’t play this effect. Refresh and check the connected ports.",
+                    tr(
+                        "The current device layout can’t play this effect. Refresh and check the connected ports.",
+                    ),
                 );
             }
             return;
@@ -249,11 +311,11 @@ impl App {
         if primary(
             ui,
             if ambient {
-                "Start Ambient"
+                tr("Start Ambient")
             } else if started {
-                "Restart effect"
+                tr("Restart effect")
             } else {
-                "Play effect"
+                tr("Play effect")
             },
             ready && !unsaved,
         ) || auto

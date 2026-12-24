@@ -164,6 +164,12 @@ fn active(l: &mut Link) -> Result<Preset> {
         [i] if !airoha(l.pid) => *i,
         _ => bail!("Expected a microphone preset reply"),
     };
+    // The Pro can report its power-on Default even though Synapse offers
+    // only the three named presets and Custom. Reading 0 is not a request
+    // to write an unconfigured bank.
+    if i == 0 && fixed_presets(l.pid) {
+        return Ok(Preset::Default);
+    }
     list.into_iter()
         .find(|v| v.index(l.pid).ok() == Some(i))
         .with_context(|| format!("Unrecognized microphone preset {i}"))
@@ -289,7 +295,7 @@ mod tests {
     struct Device {
         pid: u16,
         active: u8,
-        banks: [[u8; 10]; 4],
+        banks: [[u8; 10]; 5],
         reply: Option<[u8; 90]>,
     }
     impl Transport for Device {
@@ -306,7 +312,7 @@ mod tests {
             let response = match (p[7], airoha(self.pid)) {
                 (128, true) => vec![1, 2, 0, 32 + self.active],
                 (150, false) if fixed_presets(self.pid) => {
-                    vec![[1, 2, 3, 255][usize::from(self.active)]]
+                    vec![[1, 2, 3, 255, 0][usize::from(self.active)]]
                 }
                 (150, false) => vec![32 + self.active],
                 (129, true) => [&[1u8, 2][..], bank].concat(),
@@ -357,6 +363,27 @@ mod tests {
         )
     }
 
+    #[test]
+    fn a_kraken_can_start_at_default_without_an_unknown_microphone_error() -> Result<()> {
+        for pid in [0x567, 0x568] {
+            let mut link = Link {
+                pid,
+                io: Box::new(Device {
+                    pid,
+                    active: 4,
+                    ..Device::default()
+                }),
+            };
+            let old = read(&mut link)?;
+            assert_eq!(old.name(), "Default");
+            assert_eq!(old.gains, None);
+            assert!(Bank::target(pid, "Default", [0; 10]).is_none());
+            let new = Bank::target(pid, "Conference", [0; 10]).unwrap();
+            change(&mut link, old, new)?;
+            assert_eq!(read(&mut link)?, new);
+        }
+        Ok(())
+    }
     #[test]
     fn switching_from_a_fixed_preset_to_custom_writes_only_the_microphone_bank() -> Result<()> {
         for pid in [0x567, 0x568] {

@@ -72,6 +72,31 @@ fn selected(e: &Editor) -> Vec<u8> {
         .collect()
 }
 #[test]
+fn saved_led_selection_warns_only_for_a_different_map_or_unverified_frames() {
+    let target = Output::Product(0x026c);
+    let mut e = Editor::default();
+    e.draft.layers[0].target = Some(target);
+    e.draft.layers[0].pixels = Some(Selection {
+        layout: 1,
+        cells: layout::find(0x026c, 1).unwrap().all(),
+    });
+    let zones = [(target, vec![(5, "Backlight")])].into();
+    for (edition, live, ready) in [
+        (1, true, true),
+        (5, true, true),
+        (6, true, false),
+        (1, false, false),
+        (5, false, false),
+    ] {
+        let maps = [(target, (edition, live, None))].into();
+        let boards = e.boards(&zones, &maps);
+        assert_eq!(boards.len(), 1);
+        // The saved lights stay visible either way.
+        assert!(boards[0].pixels && boards[0].id == 1, "{edition} {live}");
+        assert_eq!(boards[0].ready, ready, "{edition} {live}");
+    }
+}
+#[test]
 fn select_toggle_paint_undo_and_bucket_follow_rendered_keys() {
     let ctx = Context::default();
     let mut e = keyboard();

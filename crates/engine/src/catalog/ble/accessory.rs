@@ -121,12 +121,18 @@ pub(super) fn profiles(chan: &dyn Channel, limit: u8) -> Result<(u8, u8, Vec<u8>
     Ok((capacity, active, slots))
 }
 
-pub(super) fn activate_profile(chan: &dyn Channel, limit: u8, slot: u8) -> Result<()> {
+pub(super) fn activate_profile(
+    chan: &dyn Channel,
+    limit: u8,
+    slot: u8,
+    validate: impl FnOnce(u8, u8, Vec<u8>) -> Result<()>,
+) -> Result<()> {
     let (capacity, active, slots) = profiles(chan, limit)?;
     ensure!(
         capacity > 1 && slots.contains(&slot),
         "Choose an existing Bluetooth profile"
     );
+    validate(capacity, active, slots)?;
     if slot == active {
         return Ok(());
     }
@@ -252,7 +258,11 @@ mod tests {
         io.replies
             .borrow_mut()
             .push_back(vec![0xff, 1, 0, 0, 0, 0, 0, 2, 3]);
-        activate_profile(&io, 5, 3).unwrap();
+        activate_profile(&io, 5, 3, |capacity, active, slots| {
+            assert_eq!((capacity, active, slots), (5, 1, vec![1, 3]));
+            Ok(())
+        })
+        .unwrap();
         let sent = io.sends.borrow();
         assert_eq!(sent.len(), 8);
         assert_eq!(sent[0][1..], [0, 0, 0, 3, 0x89, 0, 0]);
@@ -263,6 +273,19 @@ mod tests {
         assert_eq!(sent[6], [3]);
         assert_eq!(sent[7][1..], sent[1][1..]);
         assert!(io.replies.borrow().is_empty());
+    }
+
+    #[test]
+    fn stale_bluetooth_inventory_stops_before_mode_check_or_write() {
+        let io = Script::default();
+        io.inventory(&[1, 2, 3], 1);
+        let result = activate_profile(&io, 5, 2, |_, _, slots| {
+            ensure!(slots == [1, 2], "Inventory changed");
+            Ok(())
+        });
+        assert_eq!(result.unwrap_err().to_string(), "Inventory changed");
+        assert_eq!(io.sends.borrow().len(), 4);
+        assert!(io.sends.borrow().iter().all(|p| p[5] >= 0x80));
     }
 
     #[test]
@@ -278,7 +301,7 @@ mod tests {
             let io = Script::default();
             io.inventory(&slots, active);
             io.reply(&[3, 0]);
-            assert!(activate_profile(&io, 5, 2).is_err());
+            assert!(activate_profile(&io, 5, 2, |_, _, _| Ok(())).is_err());
             assert!(
                 io.sends
                     .borrow()
@@ -295,7 +318,7 @@ mod tests {
         io.reply(&[0, 0]);
         io.reply(&[2]);
         io.reply(&[1]);
-        assert!(activate_profile(&io, 5, 2).is_err());
+        assert!(activate_profile(&io, 5, 2, |_, _, _| Ok(())).is_err());
         assert_eq!(io.sends.borrow().len(), 8);
     }
 

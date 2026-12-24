@@ -23,6 +23,8 @@ impl Item {
 }
 
 #[cfg(windows)]
+mod presentation;
+#[cfg(windows)]
 mod windows;
 #[cfg(windows)]
 pub(crate) use windows::{ACTIVATE, Tray};
@@ -47,5 +49,10 @@ pub(crate) fn run_native(
     options: eframe::NativeOptions,
     create: impl FnOnce(&eframe::CreationContext<'_>) -> anyhow::Result<crate::ui::Window>,
 ) -> eframe::Result {
-    eframe::run_native(name, options, Box::new(move |cc| Ok(Box::new(create(cc)?))))
+    let create: eframe::AppCreator<'_> = Box::new(move |cc| Ok(Box::new(create(cc)?)));
+    #[cfg(windows)]
+    if options.renderer == eframe::Renderer::Wgpu {
+        return presentation::run(name, options, create);
+    }
+    eframe::run_native(name, options, create)
 }

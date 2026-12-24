@@ -46,6 +46,7 @@ ahash = "0.8"
 nusb = { version = "=0.2.9", default-features = false }
 tempfile = "3"
 snap = "1.1.1"
+sys-locale = "0.3.2"
 crc32c = "0.6"
 crossbeam-queue = "0.3"
 roxmltree = "0.21"
@@ -194,7 +195,7 @@ zbus = { version = "=5.19.0", default-features = false, features = ["blocking-ap
 
 [package]
 name = "unsynapsed"
-version = "0.2.0"
+version = "0.3.0"
 edition.workspace = true
 license.workspace = true
 description = "Offline control panel for Razer devices"
@@ -205,6 +206,8 @@ name = "UnSynapsed"
 path = "src/main.rs"
 
 [build-dependencies]
+flate2.workspace = true
+serde_json.workspace = true
 snap.workspace = true
 
 [dependencies]
@@ -221,6 +224,7 @@ directories.workspace = true
 eframe.workspace = true
 egui-winit.workspace = true
 egui_software_backend.workspace = true
+flate2.workspace = true
 image.workspace = true
 ring.workspace = true
 semver.workspace = true
@@ -229,6 +233,7 @@ serde_json.workspace = true
 skrifa.workspace = true
 snap.workspace = true
 softbuffer.workspace = true
+sys-locale.workspace = true
 tempfile.workspace = true
 ureq.workspace = true
 winit.workspace = true
@@ -241,6 +246,9 @@ objc2-core-graphics.workspace = true
 objc2-foundation.workspace = true
 
 [target.'cfg(target_os = "windows")'.dependencies]
+# Keep the optional DirectComposition path limited to the Windows DX12 backend.
+eframe = { workspace = true, features = ["wgpu_no_default_features"] }
+wgpu = { version = "=30.0.2", default-features = false, features = ["dx12"] }
 windows.workspace = true
 windows-sys.workspace = true
 

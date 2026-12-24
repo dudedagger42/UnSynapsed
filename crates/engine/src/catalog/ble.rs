@@ -122,14 +122,16 @@ fn parse_pnp(b: &[u8], family: Family) -> Result<u16> {
     let &[source, vl, vh, lo, hi, _, _] = b else {
         bail!("Invalid PnP ID")
     };
+    let pid = u16::from_le_bytes([lo, hi]);
     ensure!(
         matches!(
-            (source, u16::from_le_bytes([vl, vh])),
-            (2, 0x1532) | (1, 0x068e)
+            (source, u16::from_le_bytes([vl, vh]), pid),
+            (2, 0x1532, _) | (1, 0x068e, _)
+                // Naga V3 Pro reports Razer's Bluetooth company ID with USB source.
+                | (2, 0x068e, 0x00e9)
         ),
         "Expected a Razer PnP ID"
     );
-    let pid = u16::from_le_bytes([lo, hi]);
     ensure!(
         Family::of(pid) == Some(family),
         "Incorrect Bluetooth product"
@@ -214,13 +216,24 @@ pub fn profiles(pid: u16) -> Result<(u8, u8, Vec<u8>)> {
     accessory::profiles(shared(pid)?.as_ref(), capacity)
 }
 
-pub(crate) fn activate_profile(pid: u16, slot: u8) -> Result<()> {
+/// Keep the verified subscription alive across inspection, activation and
+/// readback. Each operation still resolves the current device via shared().
+pub fn profile_connection(pid: u16) -> Result<impl Drop> {
+    ensure!(supports_profiles(pid), "No Bluetooth profile support");
+    shared(pid)
+}
+
+pub(crate) fn activate_profile(
+    pid: u16,
+    slot: u8,
+    validate: impl FnOnce(u8, u8, Vec<u8>) -> Result<()>,
+) -> Result<()> {
     let capacity = profile_capacity(pid).context("No Bluetooth profile support")?;
     ensure!(
         capacity > 1 && (1..=capacity).contains(&slot),
         "Invalid Bluetooth profile slot"
     );
-    accessory::activate_profile(shared(pid)?.as_ref(), capacity, slot)
+    accessory::activate_profile(shared(pid)?.as_ref(), capacity, slot, validate)
 }
 
 pub(super) fn open(p: &Product) -> Result<(Session, Readings)> {

@@ -70,6 +70,7 @@ impl Devices {
         master: crate::catalog::units::Unit,
         radios: &crate::pairing::radio::Routes,
         lighting: bool,
+        activated: &mut Option<Status>,
     ) -> Result<usize> {
         use crate::catalog::{Change, Control};
         let pid = request.unit.pid;
@@ -77,6 +78,16 @@ impl Devices {
             request.skip_lighting();
         }
         let rules = request.rules.clone();
+        let unit = request.unit;
+        if rules.activate_polling {
+            *activated = self.activate_profile_rate(unit, master, radios, &rules)?;
+            return Ok(0);
+        }
+        // A switching rule owns both the temporary rate and any separately
+        // confirmed desktop selector. Never restore the same fields twice.
+        if rules.polling.is_some() {
+            request.skip_polling();
+        }
         let count = request.restore(master, radios, |control| {
             self.presets.requested(pid, control)
                 || !control.rates_for(pid).is_empty() && self.policies.keys().any(|k| k.0 == pid)
@@ -95,7 +106,10 @@ impl Devices {
                 && !self.gaming.contains_key(&pid)
                 && !self.latency.contains_key(&pid)
         });
-        if polling.is_none() && game.is_none() {
+        if polling.is_some() {
+            *activated = self.activate_profile_rate(unit, master, radios, &rules)?;
+        }
+        if game.is_none() {
             return Ok(count);
         }
         // The temporary rule must own the editor that ticks it. Never
@@ -107,10 +121,6 @@ impl Devices {
                 editor.observed_key().as_ref() == Some(slot),
                 "Profile changed before resuming rules"
             );
-        }
-        if let Some(rule) = polling {
-            foreground::active().context("Full-screen detection unavailable")?;
-            self.start(rule)?;
         }
         if let Some((control, next)) = game {
             let previous = rows
@@ -130,6 +140,79 @@ impl Devices {
         }
         Ok(count)
     }
+    fn activate_profile_rate(
+        &mut self,
+        unit: crate::catalog::units::Unit,
+        master: crate::catalog::units::Unit,
+        radios: &crate::pairing::radio::Routes,
+        rules: &crate::catalog::restore::Rules,
+    ) -> Result<Option<Status>> {
+        let pid = unit.pid;
+        anyhow::ensure!(
+            master.endpoint(pid) == unit && radios.get(&pid).copied().unwrap_or(pid) == master.pid,
+            "Device connection changed"
+        );
+        let key = (pid, rules.slot.as_ref().map_or(0, |s| s.id));
+        let desired = rules.polling.or_else(|| {
+            rules.desktop_polling.map(|hz| Rule {
+                pid,
+                desktop: hz,
+                fullscreen: hz,
+            })
+        });
+        if desired.is_none() && !self.policies.contains_key(&key) {
+            return Ok(None);
+        }
+        // Capture the foreground before choosing a rate. No focus debounce
+        // or intermediate desktop restore on an approved profile switch.
+        let previous = self.policies.remove(&key);
+        let full = if rules.polling.is_some() {
+            foreground::polling_active()
+                .context("Full-screen detection unavailable")?
+                .0
+        } else {
+            false
+        };
+        let policy =
+            crate::catalog::units::Scope::Device(master).run(|| -> Result<Option<Guarded>> {
+                let editor = self.get(pid);
+                editor.read_via(pid, radios)?;
+                // Guarded verifies the full profile identity before any write.
+                // A stop without a replacement must verify the same target.
+                if desired.is_none() {
+                    anyhow::ensure!(
+                        editor.observed_key() == rules.slot,
+                        "The active slot no longer matches this profile"
+                    );
+                }
+                if let Some(old) = &previous {
+                    old.verify_handover(editor)?;
+                }
+                if let Some(rule) = desired {
+                    let policy = Guarded::activate(
+                        editor,
+                        rule,
+                        full,
+                        rules.desktop_polling == Some(rule.desktop),
+                        rules.slot.as_ref(),
+                    )?;
+                    Ok(rules.polling.map(|_| policy))
+                } else {
+                    // No approved incoming rate: safely retire the old rule
+                    // without granting writes to an unconfirmed local draft.
+                    if let Some(old) = previous {
+                        old.finish(editor)?;
+                    }
+                    Ok(None)
+                }
+            })?;
+        Ok(policy.map(|policy| {
+            let status = policy.status();
+            self.policies.insert(key, policy);
+            status
+        }))
+    }
+
     pub fn select_audio(&mut self, change: crate::catalog::Change) -> Result<()> {
         if matches!(
             change.control,
@@ -237,14 +320,66 @@ impl Devices {
     pub fn reply(&self, pid: u16, message: String) -> Reply {
         Reply::Polling(pid, self.status(pid), message)
     }
-    pub fn start(&mut self, rule: Rule) -> Result<()> {
-        let policy = Guarded::start(self.get(rule.pid), rule)?;
+    pub fn inspected(&mut self, pid: u16, explicit: bool, send: &impl Fn(Reply)) {
+        let editor = if explicit {
+            self.get(pid)
+        } else if let Some(session) = self.linked.get_mut(&pid) {
+            session
+        } else {
+            return;
+        };
+        let observed = editor.observed();
+        let key = if explicit && let Some((device, slot)) = observed {
+            let key = editor.observed_key();
+            send(Reply::CatalogSlot(device, slot, key.clone()));
+            key
+        } else {
+            None
+        };
+        let bank = (pid, observed.map_or(0, |(_, slot)| slot));
+        let (Some(policy), Some(session)) = (self.policies.get(&bank), self.linked.get(&pid))
+        else {
+            return;
+        };
+        let checked = if explicit {
+            policy.check_inspection(session, key.as_ref())
+        } else {
+            policy.check_readings(session)
+        };
+        if let Err(error) = checked {
+            self.policies.remove(&bank);
+            // Publish the removal before Controls replaces the editor rows.
+            // A polling error status would invalidate them and request a reread.
+            send(self.reply(pid, String::new()));
+            send(Reply::Error(format!("Smart Polling stopped. {error:#}")));
+        }
+    }
+    pub fn start(&mut self, rule: Rule, slot: Option<&Slot>) -> Result<()> {
+        let policy = Guarded::start_reviewed(self.get(rule.pid), rule, slot)?;
         let key = (rule.pid, policy.status().slot);
         anyhow::ensure!(
             !self.policies.contains_key(&key),
             "Stop switching on this profile first."
         );
         self.policies.insert(key, policy);
+        Ok(())
+    }
+    pub fn revise_rate(&mut self, expected: Status, rule: Rule, full: bool) -> Result<()> {
+        let key = (expected.rule.pid, expected.slot);
+        let policy = self
+            .policies
+            .get_mut(&key)
+            .context("Smart Polling is no longer active")?;
+        anyhow::ensure!(
+            policy.status().rule == expected.rule,
+            "Smart Polling settings changed"
+        );
+        let session = self.linked.get_mut(&key.0).context("Disconnected")?;
+        if let Err(e) = policy.revise(session, rule, full) {
+            // Do not restore or retry after an uncertain device write.
+            self.policies.remove(&key);
+            return Err(e.context("Smart Polling stopped. Check the current rate"));
+        }
         Ok(())
     }
     pub fn stop(&mut self, pid: u16, slot: u8) -> Result<()> {
@@ -306,10 +441,15 @@ impl Devices {
             }
         }
         for (pid, slot) in keys {
-            if let Err(e) = self.stop(pid, slot) {
-                result = Err(e);
-            }
-            send(self.reply(pid, String::new()));
+            let message = match self.stop(pid, slot) {
+                Ok(()) => String::new(),
+                Err(e) => {
+                    let message = format!("Smart Polling stopped. Check the desktop rate. {e:#}");
+                    result = Err(e);
+                    message
+                }
+            };
+            send(self.reply(pid, message));
         }
         result
     }
@@ -355,10 +495,14 @@ impl Devices {
                 pid
             }
             Job::Change(c) if matches!(c.next, Value::Polling(_)) => {
+                anyhow::bail!("Review the polling rate on the current profile first.")
+            }
+            Job::ManualRate(c, _) => {
                 let slot = self.get(c.pid).observed().map_or(0, |(_, i)| i);
                 anyhow::ensure!(
-                    !self.policies.contains_key(&(c.pid, slot)),
-                    "Stop Smart Polling before changing the desktop rate."
+                    !self.policies.contains_key(&(c.pid, slot))
+                        && !self.policies.contains_key(&(c.pid, 0)),
+                    "The active polling rule changed. Edit the desktop rate from its Smart Polling card."
                 );
                 return Ok(());
             }
@@ -381,14 +525,26 @@ impl Devices {
         {
             rule.finish(self.get(pid))?;
         }
+        // Same-slot software profile handovers must not bounce through
+        // the desktop rate. If a verified physical switch already occurred,
+        // the previous slot is no longer safe to write at all.
+        if destination.is_some_and(|(id, already_switched)| id == slot || already_switched) {
+            return Ok(());
+        }
         if let Some(policy) = self.policies.get_mut(&(pid, slot)) {
             let Some(session) = self.linked.get_mut(&pid) else {
                 anyhow::bail!("Read the device again")
             };
-            if let Err(e) = policy.step(session, Some(false)) {
-                self.policies.remove(&(pid, slot));
-                send(self.reply(pid, format!("Smart Polling stopped. {e:#}")));
-                return Err(e);
+            // Restoring the desktop rate can be the only state change if
+            // the switch stays on this slot, fails, or saves another slot.
+            match policy.step(session, Some(false)) {
+                Ok(true) => send(self.reply(pid, String::new())),
+                Ok(false) => {}
+                Err(e) => {
+                    self.policies.remove(&(pid, slot));
+                    send(self.reply(pid, format!("Smart Polling stopped. {e:#}")));
+                    return Err(e);
+                }
             }
         }
         Ok(())
@@ -480,17 +636,18 @@ impl Devices {
             }
         }
         if !self.policies.is_empty() {
-            self.rates(foreground::active().map(|(full, _)| full), send);
+            self.rates(foreground::polling_active().map(|(full, _)| full), send);
         }
     }
     fn rates(&mut self, full: Option<bool>, send: &impl Fn(Reply)) {
         let mut changes = BTreeMap::<u16, String>::new();
+        let now = std::time::Instant::now();
         self.policies.retain(|(pid, _), policy| {
             let result = self
                 .linked
                 .get_mut(pid)
                 .context("Disconnected")
-                .and_then(|s| policy.step(s, full));
+                .and_then(|s| policy.tick(s, full, now));
             match result {
                 Err(e) => {
                     changes.insert(
@@ -560,7 +717,7 @@ impl Devices {
                     let more = rule
                         .restore(session)
                         .err()
-                        .map_or(String::new(), |e| format!(" {e:#}"));
+                        .map_or(String::new(), |e| format!("\n{e:#}"));
                     send(Reply::Error(format!("Power lighting stopped. {e:#}{more}")));
                     false
                 }
@@ -603,9 +760,9 @@ impl Devices {
                     let extra = rule
                         .stop()
                         .err()
-                        .map_or(String::new(), |error| format!(" {error:#}"));
+                        .map_or(String::new(), |error| format!("\n{error:#}"));
                     send(Reply::Error(format!(
-                        "Automatic fan control stopped. {e:#}.{extra} Read the current fan settings."
+                        "Automatic fan control stopped.\n{e:#}{extra}\nRead the current fan settings."
                     )));
                 }
             }
@@ -637,7 +794,7 @@ impl Devices {
             && let Err(e) = c.cooler_tick(false)
         {
             send(Reply::Error(format!(
-                "Radiator control stopped. {e:#}. Check the cooling settings."
+                "Radiator control stopped.\n{e:#}\nCheck the cooling settings."
             )));
         }
         for (pid, mut rule) in std::mem::take(&mut self.fans) {
@@ -650,9 +807,9 @@ impl Devices {
                     let result = rule
                         .stop()
                         .err()
-                        .map_or(String::new(), |e| format!(" {e:#}"));
+                        .map_or(String::new(), |e| format!("\n{e:#}"));
                     send(Reply::Error(format!(
-                        "Fan session stopped. {e:#}.{result} Check the fan settings."
+                        "Fan session stopped.\n{e:#}{result}\nCheck the fan settings."
                     )));
                 }
             }

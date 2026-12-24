@@ -73,12 +73,7 @@ impl Drop for Node {
 }
 
 impl Node {
-    fn start(mic: bool, name: &str) -> Result<Self> {
-        let pipe = backend::local_socket("pipewire-0")
-            .context("Start PipeWire and pipewire-pulse to process audio for apps.")?;
-        let directory = Path::new(&pipe)
-            .parent()
-            .context("Missing PipeWire socket directory")?;
+    fn command(mic: bool, name: &str, directory: &Path, help: &[u8]) -> Command {
         let (mode, class, label) = if mic {
             ("--playback", "Source", "UnSynapsed Mic")
         } else {
@@ -91,6 +86,12 @@ impl Node {
              node.virtual=true node.always-process=true priority.session=0 }}"
         );
         let mut cmd = Command::new(TOOL);
+        // Older pw-cat treats "-" as raw PCM. Newer versions expect a file
+        // header on stdin before publishing the mic and write one on stdout.
+        // We only open the selected headset after the node is published.
+        if help.split(u8::is_ascii_whitespace).any(|s| s == b"--raw") {
+            cmd.arg("--raw");
+        }
         cmd.env("PIPEWIRE_RUNTIME_DIR", directory)
             .env_remove("PIPEWIRE_REMOTE")
             .args([
@@ -114,6 +115,18 @@ impl Node {
             .stdin(if mic { Stdio::piped() } else { Stdio::null() })
             .stdout(if mic { Stdio::null() } else { Stdio::piped() })
             .stderr(Stdio::null());
+        cmd
+    }
+
+    fn start(mic: bool, name: &str) -> Result<Self> {
+        let pipe = backend::local_socket("pipewire-0")
+            .context("Start PipeWire and pipewire-pulse to process audio for apps.")?;
+        let directory = Path::new(&pipe)
+            .parent()
+            .context("Missing PipeWire socket directory")?;
+        let help = backend::run_mixer(Command::new(TOOL).arg("--help"))
+            .context("Could not start pw-cat. Check the PipeWire command-line tools.")?;
+        let mut cmd = Self::command(mic, name, directory, &help);
         let parent = std::process::id() as libc::pid_t;
         // SAFETY: before exec use only Linux syscalls and an errno value.
         // Tie the node to this thread even if the application crashes.
@@ -192,6 +205,7 @@ fn process(endpoint: Endpoint, bus: Shared) -> Result<()> {
     };
     let mut microphone = None;
     runtime.block_on(async {
+        let mut timeout_hint = "Check that PipeWire and pipewire-pulse are running together.";
         tokio::time::timeout(TIMEOUT, async {
             loop {
                 node.check()?;
@@ -214,6 +228,10 @@ fn process(endpoint: Endpoint, bus: Shared) -> Result<()> {
                 }
                 tokio::time::sleep(Duration::from_millis(25)).await;
             }
+            if bus.stopped() {
+                return Ok(());
+            }
+            timeout_hint = CHECK_AUDIO;
             match endpoint {
                 Endpoint::Mic(input) => {
                     streams.inputs.push(
@@ -231,7 +249,7 @@ fn process(endpoint: Endpoint, bus: Shared) -> Result<()> {
             Ok::<_, anyhow::Error>(())
         })
         .await
-        .context("Check that PipeWire and pipewire-pulse are running together.")?
+        .map_err(|_| anyhow::Error::msg(timeout_hint))?
     })?;
     if bus.stopped() {
         return Ok(());
@@ -242,7 +260,7 @@ fn process(endpoint: Endpoint, bus: Shared) -> Result<()> {
     while !bus.stopped() {
         if check.elapsed() >= Duration::from_secs(1) {
             node.check()?;
-            runtime.block_on(async { tokio::time::timeout(TIMEOUT, streams.check()).await })??;
+            runtime.block_on(audio_request(TIMEOUT, streams.check()))?;
             check = Instant::now();
         }
         if let Some(sink) = microphone.as_mut() {
@@ -282,6 +300,28 @@ fn process(endpoint: Endpoint, bus: Shared) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn app_audio_uses_headerless_pcm_with_both_pw_cat_interfaces() {
+        let legacy = b"  --format   Sample format (default s16)\n";
+        let current = b"  -a, --raw    RAW mode\n";
+        for (help, raw) in [(legacy.as_slice(), false), (current.as_slice(), true)] {
+            for (mic, mode, class) in [
+                (true, "--playback", "Audio/Source"),
+                (false, "--record", "Audio/Sink"),
+            ] {
+                let command = Node::command(mic, "unsynapsed.test", Path::new("/test"), help);
+                let args: Vec<_> = command.get_args().map(|s| s.to_str().unwrap()).collect();
+                assert_eq!(args.contains(&"--raw"), raw);
+                assert!(args.contains(&mode));
+                assert!(args.windows(2).any(|a| a == ["--target", "0"]));
+                assert!(args.windows(2).any(|a| a == ["--format", "f32"]));
+                assert!(args.iter().any(|a| a.contains(class)));
+                assert_eq!(args.last(), Some(&"-"));
+            }
+        }
+    }
+
     #[test]
     fn app_audio_requires_the_selected_hardware_not_the_default_or_own_sink() {
         let physical = "alsa_output.usb.headset";

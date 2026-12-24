@@ -35,7 +35,7 @@ impl Session {
             self.panels.relinquish();
             self.games = Default::default();
             self.headset_lights.relinquish();
-            self.adaptive = Default::default();
+            self.adaptive.relinquish();
             self.global = Default::default();
             self.backlight = Default::default();
             self.emote = Default::default();

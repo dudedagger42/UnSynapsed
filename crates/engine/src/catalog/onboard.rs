@@ -242,13 +242,19 @@ pub fn mode(l: &mut Link, s: Spec) -> Result<bool> {
 // Synapse 2.5 getDeviceMode (e.g. product 661, rzDevice25) decodes
 // 00:84 as a mode and a separate parameter. Only normal and driver
 // modes are eligible. In particular, 02 is a factory test mode.
-fn mode_bytes(l: &mut Link, tx: u8) -> Result<(u8, Option<u8>)> {
+fn mode_bytes(l: &mut Link, tx: u8, lighting: bool) -> Result<(u8, Option<u8>)> {
     let data = l.request(tx, 0, 0x84, 2, &[])?;
     // BlackWidow V4 Pro (#20) and V4 Pro 75% (#26) can return the
     // mode alone. Products 653 and 691 compare only jsonData.mode and
     // still send two bytes for SET. The wired and receiver variants of
     // 691 share the same decoder. Keep the reply shape for live checks.
-    let short = matches!((l.pid, tx), (0x028d | 0x02b3 | 0x02b4, 0));
+    // The same short GET occurs on the Huntsman V2 and BlackWidow
+    // Elite. Lighting only observes the reply. Do not extend permission
+    // to switch device mode to additional boards on a one-byte read.
+    let short = matches!((l.pid, tx), (0x028d | 0x02b3 | 0x02b4, 0))
+        || (lighting
+            && PRODUCTS[&l.pid].family == "Keyboard"
+            && spec(l.pid).is_some_and(|s| s.tx == tx && matches!(s.protocol, "rz25" | "oled")));
     let (mode, param) = match data[..] {
         [mode, param] => (mode, Some(param)),
         [mode] if short => (mode, None),
@@ -266,7 +272,7 @@ fn mode_bytes(l: &mut Link, tx: u8) -> Result<(u8, Option<u8>)> {
 }
 
 pub(crate) fn driver_mode(l: &mut Link, tx: u8) -> Result<bool> {
-    let (mode, param) = mode_bytes(l, tx)?;
+    let (mode, param) = mode_bytes(l, tx, false)?;
     // Mode changes and restoration only know how to write parameter zero.
     if let Some(param) = param {
         ensure!(
@@ -287,16 +293,7 @@ pub(super) struct LightingMode {
 }
 impl LightingMode {
     fn bytes(l: &mut Link, tx: u8) -> Result<Vec<u8>> {
-        // The Huntsman Elite leaves out the parameter. The BlackWidow V4
-        // Tenkeyless may do so like the V4 Pro, which is not verified yet.
-        // Code that changes the mode never accepts this on these models.
-        if matches!(l.pid, 0x0226 | 0x02d5 | 0x02d7) {
-            let data = l.request(tx, 0, 0x84, 2, &[])?;
-            if matches!(data[..], [0 | 3]) {
-                return Ok(data);
-            }
-        }
-        let (mode, param) = mode_bytes(l, tx)?;
+        let (mode, param) = mode_bytes(l, tx, true)?;
         Ok([mode].into_iter().chain(param).collect())
     }
     fn read(l: &mut Link, s: Spec) -> Result<Self> {
@@ -373,7 +370,22 @@ fn read_key(
     if id == 1 && (s.slots == 1 || PRODUCTS[&l.pid].family == "Mouse") {
         return Ok(Slot::named(id, "Default"));
     }
-    let head = l.read_profile_header(s.tx, id)?;
+    // Synapse obmEngineKeyboard treats the first profile on a non-V3
+    // board as special. Its name/GUID cache is optional (#24). Only an
+    // explicit rejection of that initial GET qualifies. Never substitute
+    // a slot name after a partial read or discard a readable identity.
+    let head = match l.read_profile_header(s.tx, id) {
+        Err(e)
+            if id == 1
+                && PRODUCTS[&l.pid].family == "Keyboard"
+                && matches!(s.protocol, "rz25" | "oled")
+                && !s.feature("analogKeyboardV3")
+                && e.is::<crate::link::DefaultNameRejected>() =>
+        {
+            return Ok(Slot::named(1, "Default"));
+        }
+        response => response?,
+    };
     let label = if id == 1 && head[16] == 0 {
         "Default".to_owned()
     } else {
@@ -389,6 +401,12 @@ fn read_key(
 /// profile names must not make the active profile unusable.
 pub(super) fn active_key(l: &mut Link, id: u8) -> Result<(crate::model::Slot, bool)> {
     active_key_with(l, id, mode)
+}
+
+/// Polling uses the normal control route and does not read or write device
+/// mode. Still verify the active slot and peer around the profile identity.
+pub(super) fn polling_key(l: &mut Link, id: u8) -> Result<crate::model::Slot> {
+    active_key_with(l, id, |_, _| Ok(())).map(|(key, ())| key)
 }
 
 pub(super) fn lighting_key(l: &mut Link, id: u8) -> Result<(crate::model::Slot, LightingMode)> {
@@ -790,8 +808,7 @@ pub fn bluetooth(pid: u16) -> bool {
     super::ble::supports_profiles(pid)
 }
 fn wireless(pid: u16, request: Request) -> Result<Response> {
-    let read = || -> Result<Inventory> {
-        let (capacity, active, ids) = super::ble::profiles(pid)?;
+    let inventory = |capacity, active, ids: Vec<u8>| -> Result<Inventory> {
         let slots = ids
             .iter()
             .map(|&id| (id, format!("Profile {id}")))
@@ -813,14 +830,24 @@ fn wireless(pid: u16, request: Request) -> Result<Response> {
             receiver: None,
         })
     };
+    let read = || {
+        let (capacity, active, ids) = super::ble::profiles(pid)?;
+        inventory(capacity, active, ids)
+    };
     match request {
         Request::Inspect(_) => Ok(Response::Inventory(read()?)),
         Request::Activate(inv, id) => {
-            ensure!(
-                inv.capacity > 1 && inv.slots.contains_key(&id) && inv == read()?,
-                "Bluetooth profiles changed. Refresh and retry."
-            );
-            super::ble::activate_profile(pid, id)?;
+            // Manual activation also needs a single subscription until
+            // the inventory after activation has been verified.
+            let _connection = super::ble::profile_connection(pid)?;
+            // Compare the same fresh snapshot used to authorize the write.
+            super::ble::activate_profile(pid, id, |capacity, active, ids| {
+                ensure!(
+                    inv == inventory(capacity, active, ids)?,
+                    "Bluetooth profiles changed. Refresh and retry."
+                );
+                Ok(())
+            })?;
             let now = read()?;
             ensure!(
                 now.active == id && now.slots == inv.slots,

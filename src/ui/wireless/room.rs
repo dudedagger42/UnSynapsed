@@ -153,7 +153,7 @@ impl App {
     pub(in crate::ui) fn light_header(&mut self, ui: &mut Ui, o: Pos2, pid: u16) {
         let mut select = child(ui, rect(o, 16., 86., 273., 33.), "select-light");
         if pid == 0x301 {
-            if command(&mut select, "Wi-Fi lights").clicked() {
+            if command(&mut select, tr("Wi-Fi lights")).clicked() {
                 self.open_wifi_lights();
             }
             return;
@@ -167,7 +167,7 @@ impl App {
             .width(262.)
             .truncate()
             .selected_text(current.map_or_else(
-                || "Select light".to_string(),
+                || tr("Select light").to_string(),
                 |l| format!("{} · {}", l.name(), l.suffix()),
             ))
             .show_ui(&mut select, |ui| {
@@ -180,11 +180,11 @@ impl App {
                     }
                 }
                 ui.separator();
-                if command(ui, "Add WiFi Device").clicked() {
+                if command(ui, tr("Add WiFi Device")).clicked() {
                     self.wifi.open = true;
                     ui.close();
                 }
-                if command(ui, "Wi-Fi lights").clicked() {
+                if command(ui, tr("Wi-Fi lights")).clicked() {
                     self.open_wifi_lights();
                     ui.close();
                 }
@@ -195,10 +195,10 @@ impl App {
     }
     pub(in crate::ui) fn wifi_support(&mut self, ui: &mut Ui, pid: u16) {
         card(ui, |ui| {
-            heading(ui, "Wi-Fi lights");
+            heading(ui, tr("Wi-Fi lights"));
             caption(
                 ui,
-                "Choose a saved light to read its settings, or add one on your local network.",
+                tr("Choose a saved light to read its settings, or add one on your local network."),
             );
             for i in 0..self.wifi.lights.len() {
                 let l = self.wifi.lights[i];
@@ -209,7 +209,7 @@ impl App {
                     self.open_section(0);
                 }
             }
-            if primary(ui, "Add WiFi Device", true) {
+            if primary(ui, tr("Add WiFi Device"), true) {
                 self.wifi.open = true;
             }
         });
@@ -244,20 +244,20 @@ impl App {
                         ui.add_enabled_ui(
                             !stopping && self.wifi.pending.is_none() && (owns || controls.as_ref().is_some_and(|s| s.power.is_some())),
                             |ui| {
-                                field_switch(ui, &mut control, "UnSynapsed OVERRIDE");
+                                field_switch(ui, &mut control, tr("UnSynapsed OVERRIDE"));
                             },
                         );
                         if stopping {
                             ui.spinner();
-                            ui.label("Restoring normal mode…");
+                            ui.label(tr("Restoring normal mode…"));
                         }
                     });
                     caption(
                         ui,
                         if owns {
-                            "UnSynapsed controls this light until you turn off override or exit the app."
+                            tr("UnSynapsed controls this light until you turn off override or exit the app.")
                         } else {
-                            "Enable override to use Studio effects or identify sections. Direct changes to the lamp’s own settings stay on the lamp."
+                            tr("Enable override to use Studio effects or identify sections. Direct changes to the lamp’s own settings stay on the lamp.")
                         },
                     );
                 });
@@ -296,15 +296,15 @@ impl App {
                     ui.spinner();
                 }
                 if !self.wifi.message.is_empty() {
-                    caption(ui, self.wifi.message.clone());
+                    caption(ui, notice(&self.wifi.message));
                 }
-                if command(ui, "Read settings").clicked() && !waiting {
+                if command(ui, tr("Read settings")).clicked() && !waiting {
                     job = Some(Action::Refresh);
                 }
-                if command(ui, "Identify").clicked() && !waiting {
+                if command(ui, tr("Identify")).clicked() && !waiting {
                     job = Some(Action::Identify);
                 }
-                if command(ui, "Manage lights").clicked() {
+                if command(ui, tr("Manage lights")).clicked() {
                     self.wifi.open = true;
                 }
             });
@@ -337,23 +337,5 @@ impl App {
         } else if let Some(a) = job {
             self.wifi.route_light(ui.ctx(), l, a);
         }
-    }
-}
-
-impl App {
-    pub(in crate::ui) fn dock_pairing_page(&mut self, ui: &mut Ui, p: &crate::catalog::Product) {
-        let (photo, _) = ui.allocate_exact_size(vec2(ui.available_width(), 275.), Sense::hover());
-        if !self.photos.draw(ui, p.model, photo.shrink(10.)) {
-            self.artwork
-                .device_symbol(ui, p.family, photo.center(), 60.);
-        }
-        card(ui, |ui| {
-            heading(ui, "HyperPolling Wireless");
-            ui.horizontal_wrapped(|ui| {
-                if ui.link("Open Pairing Utility").clicked() {
-                    self.pair.receiver_for(p.pid);
-                }
-            });
-        });
     }
 }

@@ -208,9 +208,9 @@ fn a_short_device_mode_reply_is_read_and_an_unknown_mode_still_stops() -> Result
     // The BlackWidow V4 Tenkeyless may leave it out like the V4 Pro does.
     assert!(read(0x2d7, &[3])?);
     assert!(read(0x2d7, &[2]).is_err());
-    // Other keyboards must send both bytes.
+    // So may other keyboards, because lighting only reads the mode.
     assert!(read(0x2d4, &[3, 0])?);
-    assert!(read(0x2d4, &[3]).is_err());
+    assert!(read(0x2d4, &[3])?);
     // Code that changes the mode still needs both bytes.
     let state = keyboard(None);
     state.borrow_mut().mode = vec![3];

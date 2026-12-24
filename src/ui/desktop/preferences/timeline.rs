@@ -11,8 +11,10 @@ mod files;
 mod rack;
 use crate::studio::{Blend, Kind, Layer, Output, Program, Rgb, Timeline};
 use crate::ui::studio::{RoomDevice, RoomState, UNSUPPORTED};
-type Zones = BTreeMap<Output, Vec<(u8, &'static str)>>;
 use std::time::Instant;
+type Zones = BTreeMap<Output, Vec<(u8, &'static str)>>;
+
+use crate::ui::studio::output_name;
 
 /// How often the preview moves, in front of other windows or behind them.
 const PREVIEW: Duration = Duration::from_millis(33);
@@ -157,7 +159,7 @@ fn swatch(rgb: Rgb) -> Color32 {
 }
 /// The largest control on the page, because it's the one people look for.
 fn power(ui: &mut Ui, label: &str, width: f32, enabled: bool) -> Response {
-    let stop = label == "Stop";
+    let stop = label == tr("Stop");
     let ink = if stop { INK } else { Color32::BLACK };
     let fill = if stop { Color32::from_gray(46) } else { GREEN };
     let button = Button::new(RichText::new(label).size(14.5).strong().color(ink))
@@ -170,17 +172,17 @@ fn power(ui: &mut Ui, label: &str, width: f32, enabled: bool) -> Response {
 fn power_bar(ui: &mut Ui, bar: Rect, room: &Room<'_>, asks: &mut Vec<Ask>) -> f32 {
     let mut ui = child(ui, bar, "studio-power");
     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-        let play = power(ui, "Apply", 110., room.blocked.is_none());
+        let play = power(ui, tr("Apply"), 110., room.blocked.is_none());
         if play
-            .on_hover_text("Play this on every device marked Ready. Stored lighting isn't changed.")
+            .on_hover_text(tr("Play this on every device marked Ready. Stored lighting isn't changed."))
             .clicked()
         {
             asks.push(Ask::Play);
         }
         if room.live {
-            let stop = power(ui, "Stop", 74., true);
+            let stop = power(ui, tr("Stop"), 74., true);
             if stop
-                .on_hover_text("Give each device back its own lighting")
+                .on_hover_text(tr("Give each device back its own lighting"))
                 .clicked()
             {
                 asks.push(Ask::Stop);
@@ -188,8 +190,8 @@ fn power_bar(ui: &mut Ui, bar: Rect, room: &Room<'_>, asks: &mut Vec<Ask>) -> f3
             if bar.width() > 1100. {
                 let (dot, _) = ui.allocate_exact_size(vec2(12., 34.), Sense::hover());
                 ui.painter().circle_filled(dot.center(), 4., GREEN);
-                ui.label(RichText::new("Live").color(GREEN).strong())
-                    .on_hover_text("Edits reach your devices as you make them. Selected lights wait for Apply.");
+                ui.label(RichText::new(tr("Live")).color(GREEN).strong())
+                    .on_hover_text(tr("Edits reach your devices as you make them. Selected lights wait for Apply."));
             }
         }
         ui.min_rect().left()
@@ -203,7 +205,7 @@ fn power_note(ui: &Ui, bar: Rect, why: Option<&str>) -> f32 {
         return 16.;
     };
     let mut job =
-        text::LayoutJob::simple(why.into(), FontId::proportional(12.5), AMBER, bar.width());
+        text::LayoutJob::simple(notice(why), FontId::proportional(12.5), AMBER, bar.width());
     job.halign = Align::RIGHT;
     let text = ui.painter().layout_job(job);
     let height = text.size().y.max(16.);
@@ -238,6 +240,27 @@ impl Default for Editor {
         }
     }
 }
+// The engine treats a layer with the effect's built-in name as unnamed
+// and follows effect changes. Never change a stored name just to render it.
+fn layer_label(layer: &Layer) -> &str {
+    if layer.name == layer.kind.label() {
+        tr(layer.kind.label())
+    } else {
+        &layer.name
+    }
+}
+
+fn blend_label(mode: Blend) -> &'static str {
+    match mode {
+        Blend::Normal => tr("Normal"),
+        Blend::Add => tr("Additive"),
+        Blend::Multiply => tr("Multiply"),
+        Blend::Screen => tr("Screen blend"),
+        Blend::Lighten => tr("Lighten"),
+        Blend::Darken => tr("Darken"),
+    }
+}
+
 impl Editor {
     /// Start with something alive instead of one flat color.
     pub(super) fn blank() -> Timeline {
@@ -303,7 +326,7 @@ impl Editor {
     fn title_bar(&mut self, ui: &mut Ui, room: &Room<'_>, asks: &mut Vec<Ask>, width: f32) {
         ui.menu_button("☰", |ui| {
             ui.set_min_width(210.);
-            if ui.button("New lighting").clicked() {
+            if ui.button(tr("New lighting")).clicked() {
                 asks.push(Ask::Switch(controls::Intent::New(None)));
                 ui.close();
             }
@@ -323,29 +346,29 @@ impl Editor {
             });
             ui.separator();
             if ui
-                .add_enabled(self.loaded.is_some(), Button::new("Save as copy"))
+                .add_enabled(self.loaded.is_some(), Button::new(tr("Save as copy")))
                 .clicked()
             {
                 let base = self.name.trim().chars().take(37).collect::<String>();
-                self.name = room.prefs.unique_scene(&format!("{base} copy"));
+                self.name = room.prefs.unique_scene(&trf!("{0} copy", base));
                 self.loaded = None;
                 asks.push(Ask::Save);
                 ui.close();
             }
             self.transfer_buttons(ui, room.prefs);
             if let Some(name) = &self.loaded
-                && ui.button("Remove").clicked()
+                && ui.button(tr("Remove")).clicked()
             {
                 asks.push(Ask::Switch(controls::Intent::Delete(name.clone())));
                 ui.close();
             }
         })
         .response
-        .on_hover_text("Saved lighting");
+        .on_hover_text(tr("Saved lighting"));
         let field = title_field(ui, &mut self.name, "Untitled lighting", width);
         let changed = self.changed(room.prefs);
         let enter = field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-        if ui.add_enabled(changed, Button::new("Save")).clicked() || changed && enter {
+        if ui.add_enabled(changed, Button::new(tr("Save"))).clicked() || changed && enter {
             asks.push(Ask::Save);
         }
     }
@@ -358,24 +381,24 @@ impl Editor {
             || keys(ui, Modifiers::COMMAND, Key::Y);
         let undo = !redo && keys(ui, Modifiers::COMMAND, Key::Z);
         step.0 = undo
-            | ui.add_enabled(!self.history.is_empty(), Button::new("Undo"))
+            | ui.add_enabled(!self.history.is_empty(), Button::new(tr("Undo")))
                 .clicked();
         step.1 = redo
-            | ui.add_enabled(!self.redo.is_empty(), Button::new("Redo"))
+            | ui.add_enabled(!self.redo.is_empty(), Button::new(tr("Redo")))
                 .clicked();
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             ui.add_space(4.);
             ui.add(Slider::new(&mut self.draft.level, 0..=100).suffix("%"));
             if ui.available_width() > 70. {
-                ui.label(RichText::new("Brightness").size(13.).color(SOFT));
+                ui.label(RichText::new(tr("Brightness")).size(13.).color(SOFT));
             }
         });
         step
     }
     fn device_list(&mut self, ui: &mut Ui, room: &Room<'_>, asks: &mut Vec<Ask>) {
-        section(ui, "DEVICES");
+        section(ui, tr("DEVICES"));
         if room.devices.is_empty() {
-            caption(ui, "No lighting devices connected");
+            caption(ui, tr("No lighting devices connected"));
         }
         let layer = &self.draft.layers[self.selected];
         let own = layer.target;
@@ -385,7 +408,7 @@ impl Editor {
             let (color, note) = match &d.state {
                 RoomState::Live => (GREEN, None),
                 RoomState::Ready => (GREEN, None),
-                RoomState::Checking => (SOFT, Some("Checking…")),
+                RoomState::Checking => (SOFT, Some(tr("Checking…"))),
                 RoomState::Unavailable(why) => (AMBER, Some(why.as_str())),
             };
             let tall = note.is_some();
@@ -409,7 +432,7 @@ impl Editor {
                 INK,
             );
             if let Some(note) = note {
-                let text = input_line(ui, note, 11.5, room_for, color);
+                let text = input_line(ui, &notice(note), 11.5, room_for, color);
                 p.galley(pos2(r.left() + 23., r.top() + 22.), text, color);
             }
             if hit.clicked() {
@@ -417,23 +440,24 @@ impl Editor {
             }
             let problem = matches!(&d.state, RoomState::Unavailable(why) if why != UNSUPPORTED);
             hit.on_hover_ui(|ui| {
+                let mut reason = None;
                 ui.set_max_width(300.);
                 ui.label(match &d.state {
-                    RoomState::Live => "Playing now. Click to light only this device.",
-                    RoomState::Ready => "Ready. Click to light only this device.",
-                    RoomState::Checking => "Reading what this device supports.",
-                    RoomState::Unavailable(why) => why,
+                    RoomState::Live => tr("Playing now. Click to light only this device."),
+                    RoomState::Ready => tr("Ready. Click to light only this device."),
+                    RoomState::Checking => tr("Reading what this device supports."),
+                    RoomState::Unavailable(why) => reason.insert(notice(why)),
                 });
                 if let Some(note) = &d.note {
-                    ui.label(note);
+                    ui.label(notice(note));
                 }
             });
             retry |= problem;
         }
         if let Some(why) = room.rivals {
-            ui.colored_label(AMBER, RichText::new(why).size(11.5));
+            ui.colored_label(AMBER, RichText::new(notice(why)).size(11.5));
         }
-        if retry && ui.small_button("Check again").clicked() {
+        if retry && ui.small_button(tr("Check again")).clicked() {
             asks.push(Ask::Check);
         }
         if let Some(target) = aim {

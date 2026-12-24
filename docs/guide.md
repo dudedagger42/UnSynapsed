@@ -6,7 +6,7 @@
 - **Devices** · [Support](#device-support) · [Pairing](#pairing-a-mouse-or-keyboard) · [Wi-Fi](#add-wifi-device) · [Catalog controls](#editing-a-catalog-device) · [Dedicated controls](#dedicated-mouse-and-dock-controls)
 - **Profiles and macros** · [Linked Games](#linked-games) · [Import profiles](#moving-device-profiles-from-synapse-4) · [Import macros](#importing-macros) · [Record and edit](#editing-and-recording-macros) · [Recovery](#importing-and-recovering-local-data)
 - **App** · [Privacy and storage](#privacy-and-files) · [Verify a download](#verify-a-download) · [Firmware](#device-firmware) · [Updates](#manual-updates) · [Diagnostics](#diagnostics)
-- **Development** · [Testing and limitations](#validation-and-limits) · [Contributing](../CONTRIBUTING.md) · [References](#references)
+- **Development** · [Testing and limitations](#validation-and-limits) · [Contributing](../CONTRIBUTING.md) · [Translations](../locales/README.md) · [References](#references)
 
 ## Device support
 
@@ -94,7 +94,7 @@ Pairing uses direct HTTPS. UnSynapsed checks the Signify certificate chain and b
 - **Power adapter** warnings show the connected and recommended wattage when the laptop reports both. If a mode or manual speed is unavailable, reconnect the recommended adapter and refresh. Compare the requested speed with the measured RPM after the fans settle.
 - **Battery Health Optimizer** supports limits from 50% to 80% in 5% steps on compatible laptops. Where available, the one-time full charge lets you charge to 100% without changing the saved limit.
 - **Max fan** overrides normal fan speeds on some laptops. If **Max** is filled in the **Fans** row, plug in the laptop and choose **Auto** in Custom mode to review turning it off. If the override status is unavailable, refresh before changing modes or fan speeds.
-- **Laptop Cooling Pad** needs external power and its physical power button on. **Off** stops the fan. Choose a preset or fixed speed to restart it. If the pad doesn’t report a usable setting, confirm a single change first. Curves require a verified setting to restore.
+- **Laptop Cooling Pad** needs external power and its physical power button on. After a successful read, select a preset, choose **Off** or release the speed slider to apply a change. The pad reports settings in RPM, not measured fan speed. Some pads report both a firmware preset and a software target. An **Off preset** alone cannot tell you whether the fan is spinning. If the pad doesn’t report a usable setting, review and confirm the first change. Curves need a single verified setting to restore.
 - **Other cooling controls** vary by connection. The PWM PC Fan Controller reports speeds and runs fan programs on selected ports. Core X V2 supports automatic control and temperature curves. Supported Hanbo coolers report temperature and pump RPM. Check the temperature source and fan connections before starting a session.
 - **Bluetooth** uses devices already connected through your operating system. Pair the device in system settings first. Choose **Devices → Scan paired Bluetooth**, then **Read controls**. Select Kitty headsets support brightness and sleep timers. The Head Cushion supports brightness when all its zones agree. Use **Read Control Pod** for battery and mode information. Pairing and switching the Pod to Audio mode require an explicit action.
 - **USB headsets and receivers** expose different subsets of brightness, sleep timers, indicator lights, sidetone and Do Not Disturb. On supported Kitty headsets, **Cosplay Mode** has its own stored effect. It stays separate from the lighting used with the computer. Some receivers briefly enter remote control mode to read sidetone. The app attempts to restore the original mode even after a failed read. Close other controllers first.
@@ -149,6 +149,8 @@ A failed read after submission can still mean a change took effect. Check the de
 - For **Freyja** on its USB receiver, **Soma Pro** and **Soma Sensa HD Haptics**, enable haptics and check each zone’s strength before testing. **Start audio pulses** responds to bass hits on the default output. Hiding the window stops the pulses. On Linux the audio monitor requires `pipewire-pulse` or PulseAudio. Game-specific Sensa effects are unavailable.
 
 ## First launch
+
+UnSynapsed checks your system language preferences once and chooses the first [supported language](../README.md#supported-languages), falling back to English. Use the flag in setup or beside the nine-dot menu to change it. The app saves your choice locally. Product names and the names of your profiles and macros stay as they are.
 
 Choose **Device profiles**, **Macros**, both, or **Skip for now**. You can reopen setup under **Settings → UnSynapsed → Open setup**. Device profiles include the macros their button assignments need. Selecting **Macros** also imports supported standalone macros with their original names where possible. When importing from a Synapse database, new macros keep their original folders and creation dates when available. Importing again preserves your local organization.
 
@@ -222,6 +224,10 @@ Open **Customize → Local playback** to see which assignments are on. If a keyb
 
 Shortcuts, mouse actions, media controls, disabled buttons and compatible macros are available according to the input and platform. Pair every press with a release. Fixed delays can be up to 60 seconds and random delays up to 5 seconds. A single wheel step has no held state. Commands and program launches never run from local macros.
 
+**Tartarus Pro and Tartarus V2** · Open **Customize → Local playback → Assign a control…** and choose **Key 01**. Select **Keyboard Function**, choose a key such as **F** and select **Save locally**. Wait for **Local playback · On**. In a text editor, check that Key 01 types just the assigned letter and that the number row on your regular keyboard still works normally.
+
+If Linux reported “This is not a separate keypad switch interface,” the assignment is already saved. A media control on the keypad can report the same arrow codes as its thumbstick. The app now checks for the keypad’s physical keys to distinguish the two. Close any other remapper using the keypad, release its controls and choose **Retry playback** if it remains inactive.
+
 **Thumbsticks** · 4-way can press two cardinal directions together. 8-way gives each diagonal its own action. Selecting a direction replaces the whole stick. Default directions use navigation keys. Uncheck a direction to leave it inactive. On a supported analog keypad, local playback temporarily uses digital output. **Read device mode → Change device mode** is a separate explicit change to the device-wide report mode and the runtime mapping in profile 1. Choose **Analog** there to return to joystick output.
 
 On a compatible Tartarus, choose **Set up WASD… → Save WASD locally** in local playback. This replaces the four Standard directions in the selected profile and keeps your separate 8-way assignments. Hold up-right for W+D, then move to up to release D while keeping W held.
@@ -248,9 +254,9 @@ Synapse can stay closed. Import and back up anything you want to keep before uni
 
 On affected devices, connect by USB or receiver and open **Customize → Local playback → Check Windows support**. This checks the device’s driver information without opening the controls or changing the device. A keypad can have separate results for its keys and wheel. Use **Test replacement** to confirm that the selected controls suppress their original actions.
 
-Keyboard wheels, Tartarus V2 and Pro controls, and the side numbers on Naga Hex V2 and Naga Chroma need a filter to suppress their original Windows actions. UnSynapsed looks for **UnSynapsed Controls** on the selected interfaces first. This independent x64 driver is in development. Its package still needs Microsoft signing and physical testing. The app does not install drivers.
+Keyboard wheels, Tartarus V2 and Pro controls, and the side numbers on Naga Hex V2 and Naga Chroma need a filter to suppress their original Windows actions. **UnSynapsed Controls** is a development driver. There is no signed driver download. The app does not install drivers.
 
-If an existing compatible Razer filter is present, UnSynapsed can use it without running Synapse. Removing it before a signed replacement is available leaves those particular remaps unavailable. If neither filter is present, the assignment stays inactive and the app leaves the device in its original mode. **Keep original actions too**, where offered, leaves the native action enabled.
+If **Check Windows support** detects a compatible Razer filter, Synapse can stay closed. If only the keys and thumbstick pass, test them without a wheel assignment. Removing the filter can stop those remaps from working. **No compatible filter found** means the assignment stays saved but inactive and the control keeps its original action. **Keep original actions too**, where offered, lets the native action run alongside the new one.
 
 Locking Windows or switching desktops stops playback. Release the controls and repeat the test after returning to your desktop. If the app shuts down unexpectedly while the wheel is in software mode, reconnect the keyboard to restore its usual wheel behavior.
 
@@ -318,6 +324,8 @@ Other software mappings use standard input events. The same key on another keybo
 On Linux, if `hid-razer` already exposes the M keys, UnSynapsed needs read access to the keyboard’s input event node. Otherwise, the optional [BlackWidow rule](../devices/72-unsynapsed-blackwidow.rules) grants access to the mode-control interface on full-size models. It does not grant access to keyboard events.
 
 **Onboard profiles, audio and lighting** have a separate timing option. **While focused** follows the active window. **While running** activates on launch and restores on exit. Existing links retain their timing. An onboard link selects a previously stored slot and restores the previous one unless you switch manually. Physical slot cycling still works with UnSynapsed closed on supported devices. Automatic app detection requires UnSynapsed to be running.
+
+For a **Naga V3 Pro** over Bluetooth, save the onboard profiles over USB or the receiver first. Switch the mouse to Bluetooth and choose **Devices & Modules > Scan paired Bluetooth**. Linked Games uses your saved names and checks the slot numbers on the mouse. Bluetooth cannot verify the contents of a slot. If another computer changed them, check your links over USB before using them again.
 
 ## Moving device profiles from Synapse 4
 
@@ -457,6 +465,8 @@ Automatic polling requires UnSynapsed to keep running. On Windows it continues i
 
 ### Lighting and calibration
 
+On supported BlackWidow Chroma and Blade keyboards, choose **Lighting** and read controls first. If the keyboard can confirm a preset command but cannot report the previous effect, UnSynapsed asks before replacing it. Check the keyboard after sending. Use one RGB controller at a time. If you prefer OpenRGB, turn off **Settings → UnSynapsed → Device lighting → Manage device lighting**.
+
 If your mouse returns to Spectrum Cycling, refresh **Lighting**. Where available, **Restore saved static color** reapplies just the saved color. **Review static color for onboard slot** checks whether you can save it to the active slot. Confirm only after checking the slot and color. Refreshing alone never changes the lights.
 
 Under **Lighting → Open Studio**, add **Reactive** and hover over a key on the canvas to preview its fade. Fast, Medium and Slow last 0.5, 1.5 and 2 seconds. For the device’s own Reactive effect, use one visible layer at full opacity for the entire timeline, a fixed color and all the lights in a supported zone.
@@ -489,6 +499,12 @@ Automatic edits require a known lighting zone. To replace an unknown effect, use
 - **Performance → Sensitivity** on the Naga V3 Pro and the wired or receiver Naga V2 Pro supports one to five stages. Turn on **Sensitivity Stages** and use **+ Add stage** to copy the active stage. Click a number to select it. Hover a row for **−** or **Enable X-Y**. Disabling X-Y copies X to Y. Turning off stages keeps the active DPI and remembers the other stages in the editor. Save the profile to keep them across restarts.
 - The V3 Pro uses a segmented 100 to 50,000 DPI scale with single-DPI adjustment. The V2 Pro uses a linear 100 to 30,000 scale in steps of 50. In the V2 editor, **DPI** and **DPI stages** are separate device settings. After reading controls, finish a DPI stage edit to send the stage table.
 - **Performance → Sensitivity Matcher** accepts a known DPI or compares two drags over the same measured distance. Pointer acceleration and movement speed affect this estimate. Choosing a match updates the active DPI stage.
+
+### Linux sleep and shutdown
+
+Open a supported device’s **Lighting → Switch Off Lighting** card and enable **Sleep or Shutdown**. Leave UnSynapsed running. On Linux systems with logind, the app asks for a short delay to turn off live lighting before sleep or shutdown. It skips this step during receiver pairing. When you wake the computer or cancel shutdown, brightness returns unless another rule still dims the device or another controller changed the level. This setting is off by default and leaves onboard profiles unchanged.
+
+If you edited the profile offline, reconnect the device, read its controls and choose **Start saved rules**. Use **Stop rules** to stop all lighting rules for that device. Devices that disconnect during sleep use the usual [reconnect checks](#what-happens-on-reconnect).
 
 ### Game lighting
 
@@ -552,28 +568,28 @@ To recover macro drafts, drop a saved library JSON file onto the macro editor. M
 
 Run these commands from the repository root.
 
-Use the Rust version pinned in [CI](../.github/workflows/ci.yml). These commands keep build files outside the source checkout. Give each worktree its own target directory to avoid reusing a test binary from another branch.
+Use the Rust version pinned in [CI](../.github/workflows/ci.yml). Cargo creates the ignored `target/` directory in the checkout by default.
 
 ```sh
-cargo build --locked --release --target-dir ../UnSynapsed-work/target
-cargo test --locked --target-dir ../UnSynapsed-work/target
-cargo clippy --locked --all-targets --target-dir ../UnSynapsed-work/target -- -D warnings
+cargo build --locked --release
+cargo test --locked
+cargo clippy --locked --all-targets -- -D warnings
 ```
 
-The `unsynapsed` package builds `UnSynapsed.exe` on Windows and `UnSynapsed` on Linux and macOS. Look under `../UnSynapsed-work/target/release/`. Once all dependencies for your platform are cached, add `--offline` to Cargo commands.
+The `unsynapsed` package builds `UnSynapsed.exe` on Windows and `UnSynapsed` on Linux and macOS. Look under `target/release/`. Once all dependencies for your platform are cached, add `--offline` to Cargo commands.
 
 The app uses five internal crates. The engine depends on the base crate. The importer, Wi-Fi and runtime crates share those two layers and can be tested independently.
 
-| Crate | Contents |
+| Cargo package (`-p`) | Contents |
 | --- | --- |
-| [`base`](../crates/base/src/lib.rs) | Operating system services with no device knowledge |
-| [`engine`](../crates/engine/src/lib.rs) | Device protocols, profiles, lighting and the simulator |
-| [`import`](../crates/import/src/lib.rs) | Synapse databases, exported macros and profile files |
-| [`wifi`](../crates/wifi/src/lib.rs) | Wi-Fi and Hue lights |
-| [`runtime`](../crates/runtime/src/lib.rs) | Device worker and live game key handling |
-| [`unsynapsed`](../src/main.rs) | Interface, tray, updates and command line |
+| [`unsynapsed-base`](../crates/base/src/lib.rs) | Operating system services with no device knowledge |
+| [`unsynapsed-engine`](../crates/engine/src/lib.rs) | Device protocols, profiles, lighting and the simulator |
+| [`unsynapsed-import`](../crates/import/src/lib.rs) | Synapse profiles, installed macro libraries and [exported files](#supported-macro-sources) |
+| [`unsynapsed-wifi`](../crates/wifi/src/lib.rs) | Wi-Fi and Hue lights |
+| [`unsynapsed-runtime`](../crates/runtime/src/lib.rs) | Device worker and live game key handling |
+| [`unsynapsed`](../src/main.rs) | Interface, translations, tray, updates and command line |
 
-For example, run `cargo test --locked -p unsynapsed-wifi --target-dir ../UnSynapsed-work/target` while editing Wi-Fi support. Cargo may build dependencies on the first run. Changes to shared code can still rebuild all the crates that use it. Run the full checks before opening a pull request.
+For example, run `cargo test --locked -p unsynapsed-wifi` while editing Wi-Fi support. Cargo may build dependencies on the first run. Changes to shared code can still rebuild all the crates that use it. Run the full checks before opening a pull request.
 
 Use a normal `cargo build` or `cargo run` to launch the app. Building every target together can enable the test simulator. A build with simulated hardware refuses to start.
 
@@ -581,6 +597,12 @@ Use a normal `cargo build` or `cargo run` to launch the app. Building every targ
 - **macOS** uses the native IOKit HID interface. Build with Xcode Command Line Tools on the Mac. Device permissions may be required. The optional fullscreen detector reads the frontmost app and window through macOS Accessibility. Grant UnSynapsed access under **System Settings → Privacy & Security → Accessibility** to use it. Without that permission the detector reports that it is unavailable.
 - UnSynapsed draws its window on the CPU on **Windows**, which saves the memory a graphics driver would use. Set the environment variable `UNSYNAPSED_RENDERER=gl` before starting it to draw with OpenGL instead.
 - **Linux** uses hidraw and a desktop with OpenGL. Install a C compiler and standard system development tools. The app runs on X11 and Wayland. Automatic fullscreen detection is limited to local X11 sessions.
+
+### macOS device access
+
+Start UnSynapsed as your normal user, without `sudo`. If macOS denies access, check **System Settings → Privacy & Security → Input Monitoring**. [Apple explains what this permission allows](https://support.apple.com/guide/mac-help/control-access-to-input-monitoring-on-mac-mchl4cedafb6/mac). Only grant it to a trusted app. If macOS lists Terminal, the permission extends to other commands run there. Quit UnSynapsed completely and reopen it after changing access.
+
+If the device is busy, close other device controllers and reconnect it. Check the USB, receiver and Bluetooth entries separately in **Devices & Modules**. If the problem persists, include the connection ID, macOS version and the `IOHID` error code in your report.
 
 ### Linux device permissions
 
@@ -592,6 +614,8 @@ If the app reports `Permission denied`, open **Settings → General → Linux de
 
 The rule gives apps in the active desktop session access to that model’s control interface. It can also carry input events. Only grant access on a trusted computer. Leave the GUI running as your regular user.
 
+Some keyboards, including the Huntsman V3 Pro family, have no Linux `hidraw` node for interface 3. If the app shows the **entire USB device** warning, its command grants desktop apps USB access to that model, including keyboard input. Review the command before granting access. UnSynapsed checks the USB layout and the 90-byte feature report, and leaves the input drivers attached. To revoke this access, remove the matching `70-unsynapsed-xxxx-usb.rules` file, reload udev and reconnect the keyboard.
+
 If the per-device command is missing, check your USB ID in the [optional access rules](../devices/70-unsynapsed-local.rules) or the [audio rules](#usb-audio-permissions). Keep the rules you need and install them from the extracted archive or repository root. The Kraken Tournament Edition uses HID interface 5. For Switchblade, use the [separate Switchblade rules](switchblade.md#check-access).
 
 ```sh
@@ -601,7 +625,9 @@ sudo udevadm control --reload
 
 Unplug and reconnect the USB device, then start UnSynapsed as your normal user. The Naga V3 Pro stock receiver (`1532:00E8`) uses interface 3 for settings. The v0.1.0 executable and its bundled rule both select interface 0. That receiver needs both the corrected build and the updated rule.
 
-Other models may need access to their specific hidraw interface, video device or USB serial port. Grant access only to the device in use. The [optional pairing rules](../devices/71-unsynapsed-pairing.rules) cover receiver notifications during pairing. They can expose mouse input or keypad keystrokes to processes running as the active desktop user. Install them only when needed on a trusted computer and restrict them to your receiver.
+If **Check receiver** works but scanning fails with a permission error, expand **Pairing permissions** under that receiver and repeat the steps with its separate command. Discovery uses interface 1, which can also carry keystrokes and mouse input. Only allow this on a trusted computer. After pairing you can remove just the extra `70-unsynapsed-XXXX-pairing.rules` file from `/etc/udev/rules.d/`, reload udev and reconnect. Ordinary settings use the original rule. The [optional pairing rules](../devices/71-unsynapsed-pairing.rules) show both interfaces for each supported receiver.
+
+Other models may need access to their specific hidraw interface, video device or USB serial port. Grant access only to the device in use.
 
 #### USB audio permissions
 
@@ -640,6 +666,10 @@ Opening another copy with the same local data directory brings back the existing
 
 On Windows, **X** and **Alt+F4** hide the window when the tray icon is available. Click the icon or right-click and choose **Show Window** to return. Right-click and choose **Exit** to stop UnSynapsed. Closing the window during a recording stops capture and keeps the draft open. Exiting prompts you to save unsaved macro changes.
 
+If other windows stutter when UnSynapsed has focus on a G-SYNC display, try **Settings → UnSynapsed → Display → Use Windows desktop composition**. Choose **Exit** from the tray, then reopen UnSynapsed. This changes how the app draws its window and leaves your monitor and driver settings alone.
+
+The **Display** card shows the active renderer. **DirectX 12** means the new setting took effect. **CPU** is the default and saves the memory a graphics driver would use. **OpenGL** is the fallback if DirectX setup fails. If the window won't open, run `.\UnSynapsed.exe --opengl` in PowerShell from the app folder. This uses OpenGL for one session. Clear the checkbox to keep using it.
+
 On native Wayland with a tray icon, **X**, **Alt+F4** and the taskbar’s **Close** command remove the window from the taskbar. UnSynapsed keeps running with your drafts open. Choose **Show Window** in the tray or launch UnSynapsed again to return. **Minimize** keeps a taskbar entry. Choose **Exit** in the tray to quit. If the tray disappears, the window reopens. Without a tray, closing the window quits after any prompts for unsaved work.
 
 Exit the desktop app to run `--status`, `--probe`, `--check-device`, `--check-lighting`, `--device-report` or `--read-controls`. Inventory, catalog queries and offline draft checks can run while the app is open.
@@ -654,7 +684,7 @@ Choose the archive for your operating system and processor from the [latest rele
 
 ```sh
 python -m pip install "cryptography>=41"
-python tools/verify-release.py --version 0.2.0 ../downloads/UnSynapsed-Windows-x64.zip
+python tools/verify-release.py --version 0.3.0 ../downloads/UnSynapsed-Windows-x64.zip
 ```
 
 The verifier checks both Ed25519 signatures and matches the file name, size and SHA-256 checksum to the signed release. It also accepts standalone executables with their signatures. Stop if any check fails. Extract a verified archive before running it. For a standalone executable, rename it to `UnSynapsed.exe` on Windows or `UnSynapsed` on Linux and macOS. On Unix, use `chmod +x UnSynapsed` if needed.
@@ -681,7 +711,7 @@ Save device edits first. **Yes, install and restart** downloads the matching por
 
 The portable app needs its original filename and a writable folder. The updater replaces only the executable. Use a full archive when companion files change.
 
-**Upgrading from 0.1.0 on Linux?** The 0.2.0 archive includes updated [device access rules](#linux-device-permissions) and new [USB audio rules](#usb-audio-permissions). Review the rules for your device. An in-app update leaves previously installed rules unchanged.
+**Upgrading on Linux?** The in-app updater leaves installed rules unchanged. If a device or pairing scan reports a permission error, open **Settings → General → Linux device permissions**. You can review a command for that device or receiver. The 0.3.0 archive also includes updated [device and pairing rules](#linux-device-permissions) and the [USB audio rules](#usb-audio-permissions).
 
 Maintainers can find build and signing instructions in [Preparing a release](releasing.md).
 
@@ -727,7 +757,7 @@ On Windows, the portable executable opens as a desktop application. PowerShell c
 
 ## Validation and limits
 
-The native CI workflow runs formatting checks, Clippy and tests on Windows, Ubuntu and macOS when this repository is hosted with Actions enabled. It fetches locked Rust dependencies before switching Cargo to offline mode. On the main branch it also builds release candidates. It does not sign releases, publish them or exercise real hardware.
+The [native checks](../CONTRIBUTING.md#checks-and-test-builds) run formatting, Clippy and tests on Windows, Ubuntu and macOS for code changes ready for review. Drafts run on Ubuntu and documentation-only changes get a quick diff check. CI fetches locked Rust dependencies before switching Cargo to offline mode. Code pushes to `main` also produce unsigned release candidates. Hardware tests, signing and publication are separate steps.
 
 **The Naga V2 Pro uses experimental catalog controls.** Windows checks read DPI, polling, charge status, battery threshold, standard tracking distance and two live zones on a wired V2. No V2 hardware writes were tested. The V3 and dock share a connection. A dash means the battery level is unknown. The dock Pairing tab checks existing pairing and opens the pairing utility. Cloud modules, system notifications and account services are unavailable.
 

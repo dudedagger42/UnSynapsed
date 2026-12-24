@@ -187,6 +187,9 @@ impl Session {
     pub(super) fn switch_profile(&mut self, mut ticket: Switch) -> Result<Switched> {
         if !ticket.mouse {
             let pid = ticket.pid;
+            let _connection = crate::catalog::onboard::bluetooth(pid)
+                .then(|| crate::catalog::ble::profile_connection(pid))
+                .transpose()?;
             let Response::Inventory(inv) = self
                 .extra
                 .get(pid)

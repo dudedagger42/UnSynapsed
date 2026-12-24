@@ -29,6 +29,16 @@ pub(super) enum RoomState {
     Checking,
     Unavailable(String),
 }
+pub(super) fn output_name(output: Output) -> &'static str {
+    match output {
+        Output::Mouse | Output::Dock => tr(output.name()),
+        Output::Product(model) => PRODUCTS
+            .get(&model)
+            .filter(|p| p.model == model)
+            .map_or(tr("Disconnected device"), |p| p.name),
+    }
+}
+
 #[derive(Clone, PartialEq, Eq)]
 struct Link {
     game: String,
@@ -194,7 +204,7 @@ impl State {
         self.requested.remove(&target);
         self.paused.remove(&target);
     }
-    pub(super) fn refresh_ports(&mut self, pid: u16) {
+    pub(super) fn refresh_panel(&mut self, pid: u16) {
         self.panels.remove(&pid);
     }
     pub(super) fn retry(&mut self) {
@@ -278,7 +288,7 @@ impl App {
             let output = Output::Product(PRODUCTS[&pid].model);
             let accessory = self.page == Screen::Product
                 && self.product.opened(pid)
-                && crate::studio::quick::handles(pid);
+                && (crate::studio::quick::handles(pid) || scenes::dock::supported(pid));
             if !editing
                 && !accessory
                 && !self.game_links().values().any(|r| {
@@ -858,7 +868,7 @@ impl App {
             .filter(|&&pid| scenes::candidate(pid))
             .filter_map(|pid| PRODUCTS.get(pid))
             .filter_map(|p| Some((p.name, self.lighting_problem(Output::Product(p.model))?)))
-            .chain(scenes::rivals::warning().map(|text| ("Other apps", text)))
+            .chain(scenes::rivals::warning().map(|text| (tr("Other apps"), text)))
             .collect()
     }
     fn game_lighting(
@@ -979,6 +989,15 @@ impl App {
                 },
             }
     }
+    pub(super) fn playing_dock_battery(&self, pid: u16) -> bool {
+        let target = Output::Product(pid);
+        self.studio.running(target).is_some_and(|(_, run)| {
+            matches!(&run.targets[&target], Program::Catalog(profile) if profile.follows_battery())
+        })
+    }
+    pub(super) fn dock_battery_program(&self, pid: u16, level: Option<u8>) -> Option<Program> {
+        self.panel(pid)?.battery_level(level)
+    }
     pub(super) fn playing_on(&self, target: Output) -> bool {
         self.studio.running(target).is_some()
     }
@@ -1031,7 +1050,7 @@ impl App {
                     .join(" + ");
                 ui.colored_label(GREEN, format!("{destination} · {}", run.title));
                 if ui
-                    .add_enabled(self.pending.is_none(), Button::new("Stop"))
+                    .add_enabled(self.pending.is_none(), Button::new(tr("Stop")))
                     .clicked()
                 {
                     stop = Some(id);
@@ -1052,21 +1071,21 @@ impl App {
     pub(super) fn scene_play_controls(&mut self, ui: &mut Ui, name: &str, program: Program) {
         let targets = self.playable(&program);
         for (device, reason) in self.lighting_problems() {
-            caption(ui, format!("{device} · {reason}"));
+            caption(ui, format!("{} · {}", device, notice(reason)));
         }
         if targets.is_empty() {
             return;
         }
         caption(
             ui,
-            "Play live until stopped or the active slot changes. Stored lighting stays intact.",
+            tr("Play live until stopped or the active slot changes. Stored lighting stays intact."),
         );
         ui.horizontal_wrapped(|ui| {
             for &target in &targets {
                 let label = match target {
-                    Output::Mouse => "Play on mouse".to_owned(),
-                    Output::Dock => "Play on dock".to_owned(),
-                    Output::Product(_) => format!("Play on {}", target.name()),
+                    Output::Mouse => tr("Play on mouse").to_owned(),
+                    Output::Dock => tr("Play on dock").to_owned(),
+                    Output::Product(_) => trf!("Play on {0}", output_name(target)),
                 };
                 if ui
                     .add_enabled(self.scene_ready(), Button::new(label))
@@ -1075,7 +1094,7 @@ impl App {
                     self.request_scene(name.into(), BTreeMap::from([(target, program.clone())]));
                 }
             }
-            if targets.len() > 1 && primary(ui, "Play in sync", self.scene_ready()) {
+            if targets.len() > 1 && primary(ui, tr("Play in sync"), self.scene_ready()) {
                 self.request_scene(
                     name.into(),
                     targets.iter().map(|t| (*t, program.clone())).collect(),

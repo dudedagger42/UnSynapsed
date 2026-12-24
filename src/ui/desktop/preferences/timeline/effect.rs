@@ -36,9 +36,9 @@ fn compass(ui: &mut Ui, angle: &mut u16) {
             Stroke::NONE,
         ));
         hit.on_hover_and_drag_cursor(CursorIcon::PointingHand)
-            .on_hover_text("Drag to aim. Hold Shift for any angle.");
+            .on_hover_text(tr("Drag to aim. Hold Shift for any angle."));
         ui.vertical(|ui| {
-            ui.label(RichText::new("Direction").size(13.).color(SOFT));
+            ui.label(RichText::new(tr("Direction")).size(13.).color(SOFT));
             ui.add(DragValue::new(angle).range(0..=359).suffix("°"));
         });
     });
@@ -51,8 +51,8 @@ impl Editor {
             ui.label(RichText::new(l.kind.label()).size(19.).color(GREEN));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui
-                    .small_button("Reset")
-                    .on_hover_text("Restore this effect's defaults")
+                    .small_button(tr("Reset"))
+                    .on_hover_text(tr("Restore this effect's defaults"))
                     .clicked()
                 {
                     l.reset();
@@ -71,22 +71,28 @@ impl Editor {
                 }
             });
         ui.add_space(4.);
-        section(ui, "LIGHTS");
+        section(ui, tr("LIGHTS"));
         self.coverage(ui, room);
         ui.add_space(6.);
         ui.separator();
 
         let l = &mut self.draft.layers[self.selected];
         let k = l.kind;
-        section(ui, "COLOR");
+        section(ui, tr("COLOR"));
         ui.horizontal(|ui| {
             // Three buttons share the narrow panel.
             ui.spacing_mut().button_padding.x = 7.;
             if k.has_gradient() {
-                if ui.selectable_label(!l.motion.palette, "Rainbow").clicked() {
+                if ui
+                    .selectable_label(!l.motion.palette, tr("Rainbow"))
+                    .clicked()
+                {
                     l.motion.palette = false;
                 }
-                if ui.selectable_label(l.motion.palette, "My colors").clicked() {
+                if ui
+                    .selectable_label(l.motion.palette, tr("My colors"))
+                    .clicked()
+                {
                     l.motion.palette = true;
                 }
             }
@@ -94,37 +100,43 @@ impl Editor {
         self.colors.show(ui, l);
         ui.add_space(6.);
         if !matches!(k, Kind::Static | Kind::Battery) {
-            section(ui, "MOTION");
+            section(ui, tr("MOTION"));
             if k == Kind::Reactive {
-                ui.label(RichText::new("Fade").size(13.).color(SOFT));
+                ui.label(RichText::new(tr("Fade")).size(13.).color(SOFT));
                 ui.horizontal(|ui| {
-                    for (ms, name) in crate::studio::REACTIVE_DURATIONS
-                        .into_iter()
-                        .zip(["Fast", "Medium", "Slow"])
-                    {
+                    for (ms, name) in crate::studio::REACTIVE_DURATIONS.into_iter().zip([
+                        tr("Fast"),
+                        tr("Medium"),
+                        tr("Slow"),
+                    ]) {
                         ui.selectable_value(&mut l.motion.period, Some(ms), name)
                             .on_hover_text(format!("{ms} ms"));
                     }
                 });
-                ui.checkbox(&mut l.motion.random_color, "Random color");
+                ui.checkbox(&mut l.motion.random_color, tr("Random color"));
                 caption(
                     ui,
-                    "Point at a key to preview. To play on a device, use one visible effect with a fixed color across a whole zone.",
+                    tr(
+                        "Point at a key to preview. To play on a device, use one visible effect with a fixed color across a whole zone.",
+                    ),
                 );
-                caption(ui, "Layered effects sample selected keys while playing.");
+                caption(
+                    ui,
+                    tr("Layered effects sample selected keys while playing."),
+                );
             } else if let Some(range) = k.speed() {
                 let mut speed = l.motion.speed.unwrap_or_else(|| k.base_speed());
-                if slide(ui, "Speed", |ui| ui.add(Slider::new(&mut speed, range))).changed() {
+                if slide(ui, tr("Speed"), |ui| ui.add(Slider::new(&mut speed, range))).changed() {
                     l.motion.speed = Some(speed);
                     l.motion.period = None;
                 }
             } else if k == Kind::Audio {
-                slide(ui, "Sensitivity", |ui| {
+                slide(ui, tr("Sensitivity"), |ui| {
                     ui.add(Slider::new(&mut l.motion.gain, 1..=200).suffix("%"))
                 });
             } else {
                 let mut seconds = f64::from(l.period().max(1)) / 1000.;
-                let hit = slide(ui, "One cycle takes", |ui| {
+                let hit = slide(ui, tr("One cycle takes"), |ui| {
                     ui.add(
                         Slider::new(&mut seconds, 0.2..=30.)
                             .logarithmic(true)
@@ -140,7 +152,7 @@ impl Editor {
             }
             if matches!(k, Kind::Wave | Kind::Ripple) {
                 let min = if k == Kind::Ripple { 100 } else { 10 };
-                slide(ui, "Width", |ui| {
+                slide(ui, tr("Width"), |ui| {
                     ui.add(
                         Slider::new(&mut l.motion.width, min..=400)
                             .clamping(SliderClamping::Edits)
@@ -149,7 +161,7 @@ impl Editor {
                 });
             }
             if k == Kind::Starlight {
-                slide(ui, "Density", |ui| {
+                slide(ui, tr("Density"), |ui| {
                     ui.add(Slider::new(&mut l.motion.density, 1..=10))
                 });
             }
@@ -158,33 +170,33 @@ impl Editor {
             }
             if !matches!(k, Kind::Audio | Kind::Reactive) {
                 let label = if k == Kind::Wheel {
-                    "Counterclockwise"
+                    tr("Counterclockwise")
                 } else {
-                    "Reverse"
+                    tr("Reverse")
                 };
                 ui.checkbox(&mut l.reverse, label);
             }
             if matches!(k, Kind::Wave | Kind::Tidal) {
-                ui.checkbox(&mut l.motion.split, "Start from the middle");
+                ui.checkbox(&mut l.motion.split, tr("Start from the middle"));
             }
             if k.has_center() {
                 ui.horizontal(|ui| {
-                    ui.toggle_value(&mut self.canvas.center, "Set center")
-                        .on_hover_text("Then click a point on a device");
-                    if l.motion.center != [500; 2] && ui.button("Recenter").clicked() {
+                    ui.toggle_value(&mut self.canvas.center, tr("Set center"))
+                        .on_hover_text(tr("Then click a point on a device"));
+                    if l.motion.center != [500; 2] && ui.button(tr("Recenter")).clicked() {
                         l.motion.center = [500; 2];
                     }
                 });
             }
             if matches!(k, Kind::Fire | Kind::Tidal | Kind::Audio) {
-                ui.checkbox(&mut l.motion.palette, "More than two colors");
+                ui.checkbox(&mut l.motion.palette, tr("More than two colors"));
             }
         }
         if matches!(k, Kind::Wave | Kind::Tidal | Kind::Ripple | Kind::Fire) {
             self.flow(ui, room);
         }
         ui.add_space(4.);
-        CollapsingHeader::new(RichText::new("More options").size(13.).color(SOFT))
+        CollapsingHeader::new(RichText::new(tr("More options")).size(13.).color(SOFT))
             .id_salt("more")
             .show(ui, |ui| self.more(ui));
     }
@@ -192,16 +204,16 @@ impl Editor {
     fn more(&mut self, ui: &mut Ui) {
         let length = self.draft.length;
         let l = &mut self.draft.layers[self.selected];
-        ui.label(RichText::new("Name").size(13.).color(SOFT));
+        ui.label(RichText::new(tr("Name")).size(13.).color(SOFT));
         let name = title_field(ui, &mut l.name, "Layer name", ui.available_width() - 12.);
         if std::mem::take(&mut self.canvas.rename) {
             name.request_focus();
         }
-        slide(ui, "Opacity", |ui| {
+        slide(ui, tr("Opacity"), |ui| {
             ui.add(Slider::new(&mut l.opacity, 0..=100).suffix("%"))
         });
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Blend").size(13.).color(SOFT));
+            ui.label(RichText::new(tr("Blend")).size(13.).color(SOFT));
             ComboBox::from_id_salt("blend")
                 .selected_text(format!("{:?}", l.blend))
                 .show_ui(ui, |ui| {
@@ -211,13 +223,13 @@ impl Editor {
                 });
         });
         ui.horizontal(|ui| {
-            ui.label(RichText::new("From").size(13.).color(SOFT));
+            ui.label(RichText::new(tr("From")).size(13.).color(SOFT));
             ui.add(
                 DragValue::new(&mut l.start)
                     .range(0..=l.end - 1)
                     .suffix(" ms"),
             );
-            ui.label(RichText::new("to").size(13.).color(SOFT));
+            ui.label(RichText::new(tr("to")).size(13.).color(SOFT));
             ui.add(
                 DragValue::new(&mut l.end)
                     .range(l.start + 1..=length)
@@ -233,7 +245,7 @@ impl Editor {
         if l.kind == Kind::Wave {
             let mut pause = l.motion.pause as f32 / 1000.;
             ui.horizontal(|ui| {
-                ui.label(RichText::new("Pause between").size(13.).color(SOFT));
+                ui.label(RichText::new(tr("Pause between")).size(13.).color(SOFT));
                 let value = DragValue::new(&mut pause)
                     .range(0.0..=60.)
                     .speed(0.05)
@@ -245,7 +257,7 @@ impl Editor {
         }
         ui.horizontal(|ui| {
             let mut repeat = l.motion.cycles == 0;
-            if ui.checkbox(&mut repeat, "Repeat").changed() {
+            if ui.checkbox(&mut repeat, tr("Repeat")).changed() {
                 l.motion.cycles = if repeat { 0 } else { 1 };
             }
             if !repeat {
@@ -257,8 +269,8 @@ impl Editor {
             }
             if (l.motion.period.is_some() || l.motion.speed.is_some())
                 && ui
-                    .button("Match clip")
-                    .on_hover_text("One cycle over the clip's length")
+                    .button(tr("Match clip"))
+                    .on_hover_text(tr("One cycle over the clip's length"))
                     .clicked()
             {
                 l.motion.period = None;

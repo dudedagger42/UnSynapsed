@@ -7,6 +7,7 @@ mod ambient;
 mod bench;
 pub mod check;
 mod cooler;
+pub mod dock;
 pub mod firefly;
 mod game;
 mod matrix;
@@ -672,7 +673,7 @@ impl Player {
         // can restore. It may borrow a scene that the user already allowed.
         ensure!(
             foreign.is_empty() || !game,
-            "{} Play a Gamer Room scene on it first, then restart the game.",
+            "{} Play a Studio scene on it first, then restart the game.",
             if fresh.zones.values().any(|r| r.framed(fresh.pid)) {
                 "This keyboard cannot report its color, so a game cannot restore it."
             } else {
@@ -917,6 +918,7 @@ pub struct Bank(
     BTreeMap<Output, Player>,
     Option<Box<cooler::Cooler>>,
     Option<meter::Meter>,
+    BTreeMap<u16, dock::Reading>,
 );
 
 /// How far apart smooth devices may be and still draw in the same round.
@@ -1107,15 +1109,10 @@ impl Bank {
                         && prior.is_none_or(|p| p.token != group.token),
                     "The lighting target changed."
                 );
+                let mut selected = program.clone();
+                self.prepare_dock(panel.pid, &mut selected)?;
                 let p = scope.run(|| {
-                    Player::prepare(
-                        open(panel.pid)?,
-                        routes,
-                        panel,
-                        group,
-                        program.clone(),
-                        prior,
-                    )
+                    Player::prepare(open(panel.pid)?, routes, panel, group, selected, prior)
                 })?;
                 next.insert(target, p);
                 Ok(())

@@ -21,17 +21,17 @@ pub(super) fn name_issue(
 
 pub(super) fn playback(binding: &Binding) -> String {
     let mode = match binding.kind {
-        ActionKind::MacroRepeat => format!("Play {}×", binding.count),
-        ActionKind::MacroQueue => "Queue".into(),
-        ActionKind::MacroHeld => "While held".to_owned(),
-        ActionKind::MacroToggle => "Toggle".to_owned(),
-        ActionKind::Shortcut => return "Play in UnSynapsed".to_owned(),
-        _ => return "Other assignment".to_owned(),
+        ActionKind::MacroRepeat => trf!("Play {0}×", binding.count),
+        ActionKind::MacroQueue => tr("Queue").into(),
+        ActionKind::MacroHeld => tr("While held").to_owned(),
+        ActionKind::MacroToggle => tr("Toggle").to_owned(),
+        ActionKind::Shortcut => return tr("Play in UnSynapsed").to_owned(),
+        _ => return tr("Other assignment").to_owned(),
     };
     if binding.value != 0 {
-        format!("{mode} · onboard slot {}", binding.value)
+        trf!("{0} · onboard slot {1}", mode, binding.value)
     } else {
-        format!("{mode} · local name")
+        trf!("{0} · local name", mode)
     }
 }
 
@@ -240,12 +240,13 @@ impl App {
         }
         let library = &self.library.macros;
         let status = match self.seq.encode_in(library) {
-            Ok(bytes) => format!("Onboard format · {} bytes", bytes.len()),
+            Ok(bytes) => trf!("Onboard format · {0} bytes", bytes.len()),
             Err(_) => match desktop::check_draft(&self.seq, library) {
                 Ok(()) => {
-                    "Local playback · Assign the saved macro in Key Binds or App Shortcuts.".into()
+                    tr("Local playback · Assign the saved macro in Key Binds or App Shortcuts.")
+                        .into()
                 }
-                Err(issue) => format!("Draft only · {issue}"),
+                Err(issue) => trf!("Draft only · {0}", notice(issue.to_string())),
             },
         };
         let can_hold = desktop::held_chord(&self.seq).is_some();
@@ -263,8 +264,8 @@ impl App {
         if !matches!(self.editor.playback_summary, Some((_, _, true))) {
             return None;
         }
-        if !command(ui, "Hold until release")
-            .on_hover_text("Hold all keys and buttons in this macro until you release the assigned control. Requires UnSynapsed.")
+        if !command(ui, tr("Hold until release"))
+            .on_hover_text(tr("Hold all keys and buttons in this macro until you release the assigned control. Requires UnSynapsed."))
             .clicked()
         {
             return None;
@@ -288,11 +289,11 @@ impl App {
                 overline(
                     ui,
                     if self.dirty() {
-                        "UNSAVED CHANGES"
+                        tr("UNSAVED CHANGES")
                     } else if self.editor.saved.is_some() {
-                        "SAVED LOCALLY"
+                        tr("SAVED LOCALLY")
                     } else {
-                        "LOCAL DRAFT"
+                        tr("LOCAL DRAFT")
                     },
                 );
                 let (_, count) = self.editor.action_counts(&self.seq.steps);
@@ -302,9 +303,9 @@ impl App {
                     .iter()
                     .filter(|s| matches!(s, Step::Delay(_) | Step::RandomDelay(..)))
                     .count();
-                caption(ui, format!("{count} events · {delays} delays"));
+                caption(ui, trf!("{0} events · {1} delays", count, delays));
                 if let Some(issue) = &self.load_error {
-                    caption(ui, issue);
+                    caption(ui, notice(issue));
                 } else if count > 0 {
                     caption(ui, self.playback_summary());
                     let save = self.dirty() || self.editor.saved.is_none();
@@ -313,9 +314,9 @@ impl App {
                         && command(
                             ui,
                             if save {
-                                "Save and assign…"
+                                tr("Save and assign…")
                             } else {
-                                "Assign to device…"
+                                tr("Assign to device…")
                             },
                         )
                         .clicked()
@@ -338,7 +339,7 @@ impl App {
                 if count > 0 {
                     if count > 1
                         && (delays > 0 || !matches!(self.seq.steps.first(), Some(Step::Part(_))))
-                        && command(ui, "Edit all delays").clicked()
+                        && command(ui, tr("Edit all delays")).clicked()
                     {
                         self.editor.clear_selection();
                         self.editor.all = true;
@@ -347,7 +348,7 @@ impl App {
                     if count > 1 {
                         caption(
                             ui,
-                            "Click an event, then Shift-click another to edit a range.",
+                            tr("Click an event, then Shift-click another to edit a range."),
                         );
                     }
                 }
@@ -361,14 +362,14 @@ impl App {
             let first = self.editor.selected(0);
             let last = self.editor.selected(count.saturating_sub(1));
             if n > 1 {
-                caption(ui, format!("{} selected", n));
+                caption(ui, trf!("{0} selected", n));
             }
             ui.horizontal_wrapped(|ui| {
                 for (action, label, enabled) in [
-                    (RowAction::Earlier, "Up", !first),
-                    (RowAction::Later, "Down", !last),
-                    (RowAction::Duplicate, "Duplicate", count + n <= 100_000),
-                    (RowAction::Delete, "Remove", true),
+                    (RowAction::Earlier, tr("Up"), !first),
+                    (RowAction::Later, tr("Down"), !last),
+                    (RowAction::Duplicate, tr("Duplicate"), count + n <= 100_000),
+                    (RowAction::Delete, tr("Remove"), true),
                 ] {
                     if ui
                         .add_enabled(enabled, Raised(Button::new(label), false))
@@ -383,7 +384,7 @@ impl App {
                 }
             });
         }
-        if total > 0 && !self.editor.all && small(ui, "Clear timeline…").clicked() {
+        if total > 0 && !self.editor.all && small(ui, tr("Clear timeline…")).clicked() {
             self.ask(Intent::Clear);
         }
     }
@@ -401,16 +402,16 @@ impl App {
             .filter(|s| matches!(s, Step::Delay(_) | Step::RandomDelay(..)))
             .count();
         ui.separator();
-        overline(ui, "DELAY SETTINGS");
-        caption(ui, format!("{gaps} delays in selection"));
+        overline(ui, tr("DELAY SETTINGS"));
+        caption(ui, trf!("{0} delays in selection", gaps));
         let settings = &mut self.editor.delay_edit;
         ui.horizontal_wrapped(|ui| {
             for (mode, name) in [
-                (Timing::Fixed, "Fixed"),
-                (Timing::Random, "Random"),
-                (Timing::Scale, "Scale"),
-                (Timing::Freeze, "Freeze"),
-                (Timing::Remove, "Remove"),
+                (Timing::Fixed, tr("Fixed")),
+                (Timing::Random, tr("Random")),
+                (Timing::Scale, tr("Scale")),
+                (Timing::Freeze, tr("Freeze")),
+                (Timing::Remove, tr("Remove")),
             ] {
                 ui.selectable_value(&mut settings.mode, mode, name);
             }
@@ -427,41 +428,45 @@ impl App {
                 ui.horizontal_wrapped(|ui| {
                     let [lo, hi] = &mut settings.random;
                     ui.add(DragValue::new(lo).range(0..=5000).suffix(" ms"));
-                    ui.label("to");
+                    ui.label(tr("to"));
                     ui.add(DragValue::new(hi).range(0..=5000).suffix(" ms"));
                 });
                 caption(
                     ui,
-                    "Each playback picks a fresh delay from the range. Use Freeze to prepare fixed timings for the device.",
+                    tr(
+                        "Each playback picks a fresh delay from the range. Use Freeze to prepare fixed timings for the device.",
+                    ),
                 );
             }
             Timing::Freeze => {
                 caption(
                     ui,
-                    "Pick a fixed time for each randomized delay. Regular delays stay unchanged.",
+                    tr(
+                        "Pick a fixed time for each randomized delay. Regular delays stay unchanged.",
+                    ),
                 );
             }
             Timing::Scale => {
                 ui.add(
                     DragValue::new(&mut settings.percent)
                         .range(1..=1000)
-                        .suffix("% of original"),
+                        .suffix(tr("% of original")),
                 );
             }
             Timing::Remove => {
-                caption(ui, "Remove only delay events from this selection.");
+                caption(ui, tr("Remove only delay events from this selection."));
             }
         }
         let can_fill = matches!(settings.mode, Timing::Fixed | Timing::Random);
         if can_fill {
-            ui.checkbox(&mut settings.fill, "Also add missing delays");
+            ui.checkbox(&mut settings.fill, tr("Also add missing delays"));
         }
         let enabled = if settings.mode == Timing::Freeze {
             selected.iter().any(|s| matches!(s, Step::RandomDelay(..)))
         } else {
             gaps > 0 || (can_fill && settings.fill)
         };
-        if primary(ui, "Apply to selection", enabled) {
+        if primary(ui, tr("Apply to selection"), enabled) {
             let new = settings.transform(selected);
             if crate::bindings::motion::size(&self.seq.steps)
                 - crate::bindings::motion::size(selected)

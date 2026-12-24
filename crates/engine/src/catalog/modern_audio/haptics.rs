@@ -52,6 +52,8 @@ impl Model {
             [1, 22, 12, v @ 0..=100, 0] => put(&[140, 12, 1, 1, 0, v]),
             _ => bail!("Invalid haptic request"),
         }
+        // Billie T1 wraps a 36-byte haptic command starting at byte 10.
+        // Its final byte is the sum check. The ordinary audio XOR is unused.
         out[45] = out[10..36].iter().fold(0u8, |c, b| c.wrapping_sub(*b));
         Ok(out)
     }
@@ -82,8 +84,14 @@ impl Model {
             reply[88] = xor(&reply[2..88]);
             return Ok(reply);
         }
+        // Several controls (and dial notifications) share 8c. The
+        // response moves the requested subcommand from byte 11 to 12.
+        // RGBLizard/razer-kraken-v4-pro-linux, docs/PROTOCOL.md §5.
         ensure!(
-            wire[..3] == [self.report_id(), 2, 96] && wire[10] == sent[10] && wire[11] == 1,
+            wire[..6] == [self.report_id(), 2, 96, 0, 0, 0]
+                && wire[6..11] == sent[6..11]
+                && wire[11] == 1
+                && (sent[10] != 0x8c || wire[12] == sent[11]),
             "Haptic command was not confirmed"
         );
         let mut reply = *p;
@@ -103,6 +111,8 @@ impl Model {
             };
             reply[5] = data.len() as u8;
             reply[8..8 + data.len()].copy_from_slice(data);
+        } else {
+            ensure!(wire[13] == 0, "Headset rejected the command");
         }
         reply[88] = xor(&reply[2..88]);
         Ok(reply)
@@ -124,9 +134,10 @@ mod tests {
             let mut wire = sent;
             wire[1] = 2;
             wire[11] = 1;
+            wire[12] = sent[11];
             wire[14..18].copy_from_slice(&[0, 216, 0, 67]);
             assert_eq!(m.haptic_reply(&p, &sent, &wire).unwrap()[8], 67);
-            for i in [14, 15, 16, 17] {
+            for i in [6, 7, 8, 9, 12, 14, 15, 16, 17] {
                 let mut bad = wire;
                 bad[i] = 255;
                 assert!(m.haptic_reply(&p, &sent, &bad).is_err());
@@ -141,6 +152,51 @@ mod tests {
             p[8] = 101;
             assert!(m.haptic_frame(&p, 1).is_err());
         }
+    }
+    #[test]
+    fn intensity_and_perception_volume_match_the_synapse_startup_capture() -> anyhow::Result<()> {
+        // RGBLizard/razer-kraken-v4-pro-linux, A-synapse-startup.hid-out.tsv.
+        let hub = model(0x568).unwrap();
+        for (request, args, sum) in [
+            ([2, 22, 37, 1, 1], [0x8a, 1, 1, 1, 0, 0, 0], 0x73),
+            ([2, 22, 37, 0, 0], [0x8a, 1, 0, 0, 0, 0, 0], 0x75),
+            ([1, 22, 9, 67, 0], [0x8c, 9, 1, 0, 216, 0, 67], 0x4f),
+        ] {
+            let mut p = [0; 90];
+            p[1] = 31;
+            p[5..10].copy_from_slice(&request);
+            let mut expected = [0; 64];
+            expected[..10].copy_from_slice(&[2, 0, 96, 0, 0, 0, 37, 22, 95, 128]);
+            expected[10..17].copy_from_slice(&args);
+            expected[45] = sum;
+            assert_eq!(hub.haptic_frame(&p, 1)?, expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn knob_events_cannot_confirm_a_haptic_write() -> anyhow::Result<()> {
+        let hub = model(0x568).unwrap();
+        let mut p = [0; 90];
+        p[1] = 31;
+        p[5..9].copy_from_slice(&[1, 22, 36, 2]);
+        let sent = hub.haptic_frame(&p, 1)?;
+        let mut ack = sent;
+        ack[11..14].copy_from_slice(&[1, 36, 0]);
+        ack[1] = 2;
+        let mut event = ack;
+        event[12..14].copy_from_slice(&[164, 2]);
+        assert!(hub.haptic_reply(&p, &sent, &event).is_err());
+        let mut queue = [event, ack].into_iter();
+        let response = hub.interrupt_reply(&sent, |wire, _| {
+            *wire = queue.next().unwrap();
+            Ok(64)
+        })?;
+        assert_eq!(response, ack);
+        hub.haptic_reply(&p, &sent, &response)?;
+        ack[13] = 255;
+        assert!(hub.haptic_reply(&p, &sent, &ack).is_err());
+        Ok(())
     }
     #[test]
     fn v4x_haptics_use_sequence_and_checksum_without_a_band_command() {

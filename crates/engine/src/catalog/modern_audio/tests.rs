@@ -210,8 +210,219 @@ fn audio_valkyrie_uses_full_report_xor_and_zero_based_indicators() {
 }
 
 #[test]
+fn kraken_hub_interleaves_unsolicited_status_with_link_battery_and_display_replies() -> Result<()> {
+    // Hub capture described in Sebax95/Razer-Kraken-V4-Pro-Battery-Detector-Linux.
+    // Command 20 can also be an unsolicited status on the same endpoint.
+    let m = model(0x568).unwrap();
+    let mut status = [0; 64];
+    status[..15].copy_from_slice(&[2, 2, 96, 0, 0, 0, 6, 0, 128, 128, 32, 2, 2, 1, 0]);
+    status[62] = xor(&status[..62]);
+    assert!(dock_status(&status));
+    for (op, value) in [
+        (Connected, 1),
+        (Battery, 84),
+        (Charging, 0),
+        (Assign(Setting::Dial), 23),
+    ] {
+        let sent = m.frame(op, None, 1);
+        let mut good = sent;
+        good[1] = 2;
+        if sent[7] == 23 {
+            good[6] = 1;
+            good[9] = value;
+        } else {
+            good[6] = 5;
+            good[11..14].copy_from_slice(&[1, 1, value]);
+        }
+        good[62] = xor(&good[..62]);
+        let mut stale = good;
+        stale[2] ^= 1;
+        let mut other = good;
+        other[if sent[7] == 23 { 8 } else { 10 }] ^= 1;
+        let mut incoming = [status, stale, other, good].into_iter();
+        let reply = m.interrupt_reply(&sent, |wire, timeout| {
+            assert!((1..=400).contains(&timeout));
+            *wire = incoming.next().unwrap();
+            Ok(64)
+        })?;
+        assert_eq!(m.decode(op, &sent, &reply)?, u16::from(value));
+        assert!(incoming.next().is_none());
+    }
+    Ok(())
+}
+
+fn audio_answer(sent: Frame, value: u8) -> Frame {
+    let mut reply = sent;
+    reply[1] = 2;
+    reply[6] = 5;
+    reply[11..14].copy_from_slice(&[1, 1, value]);
+    reply[62] = xor(&reply[..62]);
+    reply
+}
+
+#[test]
+fn kraken_pro_reads_power_on_the_selected_endpoint_and_checks_each_radio_write() -> Result<()> {
+    // The 0568 dock answers 0xff when the headset is off or on its USB
+    // cable. A zero percent battery is still a connected headset.
+    for (pid, interface, target) in [(0x567, 5, 0), (0x568, 4, 128)] {
+        let m = model(pid).unwrap();
+        assert_eq!(m.interface, interface);
+        for (op, cmd, n) in [(0x80, 0x21, 84), (0x84, 0x2a, 1)] {
+            let mut count = 0;
+            let r = m.transact(&packet([2, 7, op, 0, 0, 0]), |req, value| {
+                count += 1;
+                assert_ne!(req, Connected);
+                let sent = m.frame(req, value, 1);
+                assert_eq!(sent[..13], [2, 0, 96, 0, 0, 0, 4, 0, 0, target, cmd, 0, 0]);
+                assert_eq!(sent[62..], [0x66 ^ target ^ cmd, 0]);
+                assert!(m.decode(req, &sent, &audio_answer(sent, 255)).is_err());
+                m.decode(req, &sent, &audio_answer(sent, n))
+            })?;
+            assert_eq!(count, 1);
+            assert_eq!(r[8..10], [0, n]);
+        }
+    }
+    let hub = model(0x568).unwrap();
+    for level in [0, 1, 84, 100, 101, 254, 255] {
+        let mut writes = 0;
+        let change = hub.transact(&packet([3, 24, 3, 1, 3, 8]), |req, v| {
+            let sent = hub.frame(req, v, 2);
+            if req == Connected {
+                assert_eq!(sent, hub.frame(Battery, None, 2));
+                let response = hub.decode(Connected, &sent, &audio_answer(sent, level));
+                assert_eq!(
+                    response.as_ref().ok().copied(),
+                    match level {
+                        0..=100 => Some(1),
+                        255 => Some(0),
+                        _ => None,
+                    }
+                );
+                return response;
+            }
+            writes += 1;
+            assert_eq!((req, v), (SideLevel, Some(8)));
+            // RGBLizard/razer-kraken-v4-pro-linux, oled-custom-upload,
+            // interleaved microphone-monitoring level and acknowledgement.
+            assert_eq!(sent[6..14], [5, 0, 0, 128, 0x99, 0, 1, 8]);
+            assert_eq!(sent[62], 0x77);
+            let ack = audio_answer(sent, 0);
+            assert_eq!(ack[62], 0x7c);
+            hub.decode(req, &sent, &ack)
+        });
+        assert_eq!(change.is_ok(), level <= 100);
+        assert_eq!(writes, usize::from(level <= 100));
+    }
+    Ok(())
+}
+
+#[test]
+fn marked_audio_replies_validate_role_target_length_and_checksum() -> Result<()> {
+    // Kraken V4 receiver prefix and values from Sapd/HeadsetControl#587.
+    for (pid, marker) in [(0x56c, 128), (0x568, 0), (0x565, 128), (0x588, 128)] {
+        let m = model(pid).unwrap();
+        let sent = m.frame(Battery, None, 1);
+        let mut wire = [0; 64];
+        wire[..14].copy_from_slice(&[2, 2, sent[2], 0, 0, 0, 5, 0, marker, 128, 0x21, 1, 1, 49]);
+        wire[62] = xor(&wire[usize::from(marker != 0)..62]);
+        assert_eq!(m.decode(Battery, &sent, &wire)?, 49);
+        wire[62] = xor(&wire[..62]);
+        assert_eq!(m.decode(Battery, &sent, &wire)?, 49);
+        for i in (0..13).chain([62, 63]) {
+            let mut bad = wire;
+            bad[i] ^= if i == 9 { 128 } else { 1 };
+            if i != 62 {
+                bad[62] = xor(&bad[..62]);
+            }
+            assert!(
+                m.decode(Battery, &sent, &bad).is_err(),
+                "{pid:04x} byte {i}"
+            );
+        }
+        let set = m.frame(SideLevel, Some(8), 1);
+        if matches!(pid, 0x568 | 0x565) {
+            assert!(m.decode(SideLevel, &set, &audio_answer(set, 255)).is_err());
+        }
+    }
+    // Only the BlackShark V2 HyperSpeed cable has the 1.7 target alias.
+    for pid in [0x56e, 0x567, 0x56b, 0x587, 0x576] {
+        let m = model(pid).unwrap();
+        let sent = m.frame(Battery, None, 1);
+        let mut reply = audio_answer(sent, 82);
+        reply[8..10].copy_from_slice(&[128, 128]);
+        reply[62] = xor(&reply[..62]);
+        assert_eq!(m.decode(Battery, &sent, &reply).is_ok(), pid == 0x56e);
+    }
+    Ok(())
+}
+
+#[test]
+fn only_a_link_reply_may_include_a_second_status_byte() {
+    let m = model(0x101b).unwrap();
+    for (radio, second) in [(0, 1), (1, 0), (1, 1), (2, 0), (1, 2)] {
+        for req in [Connected, Battery, SideSwitch] {
+            let sent = m.frame(req, None, 1);
+            let mut rx = audio_answer(sent, radio);
+            rx[6] = 6;
+            rx[12] = 2;
+            rx[14] = second;
+            rx[62] = xor(&rx[..62]);
+            assert_eq!(
+                m.decode(req, &sent, &rx).ok(),
+                (req == Connected && radio <= 1 && second <= 1).then_some(u16::from(radio))
+            );
+            rx[11] = 2;
+            rx[62] = xor(&rx[..62]);
+            assert!(m.decode(req, &sent, &rx).is_err());
+        }
+    }
+}
+
+#[test]
+fn unsolicited_headset_input_is_bounded_and_never_masks_a_bad_matching_reply() {
+    for pid in [0x567, 0x568, 0x56c, 0x565, 0x577, 0x588, 0x592] {
+        let m = model(pid).unwrap();
+        let sent = m.frame(Battery, None, 1);
+        let mut reads = 0;
+        let timeout = m.interrupt_reply(&sent, |buf, _| {
+            reads += 1;
+            *buf = sent;
+            if m.v4() {
+                buf[8] ^= 1;
+            } else {
+                buf[11] = 2;
+            }
+            Ok(64)
+        });
+        assert!(timeout.is_err());
+        assert!((1..=32).contains(&reads));
+        assert!(m.interrupt_reply(&sent, |_, _| Ok(0)).is_err());
+        assert!(
+            m.interrupt_reply(&sent, |buf, _| {
+                buf[0] = sent[0];
+                Ok(13)
+            })
+            .is_err()
+        );
+        reads = 0;
+        let bad = m
+            .interrupt_reply(&sent, |buf, _| {
+                reads += 1;
+                *buf = sent;
+                buf[1] = 2;
+                buf[11] = 1;
+                buf[62] ^= 127;
+                Ok(64)
+            })
+            .unwrap();
+        assert_eq!(reads, 1);
+        assert!(m.decode(Battery, &sent, &bad).is_err());
+    }
+}
+
+#[test]
 fn receiver_status_decodes_radio_independently_of_bluetooth() {
-    for pid in [0x565, 0x568, 0x577, 0x592, 0xa61, 0xa81] {
+    for pid in [0x565, 0x56c, 0x577, 0x588, 0x592, 0xa61, 0xa81] {
         let m = model(pid).unwrap();
         let sent = m.frame(Connected, None, 1);
         let max = if earbuds(pid) { 3 } else { 1 };
@@ -302,6 +513,95 @@ fn earbuds_dnd_get_requests_one_byte_and_requires_two_in_response() {
         let set = m.frame(Dnd, Some(1), 3);
         assert_eq!(set[6..11], [2, 24, 5, 1, 1]);
         assert_eq!(set[62], 31);
+    }
+}
+
+#[test]
+fn kraken_brightness_toggles_the_headset_leds_and_verifies_each_transition() -> Result<()> {
+    for (pid, target) in [(0x567, 0), (0x568, 128)] {
+        let m = model(pid).unwrap();
+        let mut light = [1, 100];
+        let mut writes = Vec::new();
+        let mut adjust = |value: Option<u8>| {
+            let p = packet([
+                3,
+                15,
+                if value.is_some() { 4 } else { 0x84 },
+                1,
+                0,
+                value.unwrap_or(0),
+            ]);
+            m.transact(&p, |cmd, new| {
+                if cmd == Connected {
+                    return Ok(1);
+                }
+                let sent = m.frame(cmd, new, 1);
+                assert_eq!(sent[9], target);
+                let (index, op) = match cmd {
+                    ChromaEnabled => (0, 0x43),
+                    Brightness => (1, 0x41),
+                    _ => panic!("unrelated control"),
+                };
+                if let Some(level) = new {
+                    assert_eq!(sent[10..14], [op | 0x80, 0, 1, level as u8]);
+                    writes.push((sent[10], sent[13]));
+                    light[index] = sent[13];
+                    if cmd == Brightness && level == 105 {
+                        bail!("lost ACK");
+                    }
+                    m.decode(cmd, &sent, &audio_answer(sent, 0))
+                } else {
+                    assert_eq!(sent[10..13], [op, 0, 0]);
+                    m.decode(cmd, &sent, &audio_answer(sent, light[index]))
+                }
+            })
+        };
+        assert_eq!(adjust(None)?[10], 100);
+        for level in [0, 105, 255] {
+            adjust(Some(level))?;
+            assert_eq!(adjust(None)?[10], level);
+        }
+        assert_eq!(
+            writes,
+            [(0xc3, 0), (0xc1, 1), (0xc3, 1), (0xc1, 105), (0xc1, 255)]
+        );
+        let sent = m.frame(ChromaEnabled, None, 1);
+        assert!(
+            m.decode(ChromaEnabled, &sent, &audio_answer(sent, 2))
+                .is_err()
+        );
+    }
+    let other = model(0x56c).unwrap();
+    other.transact(&packet([3, 15, 4, 1, 0, 50]), |cmd, _| {
+        assert!(matches!(cmd, Connected | Brightness));
+        Ok(1)
+    })?;
+    Ok(())
+}
+
+#[test]
+fn kraken_failed_level_restores_only_an_unchanged_intermediate_state() {
+    for external in [false, true] {
+        let (mut on, mut level) = (0, 1);
+        let mut sets = vec![];
+        let result = kraken_brightness(Some(100), |cmd, v| {
+            if let Some(value) = v {
+                sets.push((cmd, value));
+                if cmd == ChromaEnabled {
+                    on = value;
+                } else {
+                    if external {
+                        level = 120;
+                    }
+                    bail!("level rejected");
+                }
+            }
+            Ok(if cmd == ChromaEnabled { on } else { level })
+        });
+        assert!(result.is_err());
+        assert_eq!(on, u16::from(external));
+        assert_eq!(sets[..2], [(ChromaEnabled, 1), (Brightness, 100)]);
+        assert_eq!(sets.len(), if external { 2 } else { 3 });
     }
 }
 
@@ -490,6 +790,20 @@ fn oled_dial_uses_the_receiver_and_all_nine_mode_flags() -> Result<()> {
     reply[1] = 2;
     reply[8] = 129;
     assert_eq!(m.decode(list, &get, &reply)?, 0x101);
+    reply[6] = 0;
+    let read = packet([3, 24, 0x9c, Setting::Cycle as u8, 0, 0]);
+    let result = m.transact(&read, |cmd, value| {
+        assert_eq!((cmd, value), (list, None));
+        m.decode(cmd, &get, &reply)
+    })?;
+    assert_eq!(result[9..11], [1, 1]);
+    let set = packet([3, 24, 0x1c, Setting::Cycle as u8, 1, 1]);
+    m.transact(&set, |cmd, value| {
+        assert_eq!((cmd, value), (list, Some(0x101)));
+        let mut ack = write;
+        ack[1] = 2;
+        m.decode(cmd, &write, &ack)
+    })?;
     for (i, v) in [(1, 3), (2, 0), (6, 8), (7, 0), (8, 128), (10, 2)] {
         let mut bad = reply;
         bad[i] = v;
@@ -524,13 +838,8 @@ fn oled_receiver_screensaver_and_home_screen_have_distinct_wire_lengths() -> Res
             let packet = packet(p);
             assert!(model(0x567).unwrap().parse(&packet).is_err());
             assert!(model(0x56c).unwrap().parse(&packet).is_err());
-            let mut checked = false;
             let reply = rx.transact(&packet, |cmd, value| {
-                if cmd == Connected {
-                    checked = true;
-                    return Ok(1);
-                }
-                assert!(checked);
+                assert!(matches!(cmd, Display(_)));
                 let sent = rx.frame(cmd, value, 5);
                 assert_eq!(
                     &sent[1..9],
@@ -540,8 +849,10 @@ fn oled_receiver_screensaver_and_home_screen_have_distinct_wire_lengths() -> Res
                 let mut wire = sent;
                 wire[1] = 2;
                 if get {
-                    wire[6] = p[0];
                     wire[9..9 + bytes.len()].copy_from_slice(bytes);
+                    let echoed = rx.decode(cmd, &sent, &wire)?;
+                    wire[6] = p[0];
+                    assert_eq!(rx.decode(cmd, &sent, &wire)?, echoed);
                 } else {
                     assert_eq!(&sent[9..9 + bytes.len()], bytes);
                 }
@@ -650,7 +961,7 @@ fn cancellation_is_bound_to_exact_headset_and_preserves_independent_level() -> R
     for p in PRODUCTS.values() {
         let Some(m) = model(p.pid) else { continue };
         let get = packet([1, 24, 134, 1, 0, 0]);
-        let put = packet([3, 24, 6, 1, 80, 7]);
+        let put = packet([3, 24, 6, 1, 80, 4]);
         if !p.controls.contains(&Control::Cancellation) {
             assert!(m.parse(&get).is_err() && m.parse(&put).is_err());
             continue;
@@ -664,12 +975,13 @@ fn cancellation_is_bound_to_exact_headset_and_preserves_independent_level() -> R
         wire[1] = 2;
         let (start, slot, offset) = if m.v4() {
             assert_eq!(sent[6..12], [1, 24, 134, 1, 0, 0]);
-            assert_eq!(write[6..12], [3, 24, 6, 1, 80, 7]);
+            assert_eq!(write[6..12], [3, 24, 6, 1, 80, 4]);
             wire[6] = 3;
             (3, 9, 10)
         } else {
             assert_eq!(sent[10..13], [18, 0, 0]);
-            assert_eq!(write[10..15], [146, 0, 2, 80, 7]);
+            let argument = if p.pid == 0x101b { 1 } else { 4 };
+            assert_eq!(write[10..15], [146, 0, 2, 80, argument]);
             wire[6] = 6;
             wire[11] = 1;
             wire[12] = 2;
@@ -701,6 +1013,38 @@ fn cancellation_is_bound_to_exact_headset_and_preserves_independent_level() -> R
                 .is_err()
             );
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn blackshark_ps_noise_status_is_valid_only_for_writes() -> Result<()> {
+    for pid in [0x101b, 0x101c, 0x577] {
+        let m = model(pid).unwrap();
+        for state in [0, noise::ANC, noise::AMBIENT] {
+            let request = packet([3, 24, 6, 1, state, 4]);
+            let (cmd, value) = m.parse(&request)?;
+            let sent = m.frame(cmd, value, 0);
+            let level = if pid == 0x101b && state == noise::AMBIENT {
+                1
+            } else {
+                4
+            };
+            assert_eq!(sent[10..15], [0x92, 0, 2, state, level]);
+            let mut reply = audio_answer(sent, 0);
+            reply[14] = 0;
+            reply[62] = xor(&reply[..62]);
+            assert_eq!(m.decode(cmd, &sent, &reply).is_ok(), pid == 0x101b);
+            assert!(m.decode(cmd, &sent, &audio_answer(sent, 1)).is_err());
+            let get = m.frame(cmd, None, 0);
+            assert!(m.decode(cmd, &get, &audio_answer(get, 0)).is_err());
+            reply[6] = 6;
+            reply[12..15].copy_from_slice(&[2, state, 4]);
+            reply[10] = 0x12;
+            reply[62] = xor(&reply[..62]);
+            assert_eq!(m.decode(cmd, &get, &reply)?, u16::from_be_bytes([state, 4]));
+        }
+        assert_eq!(m.parse(&packet([3, 24, 6, 1, 1, 5])).is_ok(), pid != 0x101b);
     }
     Ok(())
 }
@@ -918,6 +1262,9 @@ fn signed_bands_reject_a_wrong_receiver_or_corrupt_header() {
         response[62] = xor(&response[..62]);
         let result = m.eq_reply(&get, &tx, &response).unwrap();
         assert_eq!(result[8] as i8, -5);
+        response[8] = 128;
+        response[62] = xor(&response[..62]);
+        assert_eq!(m.eq_reply(&get, &tx, &response).unwrap(), result);
         for i in 0..13 {
             let mut bad = response;
             bad[i] ^= 1;
@@ -928,6 +1275,10 @@ fn signed_bands_reject_a_wrong_receiver_or_corrupt_header() {
         let out = m.eq_frame(&set, 1).unwrap();
         let expected = if matches!(id, 0x565 | 0x56e) { 0 } else { 251 };
         assert_eq!(out[10..14], [149, 0, 10, expected]);
+        if matches!(id, 0x565 | 0x56e | 0x567 | 0x568) {
+            assert!(m.eq_reply(&set, &out, &audio_answer(out, 0)).is_ok());
+            assert!(m.eq_reply(&set, &out, &audio_answer(out, 255)).is_err());
+        }
         set[17] = 13;
         assert!(m.eq_frame(&set, 1).is_err());
         assert!(m.eq_frame(&packet([1, 24, 19, 250, 0, 0]), 1).is_err());
@@ -1074,14 +1425,18 @@ fn balance_is_reversed_once_on_each_game_chat_headset() -> Result<()> {
         let m = model(p.pid).unwrap();
         let (get, val) = m.parse(&packet([1, 24, 228, 0, 0, 0]))?;
         let tx = m.frame(get, val, 7);
-        assert_eq!(&tx[10..13], &[229, 0, 0]);
+        let (read, write) = match p.pid {
+            0x56b | 0x56c | 0x587 | 0x588 => (0xe5, 0xe4),
+            _ => (0x5c, 0xdc),
+        };
+        assert_eq!(&tx[10..13], &[read, 0, 0]);
         let mut link = fake(p.pid);
         let mut old = Control::GameChat.read(&mut link)?;
         assert_eq!(old, Value::MonitorLevel(10));
         for v in [20, 0, 10] {
             let (set, val) = m.parse(&packet([1, 24, 100, 20 - v, 0, 0]))?;
             let sent = m.frame(set, val, 7);
-            assert_eq!(&sent[10..14], &[228, 0, 1, 20 - v]);
+            assert_eq!(&sent[10..14], &[write, 0, 1, 20 - v]);
             let mut wire = tx;
             wire[1] = 2;
             wire[6] = 5;

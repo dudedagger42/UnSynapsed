@@ -9,6 +9,8 @@ use std::collections::VecDeque;
 
 mod menu;
 
+pub(super) const NAGA_BLE: u16 = 0x00e9;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Origin {
     Manual,
@@ -26,6 +28,18 @@ pub(super) struct Selection {
     pub slot: Slot,
     pub from: Option<Slot>,
     pub origin: Origin,
+}
+impl Selection {
+    // Keep saved names and USB identities in game rules. Bluetooth replies
+    // can confirm only a slot number, never the name or contents of a slot.
+    pub(super) fn device_slot(&self) -> Slot {
+        if self.model == WIRED && self.pid == NAGA_BLE {
+            let id = self.slot.id;
+            Slot::named(id, &format!("Profile {id}"))
+        } else {
+            self.slot.clone()
+        }
+    }
 }
 #[derive(Default)]
 pub(super) struct State {
@@ -80,6 +94,9 @@ impl State {
         self.observed.remove(&pid);
         self.identities.remove(&pid);
         self.queue.retain(|item| item.pid != pid);
+        if self.active.as_ref().is_some_and(|s| s.pid == pid) {
+            self.active = None;
+        }
         if self.scene.as_ref().is_some_and(|(s, _)| s.pid == pid) {
             self.scene = None;
         }
@@ -451,10 +468,8 @@ impl App {
             self.msg = match (plan.key_count(), plan.dpi) {
                 (0, None) => format!("{name} · Previous live settings released"),
                 (0, Some(_)) => format!("{name} · Live DPI verified"),
-                (n, dpi) => format!(
-                    "{name} · {n} live button assignments{} verified",
-                    if dpi.is_some() { " and DPI" } else { "" }
-                ),
+                (n, Some(_)) => format!("{name} · {n} live button assignments and DPI verified"),
+                (n, None) => format!("{name} · {n} live button assignments verified"),
             };
             self.hardware.message.clone_from(&self.msg);
             if self.hardware.selected == Some(plan.pid) {
@@ -493,7 +508,7 @@ impl App {
             self.product.selected_catalog_profile();
         }
         if !edit_locally {
-            self.reconnect.selected(p.pid);
+            self.polling_profile_selected(p.pid);
         }
         true
     }
@@ -543,18 +558,22 @@ impl App {
         self.switching.queue.push_back(choice);
     }
     fn ticket(&self, s: &Selection) -> Option<Switch> {
-        let mouse = s.model == WIRED;
-        if s.origin == Origin::Restore && s.name.is_empty() && s.from.is_some() {
-            return Some(Switch {
-                pid: s.pid,
-                target: s.slot.clone(),
-                from: s.from.clone(),
-                mouse,
-                resume_only: false,
-                rule: None,
-            });
+        let bluetooth = s.model == WIRED && s.pid == NAGA_BLE;
+        let mouse = s.model == WIRED && !bluetooth;
+        let restoring = s.origin == Origin::Restore && s.from.is_some();
+        if bluetooth && (self.online || !self.hardware.connected.contains(&s.pid)) {
+            return None;
         }
-        let rule = if mouse {
+        let target = s.device_slot();
+        let saved_bluetooth = bluetooth
+            && self.library.onboard.get(&s.slot.id) == Some(&s.name)
+            && self.library.mouse_slot(s.slot.id).as_ref() == Some(&s.slot);
+        // A restore may target a slot with no saved copy. The worker
+        // checks the previous selection and live inventory first.
+        let previous_slot = restoring && (s.name.is_empty() || (bluetooth && s.slot == target));
+        let rule = if saved_bluetooth || previous_slot {
+            None
+        } else if mouse {
             if !self.online
                 || self.pid != s.pid
                 || self.library.onboard.get(&s.slot.id) != Some(&s.name)
@@ -577,7 +596,7 @@ impl App {
         };
         Some(Switch {
             pid: s.pid,
-            target: s.slot.clone(),
+            target,
             from: s.from.clone(),
             mouse,
             resume_only: s.origin == Origin::Physical,
@@ -684,7 +703,7 @@ impl App {
                 return;
             }
         };
-        if !s.slot.matches(&result.selected) {
+        if !s.device_slot().matches(&result.selected) {
             self.info("The active slot did not match the requested profile.");
             return;
         }
@@ -692,7 +711,7 @@ impl App {
         // even if it already matches. A dedicated switch only does so
         // when select_existing actually changes the active slot.
         if matches!(s.origin, Origin::Game(_) | Origin::Restore)
-            && (s.model != WIRED || result.selected != result.previous)
+            && (matches!(result.active, Active::Catalog(_)) || result.selected != result.previous)
         {
             self.studio.switching(s.model, s.pid);
         }
@@ -735,7 +754,7 @@ impl App {
                     self.product.selected_catalog_profile();
                 }
                 self.catalog_slot(s.pid, inv.active, inv.key(inv.active).ok());
-                self.reconnect.selected(s.pid);
+                self.polling_profile_selected(s.pid);
                 self.hardware.queue_read(s.pid);
             }
         }
@@ -804,6 +823,40 @@ mod tests {
             origin: Origin::Manual,
         }
     }
+    #[test]
+    fn naga_bluetooth_uses_slot_numbers_and_restores_the_verified_previous_slot() {
+        let mut app = App::workspace(&Context::default());
+        app.online = false;
+        app.hardware.connected.push(NAGA_BLE);
+        app.library.onboard.insert(3, "Game".into());
+        let mut choice = Selection {
+            model: WIRED,
+            pid: NAGA_BLE,
+            name: "Game".into(),
+            slot: app.library.mouse_slot(3).unwrap(),
+            from: None,
+            origin: Origin::Game("test".into()),
+        };
+        let ticket = app.ticket(&choice).unwrap();
+        assert!(!ticket.mouse && ticket.rule.is_none());
+        assert_eq!(ticket.target, Slot::named(3, "Profile 3"));
+        app.library.onboard.remove(&3);
+        assert!(app.ticket(&choice).is_none());
+        choice.origin = Origin::Restore;
+        choice.name.clear();
+        choice.from = Some(ticket.target);
+        choice.slot = Slot::named(2, "Profile 2");
+        let restore = app.ticket(&choice).unwrap();
+        assert!(!restore.mouse);
+        assert_eq!(restore.from, choice.from);
+        assert_eq!(restore.target, choice.slot);
+        app.online = true;
+        assert!(app.ticket(&choice).is_none());
+        app.online = false;
+        app.hardware.connected.clear();
+        assert!(app.ticket(&choice).is_none());
+    }
+
     #[test]
     fn selecting_a_profile_with_two_copies_preserves_the_verified_active_slot() {
         let mut app = App::workspace(&Context::default());

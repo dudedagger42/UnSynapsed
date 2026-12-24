@@ -36,22 +36,22 @@ fn starting_levels(saved: Option<[u8; 2]>, live: Option<[u8; 2]>) -> [u8; 2] {
 }
 fn names(modes: &[&str]) -> String {
     match modes {
-        [first @ .., last] if !first.is_empty() => format!("{} and {last}", first.join(", ")),
+        [first @ .., last] if !first.is_empty() => format!("{}, {last}", first.join(", ")),
         _ => modes.concat(),
     }
 }
 /// Why this mode or power source has no manual fan speed.
 fn automatic_only(pid: u16, m: &Mode, battery: bool) -> Option<String> {
     if battery {
-        return Some("Fans are automatic on battery.".into());
+        return Some(tr("Fans are automatic on battery.").into());
     }
     (!m.fixed).then(|| {
         let manual = cooling::modes(pid)
             .iter()
             .filter(|mode| mode.fixed && !mode.pad && mode.shown(false))
-            .map(|mode| mode.name)
+            .map(|mode| tr(mode.name))
             .collect::<Vec<_>>();
-        format!("Fixed fan speed works in {}.", names(&manual))
+        trf!("Fixed fan speed works in {0}.", names(&manual))
     })
 }
 enum Reading {
@@ -105,41 +105,45 @@ fn note(view: &View) -> Option<Note> {
     if let Some(s) = view.following {
         if !full {
             return Some(
-                "Stop following power changes in Performance Modes to change the fans.".into(),
+                tr("Stop following power changes in Performance Modes to change the fans.").into(),
             );
         }
         let text = if s.profile != view.profile || s.plan != *view.plan {
-            format!(
-                "Following power changes with “{}”. Stop, then start again to use your changes.",
+            trf!(
+                "Following power changes with “{0}”. Stop, then start again to use your changes.",
                 s.profile
             )
         } else {
-            format!("Following power changes with “{}”.", s.profile)
+            trf!("Following power changes with “{0}”.", s.profile)
         };
         return Some(Note {
             text,
-            action: Some(("Stop following", Action::Stop)),
+            action: Some((tr("Stop following"), Action::Stop)),
         });
     }
     let live = match &view.reading {
         Reading::Ready(v) => *v,
-        Reading::Offline => return Some("Changes are saved for next time.".into()),
-        Reading::Busy => return Some("Reading the laptop…".into()),
-        Reading::Stale => return Some("Power source changed. Reading again.".into()),
-        Reading::Failed(e) => return Some(format!("Couldn’t read the laptop. {e}").into()),
-        Reading::Unread => return Some("Not read yet. Select Refresh.".into()),
+        Reading::Offline => return Some(tr("Changes are saved for next time.").into()),
+        Reading::Busy => return Some(tr("Reading the laptop…").into()),
+        Reading::Stale => return Some(tr("Power source changed. Reading again.").into()),
+        Reading::Failed(e) => return Some(trf!("Couldn’t read the laptop. {0}", notice(e)).into()),
+        Reading::Unread => return Some(tr("Not read yet. Select Refresh.").into()),
     };
     if live.battery != battery {
-        let source = if battery { "on battery" } else { "plugged in" };
-        let max = if live.max_fan_on() {
-            " Max fan is on."
+        let mut text = if battery {
+            tr("Saved for when you’re on battery.")
         } else {
-            ""
-        };
-        return Some(format!("Saved for when you’re {source}.{max}").into());
+            tr("Saved for when you’re plugged in.")
+        }
+        .to_owned();
+        if live.max_fan_on() {
+            text.push(' ');
+            text.push_str(tr("Max fan is on."));
+        }
+        return Some(text.into());
     }
     if live.name() == "HyperBoost" {
-        return Some("HyperBoost is controlled by the cooling pad.".into());
+        return Some(tr("HyperBoost is controlled by the cooling pad.").into());
     }
     let bank = view.plan.bank(battery);
     let tune = bank.tuning();
@@ -150,21 +154,18 @@ fn note(view: &View) -> Option<Note> {
         Ok(Some(next)) => {
             let speed = next.fixed() != live.fixed() || next.target() != live.target();
             let (label, text) = if next.code != live.code {
-                let later = if tune.control == Fan::Fixed {
-                    " Review the fan speed after that."
-                } else {
-                    ""
-                };
-                (
-                    "Review performance mode",
-                    format!("{} is saved but not on yet.{later}", mode.name),
-                )
+                let mut text = trf!("{0} is saved but not on yet.", tr(mode.name));
+                if tune.control == Fan::Fixed {
+                    text.push(' ');
+                    text.push_str(tr("Review the fan speed after that."));
+                }
+                ("Review performance mode", text)
             } else if speed {
                 (
                     "Review fan speed",
                     next.target().map_or_else(
-                        || "Automatic fans are saved but not on yet.".into(),
-                        |n| format!("{} RPM is saved but not on yet.", u16::from(n) * 100),
+                        || tr("Automatic fans are saved but not on yet.").into(),
+                        |n| trf!("{0} RPM is saved but not on yet.", u16::from(n) * 100),
                     ),
                 )
             } else {
@@ -173,12 +174,12 @@ fn note(view: &View) -> Option<Note> {
                     Some(format!(
                         "{} {}",
                         ["CPU", "GPU"][i],
-                        cooling::level_name(new[i])
+                        tr(cooling::level_name(new[i]))
                     ))
                 });
                 (
                     "Review CPU or GPU preset",
-                    format!("{} is saved but not on yet.", changed.unwrap_or_default()),
+                    trf!("{0} is saved but not on yet.", changed.unwrap_or_default()),
                 )
             };
             // A laptop with a separate fan card reviews speeds there.
@@ -193,11 +194,13 @@ fn note(view: &View) -> Option<Note> {
     // Max fan blocks the mode and speed. A level can still be reviewed.
     if live.fan_warning().is_some() {
         let text = if live.stop_max_fan().is_some() {
-            "Max fan is on. Choose Auto to turn it off."
+            tr("Max fan is on. Choose Auto to turn it off.")
         } else if live.max_fan_on() {
-            "Max fan is on. To turn it off, use Custom mode with the recommended power adapter."
+            tr("Max fan is on. To turn it off, use Custom mode with the recommended power adapter.")
         } else {
-            "Couldn’t check Max fan, so mode and fan changes are blocked. Select Refresh to try again."
+            tr(
+                "Couldn’t check Max fan, so mode and fan changes are blocked. Select Refresh to try again.",
+            )
         };
         return Some(Note {
             text: text.into(),
@@ -206,7 +209,11 @@ fn note(view: &View) -> Option<Note> {
     }
     if let Some(reason) = live.adapter_warning() {
         return Some(Note {
-            text: format!("{reason}. Only Balanced with automatic fans is available."),
+            text: format!(
+                "{}. {}",
+                notice(reason),
+                tr("Only Balanced with automatic fans is available.")
+            ),
             action: review.and_then(|n| n.action),
         });
     }
@@ -214,16 +221,16 @@ fn note(view: &View) -> Option<Note> {
         return review;
     }
     if !full && !active {
-        return Some(format!("Turn on {} in Performance Modes first.", mode.name).into());
+        return Some(trf!("Turn on {0} in Performance Modes first.", tr(mode.name)).into());
     }
     if let Err(e) = next {
         let speed = tune.fixed.map(|n| (n / 100) as u8);
         let fan = tune.control == Fan::Fixed && live.target() != speed;
         if fan && view.fans() {
             return Some(if live.limits.is_none() {
-                "Couldn’t read fan limits. Only Auto is available.".into()
+                tr("Couldn’t read fan limits. Only Auto is available.").into()
             } else {
-                e.to_string().into()
+                notice(e.to_string()).into()
             });
         }
         if !fan && full {
@@ -236,33 +243,33 @@ fn note(view: &View) -> Option<Note> {
                 .map(|(_, kind)| kind)
                 .collect::<Vec<_>>();
             return Some(match (boost.as_slice(), live.levels) {
-                ([], None) => "Couldn’t read CPU and GPU levels.".into(),
-                ([], _) => e.to_string().into(),
-                (on, _) => format!(
-                    "{} in Boost. Levels can’t be changed here while Boost is on.",
-                    if on.len() == 1 {
-                        format!("{} is", on[0])
-                    } else {
-                        "CPU and GPU are".into()
-                    }
+                ([], None) => tr("Couldn’t read CPU and GPU levels.").into(),
+                ([], _) => notice(e.to_string()).into(),
+                ([kind], _) => trf!(
+                    "{0} is in Boost. Levels can’t be changed here while Boost is on.",
+                    kind
                 )
                 .into(),
+                _ => {
+                    tr("CPU and GPU are in Boost. Levels can’t be changed here while Boost is on.")
+                        .into()
+                }
             });
         }
     }
     if active && !battery {
         if full && mode.levels && live.levels.is_none() {
-            return Some("Couldn’t read CPU and GPU levels.".into());
+            return Some(tr("Couldn’t read CPU and GPU levels.").into());
         }
         if view.fans() && mode.fixed && live.limits.is_none() {
-            return Some("Couldn’t read fan limits. Only Auto is available.".into());
+            return Some(tr("Couldn’t read fan limits. Only Auto is available.").into());
         }
     }
     if !view.fans() {
         return None;
     }
     if tune.control == Fan::Curve {
-        return Some("Use Follow power changes in Performance Modes to run this curve.".into());
+        return Some(tr("Use Follow power changes in Performance Modes to run this curve.").into());
     }
     automatic_only(pid, mode, battery).map(Into::into)
 }
@@ -286,7 +293,7 @@ fn presets(ui: &mut Ui, pid: u16, battery: bool, live: Option<Setting>, bank: &m
         for m in choices {
             let saved = bank.mode == m.code(false);
             let on = live.is_some_and(|v| v.code == m.code(battery));
-            let mut name = RichText::new(m.name);
+            let mut name = RichText::new(tr(m.name));
             if saved && !on {
                 name = name.color(GREEN);
             }
@@ -310,12 +317,14 @@ fn presets(ui: &mut Ui, pid: u16, battery: bool, live: Option<Setting>, bank: &m
         let mut pair = starting_levels(tune.levels, reported);
         for (idx, kind) in ["CPU", "GPU"].into_iter().enumerate() {
             row(ui, kind, |ui| {
-                let mut items = ["Low", "Medium", "High"].map(Segment::new).to_vec();
+                let mut items = [tr("Low"), tr("Medium"), tr("High")]
+                    .map(Segment::new)
+                    .to_vec();
                 // Boost is set elsewhere. Show it, but never offer it.
                 if let Some(level) = reported.map(|v| v[idx]).filter(|n| *n > 2) {
                     items.push(Segment {
                         enabled: false,
-                        ..Segment::new(cooling::level_name(level))
+                        ..Segment::new(tr(cooling::level_name(level)))
                     });
                 }
                 let filled = reported.map(|v| usize::from(v[idx].min(3)));
@@ -371,8 +380,10 @@ fn readout(rpm: [u16; 4], temps: [Option<u16>; 2]) -> String {
                 .get(i)
                 .copied()
                 .flatten()
-                .map_or_else(String::new, |t| format!(" at {}°C", (t + 5) / 10));
-            format!("{} {n} RPM{heat}", cooling::fan_name(i as u8 + 1))
+                .map_or_else(String::new, |t| {
+                    format!(" {}", trf!("at {0}°C", (t + 5) / 10))
+                });
+            format!("{} {n} RPM{heat}", tr(cooling::fan_name(i as u8 + 1)))
         })
         .collect::<Vec<_>>()
         .join(" · ")
@@ -398,18 +409,18 @@ fn fans(
     let factory = profile::factory(pid, m.code(false)).filter(|_| reason.is_none());
     let mut kinds = vec![Some(Fan::Auto), Some(Fan::Fixed)];
     let mut items = vec![
-        Segment::new("Auto"),
+        Segment::new(tr("Auto")),
         Segment {
             enabled: reason.is_none(),
             tip: reason.as_deref(),
-            ..Segment::new("Fixed")
+            ..Segment::new(tr("Fixed"))
         },
     ];
     if factory.is_some() || running == Running::Fan(Fan::Curve) {
         kinds.push(Some(Fan::Curve));
         items.push(Segment {
             enabled: factory.is_some(),
-            ..Segment::new("Curve")
+            ..Segment::new(tr("Curve"))
         });
     }
     // The app can turn Max fan off, but never on.
@@ -418,7 +429,7 @@ fn fans(
         kinds.push(None);
         items.push(Segment {
             enabled: false,
-            ..Segment::new("Max")
+            ..Segment::new(tr("Max"))
         });
     }
     let find = |kind| kinds.iter().position(|k| *k == kind);
@@ -432,7 +443,7 @@ fn fans(
     let mut stop = false;
     let bounds = limits.unwrap_or(m.reference);
     let mut below = false;
-    row(ui, "Fans", |ui| {
+    row(ui, tr("Fans"), |ui| {
         if let Some(i) = state_strip(ui, &items, filled, outlined) {
             match kinds[i] {
                 Some(Fan::Auto) if running == (Running::Max { can_stop: true }) => stop = true,
@@ -481,17 +492,19 @@ fn fans(
                 *rpm = display
             }
             if *rpm != display {
-                ui.label(format!("{} RPM is outside this mode’s range.", *rpm));
-                if small(ui, "Use recommended speed").clicked() {
+                ui.label(trf!("{0} RPM is outside this mode’s range.", *rpm));
+                if small(ui, tr("Use recommended speed")).clicked() {
                     *rpm = u16::from(bounds.default) * 100;
                 }
             }
             caption(
                 ui,
                 if limits.is_some() {
-                    "Lower speeds can run hotter."
+                    tr("Lower speeds can run hotter.")
                 } else {
-                    "Lower speeds can run hotter. The laptop checks its own limits before a change."
+                    tr(
+                        "Lower speeds can run hotter. The laptop checks its own limits before a change.",
+                    )
                 },
             );
         }
@@ -502,18 +515,22 @@ fn fans(
                 if c.source.cpu() {
                     caption(
                         ui,
-                        "CPU temperature needs a running LibreHardwareMonitor with its WMI sensors enabled. GPU temperature uses Windows.",
+                        tr(
+                            "CPU temperature needs a running LibreHardwareMonitor with its WMI sensors enabled. GPU temperature uses Windows.",
+                        ),
                     );
                 }
                 #[cfg(target_os = "linux")]
                 caption(
                     ui,
-                    "Requires local hardware temperature readings from hwmon.",
+                    tr("Requires local hardware temperature readings from hwmon."),
                 );
                 #[cfg(not(any(windows, target_os = "linux")))]
                 caption(
                     ui,
-                    "Curve editing is available offline. Live monitoring requires Windows or Linux.",
+                    tr(tr(
+                        "Curve editing is available offline. Live monitoring requires Windows or Linux.",
+                    )),
                 );
             }
         }
@@ -657,16 +674,19 @@ impl App {
         let value = controller.as_ref().map(|s| s.setting).or(live);
         let reading = connected && self.hardware.pending_read(pid);
         ui.horizontal(|ui| {
-            heading(ui, g.name);
+            heading(ui, tr(g.name));
             if connected && controller.is_none() {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let mut button = ui
                         .add_enabled_ui(self.pending.is_none() && !reading, |ui| {
-                            small(ui, "Refresh")
+                            small(ui, tr("Refresh"))
                         })
                         .inner;
                     if let Some(v) = value {
-                        button = button.on_hover_text(format!("On device  ·  {}", v.display()));
+                        button = button.on_hover_text(trf!(
+                            "On device  ·  {0}",
+                            hardware::control_value(Value::PerformanceMode(v))
+                        ));
                     }
                     if button.clicked() {
                         self.hardware.queue_read(pid);
@@ -740,7 +760,7 @@ impl App {
         let key = profile::key();
         if before != plan {
             if let Err(e) = plan.validate(pid) {
-                caption(ui, e.to_string());
+                caption(ui, notice(e.to_string()));
                 return;
             }
             form.set(key.clone(), Preference::Cooling(Box::new(plan.clone())));
@@ -814,7 +834,7 @@ impl App {
         ui.horizontal(|ui| {
             if let Some((label, action)) = action
                 && ui
-                    .add_enabled_ui(ready, |ui| command(ui, label))
+                    .add_enabled_ui(ready, |ui| command(ui, tr(label)))
                     .inner
                     .clicked()
             {
@@ -834,12 +854,12 @@ impl App {
             room = ui.available_width() >= 180.;
             if follow.is_some() && room {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    start = small(ui, FOLLOW).clicked();
+                    start = small(ui, tr(FOLLOW)).clicked();
                 });
             }
         });
         if follow.is_some() && !room {
-            start = small(ui, FOLLOW).clicked();
+            start = small(ui, tr(FOLLOW)).clicked();
         }
         if start && let Some(v) = follow {
             self.confirmation = Some(Job::Cooling(Box::new(Request {
@@ -965,7 +985,7 @@ fn manual_speed_hint_names_the_reason_that_applies() {
             let plugged = automatic_only(pid, m, false);
             assert_eq!(plugged.is_none(), m.fixed, "{pid:04X} {}", m.name);
             if let Some(text) = plugged.filter(|_| m.shown(false)) {
-                assert_eq!(text, "Fixed fan speed works in Balanced and Silent.");
+                assert_eq!(text, "Fixed fan speed works in Balanced, Silent.");
             }
             assert_eq!(
                 automatic_only(pid, m, true).unwrap(),
@@ -1126,7 +1146,7 @@ fn one_note_offers_the_next_saved_change() {
     plan.plugged.mode = 4;
     assert_eq!(
         says(&view(&plan, Reading::Ready(live))),
-        ("Fixed fan speed works in Balanced and Silent.".into(), None)
+        ("Fixed fan speed works in Balanced, Silent.".into(), None)
     );
     plan.plugged.settings.entry(4).or_default().levels = Some([1, 0]);
     assert_eq!(

@@ -15,7 +15,8 @@ pub(super) mod nommo;
 use anyhow::Context;
 use anyhow::{Result, ensure};
 pub(super) use modern::{
-    earbuds, headset_controls, headset_power, modern_receiver, receiver_online, validate_display,
+    dock_status, earbuds, headset_controls, headset_power, modern_receiver, receiver_online,
+    validate_display,
 };
 
 #[derive(Clone, Copy)]
@@ -321,6 +322,10 @@ struct Feature {
 
 #[cfg(not(target_os = "macos"))]
 fn control_collection(pid: u16, usage: (u16, u16)) -> bool {
+    #[cfg(windows)]
+    if let Some(required) = modern::output_usage(pid) {
+        return usage == required;
+    }
     match pid {
         // On wired Krakens the control reports are on Consumer Control.
         // The Telephony and vendor collections don't carry 04/05.
@@ -374,7 +379,10 @@ pub(super) fn open_usb(pid: u16, interface: i32) -> Result<hidapi::HidDevice> {
     );
     let device =
         crate::catalog::units::open_hid(d, &api).context("Cannot open USB control interface")?;
-    if super::sound::wired::registered(pid) || v2::supported(pid) {
+    let verify = super::sound::wired::registered(pid) || v2::supported(pid);
+    #[cfg(windows)]
+    let verify = verify || modern::output_usage(pid).is_some();
+    if verify {
         let opened = device.get_device_info()?;
         ensure!(
             opened.path() == d.path()
@@ -502,10 +510,24 @@ mod tests {
             assert!(matching.eq([(0xff82, 1)]));
             assert!(!control_collection(pid, (0xff82, 2)));
         }
-        assert!(control_collection(0x577, (0xff90, 1)));
+        assert!(!control_collection(0x577, (0xff90, 1)));
         assert!(control_collection(0x5b2, (12, 1)));
         assert!(control_collection(0xf66, (12, 1)));
         assert!(!control_collection(0xf66, (0xff82, 1)));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn protocol_audio_selects_the_settings_collection_for_each_usb_interface() {
+        let usages = [(12, 1), (0xff00, 1), (0xff13, 1), (0xff14, 1), (0xff14, 2)];
+        for pid in [
+            0x567, 0x568, 0x56b, 0x56c, 0x565, 0x56e, 0x587, 0x588, 0x576, 0x577, 0x579, 0x57a,
+            0xa4e, 0xa51, 0xa55, 0xa58, 0x101b, 0x101c, 0x101e,
+        ] {
+            let expected = if pid == 0x568 { 0xff00 } else { 0xff14 };
+            let matching = usages.into_iter().filter(|&u| control_collection(pid, u));
+            assert!(matching.eq([(expected, 1)]), "{pid:04x}");
+        }
     }
 
     #[test]

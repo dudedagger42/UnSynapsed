@@ -1,6 +1,7 @@
 //! Shared device-card controls. Keep keyboard access, click-to-type, and
 //! pointer dragging on the same scale, including stepped and negative ranges.
 use super::*;
+use crate::i18n::trf;
 
 fn option(ui: &mut Ui, value: &mut bool, label: &str, switch: bool) -> Response {
     let w = if switch { 32. } else { 20. };
@@ -106,6 +107,54 @@ pub(super) fn placed<T: Copy + Into<i32> + TryFrom<i32>>(
     unit: &str,
     enabled: bool,
 ) -> bool {
+    placed_labels(ui, r, id, value, bounds, step, (unit, None), enabled)
+}
+
+/// Five discrete wheel steps, with keyboard and pointer access.
+pub(in crate::ui) fn wheel_amount(ui: &mut Ui, level: &mut u8) -> bool {
+    labeled_level(
+        ui,
+        "wheel-force",
+        level,
+        5,
+        [tr("LOW"), tr("MEDIUM"), tr("HIGH")],
+    )
+}
+
+pub(in crate::ui) fn labeled_level(
+    ui: &mut Ui,
+    name: &str,
+    level: &mut u8,
+    max: u8,
+    labels: [&str; 3],
+) -> bool {
+    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width().max(60.), 70.), Sense::hover());
+    // The end labels must clear the middle caption in every language.
+    // When the words cannot fit, the rail still shows its numeric endpoints.
+    let [lo, mid, hi] = labels.map(|label| {
+        ui.painter()
+            .layout_no_wrap(label.into(), FontId::proportional(12.), INK)
+            .size()
+            .x
+    });
+    let labels = (r.width() >= 2. * lo.max(hi) + mid + 12.).then_some(labels);
+    placed_labels(ui, r, name, level, 1..=max, 1, ("", labels), true)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Shared positioned slider and scale labels."
+)]
+fn placed_labels<T: Copy + Into<i32> + TryFrom<i32>>(
+    ui: &mut Ui,
+    r: Rect,
+    id: &str,
+    value: &mut T,
+    bounds: std::ops::RangeInclusive<T>,
+    step: i32,
+    (unit, labels): (&str, Option<[&str; 3]>),
+    enabled: bool,
+) -> bool {
     let (lo, hi) = ((*bounds.start()).into(), (*bounds.end()).into());
     if hi <= lo || step <= 0 || r.width() <= 16. {
         return false;
@@ -142,18 +191,33 @@ pub(super) fn placed<T: Copy + Into<i32> + TryFrom<i32>>(
         n = next;
         changed = true;
     }
-    for (x, a, n) in [
-        (r.left(), Align2::LEFT_CENTER, lo),
-        (r.right(), Align2::RIGHT_CENTER, hi),
-    ] {
-        text(
-            ui,
-            pos2(x, r.top() + 57.),
-            a,
-            format!("{n}{unit}"),
-            14.,
-            if active { INK } else { EDGE },
-        );
+    let ink = if active { INK } else { EDGE };
+    if let Some([low, medium, high]) = labels {
+        for (x, align, label) in [
+            (r.left(), Align2::LEFT_CENTER, low),
+            (r.center().x, Align2::CENTER_CENTER, medium),
+            (r.right(), Align2::RIGHT_CENTER, high),
+        ] {
+            text(ui, pos2(x, r.top() + 57.), align, label, 12., ink);
+        }
+    } else {
+        for (x, a, n) in [
+            (r.left(), Align2::LEFT_CENTER, lo),
+            (r.right(), Align2::RIGHT_CENTER, hi),
+        ] {
+            text(
+                ui,
+                pos2(x, r.top() + 57.),
+                a,
+                if unit == " min" {
+                    trf!("{0} min", n)
+                } else {
+                    format!("{n}{unit}")
+                },
+                14.,
+                ink,
+            );
+        }
     }
     if changed && let Ok(next) = T::try_from(snap(n, lo, hi, step)) {
         *value = next;

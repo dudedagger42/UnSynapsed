@@ -438,28 +438,28 @@ impl App {
             ),
             Item::module(
                 Screen::GamerRoom,
-                "STUDIO",
+                tr("STUDIO"),
                 "layers",
                 104.,
                 group == Workspace::Studio,
             ),
             Item::module(
                 Screen::Macro,
-                "MACRO",
+                tr("MACRO"),
                 "macro",
                 97.,
                 group == Workspace::Macros,
             ),
             Item::module(
                 Screen::Games,
-                "LINKED GAMES",
+                tr("LINKED GAMES"),
                 "games",
                 144.,
                 group == Workspace::Games,
             ),
             Item::module(
                 Screen::Settings,
-                "SETTINGS",
+                tr("SETTINGS"),
                 "gear",
                 112.,
                 group == Workspace::Settings,
@@ -592,13 +592,13 @@ impl App {
                 if let Some((key, name)) = &menu.tab
                     && !closed.contains(key)
                 {
-                    if ui.button(format!("Close {name}")).clicked() {
+                    if ui.button(trf!("Close {0}", name)).clicked() {
                         change = Some(Change::Close(key.clone()));
                     }
                     ui.separator();
                 }
                 if rows.is_empty() {
-                    caption(ui, "All tabs are open.");
+                    caption(ui, tr("All tabs are open."));
                 }
                 let several = rows.len() > 1;
                 ScrollArea::vertical().max_height(320.).show(ui, |ui| {
@@ -614,7 +614,7 @@ impl App {
                 });
                 if several {
                     ui.separator();
-                    if ui.selectable_label(false, "Reopen all").clicked() {
+                    if ui.selectable_label(false, tr("Reopen all")).clicked() {
                         change = Some(Change::All);
                     }
                 }
@@ -726,7 +726,7 @@ impl App {
             response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, &name));
             if let Some(close) = &close {
                 close.widget_info(|| {
-                    WidgetInfo::labeled(WidgetType::Button, true, format!("Close {name}"))
+                    WidgetInfo::labeled(WidgetType::Button, true, trf!("Close {0}", name))
                 });
             }
             if response.secondary_clicked()
@@ -772,13 +772,13 @@ impl App {
                 if close.clicked() || close.middle_clicked() || response.middle_clicked() {
                     closing = item.key.map(|key| (key, item.selected));
                 }
-                close.on_hover_text(format!("Close {}", item.text));
+                close.on_hover_text(trf!("Close {0}", item.text));
             }
             if response.clicked() {
                 action = Some(item.destination);
             }
             response.on_hover_text(if item.destination == Open::Module(Screen::Dashboard) {
-                "UnSynapsed • Local dashboard".into()
+                tr("UnSynapsed • Local dashboard").into()
             } else {
                 item.text
             });
@@ -799,7 +799,7 @@ impl App {
                             if let Some(key) = item.key
                                 && (ui
                                     .small_button("×")
-                                    .on_hover_text(format!("Close {}", item.text))
+                                    .on_hover_text(trf!("Close {0}", item.text))
                                     .clicked()
                                     || row.middle_clicked())
                             {
@@ -811,11 +811,11 @@ impl App {
                 });
             })
             .response
-            .on_hover_text("More tabs");
+            .on_hover_text(tr("More tabs"));
             x += 42.;
         }
         let plus = hit(ui, rect(o, x, 8., 30., 30.), "choose-tabs");
-        plus.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, "Reopen a tab"));
+        plus.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, tr("Reopen a tab")));
         let color = if plus.hovered() || plus.has_focus() {
             GREEN
         } else {
@@ -837,7 +837,7 @@ impl App {
         if let Some(tab) = menu {
             self.desk.tabs.open_menu(ui, tab);
         }
-        plus.on_hover_text("Reopen a tab");
+        plus.on_hover_text(tr("Reopen a tab"));
         match change {
             Some(Change::Reopen(key, destination)) => {
                 self.desk.tabs.open(&key);

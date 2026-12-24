@@ -48,7 +48,8 @@ jobs:
           elif git rev-parse --verify --quiet "$BASE^{commit}" >/dev/null &&
                git diff --quiet --no-renames "$BASE" HEAD -- . \
                  ':(exclude,glob)*.md' ':(exclude,glob)docs/**/*.md' \
-                 ':(exclude,glob)assets/**/README.md' ':(exclude)drivers/windows/README.md'; then
+                 ':(exclude,glob)assets/**/README.md' ':(exclude)drivers/windows/README.md' \
+                 ':(exclude)locales/README.md'; then
             git diff --check "$BASE" HEAD
             mode=docs
           elif [[ "$GITHUB_EVENT_NAME" == push ]]; then

@@ -167,6 +167,9 @@ fn locale(id: u8) -> &'static str {
         _ => "Layout",
     }
 }
+fn layout_name(id: u8) -> String {
+    format!("{} ({id})", tr(locale(id)))
+}
 fn zone(c: &Cell, z: &[(u8, &str)]) -> u8 {
     if z.iter().any(|p| p.0 == c.region) {
         c.region
@@ -664,9 +667,10 @@ impl Editor {
             else {
                 continue;
             };
-            let pixels = map.frames
-                && !dedicated
-                && (live.is_none_or(|v| v == (id, true)) || saved == Some(id));
+            // Regional editions can share one map of lights.
+            let playable = live
+                .is_none_or(|(edition, frames)| frames && layout::same_frame_map(pid, id, edition));
+            let pixels = map.frames && !dedicated && (playable || saved.is_some());
             let art = art::get(map.outline);
             let rect =
                 Rect::from_min_size(Pos2::ZERO, vec2(map.size[0] as f32, map.size[1] as f32));
@@ -683,7 +687,7 @@ impl Editor {
                         Output::Dock => &[(crate::model::DOCK_ZONE, "Dock")],
                         _ => &[],
                     }),
-                ready: zones.contains_key(&target) && live.is_none_or(|v| !pixels || v.1),
+                ready: zones.contains_key(&target) && (!pixels || playable),
                 art,
                 bounds: art.bounds.map_or(rect, |r| r.union(rect)),
                 unit: map.design_size.max(1) as f32 / 4096.,
@@ -744,14 +748,14 @@ impl Editor {
         let picks = picked(layer, &boards);
         let whole = everything(layer);
         let text = if whole {
-            "Everything".to_owned()
+            tr("Everything").to_owned()
         } else if nothing(layer) {
-            "Nothing".to_owned()
+            tr("Nothing").to_owned()
         } else {
             let place = match picks.len() {
-                0 => "A device that isn't here".to_owned(),
-                1 => picks.keys().next().unwrap().name().to_owned(),
-                n => format!("{n} devices"),
+                0 => tr("A device that isn't here").to_owned(),
+                1 => output_name(*picks.keys().next().unwrap()).to_owned(),
+                n => trf!("Devices: {0}", n),
             };
             let full = picks.iter().all(|(t, cells)| {
                 boards
@@ -762,7 +766,11 @@ impl Editor {
                 place
             } else {
                 let n = picks.values().map(Set::len).sum::<usize>();
-                format!("{n} {} on {place}", if n == 1 { "light" } else { "lights" })
+                if n == 1 {
+                    trf!("1 light on {0}", place)
+                } else {
+                    trf!("{0} lights on {1}", n, place)
+                }
             }
         };
         ui.add(Label::new(RichText::new(text).size(14.).color(INK)).truncate());
@@ -770,16 +778,18 @@ impl Editor {
         let mut clear = false;
         ui.horizontal_wrapped(|ui| {
             if ui
-                .add_enabled(!whole, Button::new("Everything"))
-                .on_hover_text("Or click an empty part of the canvas")
+                .add_enabled(!whole, Button::new(tr("Everything")))
+                .on_hover_text(tr("Or click an empty part of the canvas"))
                 .clicked()
             {
                 next = Some(Picks::new());
             }
             let selected = self.canvas.selection(layer);
             clear = ui
-                .add_enabled(selected, Button::new("Clear selection"))
-                .on_hover_text("Turn this effect off on the selected lights. Delete or Backspace")
+                .add_enabled(selected, Button::new(tr("Clear selection")))
+                .on_hover_text(tr(
+                    "Turn this effect off on the selected lights. Delete or Backspace",
+                ))
                 .clicked();
             let bits = boards
                 .iter()
@@ -787,13 +797,13 @@ impl Editor {
                 .flat_map(|b| b.layout.visible())
                 .fold(0, |bits, c| bits | c.groups);
             if bits != 0 {
-                ui.menu_button("Group", |ui| {
+                ui.menu_button(tr("Group"), |ui| {
                     ScrollArea::vertical().max_height(360.).show(ui, |ui| {
                         for (i, &label) in GROUPS.iter().enumerate() {
                             if bits & (1 << i) == 0
                                 || !ui
-                                    .button(label)
-                                    .on_hover_text("Shift adds, Alt removes")
+                                    .button(tr(label))
+                                    .on_hover_text(tr("Shift adds, Alt removes"))
                                     .clicked()
                             {
                                 continue;
@@ -832,10 +842,10 @@ impl Editor {
         }
         let mut on = !self.draft.positions.is_empty();
         if ui
-            .checkbox(&mut on, "Flow across devices")
-            .on_hover_text(
+            .checkbox(&mut on, tr("Flow across devices"))
+            .on_hover_text(tr(
                 "The effect travels from one device to the next, using your desk layout.",
-            )
+            ))
             .changed()
         {
             self.draft.positions.clear();
@@ -862,19 +872,23 @@ impl Editor {
         for (tool, name, tip) in [
             (
                 Tool::Select,
-                "Select",
-                "S · Drag a box across any devices. Shift adds, Alt removes, Ctrl toggles",
+                tr("Select"),
+                tr("S · Drag a box across any devices. Shift adds, Alt removes, Ctrl toggles"),
             ),
             (
                 Tool::Pen,
-                "Paint",
-                "P · Draw over lights. Hold Alt to erase",
+                tr("Paint"),
+                tr("P · Draw over lights. Hold Alt to erase"),
             ),
-            (Tool::Bucket, "Fill", "B · Pick a whole group, such as WASD"),
+            (
+                Tool::Bucket,
+                tr("Fill"),
+                tr("B · Pick a whole group, such as WASD"),
+            ),
             (
                 Tool::Arrange,
-                "Arrange",
-                "A · Move devices to match your desk",
+                tr("Arrange"),
+                tr("A · Move devices to match your desk"),
             ),
         ] {
             if ui
@@ -885,7 +899,7 @@ impl Editor {
                 c.pick(tool);
             }
         }
-        if !c.notice.is_empty() && ui.small_button(&c.notice).clicked() {
+        if !c.notice.is_empty() && ui.small_button(notice(&c.notice)).clicked() {
             c.notice.clear();
         }
         // An unplugged keyboard can't report its language, so let the user say.
@@ -897,13 +911,10 @@ impl Editor {
         if let Some(b) = unknown {
             let mut id = b.id;
             ComboBox::from_id_salt("layout")
-                .selected_text(locale(id))
+                .selected_text(layout_name(id))
                 .show_ui(ui, |ui| {
                     for (n, _) in layout::variants(model(b.target)) {
-                        if ui
-                            .selectable_value(&mut id, n, format!("{} ({n})", locale(n)))
-                            .clicked()
-                        {
+                        if ui.selectable_value(&mut id, n, layout_name(n)).clicked() {
                             c.variants.insert(b.target, n);
                         }
                     }
@@ -917,7 +928,11 @@ impl Editor {
             };
             let roomy = ui.max_rect().width() > 190.;
             let steps = [0.1, 0.25, 0.5, 0.75, 1., 1.5, 2., 3., 4.];
-            if ui.button("Fit").on_hover_text("Ctrl + Shift + F").clicked() {
+            if ui
+                .button(tr("Fit"))
+                .on_hover_text("Ctrl + Shift + F")
+                .clicked()
+            {
                 c.reset_view();
             }
             // The wheel still zooms where the tools need the room.
@@ -930,18 +945,18 @@ impl Editor {
                         .size(13.)
                         .color(SOFT),
                 )
-                .on_hover_text("Ctrl + wheel to zoom. Space + drag to move around");
+                .on_hover_text(tr("Ctrl + wheel to zoom. Space + drag to move around"));
                 if ui.button("−").clicked() {
                     let mut steps = steps.into_iter().rev();
                     c.zoom = steps.find(|&s| s < zoom - 0.001).unwrap_or(0.1);
                 }
             }
             ui.add_space(6.);
-            crate::ui::style::editable_menu(ui, "Add device", |ui| {
+            crate::ui::style::editable_menu(ui, tr("Add device"), |ui| {
                 ui.set_width(270.);
                 ui.add(
                     TextEdit::singleline(&mut c.search)
-                        .hint_text("Design for a device you don't have here")
+                        .hint_text(tr("Design for a device you don't have here"))
                         .desired_width(250.),
                 );
                 let filter = c.search.trim().to_lowercase();
@@ -949,16 +964,17 @@ impl Editor {
                     .map(Output::model)
                     .filter(|t| {
                         !boards.iter().any(|b| b.target == *t)
-                            && t.name().to_lowercase().contains(&filter)
+                            && (output_name(*t).to_lowercase().contains(&filter)
+                                || t.name().to_lowercase().contains(&filter))
                     })
                     .collect::<Vec<_>>();
-                models.sort_by_key(|t| t.name());
+                models.sort_by_key(|t| output_name(*t));
                 ScrollArea::vertical().max_height(300.).show(ui, |ui| {
                     if models.is_empty() {
-                        ui.weak("No matching devices");
+                        ui.weak(tr("No matching devices"));
                     }
                     for t in models {
-                        if ui.selectable_label(false, t.name()).clicked() {
+                        if ui.selectable_label(false, output_name(t)).clicked() {
                             c.extra.insert(t);
                             c.search.clear();
                             c.reset_view();
@@ -967,7 +983,7 @@ impl Editor {
                     }
                 });
                 for t in c.extra.clone() {
-                    if ui.button(format!("Remove {}", t.name())).clicked() {
+                    if ui.button(trf!("Remove {0}", output_name(t))).clicked() {
                         c.extra.remove(&t);
                         c.reset_view();
                         ui.close();
@@ -998,7 +1014,7 @@ impl Editor {
             p.text(
                 frame.center(),
                 Align2::CENTER_CENTER,
-                "Connect a device, or use Add device to design without one.",
+                tr("Connect a device, or use Add device to design without one."),
                 FontId::proportional(15.),
                 SOFT,
             );
@@ -1057,8 +1073,10 @@ impl Editor {
             vec2((frame.width() - 20.).max(1.), 60.),
         );
         if child(ui, row, "desk-bar")
-            .button("Use my desk")
-            .on_hover_text("This lighting has its own arrangement. Use yours instead.")
+            .button(tr("Use my desk"))
+            .on_hover_text(tr(
+                "This lighting has its own arrangement. Use yours instead.",
+            ))
             .clicked()
         {
             self.draft.positions = desk::flow(&self.desk);
@@ -1442,15 +1460,28 @@ impl Editor {
                 ui.id().with(("device", b.target)),
                 Sense::hover(),
             );
-            place.widget_info(|| WidgetInfo::labeled(WidgetType::Image, true, b.target.name()));
+            place.widget_info(|| {
+                WidgetInfo::labeled(WidgetType::Image, true, output_name(b.target))
+            });
             if b.ready {
                 continue;
             }
             let note = if room.devices.iter().any(|d| d.output == b.target) {
-                "Preview only"
+                tr("Preview only")
             } else {
-                "Not connected"
+                tr("Not connected")
             };
+            if let Some(&(edition, frames, _)) = room.maps.get(&b.target) {
+                place.on_hover_text(if frames {
+                    trf!(
+                        "Preview only. This effect uses layout {0}. The device reports {1}.",
+                        layout_name(b.id),
+                        layout_name(edition)
+                    )
+                } else {
+                    tr("Preview only. Could not verify individual LED control.").to_owned()
+                });
+            }
             p.text(
                 body.center_bottom() + vec2(0., 9.),
                 Align2::CENTER_TOP,

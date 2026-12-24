@@ -137,7 +137,7 @@ impl App {
     }
     fn store_timeline(&mut self) -> bool {
         if self.desk.prefs.studio.name.trim().is_empty() {
-            let name = self.desk.prefs.data.unique_scene("My lighting");
+            let name = self.desk.prefs.data.unique_scene(tr("My lighting"));
             self.desk.prefs.studio.name = name;
         }
         let mut next = self.desk.prefs.data.clone();
@@ -205,25 +205,23 @@ impl App {
             let m = Modal::new(Id::new("studio-change")).show(ctx, |ui| {
                 ui.set_width(420.);
                 if let Intent::Delete(name) = &action {
-                    heading(ui, "Remove timeline");
-                    ui.label(format!(
-                        "Remove “{name}” and its game and shortcut links? Unsaved edits to this timeline will be discarded."
-                    ));
+                    heading(ui, tr("Remove timeline"));
+                    ui.label(trf!("Remove “{0}” and its game and shortcut links? Unsaved edits to this timeline will be discarded.", name));
                     ui.horizontal(|ui| {
-                        proceed = primary(ui, "Remove", true);
-                        cancel = command(ui, "Cancel").clicked();
+                        proceed = primary(ui, tr("Remove"), true);
+                        cancel = command(ui, tr("Cancel")).clicked();
                     });
                 } else {
-                    heading(ui, "Save lighting changes?");
-                    ui.label("The current Studio timeline has unsaved changes.");
+                    heading(ui, tr("Save lighting changes?"));
+                    ui.label(tr("The current Studio timeline has unsaved changes."));
                     let valid = state.validate(&self.desk.prefs.data);
                     if let Err(e) = &valid {
-                        caption(ui, e.to_string());
+                        caption(ui, notice(e.to_string()));
                     }
                     ui.horizontal(|ui| {
-                        save = primary(ui, "Save", valid.is_ok());
-                        proceed = command(ui, "Discard changes").clicked();
-                        cancel = command(ui, "Cancel").clicked();
+                        save = primary(ui, tr("Save"), valid.is_ok());
+                        proceed = command(ui, tr("Discard changes")).clicked();
+                        cancel = command(ui, tr("Cancel")).clicked();
                     });
                 }
             });

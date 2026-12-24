@@ -55,7 +55,9 @@ The `pwm-rpm` option enables port inventory and RPM reads on the PWM PC Fan Cont
 
 The [panel registry](../devices/panels.json) uses the same decimal model IDs. Every non-Help tab maps to a list of panels in display order. Each panel has a unique `title` and a list of `fields`. Each field needs a unique `label` in its panel and a `kind` of `toggle`, `choice` or `range`. A choice needs at least two distinct `options`. A range uses integer `min`, `max`, positive `step` and an optional `unit`. Leave a panel’s fields empty for information-only content. Use an empty tab array when only an input layout or an unavailable hardware view is known.
 
-Only capture field names, choices and ranges that can be checked in the product view. Exclude simulated counts, personal values, executable bundles and images. The [native editor](../src/ui/product_page/settings.rs) saves preferences by profile, tab, panel and label. Changing those strings requires a migration for existing settings. Check the registry with `cargo test panels::` and exercise each connection with a simulated transport.
+Only capture field names, choices and ranges that can be checked in the product view. Exclude simulated counts, personal values, executable bundles and images. Check the registry with `cargo test --locked -p unsynapsed-engine panels::` and exercise each connection with a simulated transport.
+
+Keep the English registry strings stable. The [native editor](../src/ui/product_page/settings.rs) uses the section, panel title and field label to identify saved preferences. Renaming those keys requires a migration. [Translate](../locales/README.md) new headings, controls and choices when displaying them. Keep model names, key legends and input IDs intact. Check that changing the UI language leaves the selected value and stored preference unchanged.
 
 Register hardware protocols separately in Rust and in the catalog. A field or model match alone cannot authorize a USB report. Some devices use different report types, such as the [Kraken lighting transport](../crates/engine/src/catalog/kraken.rs).
 

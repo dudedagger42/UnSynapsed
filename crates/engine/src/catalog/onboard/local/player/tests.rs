@@ -3,7 +3,7 @@ use crate::{
     bindings::Binding,
     catalog::onboard::{
         inputs::Route,
-        local::{Trigger, compile},
+        local::{Caption, Trigger, compile},
     },
 };
 use Key::{Keyboard, Media, Mouse};
@@ -171,7 +171,8 @@ fn desktop_button6_and_a_playing_macro_release_independently() -> Result<()> {
 fn disabling_is_silent_and_needs_no_virtual_output() -> Result<()> {
     let program = compile(Route::Special, &assignment(ActionKind::Disabled, 0), &[])?;
     let rules = [Rule {
-        label: String::new(),
+        input: "",
+        caption: Caption::Default(None),
         trigger: Trigger::Special(0x20),
         program,
     }];

@@ -378,7 +378,7 @@ fn a_game_waits_for_a_scene_on_the_blade_and_then_sends_frames() -> Result<()> {
     let refused = Player::prepare(l, &routes, &panel, &group, preset, None);
     let error = refused.err().unwrap().to_string();
     assert!(error.contains("cannot report its color"), "{error}");
-    assert!(error.contains("Play a Gamer Room scene"), "{error}");
+    assert!(error.contains("Play a Studio scene"), "{error}");
     assert!(state.borrow().writes.is_empty());
 
     let mut p = player(0x029f, &state, program(Kind::Static, [0, 255, 0]))?;

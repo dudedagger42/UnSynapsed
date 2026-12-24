@@ -27,7 +27,7 @@ impl Libraries {
                 self.found = Some(done);
                 self.scan = None;
             } else {
-                caption(ui, "Looking for local macro libraries…");
+                caption(ui, tr("Looking for local macro libraries…"));
                 return None;
             }
         }
@@ -42,7 +42,7 @@ impl Libraries {
                             continue;
                         }
                         visible = true;
-                        let response = command(ui, &item.title);
+                        let response = command(ui, notice(&item.title));
                         if response.clicked() {
                             selected = Some(item.clone());
                         }
@@ -51,7 +51,7 @@ impl Libraries {
                                 ui.label(first.display().to_string());
                             }
                             if item.paths.len() > 1 {
-                                caption(ui, format!("{} files in this library", item.paths.len()));
+                                caption(ui, trf!("{0} files in this library", item.paths.len()));
                             }
                         });
                     }
@@ -59,20 +59,23 @@ impl Libraries {
                         caption(
                             ui,
                             if exclude.is_some() {
-                                "No other local libraries found."
+                                tr("No other local libraries found.")
                             } else {
-                                "No local macro libraries found."
+                                tr("No local macro libraries found.")
                             },
                         );
                     }
                 }
                 Some(Err(e)) => caption(
                     ui,
-                    format!("Could not check for installed libraries · {e:#}"),
+                    trf!(
+                        "Could not check for installed libraries · {0}",
+                        notice(format!("{e:#}"))
+                    ),
                 ),
                 None => {}
             }
-            refresh = ui.link("Scan again").clicked();
+            refresh = ui.link(tr("Scan again")).clicked();
         });
         if refresh {
             self.found = None;

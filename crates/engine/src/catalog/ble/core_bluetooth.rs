@@ -268,6 +268,20 @@ pub(super) struct Connection {
     family: Family,
     early: RefCell<Option<Vec<u8>>>,
 }
+// The Naga V3 Pro emits a status and sometimes a second notification
+// immediately after subscription. Neither can answer a command yet.
+fn settle_naga(events: &Receiver<Event>, input: &str) -> Result<()> {
+    for _ in 0..3 {
+        match events.recv_timeout(Duration::from_millis(120)) {
+            Err(mpsc::RecvTimeoutError::Timeout) => return Ok(()),
+            Ok(Event::Data(key, _)) if key == input => continue,
+            Ok(Event::Failure(message)) => bail!("{message}"),
+            _ => bail!("Unexpected Core Bluetooth event. Scan again."),
+        }
+    }
+    bail!("Unexpected pending Bluetooth notification")
+}
+
 impl Connection {
     pub(super) fn connect(target: &Target) -> Result<Self> {
         autoreleasepool(|_| {
@@ -317,6 +331,9 @@ impl Connection {
                 family,
                 early: RefCell::new(None),
             };
+            if pid == 0x00e9 {
+                settle_naga(&io.peer.central.events, &expected(input))?;
+            }
             if family == Family::Kitty {
                 io.pid = kitty_id(&io)?
             }
@@ -340,6 +357,27 @@ impl Connection {
         Ok(data)
     }
 }
+#[cfg(test)]
+#[test]
+fn naga_setup_only_consumes_startup_notifications() {
+    let (tx, rx) = mpsc::channel();
+    tx.send(Event::Data("input".into(), vec![1, 0, 0, 0, 0, 0, 0, 1]))
+        .unwrap();
+    tx.send(Event::Data("input".into(), vec![5])).unwrap();
+    settle_naga(&rx, "input").unwrap();
+    tx.send(Event::Data("other".into(), vec![5])).unwrap();
+    assert!(settle_naga(&rx, "input").is_err());
+    for _ in 0..3 {
+        tx.send(Event::Data("input".into(), vec![5])).unwrap();
+    }
+    assert!(settle_naga(&rx, "input").is_err());
+    tx.send(Event::Failure("disconnected")).unwrap();
+    assert_eq!(
+        settle_naga(&rx, "input").unwrap_err().to_string(),
+        "disconnected"
+    );
+}
+
 impl Channel for Connection {
     fn send(&self, data: &[u8]) -> Result<()> {
         self.peer.central.delegate.valid()?;

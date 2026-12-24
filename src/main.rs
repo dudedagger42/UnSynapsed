@@ -1,6 +1,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 mod audit;
 mod host;
+mod i18n;
 mod instance;
 mod recorder;
 mod soft;
@@ -62,10 +63,11 @@ fn main() -> eframe::Result {
     }
     let restart = matches!(args.as_slice(), [flag, _] if flag == "--after-update");
     let rollback = args == ["--update-failed"];
+    let opengl = cfg!(windows) && args == ["--opengl"];
     if restart && args[1] != update::CURRENT {
         return Ok(());
     }
-    if !args.is_empty() && !restart && !rollback {
+    if !args.is_empty() && !restart && !rollback && !opengl {
         #[cfg(windows)]
         unsafe {
             windows_sys::Win32::System::Console::AttachConsole(u32::MAX);
@@ -366,6 +368,13 @@ fn main() -> eframe::Result {
     let Some(mut instance) = instance::Instance::start(restart).map_err(app_error)? else {
         return Ok(());
     };
+    let desktop = ui::DesktopStartup::read();
+    #[cfg(windows)]
+    let renderer = desktop.renderer(opengl || rollback);
+    #[cfg(windows)]
+    let software = !opengl && renderer == eframe::Renderer::Glow && soft::renderer_is_software();
+    #[cfg(not(windows))]
+    let software = soft::renderer_is_software();
     let viewport = egui::ViewportBuilder::default()
         .with_title(APP_NAME)
         .with_inner_size([1280., 910.])
@@ -374,14 +383,16 @@ fn main() -> eframe::Result {
         .with_icon(ui::icon());
     let (install, staged) = std::sync::mpsc::channel();
     let create = |host: &host::Host| {
-        let app = ui::Window::create(|| ui::App::new(host, install, rollback, restart));
+        let app = ui::Window::create(|| ui::App::new(host, install, rollback, restart, desktop));
         instance.attach(host)?;
         Ok(app)
     };
-    if soft::renderer_is_software() {
+    if software {
         soft::run(viewport, create).map_err(app_error)?;
     } else {
         let options = eframe::NativeOptions {
+            #[cfg(windows)]
+            renderer,
             viewport,
             ..Default::default()
         };

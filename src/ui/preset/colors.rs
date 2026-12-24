@@ -24,12 +24,17 @@ fn parse_hex(text: &str) -> Option<[u8; 3]> {
 }
 
 pub(in crate::ui) fn static_color(ui: &mut Ui, current: Option<[u8; 3]>) -> Option<[u8; 3]> {
+    swatches(ui, current, "Static")
+}
+
+pub(super) fn swatches(ui: &mut Ui, current: Option<[u8; 3]>, label: &str) -> Option<[u8; 3]> {
     let id = ui.id().with("solid-hex");
     let mut choice = None;
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 6.;
-        ui.label("Static");
+        ui.label(tr(label));
         for (name, rgb @ [r, g, b]) in SWATCHES {
+            let name = tr(name);
             let (rect, response) = ui.allocate_exact_size(vec2(22., 22.), Sense::click());
             let selected = current == Some(rgb);
             response.widget_info(|| {
@@ -42,7 +47,15 @@ pub(in crate::ui) fn static_color(ui: &mut Ui, current: Option<[u8; 3]>) -> Opti
             }
             if response
                 .on_hover_cursor(CursorIcon::PointingHand)
-                .on_hover_text(format!("Static {name} · #{r:02X}{g:02X}{b:02X}"))
+                .on_hover_text(if label == "Static" {
+                    trf!(
+                        "Static {0} · #{1}",
+                        name,
+                        format_args!("{r:02X}{g:02X}{b:02X}")
+                    )
+                } else {
+                    format!("{} · {name} · #{r:02X}{g:02X}{b:02X}", tr(label))
+                })
                 .clicked()
             {
                 choice = Some(rgb);
@@ -76,7 +89,10 @@ pub(in crate::ui) fn static_color(ui: &mut Ui, current: Option<[u8; 3]>) -> Opti
         let enter = field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
         let parsed = parse_hex(&text);
         let set = ui
-            .add_enabled(parsed.is_some() && parsed != current, Button::new("Set"))
+            .add_enabled(
+                parsed.is_some() && parsed != current,
+                Button::new(tr("Set")),
+            )
             .clicked();
         if !escaped && (set || enter) && parsed.is_some() {
             choice = parsed;
@@ -91,6 +107,28 @@ pub(in crate::ui) fn static_color(ui: &mut Ui, current: Option<[u8; 3]>) -> Opti
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn swatch_titles_follow_the_language_without_changing_the_color() {
+        let ctx = Context::default();
+        for &language in Language::ALL {
+            language.activate();
+            configure_fonts(&ctx);
+            for title in ["Static", "Color 1", "Color 2"] {
+                let frame = crate::ui::offscreen_frame(&ctx, RawInput::default(), |ui| {
+                    assert_eq!(swatches(ui, Some([12, 34, 56]), title), None);
+                });
+                assert!(
+                    frame.shapes.iter().any(|shape| {
+                        matches!(&shape.shape, Shape::Text(t) if t.galley.text() == tr(title))
+                    }),
+                    "{} · {title}",
+                    language.code()
+                );
+            }
+        }
+        Language::English.activate();
+    }
+
     #[test]
     fn hex_requires_exactly_three_bytes() {
         assert_eq!(parse_hex(" #fF00c3 "), Some([255, 0, 195]));

@@ -13,10 +13,20 @@ impl Panel {
     /// The layout to stream for this timeline. A traveling effect on the
     /// whole device needs individual lights. A zone has only one color.
     pub(super) fn stream_layout(&self, t: &Timeline) -> Result<Option<u8>> {
-        if !t.reactive() {
-            return Ok(t.matrix_layout().or_else(|| self.spatial_layout(t)));
+        let saved = t.matrix_layout();
+        let reactive = t.reactive();
+        if !reactive && saved.is_none() {
+            return Ok(self.spatial_layout(t));
         }
         let product = PRODUCTS.get(&self.pid).context("Unknown lighting target")?;
+        // Keep the exact connected edition for the stream's periodic hardware checks.
+        let live = self.lighting_map().filter(|&(id, frames)| {
+            frames && saved.is_none_or(|s| layout::same_frame_map(product.model, s, id))
+        });
+        if !reactive {
+            let (id, _) = live.context("Check the lighting layout and live frame support")?;
+            return Ok(Some(id));
+        }
         ensure!(
             matches!(product.family, "Keyboard" | "Mouse" | "Laptop" | "Keypad")
                 && t.layers.iter().filter(|l| l.enabled()).all(|l| l
@@ -40,12 +50,11 @@ impl Panel {
                 return Ok(None);
             }
         }
-        let Some((id, true)) = self.lighting_map() else {
+        let Some((id, _)) = live else {
             bail!("Layered Reactive needs a per-key lighting layout");
         };
         ensure!(
-            matches!(product.family, "Keyboard" | "Keypad")
-                && t.matrix_layout().is_none_or(|layout| layout == id),
+            matches!(product.family, "Keyboard" | "Keypad"),
             "Select a keyboard or keypad with a matching per-key lighting layout"
         );
         let map = layout::find(product.model, id).context("Unknown keyboard layout")?;
@@ -323,6 +332,14 @@ mod tests {
                 assert_eq!(panel.stream_layout(&t)?, Some(id), "{pid:04X}.{id}");
                 let program = Program::Layers(t);
                 assert!(panel.supports(&program), "{pid:04X}.{id}");
+                for (edition, other) in layout::variants(p.model) {
+                    panel.map.as_mut().unwrap().id = edition;
+                    assert_eq!(
+                        panel.supports(&program),
+                        std::ptr::eq(map, other),
+                        "{pid:04X}.{id} on {edition}"
+                    );
+                }
                 panel.map = None;
                 assert!(!panel.supports(&program));
                 seen.insert(p.model);

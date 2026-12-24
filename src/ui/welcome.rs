@@ -139,7 +139,7 @@ impl Welcome {
         }
     }
 
-    fn show(&mut self, ctx: &Context, load_error: Option<&str>) -> Action {
+    fn show(&mut self, ctx: &Context, app: &mut App) -> Action {
         self.poll(ctx);
         if self.pending.is_none() && self.review.is_none() {
             ctx.input(|i| match i.raw.dropped_files.as_slice() {
@@ -164,17 +164,22 @@ impl Welcome {
             .backdrop_color(Color32::from_black_alpha(172))
             .show(ctx, |ui| {
                 ui.set_width((available.width() - 86.).clamp(270., 514.));
-                ui.horizontal(|ui| {
-                    let (icon, _) = ui.allocate_exact_size(Vec2::splat(38.), Sense::hover());
-                    ui.painter().circle_filled(icon.center(), 18., GREEN);
-                    text(ui, icon.center(), Align2::CENTER_CENTER, "US", 16., BLACK);
-                    ui.add_space(4.);
-                    ui.label(
-                        RichText::new(format!("Welcome to {}", crate::APP_NAME))
-                            .size(24.)
-                            .color(INK),
-                    );
-                });
+                // The modal blocks the toolbar. Let users correct the detected
+                // language before deciding whether to import anything.
+                let (header, _) =
+                    ui.allocate_exact_size(vec2(ui.available_width(), 38.), Sense::hover());
+                let icon = header.left_center() + vec2(19., 0.);
+                ui.painter().circle_filled(icon, 18., GREEN);
+                text(ui, icon, Align2::CENTER_CENTER, "US", 16., BLACK);
+                let picker = app.language_menu(ui, header.right_center());
+                let title = trf!("Welcome to {0}", crate::APP_NAME);
+                let start = header.left_center() + vec2(50., 0.);
+                let available_width = picker.left() - start.x - 10.;
+                let size = (24. * available_width / text_width(ui, &title, 24.)).clamp(14., 24.);
+                let galley = input_line(ui, &title, size, available_width, INK);
+                ui.painter()
+                    .galley(start - vec2(0., galley.size().y / 2.), galley, INK);
+                let load_error = app.load_error.as_deref();
                 ui.add_space(12.);
                 let mut allow = false;
                 ScrollArea::vertical()
@@ -196,13 +201,13 @@ impl Welcome {
         let mut allow = false;
         if let Some(review) = &mut self.review {
             if !review.pending() && review.before == review.after {
-                heading(ui, "No new changes");
-                ui.label(
+                heading(ui, tr("No new changes"));
+                ui.label(tr(
                     "Your local library is unchanged. Check the details below for skipped items.",
-                );
+                ));
             } else {
-                heading(ui, "Review your import");
-                ui.label("Only your local library will change. Your devices and the original files will stay as they are.");
+                heading(ui, tr("Review your import"));
+                ui.label(tr("Only your local library will change. Your devices and the original files will stay as they are."));
             }
             ui.add_space(8.);
             Frame::new()
@@ -216,45 +221,51 @@ impl Welcome {
         } else if self.pending.is_some() {
             ui.horizontal(|ui| {
                 ui.spinner();
-                ui.label("Checking profiles and macros…");
+                ui.label(tr("Checking profiles and macros…"));
             });
-            caption(ui, "Nothing has been saved yet.");
+            caption(ui, tr("Nothing has been saved yet."));
         } else if let Some(source) = &self.selected {
-            ui.label(format!("Import macros from {}?", source.title));
+            ui.label(trf!("Import macros from {0}?", notice(&source.title)));
             caption(
                 ui,
-                "Review the macros before saving them locally. Device settings and the original library stay unchanged.",
+                tr(
+                    "Review the macros before saving them locally. Device settings and the original library stay unchanged.",
+                ),
             );
-            if ui.link("Choose another source").clicked() {
+            if ui.link(tr("Choose another source")).clicked() {
                 self.selected = None;
                 self.error = None;
             }
             allow = self.selected.is_some() && load_error.is_none();
         } else {
-            ui.label("Import device profiles from Synapse 4 or bring in macros from another app.");
+            ui.label(tr(
+                "Import device profiles from Synapse 4 or bring in macros from another app.",
+            ));
             ui.add_space(10.);
             self.choose_source(ui);
             ui.add_space(9.);
             option(
                 ui,
                 &mut self.profiles,
-                "Device profiles",
-                "Settings, button assignments and the macros they use.",
+                tr("Device profiles"),
+                tr("Settings, button assignments and the macros they use."),
             );
             ui.add_space(6.);
             option(
                 ui,
                 &mut self.macros,
-                "Macros",
-                "Supported macros, including their names and delays.",
+                tr("Macros"),
+                tr("Supported macros, including their names and delays."),
             );
             ui.add_space(10.);
             caption(
                 ui,
-                "Review skipped items before saving. Matching profiles can gain missing settings. Conflicting edits are kept in separate copies.",
+                tr(
+                    "Review skipped items before saving. Matching profiles can gain missing settings. Conflicting edits are kept in separate copies.",
+                ),
             );
             ui.separator();
-            ui.label("Other installed macro libraries");
+            ui.label(tr("Other installed macro libraries"));
             if let Some(source) = self.libraries.choose(ui, self.detected.as_deref()) {
                 self.browser.close();
                 self.error = None;
@@ -266,7 +277,7 @@ impl Welcome {
         }
         if let Some(error) = load_error.or(self.error.as_deref()) {
             ui.add_space(8.);
-            ui.colored_label(Color32::from_rgb(255, 178, 105), error);
+            ui.colored_label(Color32::from_rgb(255, 178, 105), notice(error));
         }
         allow
     }
@@ -278,16 +289,16 @@ impl Welcome {
                 if command(
                     ui,
                     if self.pending.is_some() {
-                        "Cancel"
+                        tr("Cancel")
                     } else {
-                        "Back"
+                        tr("Back")
                     },
                 )
                 .clicked()
                 {
                     action = Action::Back;
                 }
-            } else if command(ui, "Skip for now").clicked() {
+            } else if command(ui, tr("Skip for now")).clicked() {
                 action = Action::Skip;
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -295,23 +306,23 @@ impl Welcome {
                     if review.pending() {
                         if primary(
                             ui,
-                            "Update preview",
+                            tr("Update preview"),
                             can_save && self.error.is_none() && review.can_refresh(),
                         ) {
                             action = Action::Refresh;
                         }
                     } else if review.before == review.after {
-                        if primary(ui, "Done", true) {
+                        if primary(ui, tr("Done"), true) {
                             action = Action::Done;
                         }
                     } else if primary(
                         ui,
-                        "Import",
+                        tr("Import"),
                         can_save && self.error.is_none() && review.can_save(),
                     ) {
                         action = Action::Save;
                     }
-                } else if self.pending.is_none() && primary(ui, "Review import", allow) {
+                } else if self.pending.is_none() && primary(ui, tr("Review import"), allow) {
                     action = Action::Read;
                 }
             });
@@ -322,15 +333,15 @@ impl Welcome {
     fn choose_source(&mut self, ui: &mut Ui) {
         if let Some(path) = &self.detected {
             ui.horizontal_wrapped(|ui| {
-                ui.colored_label(GREEN, "Synapse 4 database found")
+                ui.colored_label(GREEN, tr("Synapse 4 database found"))
                     .on_hover_text(path.display().to_string());
                 ui.separator();
                 if ui
                     .link(
                         RichText::new(if self.manual {
-                            "Use detected database"
+                            tr("Use detected database")
                         } else {
-                            "Use a backup"
+                            tr("Use a backup")
                         })
                         .underline(),
                     )
@@ -342,12 +353,12 @@ impl Welcome {
                 }
             });
         } else {
-            caption(ui, "No local Synapse 4 database detected.");
+            caption(ui, tr("No local Synapse 4 database detected."));
         }
         if self.manual {
             caption(
                 ui,
-                "Drop a copied database, macro file or folder here, or paste its path.",
+                tr("Drop a copied database, macro file or folder here, or paste its path."),
             );
             if self.browser.import_row(ui, &mut self.path) {
                 self.error = None;
@@ -377,7 +388,7 @@ impl App {
         let Some(mut dialog) = self.welcome.take() else {
             return;
         };
-        match dialog.show(ctx, self.load_error.as_deref()) {
+        match dialog.show(ctx, self) {
             Action::None => {}
             Action::Read => {
                 dialog.read(&self.library, route(self.pid).model);
@@ -474,6 +485,7 @@ mod tests {
             std::thread::yield_now();
         }
         assert!(setup.error.is_none(), "{:?}", setup.error);
+        let mut app = App::workspace(&ctx);
         let mut frame = |events| {
             crate::ui::offscreen_frame(
                 &ctx,
@@ -483,7 +495,7 @@ mod tests {
                     ..Default::default()
                 },
                 |ui| {
-                    assert!(setup.show(ui.ctx(), None) == Action::None);
+                    assert!(setup.show(ui.ctx(), &mut app) == Action::None);
                 },
             )
         };
@@ -564,6 +576,7 @@ mod tests {
             error: None,
         };
         let ctx = Context::default();
+        let mut app = App::workspace(&ctx);
         let mut frame = |events| {
             let mut action = Action::None;
             let output = crate::ui::offscreen_frame(
@@ -573,7 +586,7 @@ mod tests {
                     events,
                     ..Default::default()
                 },
-                |ui| action = welcome.show(ui.ctx(), None),
+                |ui| action = welcome.show(ui.ctx(), &mut app),
             );
             assert!(action == Action::None);
             output

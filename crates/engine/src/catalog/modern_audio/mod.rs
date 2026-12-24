@@ -7,7 +7,10 @@ use crate::{
     link::Transport,
 };
 use anyhow::{Context, Result, bail, ensure};
-use std::{thread, time::Duration};
+use std::{
+    thread,
+    time::{Duration, Instant},
+};
 
 mod haptics;
 #[cfg(test)]
@@ -68,6 +71,21 @@ pub(super) fn model(pid: u16) -> Option<Model> {
 
 pub(in crate::catalog) fn earbuds(pid: u16) -> bool {
     model(pid).is_some_and(|m| matches!(m.kind, Kind::Earbuds | Kind::Kuromi))
+}
+
+// Windows exposes a path per HID collection. The V4 Pro hub keeps both
+// report 02 (settings) and 0a (pictures) on FF00:1. Its cable and the
+// other protocolAudio headsets below use FF14:1 for report 02.
+// USB descriptors in openrazer/openrazer#2960, #2961, #2298, #2974,
+// #2699, #2567, #2733 and #2953.
+#[cfg(windows)]
+pub(super) fn output_usage(pid: u16) -> Option<(u16, u16)> {
+    use Kind::*;
+    match model(pid)?.kind {
+        BilliePro if pid == oled::RECEIVER => Some((0xff00, 1)),
+        BilliePro | Billie | Bastet | Odessa | Valkyrie => Some((0xff14, 1)),
+        _ => None,
+    }
 }
 
 pub(in crate::catalog) fn headset_power(pid: u16) -> bool {
@@ -139,9 +157,9 @@ pub(in crate::catalog) fn headset_controls(pid: u16, variant: &str) -> Result<Ve
 
 type Frame = [u8; 64];
 
-pub(in crate::catalog) fn validate_display(sent: &Frame, wire: &Frame) -> Result<usize> {
+pub(in crate::catalog) fn validate_display(sent: &Frame, wire: &Frame, width: u8) -> Result<usize> {
     ensure!(
-        wire[3..6] == [0; 3]
+        wire[..6] == [2, 2, 96, 0, 0, 0]
             && wire[7..9] == sent[7..9]
             && wire[63] == 0
             && (wire[62] == 0 || wire[62] == xor(&wire[..62])),
@@ -154,23 +172,28 @@ pub(in crate::catalog) fn validate_display(sent: &Frame, wire: &Frame) -> Result
             count == 0 || (wire[6] == sent[6] && wire[9..9 + count] == sent[9..9 + count]),
             "Invalid OLED acknowledgement"
         );
+        return Ok(count);
     }
-    Ok(count)
+    // The Pro hub can echo the GET request length, e.g. 0 for brightness
+    // or 2 for a slot key followed by the 20-byte content identifier.
+    // RGBLizard/razer-kraken-v4-pro-linux, captures/oled-custom-upload.
+    ensure!(
+        width <= 53 && (wire[6] == width || wire[6] == sent[6]),
+        "Invalid OLED response size"
+    );
+    Ok(width.into())
 }
 fn decode_oled(s: Setting, sent: &Frame, wire: &Frame) -> Result<u16> {
-    let count = validate_display(sent, wire)?;
+    validate_display(sent, wire, if s == Setting::Dial { 1 } else { 9 })?;
     if sent[8] < 128 {
         return Ok(0);
     }
     if s == Setting::Dial {
-        ensure!(
-            count == 1 && s.accepts(wire[9].into()),
-            "Unknown OLED dial mode"
-        );
+        ensure!(s.accepts(wire[9].into()), "Unknown OLED dial mode");
         return Ok(wire[9].into());
     }
     ensure!(
-        count == 9 && wire[9..18].iter().all(|&b| b <= 1),
+        wire[9..18].iter().all(|&b| b <= 1),
         "Unexpected OLED dial mode list"
     );
     let mask = wire[9..18]
@@ -198,6 +221,7 @@ enum Request {
     Balance,
     Indicator,
     Brightness,
+    ChromaEnabled,
     Silence,
     Timeout,
 }
@@ -301,9 +325,7 @@ impl Model {
                 (Balance, (op == 100).then_some(v.into()))
             }
             [1, 24, 0x86, 1, 0, 0] if noise::modern(self.pid) => (Cancellation, None),
-            [3, 24, 6, 1, state, level]
-                if noise::modern(self.pid) && noise::valid(state, level) =>
-            {
+            [3, 24, 6, 1, state, level] if noise::writable(self.pid, state, level) => {
                 (Cancellation, Some(u16::from_be_bytes([state, level])))
             }
             [n, 24, op, 1, i, on]
@@ -364,6 +386,14 @@ impl Model {
         wire[0] = self.report_id();
         let set = value.is_some();
         let raw = value.unwrap_or_default();
+        // The V4 Pro hub can answer its local 0x20 even when the headset
+        // has moved to USB. Probe the forwarded endpoint itself. The dock
+        // explicitly returns 0xff for 0x21 when the radio link is down.
+        // https://github.com/Sebax95/Razer-Kraken-V4-Pro-Battery-Detector-Linux#protocol
+        let cmd = match cmd {
+            Connected if self.pid == oled::RECEIVER => Battery,
+            other => other,
+        };
         if self.v4() {
             // rzDevice40 uses bits 5..7 for the target. Airoha overrides
             // the entire transaction ID, including its low five bits.
@@ -433,7 +463,7 @@ impl Model {
                 Dnd if set => [2, 24, 5, 1, lo, 0],
                 Dnd => [1, 24, 133, 1, 0, 0],
                 Brightness => [3, 15, if set { 4 } else { 132 }, 1, 0, lo],
-                Indicator | Display(_) | Balance => unreachable!(),
+                Indicator | Display(_) | Balance | ChromaEnabled => unreachable!(),
             };
             wire[6..12].copy_from_slice(&args);
             wire[62] = xor(&wire[3..62]);
@@ -497,6 +527,10 @@ impl Model {
                 Connected => 32,
                 Battery => 33,
                 Charging => 42,
+                // AudioBillieT1 and AudioValkyrie select module 60391
+                // (5c/dc). BillieT2 and Bastet select 56555 (e5/e4).
+                // The common SET path sets the high bit for 5c.
+                Balance if matches!(self.kind, Kind::BilliePro | Kind::Valkyrie) => 0x5c,
                 Balance => {
                     if set {
                         228
@@ -514,6 +548,7 @@ impl Model {
                 Dnd => 39,
                 Indicator => 102,
                 Brightness => 65,
+                ChromaEnabled => 67,
                 Timeout => 44,
                 Silence | MicrophoneJack | Display(_) => unreachable!(),
             };
@@ -522,6 +557,11 @@ impl Model {
                 wire[10] |= 128;
                 wire[12] = 2;
                 wire[13..15].copy_from_slice(&raw.to_be_bytes());
+                // 101B has four ANC levels. Ambient takes a fixed argument
+                // but reads back the retained ANC level, even in Ambient.
+                if self.pid == 0x101b && wire[13] == noise::AMBIENT {
+                    wire[14] = 1;
+                }
             } else if let Prompt(index) = cmd {
                 // protocolAudio includes the index in both directions.
                 wire[6] += 1;
@@ -545,6 +585,41 @@ impl Model {
         wire
     }
 
+    // protocolAudio wraps a second command in class 0. The outer reply
+    // can be 00 or 80. Neither replaces the inner 01 response role.
+    // https://github.com/Sapd/HeadsetControl/pull/587
+    // https://github.com/openrazer/openrazer/pull/2974
+    // https://github.com/RGBLizard/razer-kraken-v4-pro-linux/blob/main/docs/PROTOCOL.md
+    fn audio_reply(self, sent: &Frame, wire: &Frame, count: u8) -> Result<()> {
+        // V2 HyperSpeed wired firmware 1.7 identifies itself as the
+        // headset even though requests on the cable are addressed locally.
+        let wired = self.pid == 0x56e && sent[9] == 0 && wire[8..10] == [0x80, 0x80];
+        ensure!(
+            wire[..8] == [self.report_id(), 2, sent[2], 0, 0, 0, 4 + count, 0]
+                && matches!(wire[8], 0 | 0x80)
+                && (wire[9] == sent[9] || wired)
+                && wire[10..13] == [sent[10], 1, count]
+                && wire[63] == 0,
+            "Unexpected headset response header for {:04X} command {:02X}",
+            self.pid,
+            sent[10]
+        );
+        // Some marked replies omit the report ID from the XOR. The
+        // BlackShark V3 family always includes it.
+        let sum = xor(&wire[..62]);
+        ensure!(
+            wire[62] == sum
+                || wire[8] == 0x80
+                    && matches!(
+                        self.kind,
+                        Kind::BilliePro | Kind::Billie | Kind::Bastet | Kind::Odessa
+                    )
+                    && wire[62] == sum ^ wire[0],
+            "Invalid headset checksum"
+        );
+        Ok(())
+    }
+
     fn decode(self, cmd: Request, sent: &Frame, wire: &Frame) -> Result<u16> {
         use Request::*;
         ensure!(
@@ -555,14 +630,10 @@ impl Model {
             return decode_oled(s, sent, wire);
         }
         if let Display(field) = cmd {
-            let count = validate_display(sent, wire)?;
+            let count = validate_display(sent, wire, field.width(oled::RECEIVER))?;
             if sent[8] < 128 {
                 return Ok(0);
             }
-            ensure!(
-                count == usize::from(field.width(oled::RECEIVER)),
-                "Invalid OLED response size"
-            );
             field.decode(oled::RECEIVER, &wire[9..9 + count])?;
             return Ok(if count == 1 {
                 u16::from(wire[9])
@@ -570,12 +641,8 @@ impl Model {
                 u16::from_be_bytes([wire[9], wire[10]])
             });
         }
-        let start = if self.v4() { 3 } else { 0 };
-        ensure!(
-            wire[62] == xor(&wire[start..62]),
-            "Invalid headset checksum"
-        );
         let data = if self.v4() {
+            ensure!(wire[62] == xor(&wire[3..62]), "Invalid headset checksum");
             ensure!(
                 wire[3..6] == [0, 0, 0] && wire[7..9] == sent[7..9] && wire[6] <= 53,
                 "Invalid protocol 4.0 reply"
@@ -622,12 +689,18 @@ impl Model {
                 _ => bail!("Invalid audio selector or length"),
             }
         } else if cmd == Cancellation {
+            // The BlackShark V3 Pro PS receiver acknowledges SET with a
+            // status, not the two-byte GET payload. Verify the mode and
+            // retained level with the regular readback after a change.
+            // https://github.com/cunningorb/windows-headset-control/blob/main/docs/device-research.md
+            if self.pid == 0x101b && sent[10] == 0x92 && wire[12] == 1 {
+                self.audio_reply(sent, wire, 1)?;
+                ensure!(wire[13] == 0, "Headset rejected the command");
+                return Ok(0);
+            }
+            self.audio_reply(sent, wire, 2)?;
             let [state, level] = [wire[13], wire[14]];
-            ensure!(
-                wire[3..13] == [0, 0, 0, 6, 0, 0, sent[9], sent[10], 1, 2]
-                    && noise::valid(state, level),
-                "Unexpected ANC reply"
-            );
+            ensure!(noise::valid(state, level), "Unexpected ANC reply");
             if sent[10] & 128 != 0 {
                 ensure!(
                     wire[13..15] == sent[13..15],
@@ -638,22 +711,26 @@ impl Model {
             return Ok(u16::from_be_bytes([state, level]));
         } else if let Prompt(index) = cmd {
             let set = sent[10] & 128 != 0;
-            let count = if set { 1 } else { 2 };
-            ensure!(
-                wire[3..13] == [0, 0, 0, 4 + count, 0, 0, sent[9], sent[10], 1, count],
-                "Unexpected audio prompt reply"
-            );
+            self.audio_reply(sent, wire, if set { 1 } else { 2 })?;
             if set {
+                ensure!(wire[13] == 0, "Headset rejected the command");
                 return Ok(0);
             }
             ensure!(wire[13] == index, "Unexpected voice prompt index");
             &wire[14..15]
+        } else if cmd == Connected && self.receiver && sent[10] == 0x20 && wire[12] == 2 {
+            // protocolAudio can return a second status byte. Only the
+            // first is the receiver link (AudioValkyrieDongle, chunk 2715).
+            // https://github.com/cunningorb/windows-headset-control/blob/main/docs/device-research.md
+            self.audio_reply(sent, wire, 2)?;
+            ensure!(wire[14] <= 1, "Unexpected headset response");
+            &wire[13..14]
         } else {
-            ensure!(
-                wire[3..10] == [0, 0, 0, 5, 0, 0, sent[9]] && wire[10..13] == [sent[10], 1, 1],
-                "Unexpected headset response header"
-            );
+            self.audio_reply(sent, wire, 1)?;
             if sent[6] == 5 {
+                if matches!(self.kind, Kind::BilliePro | Kind::Valkyrie | Kind::Odessa) {
+                    ensure!(wire[13] == 0, "Headset rejected the command");
+                }
                 return Ok(0);
             }
             &wire[13..14]
@@ -661,10 +738,14 @@ impl Model {
         let b = data[0];
         match cmd {
             Assign(s) if s.accepts(b.into()) => Ok(b.into()),
+            Connected if self.pid == oled::RECEIVER && b <= 100 => Ok(1),
+            Connected if self.pid == oled::RECEIVER && b == 0xff => Ok(0),
             Connected if b <= 1 => Ok(b.into()),
             Battery if b <= 100 => Ok(b.into()),
             Charging if self.kind == Kind::Airoha && matches!(b, 4 | 5) => Ok(b.into()),
-            Charging | Dnd | Silence | SideSwitch | Prompt(_) if b <= 1 => Ok(b.into()),
+            Charging | Dnd | Silence | SideSwitch | Prompt(_) | ChromaEnabled if b <= 1 => {
+                Ok(b.into())
+            }
             Listening(f) if f.decode(b).is_some() => Ok(b.into()),
             Balance if b <= 20 => Ok(b.into()),
             SideLevel if b <= 15 => Ok(b.into()),
@@ -685,6 +766,126 @@ enum Device {
 }
 #[cfg(not(target_os = "macos"))]
 type Device = hidapi::HidDevice;
+
+// During OLED transfers the Kraken V4 Pro hub can also send unsolicited
+// audio reports. Only discard known role-2 notifications. A role-1 report
+// (even for the same command) can belong to another controller.
+// Sebax95's RF status trace and RGBLizard's captures/F-knob.in.txt.
+pub(in crate::catalog) fn dock_status(frame: &[u8]) -> bool {
+    frame.len() == 64
+        && frame[..6] == [2, 2, 96, 0, 0, 0]
+        && matches!(
+            frame[6..13],
+            [6, 0, 128, 128, 0x20, 2, 2] // radio link
+                | [5, 0, 0, 128, 0x21 | 0x55, 2, 1] // battery or microphone
+                | [5, 0, 128, 128, 0x13 | 0x19, 2, 1] // EQ or sidetone knob
+        )
+}
+
+impl Model {
+    // Synapse product 1383, mw/6640, _getElectronTransferInResultGeneral:
+    // match the transaction and inner opcode/direction before interpreting
+    // the payload. A report can arrive between any OUT and its interrupt IN.
+    // Only repeat reads, never the command. Decode still validates the full
+    // matching reply, including negative status, length, target and checksum.
+    fn interrupt_reply(
+        self,
+        sent: &Frame,
+        mut read: impl FnMut(&mut Frame, i32) -> Result<usize>,
+    ) -> Result<Frame> {
+        let deadline = Instant::now() + Duration::from_millis(400);
+        for _ in 0..32 {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            let mut wire = [0; 64];
+            let n = read(&mut wire, left.as_millis().max(1) as i32)?;
+            if n == 0 {
+                break;
+            }
+            if wire[0] != sent[0] {
+                continue;
+            }
+            ensure!(n == wire.len(), "Incomplete audio report");
+            if wire[2] != sent[2] {
+                continue;
+            }
+            if self.v4() || sent[7] == 23 {
+                if wire[7..9] != sent[7..9] {
+                    continue;
+                }
+            } else if wire[10] != sent[10]
+                || wire[11] == 2
+                || sent[7..9] == [22, 95] && sent[10] == 0x8c && wire[12] != sent[11]
+            {
+                // protocolAudio uses 0 for requests, 1 for responses and
+                // 2 for events, including events with the very same opcode.
+                // Haptic dial changes can also look like a different 8c reply.
+                continue;
+            }
+            return Ok(wire);
+        }
+        bail!("Unexpected headset input. Close other controllers and read again")
+    }
+}
+
+// Billie T1 has one brightness register and a separate Chroma switch.
+// Synapse turns the lamps off with C3 00, C1 01. C1 alone cannot wake
+// them. This concerns the headset LEDs only, never the hub display.
+// https://github.com/RGBLizard/razer-kraken-v4-pro-linux/blob/main/captures/D-lighting.cmds.txt
+fn kraken_brightness(
+    value: Option<u16>,
+    mut exchange: impl FnMut(Request, Option<u16>) -> Result<u16>,
+) -> Result<u16> {
+    use Request::{Brightness, ChromaEnabled};
+    let was_on = exchange(ChromaEnabled, None)?;
+    let Some(raw) = value else {
+        return if was_on == 0 {
+            Ok(0)
+        } else {
+            exchange(Brightness, None)
+        };
+    };
+    let old = exchange(Brightness, None)?;
+    let on = u16::from(raw != 0);
+    let level = raw.max(1);
+    if was_on != on {
+        let sent = exchange(ChromaEnabled, Some(on));
+        if exchange(ChromaEnabled, None)? != on {
+            sent?;
+            bail!("Brightness was not confirmed");
+        }
+        let current = exchange(Brightness, None)?;
+        ensure!(
+            current == old || current == level,
+            "Lighting changed during verification"
+        );
+        if current == level {
+            return Ok(0);
+        }
+    }
+    let sent = exchange(Brightness, Some(level));
+    let current = exchange(Brightness, None)?;
+    ensure!(
+        exchange(ChromaEnabled, None)? == on,
+        "Lighting changed during verification"
+    );
+    if current == level {
+        return Ok(0);
+    }
+    // Revert only our own switch transition, never another controller's
+    // level. Do not resend the original write on a lost acknowledgement.
+    if was_on != on && current == old {
+        let restore = exchange(ChromaEnabled, Some(was_on));
+        if exchange(ChromaEnabled, None)? != was_on {
+            restore?;
+            bail!("Lighting changed during verification");
+        }
+    }
+    sent?;
+    bail!("Brightness was not confirmed")
+}
 
 struct Headset {
     model: Model,
@@ -741,7 +942,9 @@ impl Headset {
                 self.device.write(sent)? == sent.len(),
                 "Incomplete audio output"
             );
-            self.device.read_timeout(&mut wire, 400)?
+            return self
+                .model
+                .interrupt_reply(sent, |buf, ms| Ok(self.device.read_timeout(buf, ms)?));
         };
         #[cfg(target_os = "macos")]
         let n = match &self.device {
@@ -752,7 +955,9 @@ impl Headset {
             }
             Device::Interrupt(d) => {
                 ensure!(d.write(sent)? == sent.len(), "Incomplete audio output");
-                d.read_timeout(&mut wire, 400)?
+                return self
+                    .model
+                    .interrupt_reply(sent, |buf, ms| d.read_timeout(buf, ms));
             }
         };
         ensure!(n == wire.len(), "Incomplete audio report");
@@ -767,13 +972,28 @@ impl Model {
         mut exchange: impl FnMut(Request, Option<u16>) -> Result<u16>,
     ) -> Result<[u8; 90]> {
         let (cmd, value) = self.parse(p)?;
-        if self.receiver {
+        // The OLED and dial belong to the USB hub, even while the headset
+        // is cabled or off. Battery and charging are themselves direct
+        // read-only queries. Never gate any of these on a separate probe.
+        let independent = self.pid == oled::RECEIVER
+            && matches!(
+                cmd,
+                Request::Display(_)
+                    | Request::Assign(Setting::Dial | Setting::Cycle)
+                    | Request::Battery
+                    | Request::Charging
+            );
+        if self.receiver && !independent {
             ensure!(
                 exchange(Request::Connected, None)? == 1,
                 "Headset not connected"
             );
         }
-        let result = exchange(cmd, value)?;
+        let result = if self.kind == Kind::BilliePro && cmd == Request::Brightness {
+            kraken_brightness(value, exchange)?
+        } else {
+            exchange(cmd, value)?
+        };
         let mut reply = *p;
         reply[0] = 2;
         if value.is_none() {
@@ -900,11 +1120,7 @@ impl Model {
         sent[10] = 2;
         sent[62] = xor(&sent[..62]);
         let wire = transfer(&sent)?;
-        ensure!(
-            wire[..13] == [sent[0], 2, 96, 0, 0, 0, 28, 0, 0, 0, 2, 1, 24]
-                && wire[62] == xor(&wire[..62]),
-            "Invalid local firmware reply"
-        );
+        self.audio_reply(&sent, &wire, 24)?;
         // Synapse findMaxVersion compares each component's four numeric
         // parts in order. Never substitute a default for an empty list.
         let version = wire[13..37].chunks_exact(4).max().unwrap();
@@ -1000,12 +1216,8 @@ impl Model {
             return Ok(reply);
         }
         let (op, _, size) = self.eq_inner(p)?;
-        ensure!(
-            wire[..3] == [self.report_id(), 2, sent[2]]
-                && wire[62] == xor(&wire[..62])
-                && wire[3..13] == [0, 0, 0, 4 + size as u8, 0, 0, sent[9], op, 1, size as u8],
-            "Headset equalizer response does not match"
-        );
+        ensure!(op == sent[10], "Unexpected headset EQ header");
+        self.audio_reply(sent, wire, size as u8)?;
         let mut reply = *p;
         reply[0] = 2;
         reply[8..88].fill(0);
@@ -1013,6 +1225,9 @@ impl Model {
             reply[8..8 + size].copy_from_slice(&wire[13..13 + size]);
             size as u8
         } else {
+            if matches!(self.kind, Kind::BilliePro | Kind::Valkyrie | Kind::Odessa) {
+                ensure!(wire[13] == 0, "Headset rejected the command");
+            }
             0
         };
         reply[88] = xor(&reply[2..88]);

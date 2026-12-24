@@ -1,6 +1,6 @@
-//! Synapse 2.5 USB controls for the Esther, Marci T2H and Fiver V2
-//! manifests. No Bluetooth, haptic playback, device-mode or fan commands.
-use super::{Link, Value};
+//! USB intensity and gain controls for haptic devices, and enclosure
+//! brightness. No haptic playback, device-mode or fan commands.
+use super::{Link, Value, vibration};
 use anyhow::{Context, Result, bail, ensure};
 
 // Freyja represents off and six gain steps with one global 16-bit gain.
@@ -51,6 +51,18 @@ pub(super) fn write(link: &mut Link, value: Value) -> Result<()> {
         }
         0x567 | 0x568 | 0x59f if enabled == (level != 0) && level <= 6 => {
             link.request(31, 22, 37, 2, &[u8::from(enabled), level])?;
+            // Synapse follows the Pro intensity command (8a) with the
+            // current perception volume (8c/09). Do not copy the capture's
+            // 67% over the user's independent gain. If firmware can't
+            // report that control, leave it alone and verify intensity
+            // through the usual caller readback. The V4 X has no gain.
+            // RGBLizard/razer-kraken-v4-pro-linux, captures/C-haptics.cmds.txt
+            if matches!(link.pid, 0x567 | 0x568)
+                && let Ok(gain) = vibration::gain(link)
+            {
+                vibration::set_gain(link, gain)?;
+                ensure!(vibration::gain(link)? == gain, "Haptics setting changed");
+            }
         }
         0xf66 | 0xf6d if (1..=6).contains(&level) => {
             link.request(
@@ -267,6 +279,27 @@ pub(super) mod tests {
             assert!(Zone::LowerBack.write(&mut script(pid, &[]), 0).is_err());
         }
         Ok(())
+    }
+
+    #[test]
+    fn pro_intensity_reapplies_only_the_reported_gain_and_verifies_both_controls() -> Result<()> {
+        const OLD: Step = (&[0, 22, 165], &[1, 4]);
+        const SET: Step = (&[2, 22, 37, 1, 6], &[]);
+        const NEW: Step = (&[0, 22, 165], &[1, 6]);
+        const GET_GAIN: Step = (&[0, 22, 137], &[33]);
+        const APPLY: Step = (&[1, 22, 9, 33], &[]);
+        let change = |pid, steps: &[Step]| {
+            Control::Haptics.change(&mut script(pid, steps), haptics(true, 4), haptics(true, 6))
+        };
+        for pid in [0x567, 0x568] {
+            change(pid, &[OLD, SET, GET_GAIN, APPLY, GET_GAIN, NEW])?;
+            // A failed or unknown reading must never cause a default write.
+            change(pid, &[OLD, SET, (GET_GAIN.0, &[19]), NEW])?;
+            assert!(change(pid, &[OLD, SET, GET_GAIN, APPLY, (GET_GAIN.0, &[50])]).is_err());
+            assert!(change(pid, &[OLD, SET, GET_GAIN, APPLY, GET_GAIN, OLD]).is_err());
+            assert!(change(pid, &[NEW]).is_err());
+        }
+        change(0x59f, &[OLD, SET, NEW])
     }
 
     #[test]

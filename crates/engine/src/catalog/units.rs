@@ -346,6 +346,8 @@ pub fn node(pid: u16, id: &str) -> bool {
 
 #[cfg(target_os = "linux")]
 pub mod access;
+#[cfg(target_os = "linux")]
+pub(crate) mod feature;
 
 #[cfg(not(target_os = "macos"))]
 pub(crate) fn open_hid(d: &hidapi::DeviceInfo, api: &hidapi::HidApi) -> Result<hidapi::HidDevice> {

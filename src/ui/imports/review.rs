@@ -256,10 +256,12 @@ impl Change {
             .collect::<Vec<_>>();
         if !rows.is_empty() {
             let mut changed = false;
-            ui.strong("Macros with matching actions");
+            ui.strong(tr("Macros with matching actions"));
             caption(
                 ui,
-                "Keep each name or reuse a matching macro. Only imported calls and assignments follow your choice.",
+                tr(
+                    "Keep each name or reuse a matching macro. Only imported calls and assignments follow your choice.",
+                ),
             );
             // A library can include thousands of matching keyboard shortcuts.
             // Lay out just the current page of variable-height match rows.
@@ -269,14 +271,14 @@ impl Change {
             if pages > 1 {
                 ui.horizontal_wrapped(|ui| {
                     if ui
-                        .add_enabled(self.match_page > 0, Button::new("Previous"))
+                        .add_enabled(self.match_page > 0, Button::new(tr("Previous")))
                         .clicked()
                     {
                         self.match_page -= 1;
                     }
-                    ui.label(format!("{} of {pages}", self.match_page + 1));
+                    ui.label(trf!("{0} of {1}", self.match_page + 1, pages));
                     if ui
-                        .add_enabled(self.match_page + 1 < pages, Button::new("Next"))
+                        .add_enabled(self.match_page + 1 < pages, Button::new(tr("Next")))
                         .clicked()
                     {
                         self.match_page += 1;
@@ -292,7 +294,7 @@ impl Change {
                 ui.push_id(&row.incoming, |ui| {
                     let chosen = self.choices.0.get(&row.incoming).cloned();
                     if ui
-                        .radio(chosen.is_none(), format!("Keep “{}”", row.incoming))
+                        .radio(chosen.is_none(), trf!("Keep “{0}”", row.incoming))
                         .clicked()
                     {
                         changed |= self.choices.0.remove(&row.incoming).is_some();
@@ -302,7 +304,7 @@ impl Change {
                             if ui
                                 .radio(
                                     chosen.as_ref() == Some(candidate),
-                                    format!("Reuse “{candidate}”"),
+                                    trf!("Reuse “{0}”", candidate),
                                 )
                                 .clicked()
                             {
@@ -316,15 +318,15 @@ impl Change {
                     if row.candidates.len() > 3 {
                         ComboBox::from_id_salt("reuse")
                             .selected_text(chosen.as_ref().map_or_else(
-                                || format!("Reuse a matching macro ({})", row.candidates.len()),
-                                |n| format!("Reuse “{n}”"),
+                                || trf!("Reuse a matching macro ({0})", row.candidates.len()),
+                                |n| trf!("Reuse “{0}”", n),
                             ))
                             .show_ui(ui, candidates);
                     } else {
                         candidates(ui);
                     }
                     if row.references.is_empty() {
-                        caption(ui, "No imported assignments or calls.");
+                        caption(ui, tr("No imported assignments or calls."));
                     } else {
                         for label in &row.references {
                             caption(ui, label);
@@ -341,13 +343,15 @@ impl Change {
             ui.separator();
         }
         if let Some(error) = &self.invalid {
-            ui.colored_label(Color32::LIGHT_RED, error);
+            ui.colored_label(Color32::LIGHT_RED, notice(error));
         } else if self.pending() {
-            ui.label("Update the preview to check the final names and assignments before saving.");
+            ui.label(tr(
+                "Update the preview to check the final names and assignments before saving.",
+            ));
         } else {
             let details = self.selection.details(&self.report);
             if !details.is_empty() {
-                ui.add(Label::new(details).wrap());
+                ui.add(Label::new(notice(details)).wrap());
             }
         }
     }
@@ -356,7 +360,7 @@ impl Change {
 fn references(before: &Library, after: &Library, rows: &mut [Match]) {
     let mut callers = BTreeMap::<&str, Vec<(&str, usize)>>::new();
     let mut bindings = BTreeMap::<&str, Vec<String>>::new();
-    let layer = |shift: bool| if shift { "Hypershift" } else { "Standard" };
+    let layer = |shift: bool| if shift { "Hypershift" } else { tr("Standard") };
     for m in &after.macros[before.macros.len()..] {
         for (i, step) in m.steps.iter().enumerate() {
             if let crate::bindings::Step::Macro(name) = step {
@@ -372,7 +376,7 @@ fn references(before: &Library, after: &Library, rows: &mut [Match]) {
         };
         for (key, name) in p.local_assignments() {
             let button = ROUTES.iter().find(|r| r.id == device).map_or_else(
-                || format!("Button {}", key & 255),
+                || trf!("Button {0}", key & 255),
                 |r| macros::button_label(r.model, key),
             );
             bindings.entry(name).or_default().push(format!(
@@ -397,11 +401,14 @@ fn references(before: &Library, after: &Library, rows: &mut [Match]) {
                     if let Some(name) = a.name.as_deref() {
                         let label = crate::catalog::PRODUCTS
                             .get(&id)
-                            .and_then(|p| p.layout().buttons.iter().find(|b| &b.id == key))
-                            .map_or_else(
-                                || key.to_owned(),
-                                |b| format!("{} · {}", b.view, b.label),
-                            );
+                            .and_then(|p| {
+                                p.layout()
+                                    .buttons
+                                    .iter()
+                                    .find(|b| &b.id == key)
+                                    .map(|b| input_location(p, b))
+                            })
+                            .unwrap_or_else(|| key.to_owned());
                         bindings.entry(name).or_default().push(format!(
                             "{} · {profile} · {} · {label}",
                             games::device_name(id),
@@ -424,14 +431,14 @@ fn references(before: &Library, after: &Library, rows: &mut [Match]) {
                     row.references.push(if name == row.incoming {
                         label.clone()
                     } else {
-                        format!("{label} · via “{name}”")
+                        trf!("{0} · via “{1}”", label, name)
                     });
                 }
             }
             for &(parent, index) in callers.get(name).into_iter().flatten() {
                 if name == row.incoming {
                     row.references
-                        .push(format!("Called by “{parent}” · row {index}"));
+                        .push(trf!("Called by “{0}” · row {1}", parent, index));
                 }
                 todo.push(parent);
             }

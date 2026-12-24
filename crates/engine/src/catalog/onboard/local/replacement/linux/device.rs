@@ -1,6 +1,7 @@
-//! Only consider evdev nodes below the HID interface proven in the passive
-//! test. In particular, never enumerate or grab all keyboards in a seat.
+//! Only consider evdev nodes below the tested wheel or a known keypad's
+//! selected USB interfaces. Never enumerate or grab all keyboards in a seat.
 use super::{ABS, KEY, MEDIA_DOWN, MEDIA_UP, MSC, REL, Virtual, WHEEL, WHEEL_HI};
+use crate::catalog::{onboard::keypad, units};
 use anyhow::{Context, Result, ensure};
 use std::{
     fs::{self, File},
@@ -18,6 +19,10 @@ const STATE: libc::Ioctl = libc::_IOR::<Bits>(E, 0x18);
 const DEVICE: libc::Ioctl = libc::_IOR::<libc::input_id>(E, 0x02);
 const GRAB: libc::Ioctl = libc::_IOW::<i32>(E, 0x90);
 const ABS_VOLUME: u16 = 32;
+const ABS_MISC: u16 = 40;
+const HWHEEL: u16 = 6;
+const HWHEEL_HI: u16 = 12;
+const MIDDLE: u16 = 0x112;
 type Bits = [u8; libc::KEY_CNT / 8];
 
 fn check(status: i32) -> io::Result<()> {
@@ -124,11 +129,19 @@ fn numbered(name: &str, prefix: &str) -> bool {
         .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
 }
 
-fn inputs(pid: u16, parent: &Path) -> Result<Vec<(File, Caps)>> {
+fn inputs(pid: u16, parent: &Path, pad: Option<usize>) -> Result<Vec<(File, Caps)>> {
     let mut found = Vec::new();
     for input in fs::read_dir(parent.join("input")).context("No Linux input node")? {
         let input = input?;
         if !numbered(&input.file_name().to_string_lossy(), "input") {
+            continue;
+        }
+        // A sibling consumer collection may not even grant evdev access.
+        // Use sysfs only to exclude nodes. Always verify the opened fd below.
+        if let Some(source) = pad
+            && let Ok(keys) = fs::read_to_string(input.path().join("capabilities/key"))
+            && !pad_candidate(pid, source, |code| advertised(&keys, code))
+        {
             continue;
         }
         for entry in fs::read_dir(input.path())? {
@@ -194,7 +207,7 @@ impl Grab {
             .join("device")
             .canonicalize()?;
         let mut candidate = None;
-        for (file, caps) in inputs(pid, &parent)? {
+        for (file, caps) in inputs(pid, &parent, None)? {
             let fd = file.as_raw_fd();
             if !caps.usable(media)? {
                 continue;
@@ -264,27 +277,54 @@ fn usb_number(path: &Path, name: &str) -> Option<u16> {
     u16::from_str_radix(fs::read_to_string(path.join(name)).ok()?.trim(), 16).ok()
 }
 
+// sysfs prints native words most significant first. A malformed word
+// cannot exclude a candidate. Leave its classification to EVIOCGBIT.
+fn advertised(keys: &str, code: u16) -> bool {
+    let bit = usize::from(code);
+    let width = usize::BITS as usize;
+    keys.split_ascii_whitespace()
+        .rev()
+        .nth(bit / width)
+        .is_some_and(|s| {
+            usize::from_str_radix(s, 16).map_or(true, |v| v & (1 << (bit % width)) != 0)
+        })
+}
+
+fn pad_candidate(pid: u16, source: usize, has: impl Fn(u16) -> bool) -> bool {
+    // Menu Up on a Consumer Control node is also KEY_UP. Only a physical
+    // key from the fixed grid can identify a possible switch collection.
+    match source {
+        0 | 1 => keypad::switches(pid).iter().any(|&(_, _, code)| has(code)),
+        2 => keypad::supported(pid) && !keypad::side(pid) && has(MIDDLE),
+        _ => false,
+    }
+}
+
 impl Caps {
     fn pad_source(&self, pid: u16, interface: usize) -> Result<bool> {
-        use crate::catalog::onboard::keypad;
-        // Separate consumer and multimedia collections are left untouched.
+        let has = |k| self.key.contains(&k);
+        if !pad_candidate(pid, interface, has) {
+            return Ok(false);
+        }
         if interface == 2 {
-            return Ok(!keypad::side(pid)
-                && self.key.contains(&0x112)
+            return Ok(!pad_candidate(pid, 0, has)
                 && self.rel.contains(&WHEEL)
                 && self.abs.is_empty());
         }
-        if !self.key.contains(&103) && !self.key.contains(&17) && !self.key.contains(&2) {
-            return Ok(false);
-        }
+        // hid-generic can split interface 1 by application. Other HID
+        // drivers can expose its keyboard, volume, AC Pan and vendor reports
+        // together. Accept only those extra capabilities, never motion axes.
+        let combined = interface == 1
+            && has(MEDIA_UP)
+            && has(MEDIA_DOWN)
+            && self.msc.contains(&4)
+            && self.abs.iter().all(|&a| matches!(a, ABS_VOLUME | ABS_MISC))
+            && self.rel.iter().all(|&r| matches!(r, HWHEEL | HWHEEL_HI));
         ensure!(
-            interface < 2
-                && keypad::switches(pid)
-                    .iter()
-                    .all(|&(_, _, code)| self.key.contains(&code))
-                && (keypad::side(pid) || [103, 108, 105, 106].iter().all(|k| self.key.contains(k)))
-                && self.abs.is_empty()
-                && self.rel.is_empty(),
+            keypad::switches(pid).iter().all(|&(_, _, code)| has(code))
+                && (keypad::side(pid) || [103, 108, 105, 106].into_iter().all(has))
+                && !self.key.iter().any(|&k| matches!(k, 0x110..=0x14f))
+                && (combined || self.abs.is_empty() && self.rel.is_empty()),
             "This is not a separate keypad switch interface."
         );
         Ok(true)
@@ -293,18 +333,24 @@ impl Caps {
 
 /// Only gaming keypads with a known layout and a single physical USB parent.
 /// No enumeration of unrelated /dev/input events or global grabs.
-pub(super) fn keypad_sources(
-    pid: u16,
-    plan: crate::catalog::onboard::keypad::Plan,
-) -> Result<Vec<(usize, File)>> {
-    use crate::catalog::onboard::keypad;
+pub(super) fn keypad_sources(pid: u16, plan: keypad::Plan) -> Result<Vec<(usize, File)>> {
     ensure!(plan.valid_for(pid), "Unsupported USB keypad");
+    let unit = units::unique_usb(pid)?;
+    let files = units::Scope::Device(unit).run(|| open_pad(pid, plan))?;
+    ensure!(
+        units::unique_usb(pid)? == unit,
+        "The keypad USB path changed"
+    );
+    Ok(files)
+}
+
+fn open_pad(pid: u16, plan: keypad::Plan) -> Result<Vec<(usize, File)>> {
     let mut device = None;
     for entry in fs::read_dir("/sys/bus/usb/devices")? {
         let path = entry?.path();
         if usb_number(&path, "idVendor") == Some(0x1532)
             && usb_number(&path, "idProduct") == Some(pid)
-            && crate::catalog::units::usb_parent(pid, &path)
+            && units::usb_parent(pid, &path)
         {
             ensure!(device.is_none(), "Connect just one keypad of this model");
             device = Some(path.canonicalize()?);
@@ -339,7 +385,7 @@ pub(super) fn keypad_sources(
             }
             let path = child.path().canonicalize()?;
             ensure!(path.starts_with(&parent), "The keypad USB path changed");
-            for (file, caps) in inputs(pid, &path)? {
+            for (file, caps) in inputs(pid, &path, Some(n))? {
                 if !caps.pad_source(pid, n)? {
                     continue;
                 }
@@ -353,6 +399,10 @@ pub(super) fn keypad_sources(
         (!plan.keys() || (seen[0] && seen[1])) && (!plan.wheel() || seen[2]),
         "Linux did not expose the expected keypad interfaces"
     );
+    ensure!(
+        units::usb_parent(pid, &parent),
+        "The keypad USB path changed"
+    );
     for (_, file) in &files {
         exclusive(file)?;
     }
@@ -361,6 +411,88 @@ pub(super) fn keypad_sources(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Tartarus Pro 1532:0244, interface 1, reports 1 and 2.
+    // https://github.com/openrazer/openrazer/issues/2916
+    // Linux hid-input maps consumer Menu Up..Right (0x42..0x45)
+    // to the very same evdev keys as the keyboard's arrow keys.
+    fn consumer() -> Caps {
+        Caps {
+            key: vec![103, 105, 106, 108, 113, 114, 115],
+            rel: vec![6, 12],
+            abs: vec![ABS_VOLUME],
+            msc: vec![4],
+        }
+    }
+
+    #[test]
+    fn keypad_skips_consumer_menu_arrows() -> Result<()> {
+        // Sysfs emits the low word last. Advertise KEY_UP alone.
+        let width = usize::BITS as usize;
+        let up = format!("{:x}{}", 1usize << (103 % width), " 0".repeat(103 / width));
+        assert!(advertised(&up, 103));
+        for pid in [0x244, 0x22b, 0x50, 0x53] {
+            assert!(!consumer().pad_source(pid, 1)?);
+            assert!(!pad_candidate(pid, 1, |k| advertised(&up, k)));
+            assert!(pad_candidate(pid, 1, |k| advertised("0 4\n", k)));
+            let mut partial = consumer();
+            partial.key.push(2);
+            assert!(partial.pad_source(pid, 1).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn keypad_accepts_the_extended_keyboard_with_consumer_capabilities() -> Result<()> {
+        let mut combined = consumer();
+        combined.key.extend(1..=110);
+        combined.abs.push(ABS_MISC);
+        for pid in [0x244, 0x22b, 0x50, 0x53] {
+            assert!(combined.pad_source(pid, 1)?);
+            assert!(combined.pad_source(pid, 0).is_err());
+            assert!(!combined.pad_source(pid, 2)?);
+            combined.rel.push(0);
+            assert!(combined.pad_source(pid, 1).is_err());
+            combined.rel.pop();
+            combined.abs.push(1);
+            assert!(combined.pad_source(pid, 1).is_err());
+            combined.abs.pop();
+            combined.key.push(0x130);
+            assert!(combined.pad_source(pid, 1).is_err());
+            combined.key.pop();
+        }
+        assert!(!combined.pad_source(0x2eb, 1)?);
+        assert!(!combined.pad_source(0x228, 1)?);
+        combined.abs.clear();
+        combined.rel.clear();
+        for pid in [0x244, 0x22b] {
+            assert!(combined.pad_source(pid, 0)?);
+            assert!(combined.pad_source(pid, 1)?);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn keypad_wheel_is_isolated_from_typing_and_mouse_side_pads() -> Result<()> {
+        let mut wheel = Caps {
+            key: (0x110..=0x114).collect(),
+            rel: vec![0, 1, WHEEL, WHEEL_HI],
+            abs: vec![],
+            msc: vec![4],
+        };
+        for pid in [0x244, 0x22b] {
+            assert!(wheel.pad_source(pid, 2)?);
+            assert!(!wheel.pad_source(pid, 1)?);
+            wheel.key.push(17);
+            assert!(!wheel.pad_source(pid, 2)?);
+            wheel.key.pop();
+        }
+        for pid in [0x50, 0x53, 0x228, 0x2eb] {
+            assert!(!wheel.pad_source(pid, 2)?);
+        }
+        Ok(())
+    }
+
     #[test]
     fn reject_combined_typing_and_sibling_mouse_collections() {
         let mut c = Caps {

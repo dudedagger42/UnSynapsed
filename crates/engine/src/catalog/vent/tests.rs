@@ -47,6 +47,7 @@ struct State {
     wrong: bool,
     pad: [u8; 3],
     short_pad: bool,
+    software_pad: Option<[u8; 3]>,
     power: [u8; 2],
     pad_reports: Vec<(u8, u8, u8)>,
     legacy_pad: bool,
@@ -82,6 +83,12 @@ impl Transport for Sim {
         if p[7] < 128 {
             s.out.push((p[7], b.to_vec()));
         }
+        if (p[6], p[7]) == (13, 0x90)
+            && s.pad_reports.iter().filter(|r| r.1 == 0x90).count() == 2
+            && let Some(power) = s.drop_power.take()
+        {
+            s.power = power;
+        }
         let data = match (p[6], p[7], b) {
             (0, 0xb7, [0]) => vec![s.power[0]],
             (0, 0xd7, [0]) => vec![s.power[1]],
@@ -92,12 +99,8 @@ impl Transport for Sim {
                 }
                 v
             }
+            (13, 0x90, [1, 0, 0]) => s.software_pad.unwrap_or(s.pad).to_vec(),
             (13, 0x90, [0, 0, 0]) => {
-                if s.pad_reports.iter().filter(|r| r.1 == 0x90).count() == 2
-                    && let Some(power) = s.drop_power.take()
-                {
-                    s.power = power;
-                }
                 if s.short_pad && s.pad[1] >= 3 {
                     s.pad[..2].to_vec()
                 } else {
@@ -109,7 +112,11 @@ impl Transport for Sim {
                     s.stale = Some((0x90, s.pad.to_vec()));
                 }
                 if !s.ignored {
-                    s.pad = [*f, *m, *n];
+                    if *f == 1 && s.software_pad.is_some() {
+                        s.software_pad = Some([*f, *m, *n]);
+                    } else {
+                        s.pad = [*f, *m, *n];
+                    }
                 }
                 if std::mem::take(&mut s.lose_mode_ack) {
                     bail!("Lost cooling pad reply")
@@ -305,6 +312,52 @@ fn pad_uses_steps_and_native_mode_without_installing_a_background_job() {
     );
     assert!(session::Rule::begin(&mut s, r).unwrap().is_none());
     assert_eq!(v.lock().unwrap().out, [(16, vec![1, 1, 44])]);
+}
+
+#[test]
+fn pad_checks_manual_targets_separately_from_the_off_preset() -> Result<()> {
+    let (mut s, mut request, state) =
+        board_with_pad(PAD, &[1], Program::default_for(PAD), [0, 6, 0]);
+    {
+        let mut pad = state.lock().unwrap();
+        pad.software_pad = Some([1, 0, 25]);
+        pad.short_pad = true;
+    }
+    let (l, allowed) = s.0.as_mut().unwrap();
+    let status = read(l, 1)?;
+    assert!(status.title().contains("1250 RPM"));
+    assert!(!status.title().contains("Fan off"));
+    assert!(!status.allows(Mode::Curve));
+    allowed[0].1 = Value::Vent(status);
+    request.start.as_mut().unwrap().1.insert(1, status);
+    assert!(session::Rule::begin(&mut s, request)?.is_none());
+    let pad = state.lock().unwrap();
+    assert_eq!(pad.out, [(0x10, vec![1, 1, 44])]);
+    assert_eq!(pad.pad, [0, 6, 0]);
+    assert_eq!(pad.software_pad, Some([1, 1, 44]));
+    Ok(())
+}
+
+#[test]
+fn selecting_off_explicitly_stops_a_manual_target_even_with_a_stale_off_preset() -> Result<()> {
+    let mut off = Program::default_for(PAD);
+    off.mode = Mode::Off;
+    let (mut s, request, state) = board_with_pad(PAD, &[1], off, [0, 6, 0]);
+    assert!(session::Rule::begin(&mut s, request)?.is_none());
+    let pad = state.lock().unwrap();
+    assert_eq!(pad.out, [(0x10, vec![0, 6, 0])]);
+    Ok(())
+}
+
+#[test]
+fn a_stale_off_report_is_not_confirmation_or_permission_to_resend() {
+    let (mut s, request, state) = board_with_pad(PAD, &[1], Program::default_for(PAD), [0, 6, 0]);
+    state.lock().unwrap().ignored = true;
+    let Err(error) = session::Rule::begin(&mut s, request) else {
+        panic!("The manual target was ignored")
+    };
+    assert!(error.to_string().contains("did not confirm"));
+    assert_eq!(state.lock().unwrap().out, [(0x10, vec![1, 1, 44])]);
 }
 
 #[test]

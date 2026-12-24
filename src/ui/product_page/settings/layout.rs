@@ -72,11 +72,14 @@ pub(in crate::ui) fn matches_extra(p: &Product, query: &str) -> bool {
         PRODUCTS
             .values()
             .map(|p| {
-                let words = p
+                let mut words = p
                     .tabs()
                     .into_iter()
                     .flat_map(|tab| extras(p.model, tab))
                     .collect::<Vec<_>>();
+                if pairing_card(p, "Customize") {
+                    words.push(PAIRING);
+                }
                 (p.pid, words.join("\n").to_lowercase())
             })
             .collect()
@@ -84,7 +87,37 @@ pub(in crate::ui) fn matches_extra(p: &Product, query: &str) -> bool {
     INDEX.get(&p.pid).is_some_and(|s| s.contains(query))
 }
 
+pub(super) const PAIRING: &str = "HyperSpeed Multi-Device Pairing";
+
+// The layout determines placement. Availability comes from the radio
+// compatibility registry, independently of the presence of a scroll wheel.
+pub(super) fn pairing_card(p: &Product, section: &str) -> bool {
+    section == "Customize"
+        && !p.bluetooth
+        && p.has_hardware()
+        && plan(p.model, section).is_some_and(|layout| layout.names().any(|name| name == PAIRING))
+        && crate::pairing::MICE
+            .iter()
+            .chain(crate::pairing::KEYBOARDS)
+            .any(|&(radio, _)| {
+                PRODUCTS
+                    .get(&radio)
+                    .is_some_and(|device| device.model == p.model)
+                    && crate::pairing::RECEIVERS
+                        .iter()
+                        .any(|&(receiver, _)| crate::pairing::supports(receiver, radio))
+            })
+}
+
 pub(super) fn supplement(p: &Product, section: &str, groups: &mut Vec<Group>) {
+    if pairing_card(p, section) && !groups.iter().any(|g| g.name == PAIRING) {
+        groups.push(Group {
+            name: PAIRING,
+            hardware: None,
+            fields: vec![],
+            model_fields: vec![],
+        });
+    }
     for name in extras(p.model, section) {
         if groups.iter().any(|g| g.name.eq_ignore_ascii_case(name)) {
             continue;
@@ -128,7 +161,7 @@ impl App {
                         pane.label()
                     };
                     if ui
-                        .link(RichText::new(label).size(14.).color(INK).underline())
+                        .link(RichText::new(tr(label)).size(14.).color(INK).underline())
                         .clicked()
                         && let Err(e) = pane.open()
                     {
@@ -152,15 +185,80 @@ impl App {
         let only_link =
             has && g.fields.is_empty() && g.hardware.is_none() && !screens::handles(p.pid, g.name);
         let inset = ((ui.available_width() - 430.) / 4.).clamp(18., 40.) as i8;
-        let padding = Margin::symmetric(inset, 30);
-        Frame::new()
+        let compact_power =
+            section == "Power" && matches!(g.name, "Wireless Power Saving" | "Low Power Mode");
+        let padding = Margin::symmetric(
+            inset,
+            if compact_power || section == "OLED" || g.name == "Scroll Wheel" {
+                24
+            } else {
+                30
+            },
+        );
+        let tip = match (section, g.name) {
+            ("Power", "Wireless Power Saving") => Some(tr(
+                "Set the idle timeout before the device enters sleep mode.",
+            )),
+            ("Power", "Low Power Mode") => {
+                Some(tr("Set the battery threshold for low power mode."))
+            }
+            ("Calibration", "Smart Tracking") => {
+                Some(tr("Adjust tracking distance and saved model preferences."))
+            }
+            ("Customize", "Scroll Wheel") => Some(tr(
+                "Adjust scrolling mode, Smart-Reel and scroll acceleration.",
+            )),
+            ("Customize", PAIRING) => Some(tr("Open the pairing utility for compatible devices.")),
+            ("Performance", "Sensitivity") if p.family == "Mouse" => Some(tr(
+                "Select a DPI stage. Hover over a row for axis settings where available.",
+            )),
+            (_, "Polling Rate") if p.switching() => Some(tr(
+                "Choose a rate supported by this connection. Confirm before starting Smart Polling.",
+            )),
+            ("Performance", "Mouse Properties") => Some(tr("Open system mouse settings.")),
+            ("Performance", "Sensitivity Matcher") => Some(tr(
+                "Calibrate against another mouse or apply a saved calibration.",
+            )),
+            ("Lighting", "Brightness") => {
+                Some(tr("Adjust the lighting brightness for supported zones."))
+            }
+            ("Lighting", "Effects") => Some(tr(
+                "Choose a quick effect or edit individual lighting zones.",
+            )),
+            ("Lighting", "Switch Off Lighting") => Some(tr(
+                "Configure lighting rules for display power and inactivity.",
+            )),
+            ("Lighting", "Smart Dimming") => {
+                Some(tr("Dim lighting during wireless use to save power."))
+            }
+            ("OLED", "Home Screen Display") => {
+                Some(tr("Choose the home screen shown after inactivity."))
+            }
+            ("OLED", "OLED Brightness") => {
+                Some(tr("This function applies to the entire OLED display."))
+            }
+            ("OLED", "OLED Language") => Some(tr("Read or change the display menu language.")),
+            ("OLED", "Time to Home Screen") => {
+                Some(tr("Choose the delay before the home screen appears."))
+            }
+            ("OLED", "Dim OLED Display") => Some(tr("Choose when the display dims.")),
+            ("OLED", "Screen Saver" | "Screen Timeout Options") => {
+                Some(tr("Choose what appears after the OLED display dims."))
+            }
+            _ => None,
+        };
+        let card_id = ui.id().with((p.pid, section, g.name, "profile-card"));
+        if tip.is_some() {
+            hardware::begin_card_profiles(ui, card_id);
+        }
+        let rendered = Frame::new()
             .fill(PANEL)
             .corner_radius(5)
             .inner_margin(padding)
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 if only_link {
-                    heading(ui, title(g.name));
+                    heading(ui, tr(title(g.name)));
                 } else {
                     self.render_group(ui, p, section, g, form, live);
                 }
@@ -170,9 +268,9 @@ impl App {
                     ui.add_space(6.);
                     if ui
                         .link(if p.model == 1442 {
-                            "System Volume Mixer"
+                            tr("System Volume Mixer")
                         } else {
-                            "Volume Mixer"
+                            tr("Volume Mixer")
                         })
                         .clicked()
                         && let Err(e) = Pane::Mixer.open()
@@ -184,6 +282,14 @@ impl App {
                     self.preferences_links(ui, g.name);
                 }
             });
+        if let Some(tip) = tip {
+            hardware::end_card_profiles(
+                ui,
+                card_id,
+                rendered.response.rect.right_top() + vec2(-17., 17.),
+                tip,
+            );
+        }
         ui.add_space((20. - ui.spacing().item_spacing.y).max(0.));
     }
     pub(super) fn render_columns(
@@ -203,9 +309,10 @@ impl App {
         } else {
             full.min(600.)
         };
+        let scope = self.card_scope(p);
         let mut render = |ui: &mut Ui, column: &[&Group]| {
             for &g in column {
-                ui.push_id((section, g.name), |ui| {
+                ui.push_id((scope, section, g.name), |ui| {
                     self.render_card(ui, p, section, g, form, live)
                 });
             }
@@ -277,8 +384,12 @@ pub(super) fn switch_title(ui: &mut Ui, name: &str, on: &mut bool) -> Response {
     let r = ui
         .horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 10.;
-            ui.label(RichText::new(name.to_uppercase()).size(15.).color(GREEN));
-            field_switch(ui, on, "").on_hover_text(name)
+            ui.label(
+                RichText::new(crate::i18n::uppercase(tr(name)))
+                    .size(15.)
+                    .color(GREEN),
+            );
+            field_switch(ui, on, "").on_hover_text(tr(name))
         })
         .inner;
     ui.add_space(8.);

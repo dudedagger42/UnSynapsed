@@ -54,11 +54,15 @@ pub fn valid(state: u8, level: u8) -> bool {
     matches!(state, 0 | ANC | AMBIENT) && matches!(level, 0..=10 | AMBIENT)
 }
 
+pub(super) fn writable(pid: u16, state: u8, level: u8) -> bool {
+    modern(pid) && valid(state, level) && (pid != 0x101b || (1..=4).contains(&level))
+}
+
 pub fn accepts(pid: u16, v: Value) -> bool {
     if adjustable(pid) {
         legacy(v).is_ok()
     } else {
-        modern(pid) && matches!(v,Value::Cancellation{state,level} if valid(state,level))
+        matches!(v, Value::Cancellation { state, level } if writable(pid, state, level))
     }
 }
 pub(super) fn read(l: &mut Link) -> Result<Value> {

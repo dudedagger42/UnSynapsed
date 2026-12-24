@@ -19,9 +19,9 @@ use windows::{
 #[derive(Default)]
 struct Devices {
     entries: BTreeMap<Unit, (HSTRING, BluetoothLEDevice)>,
-    // Battery reads and temporary mode checks must share the same queue
-    // and notification subscription. All calls run on the device worker.
-    pod: Weak<Connection>,
+    // One live subscription per selected service, shared by the Pod and
+    // profile operations. A weak entry never keeps a connection open.
+    live: BTreeMap<Unit, Weak<Connection>>,
     runtime: Option<Runtime>,
 }
 thread_local! {static DEVICES:RefCell<Devices>=RefCell::new(Devices::default());}
@@ -291,21 +291,31 @@ fn connect(pid: u16) -> Result<Connection> {
 }
 
 pub(super) fn shared(pid: u16) -> Result<Rc<Connection>> {
-    if Family::of(pid) != Some(Family::Pod) {
+    if Family::of(pid) != Some(Family::Pod) && !supports_profiles(pid) {
         return connect(pid).map(Rc::new);
     }
-    if let Some(io) = DEVICES.with_borrow(|d| d.pod.upgrade()) {
-        let id = io.service.DeviceId()?;
+    let (unit, id, live) = DEVICES.with_borrow_mut(|d| -> Result<_> {
+        d.live.retain(|_, conn| conn.strong_count() > 0);
+        let unit = unique(pid, d.entries.keys())?;
+        Ok((
+            unit,
+            d.entries[&unit].0.clone(),
+            d.live.get(&unit).and_then(Weak::upgrade),
+        ))
+    })?;
+    if let Some(io) = live {
         ensure!(
-            DEVICES
-                .with_borrow(|d| unique(pid, d.entries.keys()).is_ok_and(|u| d.entries[&u].0 == id))
+            io.pid == pid
+                && io.service.DeviceId()? == id
                 && io.service.Device()?.ConnectionStatus()? == BluetoothConnectionStatus::Connected,
             "Bluetooth connection changed. Stop playback and scan again."
         );
         return Ok(io);
     }
     let io = Rc::new(connect(pid)?);
-    DEVICES.with_borrow_mut(|d| d.pod = Rc::downgrade(&io));
+    DEVICES.with_borrow_mut(|d| {
+        d.live.insert(unit, Rc::downgrade(&io));
+    });
     Ok(io)
 }
 

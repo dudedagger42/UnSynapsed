@@ -38,12 +38,25 @@ pub(super) struct Navigation {
     pub primary: Vec<u16>,
     pub cards: Vec<Card>,
     pub lighting_request: Option<bool>,
+    pub language_request: Option<Language>,
     pub game_lighting: bool,
     pub game_request: Option<bool>,
     /// A new accent color to save. The inner `None` is the default.
     pub accent_request: Option<Option<[u8; 3]>>,
+    #[cfg(windows)]
+    pub presentation: Presentation,
     next: Option<Destination>,
 }
+
+#[cfg(windows)]
+#[derive(Default)]
+pub(super) struct Presentation {
+    pub preferred: bool,
+    pub active: bool,
+    pub software: bool,
+    pub request: Option<bool>,
+}
+
 impl Navigation {
     pub(super) fn returning_home(&self) -> bool {
         self.next == Some(Destination::Primary(None))
@@ -86,7 +99,7 @@ impl App {
         }
         if self.pending.is_some()
             || self.confirmation.is_some()
-            || self.writes.in_progress()
+            || self.edits_pending()
             || self.pair.busy()
             || self.writing_import()
             || self.studio_writing()
@@ -118,6 +131,7 @@ impl App {
         self.poll_switches(ctx);
         self.poll_mouse_settings(ctx);
         self.poll_restores(ctx);
+        self.flush_polling_edits(ctx);
         self.poll_controls(ctx);
         self.poll_panels(ctx);
         self.release_scenes();
@@ -156,6 +170,9 @@ pub(crate) struct Window {
     peers: BTreeMap<Unit, Box<App>>,
     numbers: BTreeMap<Unit, usize>,
     active: Option<Unit>,
+    /// What eframe draws with. `None` while the CPU renderer runs.
+    #[cfg(windows)]
+    composed: Option<bool>,
 }
 
 impl Window {
@@ -171,6 +188,8 @@ impl Window {
             peers: Default::default(),
             numbers: Default::default(),
             active: None,
+            #[cfg(windows)]
+            composed: None,
         }
     }
     fn foreground<T>(&mut self, f: impl FnOnce(&mut App) -> T) -> T {
@@ -322,22 +341,22 @@ impl Window {
     }
     // The Wayland tray can own this session without a native window or GL frame.
     pub(crate) fn tick(&mut self, ctx: &Context) -> bool {
-        if self.active.is_some() {
-            self.primary.run(|| self.main.background(ctx));
-        }
-        let closing = self.foreground(|a| {
+        let (closing, waiting) = self.foreground(|a| {
             a.tick(ctx);
-            a.closing
+            (a.closing, a.exit_after_io)
         });
-        let leaving = closing || ctx.input(|i| i.viewport().close_requested());
+        let leaving = closing || waiting || ctx.input(|i| i.viewport().close_requested());
         if let Some(memory) = self.foreground(|a| a.take_tab_memory(ctx, leaving))
             && !self.primary.run(|| self.main.save_tab_memory(memory))
         {
             // Try again after the usual pause.
             self.foreground(|a| a.retry_tab_memory());
         }
-        self.synchronize(ctx);
-        if !closing {
+        if !closing && !waiting {
+            if self.active.is_some() {
+                self.primary.run(|| self.main.background(ctx));
+            }
+            self.synchronize(ctx);
             self.tray_choices();
         }
         if ctx.input(|i| i.viewport().visible()) == Some(false) {
@@ -364,7 +383,13 @@ impl eframe::App for Window {
     fn logic(&mut self, ctx: &Context, _: &mut eframe::Frame) {
         self.tick(ctx);
     }
-    fn ui(&mut self, root: &mut Ui, _: &mut eframe::Frame) {
+    fn ui(&mut self, root: &mut Ui, frame: &mut eframe::Frame) {
+        #[cfg(windows)]
+        {
+            self.composed = Some(frame.wgpu_render_state().is_some());
+        }
+        #[cfg(not(windows))]
+        let _ = frame;
         self.frame_ui(root);
     }
 }
@@ -379,7 +404,15 @@ impl crate::soft::Shell for Window {
 impl Window {
     fn frame_ui(&mut self, root: &mut Ui) {
         let start = Instant::now();
-        let (next, lighting, games, accent, tabs, order, places) = self.foreground(|a| {
+        #[cfg(windows)]
+        let (preferred, active) = (self.main.desktop_composition(), self.composed);
+        let (next, lighting, games, accent, tabs, order, places, language) = self.foreground(|a| {
+            #[cfg(windows)]
+            {
+                a.devices.presentation.preferred = preferred;
+                a.devices.presentation.active = active == Some(true);
+                a.devices.presentation.software = active.is_none();
+            }
             if let Some((unit, _)) = a.devices.current {
                 root.push_id(unit, |ui| a.frame_ui(ui));
             } else {
@@ -393,9 +426,23 @@ impl Window {
                 a.desk.tabs.take_changes(),
                 a.desk.tabs.take_order(),
                 a.desk.places.take_changes(),
+                a.devices.language_request.take(),
             )
         });
         self.release_pictures(root.ctx(), Some(start));
+        if let Some(language) = language {
+            if self.primary.run(|| self.main.save_language(language)) {
+                self.main.translate_empty_macro(language);
+                for window in self.peers.values_mut() {
+                    window.translate_empty_macro(language);
+                }
+                language.activate();
+                configure_fonts(root.ctx());
+            } else if self.active.is_some() {
+                self.foreground(|app| app.info("Could not save your language preference."));
+            }
+            root.ctx().request_repaint();
+        }
         if let Some(closed) = tabs {
             if !self.primary.run(|| self.main.save_tab_visibility(closed)) && self.active.is_some()
             {
@@ -423,6 +470,17 @@ impl Window {
         }
         // All independent device windows share the primary preference. Never
         // write it to a secondary device's isolated desktop settings file.
+        #[cfg(windows)]
+        if let Some(enabled) = self.foreground(|a| a.devices.presentation.request.take()) {
+            if !self
+                .primary
+                .run(|| self.main.save_desktop_composition(enabled))
+                && self.active.is_some()
+            {
+                self.foreground(|app| app.info("Could not save the display preference."));
+            }
+            root.ctx().request_repaint();
+        }
         if let Some(enabled) = lighting {
             if self
                 .primary
@@ -460,6 +518,68 @@ impl Window {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn desktop_composition_changes_from_another_editor_stay_window_wide() {
+        use eframe::App as _;
+
+        let ctx = Context::default();
+        configure(&ctx);
+        let main = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let unit = Unit::new(0xc4, b"second", 1);
+        let mut window = Window::create(|| App::workspace(&ctx));
+        window.main.test_desktop(&main);
+        let mut secondary = Box::new(App::with_art(&ctx, window.main.artwork.clone()));
+        secondary.devices.current = Some((unit, 2));
+        secondary.test_desktop(&other);
+        window.peers.insert(unit, secondary);
+        window.focus_workspace(Some(unit));
+        let mut frame = eframe::Frame::_new_kittest();
+        for enabled in [true, false] {
+            window.foreground(|a| a.devices.presentation.request = Some(enabled));
+            offscreen_frame(&ctx, RawInput::default(), |ui| window.ui(ui, &mut frame));
+            assert!(!other.path().join("desktop.json").exists());
+            window.main.test_desktop(&main);
+            assert_eq!(window.main.desktop_composition(), enabled);
+            offscreen_frame(&ctx, RawInput::default(), |ui| window.ui(ui, &mut frame));
+            window.foreground(|a| {
+                assert_eq!(a.devices.presentation.preferred, enabled);
+                assert!(!a.devices.presentation.active);
+            });
+        }
+    }
+
+    #[test]
+    fn changing_language_from_a_second_device_only_updates_the_main_preferences() {
+        use eframe::App as _;
+
+        let ctx = Context::default();
+        configure(&ctx);
+        let main = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let unit = Unit::new(0xc4, b"second", 1);
+        let mut window = Window::create(|| App::workspace(&ctx));
+        window.main.test_desktop(&main);
+        let mut secondary = Box::new(App::with_art(&ctx, window.main.artwork.clone()));
+        secondary.devices.current = Some((unit, 2));
+        secondary.test_desktop(&other);
+        secondary.devices.language_request = Some(Language::Japanese);
+        window.peers.insert(unit, secondary);
+        window.focus_workspace(Some(unit));
+        let mut frame = eframe::Frame::_new_kittest();
+        offscreen_frame(&ctx, RawInput::default(), |ui| window.ui(ui, &mut frame));
+        assert_eq!(Language::current(), Language::Japanese);
+        assert!(!other.path().join("desktop.json").exists());
+        window.focus_workspace(None);
+        window.main.test_desktop(&main);
+        assert_eq!(
+            window.main.initial_language(|| unreachable!()),
+            Language::Japanese
+        );
+        Language::English.activate();
+    }
 
     #[test]
     fn physical_switch_waits_for_an_unsaved_assignment() {
