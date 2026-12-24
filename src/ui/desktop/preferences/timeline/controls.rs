@@ -87,6 +87,31 @@ fn lit(draft: &Timeline) -> Timeline {
     draft.layers.retain(|l| !canvas::nothing(l));
     draft
 }
+/// Other lights were picked than the ones that play. Picking is only
+/// preparation, so nothing reaches the devices before Apply.
+fn picking(playing: &Timeline, draft: &Timeline) -> bool {
+    let lights = |t: &Timeline| -> Vec<_> {
+        t.layers
+            .iter()
+            .map(|l| (l.target, l.mask.clone(), l.pixels.clone(), l.parts.clone()))
+            .collect()
+    };
+    let mut free = lights(playing);
+    let new = lights(draft);
+    if new.len() == free.len() {
+        // The order may change, but each selection belongs to one effect.
+        new.iter()
+            .any(|l| match free.iter().position(|old| old == l) {
+                Some(i) => {
+                    free.swap_remove(i);
+                    false
+                }
+                None => true,
+            })
+    } else {
+        new.iter().any(|l| !free.contains(l))
+    }
+}
 impl App {
     pub(in crate::ui) fn studio_dirty(&self) -> bool {
         self.desk.prefs.studio.changed(&self.desk.prefs.data)
@@ -280,7 +305,8 @@ impl App {
         } else if settled
             && let Some(sent) = &state.sent
             && sent.draft != state.draft
-            // Between deselecting and picking there is nothing to send.
+            && !picking(&sent.draft, &state.draft)
+            // With every effect hidden there is nothing to send.
             && !self.studio_dark()
         {
             if sent.at.elapsed() >= Duration::from_millis(250) && self.scene_ready() {
@@ -484,6 +510,40 @@ mod tests {
 
         app.studio.start_sample(4, app.studio_program());
         assert!(app.studio_live(), "Stop is available while it starts");
+    }
+
+    #[test]
+    fn picking_lights_waits_for_apply_and_other_edits_do_not() {
+        use crate::studio::layout::Part;
+        let keys = Output::Product(0x0226);
+        let mut playing = Editor::blank();
+        playing
+            .layers
+            .push(crate::studio::Layer::new(crate::studio::Kind::Static, 4000));
+        let waits = |change: &dyn Fn(&mut Timeline)| {
+            let mut draft = playing.clone();
+            change(&mut draft);
+            picking(&playing, &draft)
+        };
+        assert!(!waits(&|_| ()));
+        // Colors, effects, order and more or fewer layers follow at once.
+        assert!(!waits(&|t| t.layers[0].change(crate::studio::Kind::Fire)));
+        assert!(!waits(&|t| t.level = 20));
+        assert!(!waits(&|t| t.layers.swap(0, 1)));
+        assert!(!waits(&|t| t.layers.push(t.layers[0].clone())));
+        assert!(!waits(&|t| t.layers.truncate(1)));
+        // Every way to pick or drop lights waits, also with a color after it.
+        assert!(waits(&|t| t.layers[0].target = Some(keys)));
+        assert!(waits(&|t| t.layers[0].mask = [5].into()));
+        assert!(waits(&|t| {
+            t.layers[0].cover([(keys, Part::Zones([5].into()))].into())
+        }));
+        assert!(waits(&|t| canvas::deselect(&mut t.layers[1])));
+        assert!(waits(&|t| {
+            t.layers[0].target = Some(keys);
+            t.level = 20;
+            t.layers.push(t.layers[0].clone());
+        }));
     }
 
     #[test]

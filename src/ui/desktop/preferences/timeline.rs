@@ -193,7 +193,7 @@ fn power_bar(ui: &mut Ui, bar: Rect, room: &Room<'_>, asks: &mut Vec<Ask>) -> f3
                 let (dot, _) = ui.allocate_exact_size(vec2(12., 34.), Sense::hover());
                 ui.painter().circle_filled(dot.center(), 4., GREEN);
                 ui.label(RichText::new("Live").color(GREEN).strong())
-                    .on_hover_text("Edits reach your devices as you make them");
+                    .on_hover_text("Edits reach your devices as you make them. Selected lights wait for Apply.");
             }
         }
         ui.min_rect().left()
