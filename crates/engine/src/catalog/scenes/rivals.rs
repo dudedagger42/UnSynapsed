@@ -50,8 +50,8 @@ fn scan() -> Found {
     found
 }
 /// Other lighting programs worth naming in a device report. The Chroma SDK
-/// service only starts the SDK server when a game asks. It runs all the time
-/// once installed and sets no colors itself, so it is no reason to warn.
+/// service keeps running once installed, also while Synapse and the SDK server
+/// are closed. Seeing it does not mean that anything sets colors.
 const OTHERS: [(&str, &str); 5] = [
     ("RzSDKService.exe", "Razer Chroma SDK Service"),
     ("OpenRGB.exe", "OpenRGB"),

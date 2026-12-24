@@ -1,4 +1,4 @@
-//! One draggable gradient on the same 0–1000 scale as the timeline.
+//! One draggable gradient on a 0–1000 scale.
 use super::*;
 
 #[derive(Default)]
@@ -87,7 +87,7 @@ impl Stops {
             .on_hover_text("Click to add a color stop. Drag an interior stop to move it.");
     }
 
-    pub(super) fn show(&mut self, ui: &mut Ui, l: &mut Layer, position: u32) {
+    pub(super) fn show(&mut self, ui: &mut Ui, l: &mut Layer) {
         if l.kind == Kind::Reactive {
             ui.add_enabled_ui(!l.motion.random_color, |ui| {
                 ui.horizontal_wrapped(|ui| {
@@ -147,22 +147,40 @@ impl Stops {
                 self.selected = 0;
             }
         });
-        let t = ((position.saturating_sub(l.start) as u64 * 1000) / (l.end - l.start) as u64)
-            .min(1000) as u16;
+        let gap = widest_gap(l);
         if ui
             .add_enabled(
-                l.stops.len() < 64 && !l.stops.contains_key(&t),
-                Button::new("Add color here"),
+                l.stops.len() < 64 && gap.is_some(),
+                Button::new("Add color"),
             )
             .clicked()
+            && let Some(t) = gap
         {
             self.insert(l, t);
         }
     }
 }
+/// The middle of the widest space between two colors.
+fn widest_gap(l: &Layer) -> Option<u16> {
+    l.stops
+        .keys()
+        .zip(l.stops.keys().skip(1))
+        .max_by_key(|(a, b)| *b - *a)
+        .filter(|(a, b)| *b - *a > 1)
+        .map(|(a, b)| a + (b - a) / 2)
+}
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_new_color_goes_into_the_widest_gap() {
+        let mut l = Layer::new(Kind::Gradient, 4000);
+        let first = l.stops[&0];
+        l.stops = [(0, first), (300, first), (1000, first)].into();
+        assert_eq!(widest_gap(&l), Some(650));
+        l.stops = [(0, first), (1, first)].into();
+        assert_eq!(widest_gap(&l), None);
+    }
     #[test]
     fn add_and_drag_preserve_endpoint_colors_and_never_overwrite_a_stop() {
         let mut l = Layer::new(Kind::Gradient, 4000);

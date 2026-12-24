@@ -14,8 +14,8 @@
 //! <https://github.com/openrazer/openrazer/blob/d2ef6275b0a4b8accc30df10993dd0c2ed7f26dd/driver/razerchromacommon.c>
 //! <https://github.com/openrazer/openrazer/blob/d2ef6275b0a4b8accc30df10993dd0c2ed7f26dd/daemon/openrazer_daemon/hardware/mouse_mat.py>
 //!
-//! Neither source says where on the mat the first LED is. The layout is a
-//! plain strip in device order, not a picture of the mat.
+//! Neither source says where on the mat the first LED is. The layout follows
+//! Razer's Chroma SDK order. `devices/leds.tsv` keeps the opposite order.
 use super::*;
 use crate::{link::Pace, studio::layout};
 
