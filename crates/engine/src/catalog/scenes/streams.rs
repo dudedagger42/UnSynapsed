@@ -251,8 +251,8 @@ fn the_blade_16_keyboard_streams_whole_board_frames() -> Result<()> {
     let state = device(&BLADE);
     let panel = Panel::capture(&mut link(0x029f, &state), &Default::default())?.0;
     assert_eq!(panel.takeover(), Some(Takeover::Unreadable));
-    assert_eq!(panel.lighting_map().map(|m| m.1), Some(false));
-    assert!(panel.frames_blocked().unwrap().contains("untested"));
+    assert_eq!(panel.lighting_map().map(|m| m.1), Some(true));
+    assert_eq!(panel.frames_blocked(), None);
     for (effect, works) in [(0, true), (1, true), (2, false), (3, false)] {
         let preset = Program::Preset(Light {
             effect,
@@ -291,7 +291,8 @@ fn the_blade_16_keyboard_streams_whole_board_frames() -> Result<()> {
     assert_eq!(own.takeover(), None);
     p.restore()?;
     let s = state.borrow();
-    // No invented color: only the brightness and the logo are restored.
+    // No invented color: only the brightness is restored. The logo beside the
+    // keyboard is never touched.
     assert!(s.writes[frame..].iter().all(|b| b[6] == 15));
     assert_eq!(s.levels[&5], 200);
     assert_eq!(s.live[&4], [0, 4, 1, 0, 0, 1, 9, 8, 7]);
@@ -304,23 +305,67 @@ fn paint(color: u32) -> crate::chroma::Paint {
         serde_json::json!({"effect":"CHROMA_STATIC","param":{"color":color}}),
     )
 }
-/// The colors of every whole-keyboard frame, checked byte for byte.
+/// The colors of every frame of one color, checked byte for byte. Places
+/// without a key may stay dark.
 fn blade_frames(state: &Rc<RefCell<State>>) -> Vec<[u8; 3]> {
     let s = state.borrow();
     assert!(!s.writes.iter().any(|b| b[6..8] == [15, 2] && b[9] != 4));
     let rows: Vec<_> = s.writes.iter().filter(|b| b[6] == 3).collect();
+    let map = crate::studio::layout::find(0x029f, 1).unwrap();
+    let key = |row: usize, col: usize| {
+        let at = (row * 32 + col) as u16;
+        map.cells.iter().any(|c| c.leds.contains(&at))
+    };
     rows.chunks(7)
         .map(|frame| {
-            let color: [u8; 3] = frame[0][12..15].try_into().unwrap();
+            // Esc is the second place of the first row.
+            let color: [u8; 3] = frame[0][15..18].try_into().unwrap();
+            let gap = frame[0][12..15] == [0; 3];
             for (row, b) in frame[..6].iter().enumerate() {
                 let mut args = vec![0xff, row as u8, 0, 15];
-                args.extend(color.repeat(16));
+                for col in 0..16 {
+                    let lit = !gap || key(row, col);
+                    args.extend(if lit { color } else { [0; 3] });
+                }
                 assert_eq!(**b, report([0x1f, 52, 3, 11], &args));
             }
             assert_eq!(*frame[6], report([0x1f, 2, 3, 10], &[5, 0]));
             color
         })
         .collect()
+}
+
+#[test]
+fn a_wave_gives_every_blade_key_its_own_color() -> Result<()> {
+    let state = device(&BLADE);
+    let mut p = player(0x029f, &state, program(Kind::Wave, [0; 3]))?;
+    assert!(p.stream.is_some() && p.fast());
+    p.frame()?;
+    let s = state.borrow();
+    let rows: Vec<_> = s.writes.iter().filter(|b| b[6] == 3).collect();
+    assert_eq!(rows.len(), 7);
+    let led = |row: usize, col: usize| &rows[row][12 + col * 3..15 + col * 3];
+    // Esc, the key before the power button and nothing left of Esc.
+    assert_ne!(led(0, 1), led(0, 14));
+    assert_eq!(led(0, 0), [0; 3]);
+    assert_eq!(*rows[6], report([0x1f, 2, 3, 10], &[5, 0]));
+    // The keyboard never gets an effect of its own.
+    assert!(!s.writes.iter().any(|b| b[6..8] == [15, 2]));
+    Ok(())
+}
+
+#[test]
+fn devices_draw_at_the_same_time_and_every_result_returns() {
+    // Each line waits for the others, so taking turns would never end.
+    let meet = std::sync::Barrier::new(3);
+    let mut done = together(vec![1, 2, 3], false, |n| {
+        meet.wait();
+        n * 10
+    });
+    done.sort_unstable();
+    assert_eq!(done, [10, 20, 30]);
+    assert_eq!(together(vec![1, 2], true, |n| n), [1, 2]);
+    assert!(together(Vec::<u8>::new(), false, |n| n).is_empty());
 }
 
 #[test]
@@ -424,6 +469,8 @@ fn another_effect_is_noticed_before_custom_mode_is_selected_again() -> Result<()
     p.frame()?;
     let foreign = vec![0, 5, 3, 0, 0, 0];
     state.borrow_mut().live.insert(5, foreign.clone());
+    // The next regular look at a zone finds it.
+    p.stream.as_mut().unwrap().look_again();
     std::thread::sleep(Duration::from_millis(30));
     let error = p.frame().unwrap_err().to_string();
     assert!(error.contains("changed in another controller"), "{error}");
@@ -442,10 +489,9 @@ fn the_blade_keyboard_plays_without_its_logo_or_effect_list() -> Result<()> {
         vec![(0x81, 4), (0x81, 5), (0x82, 4), (0x82, 5)],
     ] {
         let state = device(&BLADE);
-        let logo = !unsupported.iter().any(|r| r.1 == 4);
         state.borrow_mut().unsupported = unsupported;
         let mut p = player(0x029f, &state, program(Kind::Static, [0, 0, 255]))?;
-        assert_eq!(p.zones.contains_key(&4), logo);
+        assert!(!p.zones.contains_key(&4));
         p.frame()?;
         assert_eq!(blade_frames(&state), [[0, 0, 255]]);
         p.restore()?;

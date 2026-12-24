@@ -445,7 +445,6 @@ mod tests {
         app.hardware.arrivals.insert(PID, unit(1));
         let panel = crate::catalog::scenes::Panel::foreign_sample(PID);
         app.studio.panel_sample(PID, panel);
-        let out = Output::Product(crate::catalog::PRODUCTS[&PID].model);
         let devices = app.room_devices();
         assert_eq!(devices[0].state, RoomState::Ready);
         assert_eq!(app.studio_blocked(&devices), None);
@@ -482,6 +481,9 @@ mod tests {
         let why = app.studio_blocked(&app.studio_devices()).unwrap();
         assert!(why.contains("BlackWidow") && why.contains("cannot play"));
         app.desk.prefs.studio.draft.layers[0].change(crate::studio::Kind::Wave);
+
+        app.studio.start_sample(4, app.studio_program());
+        assert!(app.studio_live(), "Stop is available while it starts");
     }
 
     #[test]

@@ -309,6 +309,10 @@ impl Stream {
         }
         Ok(())
     }
+    #[cfg(test)]
+    pub(super) fn look_again(&mut self) {
+        self.looked = None;
+    }
     pub(super) fn unconfirmed(&self) -> bool {
         self.retry.unconfirmed
     }

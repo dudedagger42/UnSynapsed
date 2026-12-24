@@ -282,7 +282,7 @@ mod tests {
         assert_eq!(s.borrow().writes, frame);
         p.frame()?;
         assert_eq!(s.borrow().writes.len(), 2);
-        p.verified -= Duration::from_secs(2);
+        p.verified -= matrix::full_check(PID);
         p.frame()?;
         assert_eq!(s.borrow().writes[2..], frame);
         p.restore()?;

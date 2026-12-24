@@ -2943,13 +2943,34 @@ mod delivery_tests {
         assert_eq!(next_frame(start, overrun, quiet), overrun + quiet);
     }
     #[test]
+    fn an_exact_wait_ends_on_time_and_returns_a_request_first() {
+        let (send, requests) = channel();
+        for exact in [true, false] {
+            let until = Instant::now() + Duration::from_millis(30);
+            assert!(matches!(
+                wait::<u8>(&requests, until, exact),
+                Err(RecvTimeoutError::Timeout)
+            ));
+            assert!(Instant::now() >= until);
+            // A waiting request comes first, even when the time is over.
+            send.send(7).unwrap();
+            assert_eq!(wait(&requests, until, exact), Ok(7));
+        }
+        drop(send);
+        let later = Instant::now() + Duration::from_secs(5);
+        assert_eq!(
+            wait(&requests, later, true),
+            Err(RecvTimeoutError::Disconnected)
+        );
+    }
+    #[test]
     fn studio_frames_are_smooth_and_always_leave_a_pause() {
         use crate::live_effects::next_studio_frame;
         let start = Instant::now();
         let ms = Duration::from_millis;
         assert_eq!(next_studio_frame(start, start + ms(5)), start + ms(33));
-        assert_eq!(next_studio_frame(start, start + ms(30)), start + ms(42));
-        assert_eq!(next_studio_frame(start, start + ms(281)), start + ms(293));
+        assert_eq!(next_studio_frame(start, start + ms(30)), start + ms(35));
+        assert_eq!(next_studio_frame(start, start + ms(281)), start + ms(286));
     }
 }
 
