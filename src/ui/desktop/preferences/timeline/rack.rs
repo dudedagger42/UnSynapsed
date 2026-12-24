@@ -608,7 +608,10 @@ impl Editor {
                         let current = &self.draft.layers[self.selected];
                         l.target = current.target;
                         l.folder = current.folder.clone();
-                        l.mask = current.mask.clone();
+                        // A new effect that lights nothing would look broken.
+                        if !canvas::nothing(current) {
+                            l.mask = current.mask.clone();
+                        }
                         l.pixels = current.pixels.clone();
                         l.parts = current.parts.clone();
                         if let Some(f) = &l.folder {

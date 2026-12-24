@@ -77,6 +77,8 @@ struct Carry {
     /// From the middle of the device to the pointer, in canvas points.
     grab: Vec2,
     at: Pos2,
+    /// Mice on the mat, and where they are from its middle.
+    riders: Vec<(Output, Vec2)>,
     moved: bool,
 }
 #[derive(Default)]
@@ -103,6 +105,9 @@ pub(super) struct Canvas {
     pub(super) moved: bool,
     /// An arrow key is still down.
     pub(super) nudging: bool,
+    /// Something else had the keyboard in the last frame. Escape leaves a text
+    /// field before the canvas can see that it was in use.
+    busy: bool,
     /// A drag that began on the empty desk, so it moves the view.
     sweep: bool,
     pub(super) rename: bool,
@@ -185,6 +190,7 @@ impl Canvas {
     }
     fn input(&mut self, ui: &mut Ui, t: &mut Timeline, active: &mut usize) {
         self.save = false;
+        let typing = std::mem::replace(&mut self.busy, !keys_free(ui));
         if !keys_free(ui) || ui.input(|i| i.pointer.any_down()) {
             return;
         }
@@ -209,6 +215,17 @@ impl Canvas {
         let arranging = self.tool == Tool::Arrange;
         if arranging && key(Modifiers::NONE, Key::Escape) {
             self.pick(Tool::Select);
+        }
+        let layer = &mut t.layers[*active];
+        if !arranging
+            && !everything(layer)
+            && !nothing(layer)
+            && [Key::Delete, Key::Backspace, Key::Escape]
+                .into_iter()
+                .filter(|&k| k != Key::Escape || !typing && !self.center)
+                .any(|k| key(Modifiers::NONE, k))
+        {
+            deselect(layer);
         }
         if !arranging
             && (key(Modifiers::NONE, Key::Delete) || key(Modifiers::NONE, Key::Backspace))
@@ -341,6 +358,23 @@ impl Board<'_> {
     }
 }
 
+/// No device has this zone, so an effect that names only this one is dark.
+/// Older versions read it the same way.
+const NOWHERE: u8 = u8::MAX;
+/// The layer covers every light of every device.
+fn everything(l: &Layer) -> bool {
+    l.target.is_none() && l.parts.is_empty() && l.pixels.is_none() && l.mask.is_empty()
+}
+/// The layer lights nothing until lights are picked.
+pub(super) fn nothing(l: &Layer) -> bool {
+    l.mask.contains(&NOWHERE)
+}
+pub(super) fn deselect(l: &mut Layer) {
+    l.target = None;
+    l.pixels = None;
+    l.parts.clear();
+    l.mask = [NOWHERE].into();
+}
 /// Lights this layer names explicitly, limited to devices on the canvas.
 fn picked(l: &Layer, boards: &[Board<'_>]) -> Picks {
     let mut picks = Picks::new();
@@ -445,8 +479,6 @@ fn legend(key: u8) -> (&'static str, &'static str) {
 /// from above. Laptops go to the back.
 fn arrange(sizes: &[(Vec2, bool)]) -> Vec<Pos2> {
     const GAP: f32 = 46.;
-    // Names sit between the rows.
-    const AISLE: f32 = 92.;
     let mut order = (0..sizes.len()).collect::<Vec<_>>();
     let laptops = sizes.iter().map(|s| s.1).collect::<Vec<_>>();
     let sizes = sizes.iter().map(|s| s.0).collect::<Vec<_>>();
@@ -454,10 +486,7 @@ fn arrange(sizes: &[(Vec2, bool)]) -> Vec<Pos2> {
         let width = sizes[b].x.total_cmp(&sizes[a].x);
         laptops[a].cmp(&laptops[b]).then(width)
     });
-    let area = sizes
-        .iter()
-        .map(|s| (s.x + GAP) * (s.y + AISLE))
-        .sum::<f32>();
+    let area = sizes.iter().map(|s| (s.x + GAP) * (s.y + GAP)).sum::<f32>();
     let widest = sizes.iter().map(|s| s.x).fold(0., f32::max);
     let limit = (area * 1.9).sqrt().max(widest);
     let mut rows: Vec<(f32, Vec<usize>)> = Vec::new();
@@ -479,9 +508,9 @@ fn arrange(sizes: &[(Vec2, bool)]) -> Vec<Pos2> {
             out[i] = pos2(x + sizes[i].x * 0.5, bottom - height * 0.5);
             x += sizes[i].x + GAP;
         }
-        bottom -= height + AISLE;
+        bottom -= height + GAP;
     }
-    let middle = (bottom + AISLE) * 0.5;
+    let middle = (bottom + GAP) * 0.5;
     for p in &mut out {
         p.y -= middle;
     }
@@ -489,6 +518,22 @@ fn arrange(sizes: &[(Vec2, bool)]) -> Vec<Pos2> {
 }
 fn body(b: &Board<'_>) -> Rect {
     Rect::from_center_size(b.center, b.size())
+}
+fn family(t: Output) -> &'static str {
+    if t == Output::Mouse {
+        return "Mouse";
+    }
+    let product = crate::catalog::PRODUCTS.get(&model(t));
+    product.map_or("", |p| p.family)
+}
+/// The mice that lie on this device, if it is a mat. They move with it.
+fn riders(boards: &[Board<'_>], mat: usize) -> Vec<usize> {
+    if family(boards[mat].target) != "Mouse mat" {
+        return Vec::new();
+    }
+    let area = body(&boards[mat]);
+    let on = |b: &Board<'_>| family(b.target) == "Mouse" && area.contains(b.center);
+    (0..boards.len()).filter(|&i| on(&boards[i])).collect()
 }
 
 impl Editor {
@@ -562,10 +607,7 @@ impl Editor {
         }
         let sizes = boards
             .iter()
-            .map(|b| {
-                let product = crate::catalog::PRODUCTS.get(&model(b.target));
-                (b.size(), product.is_some_and(|p| p.family == "Laptop"))
-            })
+            .map(|b| (b.size(), family(b.target) == "Laptop"))
             .collect::<Vec<_>>();
         // Lighting from elsewhere can bring its own arrangement.
         let own = !self.draft.positions.is_empty() && !self.follows_desk();
@@ -609,30 +651,17 @@ impl Editor {
         }
         self.canvas.moved = true;
     }
-    fn clear_desk(&mut self, room: &Room<'_>) {
-        let fresh = self.loaded.is_none() && !self.changed(room.prefs);
-        let flows = !std::mem::take(&mut self.draft.positions).is_empty();
-        self.desk.clear();
-        if flows && !fresh {
-            let boards = self.boards(room.zones, room.maps);
-            let places = boards.iter().map(|b| (b.target, to_desk(b.center)));
-            self.draft.positions = desk::flow(&places.collect());
-        }
-        self.canvas.moved = true;
-        self.canvas.reset_view();
-    }
 
     /// Say which lights the selected effect covers, and offer quick changes.
     pub(super) fn coverage(&mut self, ui: &mut Ui, room: &Room<'_>) {
         let boards = self.boards(room.zones, room.maps);
         let layer = &self.draft.layers[self.selected];
         let picks = picked(layer, &boards);
-        let whole = layer.target.is_none()
-            && layer.parts.is_empty()
-            && layer.pixels.is_none()
-            && layer.mask.is_empty();
+        let whole = everything(layer);
         let text = if whole {
             "Everything".to_owned()
+        } else if nothing(layer) {
+            "Nothing".to_owned()
         } else {
             let place = match picks.len() {
                 0 => "A device that isn't here".to_owned(),
@@ -876,7 +905,7 @@ impl Editor {
         if self.stage(ui, &p, response, &mut boards, room) {
             self.keep_desk(&boards);
         }
-        self.desk_bar(ui, frame, room);
+        self.desk_bar(ui, frame);
     }
     /// Move the chosen device with the arrow keys. One press or hold is one
     /// undo step and one save.
@@ -898,9 +927,11 @@ impl Editor {
             }
         }
         if by != Vec2::ZERO
-            && let Some(b) = boards.iter_mut().find(|b| Some(b.target) == c.focus)
+            && let Some(i) = boards.iter().position(|b| Some(b.target) == c.focus)
         {
-            b.center += by * desk::SPACING;
+            for n in riders(boards, i).into_iter().chain([i]) {
+                boards[n].center += by * desk::SPACING;
+            }
             c.nudging = true;
             self.keep_desk(boards);
         }
@@ -909,37 +940,28 @@ impl Editor {
             self.canvas.nudging = false;
         }
     }
-    /// What Arrange offers, drawn over the top of the canvas.
-    fn desk_bar(&mut self, ui: &mut Ui, frame: Rect, room: &Room<'_>) {
-        if self.canvas.tool != Tool::Arrange {
+    /// Offered in Arrange, over the top of the canvas, when the lighting has
+    /// its own arrangement.
+    fn desk_bar(&mut self, ui: &mut Ui, frame: Rect) {
+        if self.canvas.tool != Tool::Arrange
+            || self.desk.is_empty()
+            || self.draft.positions.is_empty()
+            || self.follows_desk()
+        {
             return;
         }
         let row = Rect::from_min_size(
             frame.min + vec2(10., 8.),
             vec2((frame.width() - 20.).max(1.), 60.),
         );
-        let ui = &mut child(ui, row, "desk-bar");
-        ui.horizontal_wrapped(|ui| {
-            caption(ui, "Drag devices to match your desk.");
-            if ui
-                .add_enabled(!self.desk.is_empty(), Button::new("Reset layout"))
-                .on_hover_text("Go back to the automatic arrangement")
-                .clicked()
-            {
-                self.clear_desk(room);
-            }
-            if !self.desk.is_empty()
-                && !self.draft.positions.is_empty()
-                && !self.follows_desk()
-                && ui
-                    .button("Use my desk")
-                    .on_hover_text("This lighting has its own arrangement. Use yours instead.")
-                    .clicked()
-            {
-                self.draft.positions = desk::flow(&self.desk);
-                self.canvas.reset_view();
-            }
-        });
+        if child(ui, row, "desk-bar")
+            .button("Use my desk")
+            .on_hover_text("This lighting has its own arrangement. Use yours instead.")
+            .clicked()
+        {
+            self.draft.positions = desk::flow(&self.desk);
+            self.canvas.reset_view();
+        }
     }
 
     /// True when a device was put down in a new place.
@@ -951,9 +973,6 @@ impl Editor {
         boards: &mut [Board<'_>],
         room: &Room<'_>,
     ) -> bool {
-        const NAME: f32 = 34.;
-        // The Arrange bar lies over the top of the canvas.
-        const BAR: f32 = 30.;
         let frame = response.rect;
         let ms = self.position;
         let active = self.selected;
@@ -968,7 +987,7 @@ impl Editor {
         if c.fit.is_none() || c.framed != framed {
             c.framed = framed;
             let all = boards.iter().fold(Rect::NOTHING, |r, b| r.union(body(b)));
-            let space = (frame.size() - vec2(72., 60. + NAME + BAR)).max(Vec2::splat(40.));
+            let space = (frame.size() - vec2(72., 60.)).max(Vec2::splat(40.));
             let zoom = (space.x / all.width()).min(space.y / all.height());
             c.fit = Some((zoom.clamp(0.1, 1.6), all.center()));
         }
@@ -1000,8 +1019,7 @@ impl Editor {
             c.drawing = None;
         }
         c.pan = c.pan.clamp(-frame.size(), frame.size());
-        let origin =
-            frame.center() + c.pan - middle.to_vec2() * zoom + vec2(0., (BAR - NAME) * 0.5);
+        let origin = frame.center() + c.pan - middle.to_vec2() * zoom;
         let on_screen = |r: Rect| {
             Rect::from_min_max(
                 origin + r.min.to_vec2() * zoom,
@@ -1011,11 +1029,13 @@ impl Editor {
         let world = |at: Pos2| ((at - origin) / zoom).to_pos2();
         dots(p, frame, origin, zoom);
 
-        // Small devices lie on top of large ones, like a mouse on its mat.
+        // Small devices lie on top of large ones, and a mouse on everything.
         let mut order = (0..boards.len()).collect::<Vec<_>>();
         order.sort_by(|&a, &b| {
             let area = |i: usize| boards[i].size().x * boards[i].size().y;
-            area(b).total_cmp(&area(a))
+            let mouse = |i: usize| family(boards[i].target) == "Mouse";
+            let size = area(b).total_cmp(&area(a));
+            mouse(a).cmp(&mouse(b)).then(size)
         });
         let under = |at: Pos2| {
             let at = world(at);
@@ -1038,46 +1058,6 @@ impl Editor {
             }
         }
 
-        // Names double as handles. They are painted last, above the devices.
-        const GRIP: f32 = 14.;
-        let mut tags = Vec::new();
-        for (i, b) in boards.iter().enumerate() {
-            let body = on_screen(body(b));
-            let text = p.layout_no_wrap(b.target.name().into(), FontId::proportional(13.), INK);
-            let tag = Rect::from_center_size(
-                pos2(body.center().x, body.bottom() + 24.),
-                text.size() + vec2(20. + GRIP, 6.),
-            );
-            let grip = ui.interact(
-                tag.intersect(frame),
-                ui.id().with(("device", b.target)),
-                Sense::click_and_drag(),
-            );
-            if grip.drag_started_by(PointerButton::Primary) {
-                lift = Some(i);
-            }
-            let hot = grip.hovered() || grip.dragged();
-            let note = (!b.ready).then(|| {
-                if room.devices.iter().any(|d| d.output == b.target) {
-                    "Preview only"
-                } else {
-                    "Not connected"
-                }
-            });
-            tags.push((i, tag, text, hot, note));
-            if grip.clicked() && arranging {
-                c.focus = Some(b.target);
-            } else if grip.clicked() {
-                let hits = [(b.target, b.layout.all())].into();
-                assign(&mut t.layers[active], &hits, boards);
-            }
-            grip.on_hover_and_drag_cursor(CursorIcon::Grab)
-                .on_hover_text(if arranging {
-                    "Drag to match your desk. Arrow keys move the device you clicked."
-                } else {
-                    "Click to light only this device. Drag to match your desk."
-                });
-        }
         if let Some((i, press)) = lift.zip(press) {
             let b = &boards[i];
             c.focus = Some(b.target);
@@ -1085,26 +1065,25 @@ impl Editor {
                 target: b.target,
                 grab: world(press) - b.center,
                 at: b.center,
+                riders: riders(boards, i)
+                    .into_iter()
+                    .map(|n| (boards[n].target, boards[n].center - b.center))
+                    .collect(),
                 moved: false,
             });
         }
         let (guides, dropped) = c.move_device(ui, frame, boards, zoom, world);
-        if let Some(i) = c
-            .carry
-            .as_ref()
-            .and_then(|x| boards.iter().position(|b| b.target == x.target))
-        {
-            order.retain(|&n| n != i);
-            order.push(i);
-            let body = on_screen(body(&boards[i]));
-            for (n, tag, ..) in &mut tags {
-                if *n == i {
-                    *tag = Rect::from_center_size(
-                        pos2(body.center().x, body.bottom() + 24.),
-                        tag.size(),
-                    );
+        if let Some(carry) = &c.carry {
+            // What moves is on top, and its riders are above it.
+            let rank = |i: usize| {
+                let t = boards[i].target;
+                if t == carry.target {
+                    1
+                } else {
+                    2 * u8::from(carry.riders.iter().any(|r| r.0 == t))
                 }
-            }
+            };
+            order.sort_by_key(|&i| rank(i));
         }
         let boards = &*boards;
         let views = boards
@@ -1206,7 +1185,7 @@ impl Editor {
         {
             let op = Op::from(ui.input(|i| i.modifiers), c.tool == Tool::Pen);
             let mut initial = picked(layer, boards);
-            if op == Op::Remove && initial.is_empty() {
+            if op == Op::Remove && initial.is_empty() && !nothing(layer) {
                 initial = boards.iter().map(|b| (b.target, b.layout.all())).collect();
             }
             c.drawing = Some(StrokeState {
@@ -1263,7 +1242,9 @@ impl Editor {
             let clear = stroke.op == Op::Set && response.clicked();
             if !stroke.hits.is_empty() || clear {
                 let next = stroke.op.combine(&stroke.initial, &stroke.hits);
-                if !next.is_empty() || clear {
+                if next.is_empty() && !clear {
+                    deselect(layer);
+                } else {
                     assign(layer, &next, boards);
                 }
             }
@@ -1349,28 +1330,28 @@ impl Editor {
                 }
             }
         }
-        for (_, tag, text, hot, note) in tags {
-            if hot {
-                p.rect_filled(tag, 12, Color32::from_gray(38));
+        for (b, body) in boards.iter().zip(&bodies) {
+            let place = ui.interact(
+                body.intersect(frame),
+                ui.id().with(("device", b.target)),
+                Sense::hover(),
+            );
+            place.widget_info(|| WidgetInfo::labeled(WidgetType::Image, true, b.target.name()));
+            if b.ready {
+                continue;
             }
-            let at = tag.center() + vec2(GRIP * 0.5, 0.) - text.size() * 0.5;
-            let ink = if hot { Color32::WHITE } else { SOFT };
-            for (x, y) in [0., 4.]
-                .into_iter()
-                .flat_map(|x| [-4., 0., 4.].map(|y| (x, y)))
-            {
-                p.circle_filled(pos2(at.x - GRIP + x, tag.center().y + y), 1.1, ink);
-            }
-            p.galley_with_override_text_color(at, text, ink);
-            if let Some(note) = note {
-                p.text(
-                    tag.center_bottom() + vec2(0., 1.),
-                    Align2::CENTER_TOP,
-                    note,
-                    FontId::proportional(11.),
-                    AMBER,
-                );
-            }
+            let note = if room.devices.iter().any(|d| d.output == b.target) {
+                "Preview only"
+            } else {
+                "Not connected"
+            };
+            p.text(
+                body.center_bottom() + vec2(0., 9.),
+                Align2::CENTER_TOP,
+                note,
+                FontId::proportional(11.),
+                AMBER,
+            );
         }
         if centering {
             let [x, y] = t.layers[active].motion.center.map(f32::from);
@@ -1428,7 +1409,9 @@ impl Canvas {
             if !ui.input(|i| i.modifiers.alt) {
                 let others = boards
                     .iter()
-                    .filter(|b| b.target != carry.target)
+                    .filter(|b| {
+                        b.target != carry.target && carry.riders.iter().all(|r| r.0 != b.target)
+                    })
                     .map(body)
                     .collect::<Vec<_>>();
                 let moving = Rect::from_center_size(at, boards[i].size());
@@ -1452,6 +1435,11 @@ impl Canvas {
             }
         }
         boards[i].center = carry.at;
+        for (target, from) in &carry.riders {
+            if let Some(b) = boards.iter_mut().find(|b| b.target == *target) {
+                b.center = carry.at + *from;
+            }
+        }
         if down {
             return (guides, false);
         }

@@ -81,6 +81,12 @@ impl Editor {
         self.draft.validate()
     }
 }
+/// What the devices get. An effect without lights stays in the Studio.
+fn lit(draft: &Timeline) -> Timeline {
+    let mut draft = draft.clone();
+    draft.layers.retain(|l| !canvas::nothing(l));
+    draft
+}
 impl App {
     pub(in crate::ui) fn studio_dirty(&self) -> bool {
         self.desk.prefs.studio.changed(&self.desk.prefs.data)
@@ -274,6 +280,8 @@ impl App {
         } else if settled
             && let Some(sent) = &state.sent
             && sent.draft != state.draft
+            // Between deselecting and picking there is nothing to send.
+            && !self.studio_dark()
         {
             if sent.at.elapsed() >= Duration::from_millis(250) && self.scene_ready() {
                 self.send_studio(true);
@@ -289,6 +297,7 @@ impl App {
         if draft.validate().is_err() {
             return devices;
         }
+        let draft = lit(draft);
         let program = Program::Layers(draft.clone());
         for d in &mut devices {
             // Effects can belong to other devices only. That is no problem.
@@ -305,6 +314,9 @@ impl App {
     fn studio_blocked(&self, devices: &[RoomDevice]) -> Option<String> {
         if let Err(e) = self.desk.prefs.studio.draft.validate() {
             return Some(format!("{e:#}"));
+        }
+        if self.studio_dark() {
+            return Some("Select one or more lights on the device map.".into());
         }
         if self.hardware.lighting_disabled {
             return Some("Turn on Manage device lighting in Settings.".into());
@@ -329,13 +341,18 @@ impl App {
         let follows = self.studio_live() && self.desk.prefs.studio.sent.is_some();
         (!follows && !self.scene_ready()).then(|| "Finish the current operation first.".into())
     }
+    /// No visible effect has any lights.
+    fn studio_dark(&self) -> bool {
+        let layers = &self.desk.prefs.studio.draft.layers;
+        !layers.iter().any(|l| l.enabled() && !canvas::nothing(l))
+    }
     /// The draft, for each connected device that is able to play it.
     fn studio_program(&self) -> BTreeMap<Output, Program> {
         let draft = &self.desk.prefs.studio.draft;
         if draft.validate().is_err() {
             return BTreeMap::new();
         }
-        let program = Program::Layers(draft.clone());
+        let program = Program::Layers(lit(draft));
         self.scene_outputs()
             .into_iter()
             .filter(|&t| self.can_play_target(t) && self.scene_supported(&program, t))
