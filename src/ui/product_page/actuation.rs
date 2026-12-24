@@ -69,7 +69,7 @@ impl boards::Board {
                 }
             }
             dragging = true;
-            border(ui, selection, 2, GREEN);
+            border(ui, selection, 2, accent());
         }
         if !down || !focus {
             *drag = None;
@@ -191,7 +191,7 @@ fn distance(ui: &mut Ui, label: &str, n: u8, min: u8, limit: u8, mixed: bool) ->
         Align2::RIGHT_TOP,
         display,
         14.,
-        if enabled { GREEN } else { SOFT },
+        if enabled { accent() } else { SOFT },
     );
     text(
         ui,
@@ -295,21 +295,21 @@ impl Switches {
                 &label,
                 shape.width(),
                 true,
-                if hot || on { GREEN } else { INK },
+                if hot || on { accent() } else { INK },
             );
             let clip = ui
                 .painter()
                 .with_clip_rect(ui.clip_rect().intersect(shape.shrink(1.)));
             if self.depth || board.labels() {
                 if self.depth {
-                    clip.rect_filled(shape.shrink(1.), 2, if on { SELECTED } else { PANEL });
+                    clip.rect_filled(shape.shrink(1.), 2, if on { accent_fill() } else { PANEL });
                 }
                 clip.galley(shape.center() - line.size() * 0.5, line, INK);
             }
             if rapid.enabled
                 && let Some(at) = board.marker(i)
             {
-                clip.circle_filled(at, 2., GREEN);
+                clip.circle_filled(at, 2., accent());
             }
         }
         if !missing.is_empty() {
@@ -570,7 +570,7 @@ impl App {
                                 for (name, arrow) in [("Right Alt", "←"), (down, "↓"), ("Right Ctrl", "→"), ("Right Shift", "↑")] {
                                     ui.group(|ui| {
                                         ui.label(name);
-                                        ui.colored_label(if on { GREEN } else { SOFT }, arrow);
+                                        ui.colored_label(if on { accent() } else { SOFT }, arrow);
                                     });
                                 }
                             });

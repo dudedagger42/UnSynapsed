@@ -158,7 +158,7 @@ impl App {
                 );
             }
             for rule in &s.rules {
-                ui.colored_label(if s.playing() { GREEN } else { SOFT }, &rule.label);
+                ui.colored_label(if s.playing() { accent() } else { SOFT }, &rule.label);
             }
             if command(ui, "Stop playback").clicked() {
                 let mut plan = self

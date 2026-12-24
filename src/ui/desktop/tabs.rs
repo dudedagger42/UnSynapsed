@@ -736,7 +736,7 @@ impl App {
             }
             let hovering = response.hovered() || close.as_ref().is_some_and(Response::hovered);
             if item.selected {
-                ui.painter().rect_filled(b, 5, GREEN);
+                ui.painter().rect_filled(b, 5, accent());
                 ui.painter()
                     .rect_filled(b.shrink2(vec2(0.7, 1.2)).translate(vec2(0., 0.3)), 5, BG);
                 ui.painter()
@@ -753,7 +753,7 @@ impl App {
                 }
                 Open::Module(_) => self.artwork.symbol(ui, item.icon, c, 21.),
             }
-            let color = if response.hovered() { GREEN } else { INK };
+            let color = if response.hovered() { accent() } else { INK };
             let title = input_line(ui, &item.text, 12., (body.width() - 47.).max(1.), color);
             let at = o + vec2(x + 43., 23. - title.size().y / 2.);
             ui.painter().with_clip_rect(body).galley(at, title, color);
@@ -817,7 +817,7 @@ impl App {
         let plus = hit(ui, rect(o, x, 8., 30., 30.), "choose-tabs");
         plus.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, "Reopen a tab"));
         let color = if plus.hovered() || plus.has_focus() {
-            GREEN
+            accent()
         } else {
             SOFT
         };

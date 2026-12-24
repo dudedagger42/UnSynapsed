@@ -196,7 +196,7 @@ impl App {
                     self.artwork.symbol(ui, "games", picture.center(), 58.);
                 }
                 if hover {
-                    border(ui, b, 4, GREEN);
+                    border(ui, b, 4, accent());
                 }
                 let mut text_ui = child(
                     ui,
@@ -206,7 +206,7 @@ impl App {
                 text_ui.vertical_centered(|ui| {
                     ui.add(
                         Label::new(RichText::new(rule.title(name)).size(14.).color(if hover {
-                            GREEN
+                            accent()
                         } else {
                             INK
                         }))
@@ -259,7 +259,7 @@ impl App {
                     }
                 });
             } else {
-                border(ui, b, 4, if hover { GREEN } else { EDGE });
+                border(ui, b, 4, if hover { accent() } else { EDGE });
                 text(
                     ui,
                     b.center() - vec2(0., 33.),

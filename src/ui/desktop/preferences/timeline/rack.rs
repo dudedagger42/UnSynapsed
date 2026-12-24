@@ -251,7 +251,7 @@ fn row(
     let visible = ui.interact(eye_rect, ui.id().with("visible"), Sense::click());
     let active = selected == i && !item.folder;
     let color = if active {
-        GREEN
+        accent()
     } else if !item.folder && !layer.enabled() {
         SOFT
     } else {
@@ -321,7 +321,7 @@ fn row(
     {
         let below = ui.input(|i| i.pointer.hover_pos().is_some_and(|p| p.y > r.center().y));
         let y = if below { r.bottom() - 1. } else { r.top() + 1. };
-        line(ui, pos2(r.left(), y), pos2(r.right(), y), GREEN);
+        line(ui, pos2(r.left(), y), pos2(r.right(), y), accent());
         let clip = ui.clip_rect();
         if r.top() < clip.top() + 8. || r.bottom() > clip.bottom() - 8. {
             ui.scroll_to_rect(r.expand(16.), None);

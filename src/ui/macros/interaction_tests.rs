@@ -94,24 +94,26 @@ fn hover_link_and_controls_are_stable_across_frames() {
                 .shapes
                 .iter()
                 .filter_map(|s| match &s.shape {
-                    Shape::Circle(dot) if dot.fill == GREEN && dot.radius == 3. => Some(dot.center),
+                    Shape::Circle(dot) if dot.fill == accent() && dot.radius == 3. => {
+                        Some(dot.center)
+                    }
                     _ => None,
                 })
                 .collect::<Vec<_>>();
             assert_eq!(dots, [pos2(388., 95.), pos2(388., 179.)], "hover x={x}");
-            assert!(frame.shapes.iter().any(|s|matches!(&s.shape,Shape::Rect(r) if r.stroke.color==GREEN&&r.rect.width()==600.&&r.rect.height()==42.)));
+            assert!(frame.shapes.iter().any(|s|matches!(&s.shape,Shape::Rect(r) if r.stroke.color==accent()&&r.rect.width()==600.&&r.rect.height()==42.)));
         }
     }
     for y in [95., 179.] {
         let frame = h.hover(pos2(666., y));
-        assert_eq!(frame.shapes.iter().filter(|s|matches!(&s.shape,Shape::Rect(r) if r.fill==GREEN&&r.rect.width()==2.&&r.rect.height()==5.)).count(),12);
+        assert_eq!(frame.shapes.iter().filter(|s|matches!(&s.shape,Shape::Rect(r) if r.fill==accent()&&r.rect.width()==2.&&r.rect.height()==5.)).count(),12);
     }
     let frame = h.hover(pos2(650., 137.));
     assert!(
         !frame
             .shapes
             .iter()
-            .any(|s| matches!(&s.shape,Shape::Circle(dot) if dot.fill==GREEN&&dot.radius==3.))
+            .any(|s| matches!(&s.shape,Shape::Circle(dot) if dot.fill==accent()&&dot.radius==3.))
     );
 }
 #[test]
@@ -742,7 +744,7 @@ fn preview_marks_the_gap_that_accepts_the_drop() {
     h.press(source, true);
     h.hover(target);
     let preview = h.hover(target);
-    assert!(marker(&preview, 200., GREEN));
+    assert!(marker(&preview, 200., accent()));
     assert!(
         preview
             .shapes
@@ -750,15 +752,15 @@ fn preview_marks_the_gap_that_accepts_the_drop() {
             .any(|s| matches!(&s.shape,Shape::Text(t) if t.galley.text()=="Move 1 action(s)"))
     );
     assert!(preview.shapes.iter().any(
-        |s| matches!(&s.shape,Shape::Rect(r) if r.stroke.color==GREEN&&r.rect.center().y==263.)
+        |s| matches!(&s.shape,Shape::Rect(r) if r.stroke.color==accent()&&r.rect.center().y==263.)
     ));
     assert!(!preview.shapes.iter().any(
-        |s| matches!(&s.shape,Shape::Rect(r) if r.stroke.color==GREEN&&r.rect.center().y==179.)
+        |s| matches!(&s.shape,Shape::Rect(r) if r.stroke.color==accent()&&r.rect.center().y==179.)
     ));
     let separator = pos2(target.x, 200.);
-    assert!(marker(&h.hover(separator), 200., GREEN));
+    assert!(marker(&h.hover(separator), 200., accent()));
     let drop = h.press(separator, false);
-    assert!(!marker(&drop, 200., GREEN));
+    assert!(!marker(&drop, 200., accent()));
     assert_eq!(
         h.app.seq.steps,
         [Delay(63), Buttons(1), Delay(83), Delay(5), Buttons(0)]
@@ -785,7 +787,7 @@ fn preview_counts_checked_rows_and_keeps_their_order() {
     h.press(grip, true);
     let target = pos2(785., 221.);
     let preview = h.hover(target);
-    assert!(marker(&preview, 242., GREEN));
+    assert!(marker(&preview, 242., accent()));
     assert!(
         preview
             .shapes

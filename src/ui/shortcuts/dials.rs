@@ -455,7 +455,7 @@ impl App {
                         }
                         .for_product(p)
                     });
-                ui.colored_label(GREEN, text);
+                ui.colored_label(accent(), text);
             }
             if let Some(click) = wheel.click
                 && !plan.rows.iter().any(|(row, _)| row.id == click.id)
@@ -510,7 +510,7 @@ impl App {
                         SOFT
                     }))
                     .min_size(vec2(121., 26.))
-                    .fill(if ready { GREEN } else { TILE }),
+                    .fill(if ready { accent() } else { TILE }),
                 )
                 .clicked();
         });

@@ -1737,7 +1737,7 @@ impl App {
             };
             let save = Button::new(RichText::new(label).color(if valid { BLACK } else { SOFT }))
                 .min_size(vec2(99., 26.))
-                .fill(if valid { GREEN } else { TILE });
+                .fill(if valid { accent() } else { TILE });
             self.desk
                 .changes
                 .note(&self.action, self.local_macro.as_deref(), self.shortcuts.proposed(), valid);
@@ -2036,7 +2036,7 @@ impl App {
                             "Recording".to_owned()
                         })
                         .size(32.)
-                        .color(GREEN),
+                        .color(accent()),
                     );
                     ui.heading(format!("{} steps", self.seq.steps.len()));
                     ui.label("Press Esc to stop. Switching windows also stops recording.");

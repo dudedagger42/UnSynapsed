@@ -221,7 +221,7 @@ impl App {
                 });
                 ui.add(
                     eframe::egui::ProgressBar::new(meter)
-                        .fill(GREEN)
+                        .fill(accent())
                         .desired_height(6.),
                 );
                 if !s.opened() {

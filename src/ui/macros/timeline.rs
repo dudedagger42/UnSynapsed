@@ -25,7 +25,7 @@ pub(super) fn trash(ui: &mut Ui, c: Pos2, id: impl std::hash::Hash + std::fmt::D
 }
 fn duplicate(ui: &mut Ui, c: Pos2, i: usize, base: Color32) -> bool {
     let r = hit(ui, Rect::from_center_size(c, vec2(27., 31.)), ("copy", i));
-    let fill = if r.hovered() { GREEN } else { INK };
+    let fill = if r.hovered() { accent() } else { INK };
     let p = ui.painter();
     p.rect_stroke(
         rect(c, -3., -9., 12., 12.),
@@ -65,12 +65,12 @@ fn link(ui: &Ui, x: f32, top: f32, bottom: f32) {
         ui.painter().rect_filled(
             Rect::from_x_y_ranges(x - 1. ..=x + 1., y..=(y + 5.).min(bottom)),
             0,
-            GREEN,
+            accent(),
         );
         y += 7.;
     }
     for y in [top, bottom] {
-        ui.painter().circle_filled(pos2(x, y), 3., GREEN);
+        ui.painter().circle_filled(pos2(x, y), 3., accent());
     }
 }
 fn short(s: &str, empty: &str) -> String {
@@ -440,7 +440,7 @@ impl App {
                     hovered = Some(i);
                 }
                 if hot || origin {
-                    border(ui, r, 0, GREEN);
+                    border(ui, r, 0, accent());
                 }
                 let response = ui.interact(r, ui.id().with(("event", i)), Sense::click_and_drag());
                 let grip_rect = Rect::from_center_size(c + vec2(width - 20., 0.), vec2(18., 28.));
@@ -471,7 +471,7 @@ impl App {
                         check,
                         2,
                         if active {
-                            GREEN
+                            accent()
                         } else {
                             Color32::from_gray(112)
                         },
@@ -479,7 +479,7 @@ impl App {
                     if active {
                         ui.painter().add(Shape::line(
                             vec![c + vec2(14., 0.), c + vec2(19., 5.), c + vec2(26., -5.)],
-                            Stroke::new(2., GREEN),
+                            Stroke::new(2., accent()),
                         ));
                     }
                 }
@@ -499,7 +499,7 @@ impl App {
                 }
                 let clip = rect(at, 0., -19., (r.right() - at.x - 112.).max(1.), 38.)
                     .intersect(ui.clip_rect());
-                let ink = if hot { GREEN } else { INK };
+                let ink = if hot { accent() } else { INK };
                 let name = input_line(ui, &title, 14., (r.right() - at.x - 114.).max(1.), ink);
                 let title_rect = Align2::LEFT_CENTER.anchor_size(at, name.size());
                 if name.elided {
@@ -531,7 +531,7 @@ impl App {
                         ui,
                         c + vec2(width - 20., 0.),
                         if handle.hovered() && !origin {
-                            GREEN
+                            accent()
                         } else {
                             EDGE
                         },

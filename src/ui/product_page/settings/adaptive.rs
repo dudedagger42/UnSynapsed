@@ -146,7 +146,7 @@ impl App {
             let free = self.pending.is_none() && !self.stopped;
             let mut change = None;
             if let Some(running) = &current {
-                ui.colored_label(GREEN, format!("Running · {}", running.profile));
+                ui.colored_label(accent(), format!("Running · {}", running.profile));
                 if ui.add_enabled(free, Button::new("Stop rules")).clicked() {
                     change = Some(None);
                 }

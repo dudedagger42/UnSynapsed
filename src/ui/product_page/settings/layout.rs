@@ -277,7 +277,7 @@ pub(super) fn switch_title(ui: &mut Ui, name: &str, on: &mut bool) -> Response {
     let r = ui
         .horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 10.;
-            ui.label(RichText::new(name.to_uppercase()).size(15.).color(GREEN));
+            ui.label(RichText::new(name.to_uppercase()).size(15.).color(accent()));
             field_switch(ui, on, "").on_hover_text(name)
         })
         .inner;

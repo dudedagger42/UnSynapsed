@@ -361,7 +361,7 @@ impl App {
                             s.checked ^= bit;
                         }
                         if detected {
-                            ui.colored_label(GREEN, "Detected");
+                            ui.colored_label(accent(), "Detected");
                         } else if !ready || s.keep_native {
                             caption(ui, "Waiting for input");
                         }
@@ -371,7 +371,7 @@ impl App {
                         ui.label(&rule.label);
                         if s.verified() & bit != 0 {
                             ui.colored_label(
-                                GREEN,
+                                accent(),
                                 if wheels & bit != 0 {
                                     "Intercepted"
                                 } else {
@@ -392,7 +392,7 @@ impl App {
                         }
                     });
                 } else if armed & bit != 0 || (armed == 0 && s.checked & bit != 0) {
-                    ui.colored_label(GREEN, &rule.label);
+                    ui.colored_label(accent(), &rule.label);
                 }
             }
             if armed == 0 && replacing == 0 && s.checked != 0 {
