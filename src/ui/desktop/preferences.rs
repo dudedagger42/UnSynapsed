@@ -1403,6 +1403,13 @@ impl App {
     }
 
     fn shortcut_and_file_settings(&mut self, right: &mut Ui) {
+        card(right, |ui| {
+            let top = ui.cursor().top();
+            heading(ui, tr("Language"));
+            let middle = (top + ui.min_rect().bottom()) / 2.;
+            let right = pos2(ui.max_rect().right(), middle);
+            self.language_menu(ui, right);
+        });
         card(right, |ui| self.accent_settings(ui));
         card(right, |ui| {
             heading(ui, tr("Keyboard navigation"));

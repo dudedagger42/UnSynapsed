@@ -279,6 +279,16 @@ impl App {
         self.finish_jump(forward);
         true
     }
+    /// F5 works on every page. An open menu, dialog, text field or recording
+    /// keeps the key for itself.
+    fn refresh_key(&self, ui: &Ui) -> bool {
+        self.recorder.is_none()
+            && self.editor.game_take.is_none()
+            && self.onboard.is_none()
+            && !Popup::is_any_open(ui.ctx())
+            && ui.memory(|m| m.focused().is_none() && m.top_modal_layer().is_none())
+            && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F5))
+    }
     pub(super) fn header(&mut self, ui: &mut Ui) {
         if self.onboard.is_none() {
             self.desktop_input(ui);
@@ -353,15 +363,18 @@ impl App {
                 }
             }
         }
-        self.artwork.symbol(ui, "refresh", o + vec2(18., 60.), 19.);
-        if hit(ui, rect(o, 3., 45., 30., 30.), "refresh")
-            .on_hover_text(match self.page {
-                Screen::Macro => tr("Refresh the macro library"),
-                Screen::Games | Screen::LinkedDevices => tr("Scan for installed games"),
-                _ => tr("Refresh devices and live settings. Keeps unsaved edits."),
-            })
-            .clicked()
-        {
+        let home = self.page.group() == Workspace::Dashboard;
+        let mut refresh = self.refresh_key(ui);
+        if home {
+            self.artwork.symbol(ui, "refresh", o + vec2(18., 60.), 19.);
+            refresh |= hit(ui, rect(o, 3., 45., 30., 30.), "refresh")
+                .on_hover_text(format!(
+                    "{} · F5",
+                    tr("Refresh devices and live settings. Keeps unsaved edits.")
+                ))
+                .clicked();
+        }
+        if refresh {
             match self.page {
                 Screen::Macro => self.refresh_macros(),
                 Screen::Games | Screen::LinkedDevices => self.scan_games(ui.ctx()),
@@ -416,9 +429,8 @@ impl App {
         } else {
             title
         };
-        let language = self.language_menu(ui, o + vec2(w - 145., 60.));
         let center = o + vec2(w / 2., 60.);
-        let width = (language.left() - center.x - 12.) * 2.;
+        let width = w - 2. * 145.;
         let galley = input_line(ui, &title, 14., width, SOFT);
         let title_rect = Rect::from_center_size(center, galley.size());
         if galley.elided {
@@ -428,29 +440,14 @@ impl App {
         ui.painter().galley(title_rect.min, galley, SOFT);
         // Keep temporary system-wide changes visible on every page. Measure
         // against the actual title so long model names never cover Stop.
-        let mut start = o + vec2(55., 60.);
-        // Hiding the Studio tab must never hide the way to stop its lighting.
-        let lit = self.studio_live() && self.page.group() != Workspace::Studio;
+        let mut start = o + vec2(if home { 55. } else { 22. }, 60.);
         let count = usize::from(self.surround.is_some())
-            + usize::from(lit)
             + usize::from(self.freyja.active())
             + usize::from(self.mixer.session.is_some())
             + usize::from(self.game_keys.blocks.is_some());
         #[cfg(target_os = "linux")]
         let count = count + usize::from(!self.app_audio.is_empty());
         let wide = title_rect.left() - start.x > 115. * count as f32;
-        if lit {
-            if stop_session(
-                ui,
-                start,
-                wide,
-                tr("Lighting live"),
-                tr("Stop the lighting started in Studio"),
-            ) {
-                self.stop_studio();
-            }
-            start.x += if wide { 115. } else { 36. };
-        }
         if self.freyja.active() {
             if stop_session(
                 ui,
@@ -1498,6 +1495,51 @@ mod tests {
             app.library.selected.insert(target, name.into());
         }
         app
+    }
+
+    #[test]
+    fn only_the_dashboard_shows_refresh_and_f5_works_everywhere() {
+        let ctx = Context::default();
+        let mut app = paired_app(&ctx, &[(Target::Mouse, "One")]);
+        app.studio.start_sample(4, Default::default());
+        let mut left = |page, events| {
+            app.page = page;
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280., 126.))),
+                events,
+                ..Default::default()
+            };
+            let mut before = false;
+            let out = offscreen_frame(&ctx, input, |ui| {
+                before = app.refresh_key(ui);
+                app.header(ui);
+            });
+            // Nothing is drawn where the button and Lighting live were.
+            let area = Rect::from_min_max(pos2(0., 44.), pos2(200., 78.));
+            let shown = out.shapes.iter().any(|s| {
+                let r = s.shape.visual_bounding_rect();
+                r.is_positive() && area.contains_rect(r)
+            });
+            (shown, before)
+        };
+        for (page, shown) in [
+            (Screen::Dashboard, true),
+            (Screen::Macro, false),
+            (Screen::GamerRoom, false),
+            (Screen::Settings, false),
+        ] {
+            left(page, vec![]);
+            assert_eq!(left(page, vec![]), (shown, false), "{}", page as usize);
+            let f5 = |pressed| Event::Key {
+                key: Key::F5,
+                physical_key: Some(Key::F5),
+                pressed,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            };
+            assert!(left(page, vec![f5(true)]).1);
+            left(page, vec![f5(false)]);
+        }
     }
 
     #[test]

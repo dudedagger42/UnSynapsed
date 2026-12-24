@@ -1,5 +1,5 @@
-//! One selector for all device editors. Anchor the arrow to the utility
-//! buttons so opening the list moves only the flag and the left border.
+//! One selector for all device editors. The right edge stays in
+//! place, so opening the list moves only the flag and the left border.
 use super::*;
 
 const CLOSED: f32 = 58.;
