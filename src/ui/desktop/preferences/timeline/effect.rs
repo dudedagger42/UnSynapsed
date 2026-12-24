@@ -78,21 +78,27 @@ impl Editor {
 
         let l = &mut self.draft.layers[self.selected];
         let k = l.kind;
-        if k != Kind::Battery {
-            section(ui, "COLOR");
+        section(ui, "COLOR");
+        ui.horizontal(|ui| {
+            // Three buttons share the narrow panel.
+            ui.spacing_mut().button_padding.x = 7.;
             if k.has_gradient() {
-                ui.horizontal(|ui| {
-                    if ui.selectable_label(!l.motion.palette, "Rainbow").clicked() {
-                        l.motion.palette = false;
-                    }
-                    if ui.selectable_label(l.motion.palette, "My colors").clicked() {
-                        l.motion.palette = true;
-                    }
-                });
+                if ui.selectable_label(!l.motion.palette, "Rainbow").clicked() {
+                    l.motion.palette = false;
+                }
+                if ui.selectable_label(l.motion.palette, "My colors").clicked() {
+                    l.motion.palette = true;
+                }
             }
-            self.colors.show(ui, l);
-            ui.add_space(6.);
-        }
+            if ui
+                .add_enabled(!canvas::nothing(l), Button::new("Deselect"))
+                .clicked()
+            {
+                canvas::deselect(l);
+            }
+        });
+        self.colors.show(ui, l);
+        ui.add_space(6.);
         if !matches!(k, Kind::Static | Kind::Battery) {
             section(ui, "MOTION");
             if k == Kind::Reactive {

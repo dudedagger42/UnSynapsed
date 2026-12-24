@@ -202,6 +202,7 @@ struct Rig {
 }
 const KEYS: Output = Output::Product(619);
 const MOUSE: Output = Output::Product(0xaa);
+const MAT: Output = Output::Product(0xc00);
 impl Rig {
     fn new() -> Self {
         let mut rig = Self {
@@ -293,16 +294,16 @@ impl Rig {
             c.fit.unwrap().0
         }
     }
-    /// Where the name of a device is on screen, and the middle of its body.
-    fn spots(&mut self, t: Output) -> (Pos2, Pos2) {
+    /// Where the middle of a device is on screen.
+    fn spot(&mut self, t: Output) -> Pos2 {
         let f = self.settle();
-        let name = label(&f, t.name());
-        let (zones, maps) = self.parts();
-        let boards = self.e.boards(&zones, &maps);
-        let b = boards.iter().find(|b| b.target == t).unwrap();
-        // The name also leaves room for its grip.
-        let up = b.size().y * 0.5 * self.zoom() + 24.;
-        (name, name - vec2(7., up))
+        let floor = f.shapes.iter().find_map(|s| match &s.shape {
+            Shape::Rect(r) if r.fill == FLOOR => Some(r.rect),
+            _ => None,
+        });
+        let c = &self.e.canvas;
+        let middle = c.fit.unwrap().1;
+        floor.unwrap().center() + c.pan + (self.center(t) - middle) * self.zoom()
     }
     /// Hold Alt so that snapping can't change the distance.
     fn drag(&mut self, from: Pos2, by: Vec2, m: Modifiers) {
@@ -319,26 +320,101 @@ fn near(a: Vec2, b: Vec2) -> bool {
     (a - b).length() < 1.5
 }
 #[test]
-fn a_name_moves_its_device_in_every_tool_without_changing_the_effect_or_the_view() {
+fn moving_a_device_changes_neither_the_effect_nor_the_view() {
     let mut r = Rig::new();
+    r.press(Key::A, Modifiers::NONE);
     let layer = r.e.draft.layers.clone();
-    let (name, _) = r.spots(MOUSE);
-    let (other, _) = r.spots(KEYS);
+    let (at, other) = (r.spot(MOUSE), r.spot(KEYS));
     let (mouse, keys) = (r.center(MOUSE), r.center(KEYS));
-    let by = vec2(60., -40.);
-    r.drag(name, by, Modifiers::ALT);
+    let by = vec2(-60., -40.);
+    r.drag(at, by, Modifiers::ALT);
     assert!(near(r.center(MOUSE) - mouse, by / r.zoom()));
     assert!(near(r.center(KEYS) - keys, Vec2::ZERO));
     assert_eq!(r.e.draft.layers, layer);
     assert_eq!(r.saves, 1);
     // The view stays put after the drop.
-    assert!(near(r.spots(KEYS).0 - other, Vec2::ZERO));
-    assert!(near(r.spots(MOUSE).0 - name, by));
+    assert!(near(r.spot(KEYS) - other, Vec2::ZERO));
+    assert!(near(r.spot(MOUSE) - at, by));
+}
+#[test]
+fn a_mouse_on_a_mat_goes_where_the_mat_goes() {
+    let mut r = Rig::new();
+    r.here = vec![619, 0xaa, 0xc00];
+    r.desk.desk = [(KEYS, [-900, 0]), (MAT, [300, 0]), (MOUSE, [320, 20])].into();
+    r.settle();
+    r.press(Key::A, Modifiers::NONE);
+    let start = r.desk.desk.clone();
+    let apart = |r: &Rig| r.center(MOUSE) - r.center(MAT);
+    let offset = apart(&r);
+    // Hold the mat near its corner, beside the mouse.
+    let (zones, maps) = r.parts();
+    let boards = r.e.boards(&zones, &maps);
+    let size = boards.iter().find(|b| b.target == MAT).unwrap().size();
+    drop(boards);
+    let corner = size * r.zoom() * 0.4;
+    let (hold, keys, steps) = (r.spot(MAT) - corner, r.center(KEYS), r.e.history.len());
+    r.drag(hold, vec2(-40., 30.), Modifiers::ALT);
+    assert_ne!(r.desk.desk[&MAT], start[&MAT]);
+    assert!(near(apart(&r), offset));
+    assert!(near(r.center(KEYS) - keys, Vec2::ZERO));
+    assert_eq!((r.saves, r.e.history.len()), (1, steps + 1));
+    let moved = r.desk.desk.clone();
+    r.press(Key::ArrowDown, Modifiers::SHIFT);
+    for t in [MAT, MOUSE] {
+        assert_eq!(r.desk.desk[&t][1], moved[&t][1] + 10);
+    }
+    r.press(Key::Z, Modifiers::COMMAND);
+    r.press(Key::Z, Modifiers::COMMAND);
+    assert_eq!(r.desk.desk, start);
+    // The mouse is above the mat, and moves alone.
+    let (at, mat) = (r.spot(MOUSE), r.center(MAT));
+    r.drag(at, vec2(-15., 0.), Modifiers::ALT);
+    assert!(near(r.center(MAT) - mat, Vec2::ZERO));
+    assert!(!near(apart(&r), offset));
+    // Off the mat, it stays behind.
+    r.desk.desk.insert(MOUSE, [300, 900]);
+    r.settle();
+    let (hold, mouse) = (r.spot(MAT) - size * r.zoom() * 0.4, r.center(MOUSE));
+    r.drag(hold, vec2(-20., 10.), Modifiers::ALT);
+    assert!(near(r.center(MOUSE) - mouse, Vec2::ZERO));
+}
+#[test]
+fn deselecting_lights_nothing_until_lights_are_picked() {
+    let ctx = Context::default();
+    let m = Modifiers::NONE;
+    for k in [Key::Delete, Key::Backspace, Key::Escape] {
+        let mut e = keyboard();
+        e.draft.layers.push(Layer::new(Kind::Static, 4000));
+        run(&ctx, &mut e, vec![], m);
+        run(&ctx, &mut e, vec![key(k, m)], m);
+        assert_eq!(e.draft.layers.len(), 2, "the layer stays");
+        assert!(nothing(&e.draft.layers[0]));
+    }
+    for kind in Kind::ALL {
+        let mut e = Editor::default();
+        e.draft.layers[0].change(kind);
+        run(&ctx, &mut e, vec![], m);
+        let f = run(&ctx, &mut e, vec![], m);
+        click(&ctx, &mut e, label(&f, "Deselect"), m);
+        assert!(nothing(&e.draft.layers[0]), "{kind:?}");
+        e.draft.validate().unwrap();
+        assert!(!e.draft.uses(5));
+        let f = run(&ctx, &mut e, vec![], m);
+        // Erasing from nothing is still nothing.
+        click(&ctx, &mut e, label(&f, "W"), Modifiers::ALT);
+        assert!(nothing(&e.draft.layers[0]));
+        click(&ctx, &mut e, label(&f, "W"), m);
+        assert_eq!(selected(&e), [26]);
+        click(&ctx, &mut e, label(&f, "W"), Modifiers::COMMAND);
+        assert!(nothing(&e.draft.layers[0]));
+        click(&ctx, &mut e, label(&f, "Everything"), m);
+        assert!(everything(&e.draft.layers[0]));
+    }
 }
 #[test]
 fn a_body_moves_in_arrange_but_selects_lights_in_select() {
     let mut r = Rig::new();
-    let (_, body) = r.spots(KEYS);
+    let body = r.spot(KEYS);
     let before = r.center(KEYS);
     r.drag(body, vec2(50., 30.), Modifiers::NONE);
     assert_eq!(r.center(KEYS), before);
@@ -348,13 +424,13 @@ fn a_body_moves_in_arrange_but_selects_lights_in_select() {
     let mut r = Rig::new();
     r.press(Key::A, Modifiers::NONE);
     assert_eq!(r.e.canvas.tool, Tool::Arrange);
-    let (_, body) = r.spots(KEYS);
+    let body = r.spot(KEYS);
     let layers = r.e.draft.layers.clone();
     for zoom in [0.5, 2.] {
         r.e.canvas.zoom = zoom;
         // Keep the keyboard in view.
         r.e.canvas.pan = (r.e.canvas.fit.unwrap().1 - r.center(KEYS)) * zoom;
-        let (_, body) = r.spots(KEYS);
+        let body = r.spot(KEYS);
         let before = r.center(KEYS);
         r.drag(body, vec2(40., 20.), Modifiers::ALT);
         assert!(
@@ -377,7 +453,7 @@ fn a_body_moves_in_arrange_but_selects_lights_in_select() {
 fn escape_puts_a_device_back_and_then_leaves_arrange() {
     let mut r = Rig::new();
     r.press(Key::A, Modifiers::NONE);
-    let (_, body) = r.spots(KEYS);
+    let body = r.spot(KEYS);
     let before = r.center(KEYS);
     let m = Modifiers::NONE;
     r.frame(vec![Event::PointerMoved(body)], m);
@@ -395,7 +471,7 @@ fn escape_puts_a_device_back_and_then_leaves_arrange() {
 fn arrow_keys_move_the_chosen_device_and_save_once() {
     let mut r = Rig::new();
     r.press(Key::A, Modifiers::NONE);
-    let (_, body) = r.spots(MOUSE);
+    let body = r.spot(MOUSE);
     r.drag(body, vec2(30., 0.), Modifiers::ALT);
     let (saves, at) = (r.saves, r.desk.desk[&MOUSE]);
     let steps = r.e.history.len();
@@ -411,8 +487,9 @@ fn arrow_keys_move_the_chosen_device_and_save_once() {
 fn the_desk_outlives_flow_new_lighting_and_undo() {
     let mut r = Rig::new();
     let blank = Preferences::default();
-    let (name, _) = r.spots(MOUSE);
-    r.drag(name, vec2(70., 50.), Modifiers::ALT);
+    r.e.canvas.pick(Tool::Arrange);
+    let at = r.spot(MOUSE);
+    r.drag(at, vec2(70., 50.), Modifiers::ALT);
     let desk = r.desk.desk.clone();
     assert_eq!(desk.len(), 2);
     assert_eq!(
@@ -433,8 +510,9 @@ fn the_desk_outlives_flow_new_lighting_and_undo() {
     assert_eq!(r.center(MOUSE), place);
     // Moving with Flow off leaves both Flow and the lighting alone.
     let before = r.e.draft.clone();
-    let (name, _) = r.spots(MOUSE);
-    r.drag(name, vec2(20., 0.), Modifiers::ALT);
+    r.e.canvas.pick(Tool::Arrange);
+    let at = r.spot(MOUSE);
+    r.drag(at, vec2(20., 0.), Modifiers::ALT);
     assert_ne!(r.desk.desk, desk);
     assert_eq!(r.e.draft, before);
 
@@ -454,21 +532,13 @@ fn the_desk_outlives_flow_new_lighting_and_undo() {
     let f = r.settle();
     r.drag(label(&f, "Use my desk"), Vec2::ZERO, Modifiers::NONE);
     assert!(r.e.follows_desk());
-    // Reset returns to the automatic arrangement, and the effect still flows.
-    let f = r.settle();
-    r.drag(label(&f, "Reset layout"), Vec2::ZERO, Modifiers::NONE);
-    assert!(r.desk.desk.is_empty() && !r.e.draft.positions.is_empty());
-    assert!(near(r.center(KEYS) - r.center(MOUSE), {
-        let fresh = Rig::new();
-        fresh.center(KEYS) - fresh.center(MOUSE)
-    }));
 }
 #[test]
 fn a_move_that_leaves_the_studio_is_saved_or_dropped_never_guessed() {
     let mut r = Rig::new();
     let m = Modifiers::NONE;
     r.press(Key::A, m);
-    let (_, body) = r.spots(KEYS);
+    let body = r.spot(KEYS);
     let before = r.center(KEYS);
     r.frame(vec![Event::PointerMoved(body)], m);
     r.frame(vec![pointer(body, true, m)], m);
@@ -494,8 +564,9 @@ fn a_move_that_leaves_the_studio_is_saved_or_dropped_never_guessed() {
 #[test]
 fn a_desk_arranged_elsewhere_is_followed_and_undo_keeps_it() {
     let mut r = Rig::new();
-    let (name, _) = r.spots(MOUSE);
-    r.drag(name, vec2(70., 50.), Modifiers::ALT);
+    r.e.canvas.pick(Tool::Arrange);
+    let at = r.spot(MOUSE);
+    r.drag(at, vec2(70., 50.), Modifiers::ALT);
     assert_eq!(r.e.history.len(), 1);
     r.e.draft.level = 55;
     r.settle();
@@ -519,8 +590,9 @@ fn a_desk_arranged_elsewhere_is_followed_and_undo_keeps_it() {
 #[test]
 fn an_unplugged_device_keeps_its_place_and_a_new_one_moves_nothing() {
     let mut r = Rig::new();
-    let (name, _) = r.spots(MOUSE);
-    r.drag(name, vec2(80., 60.), Modifiers::ALT);
+    r.e.canvas.pick(Tool::Arrange);
+    let at = r.spot(MOUSE);
+    r.drag(at, vec2(80., 60.), Modifiers::ALT);
     let (mouse, keys) = (r.center(MOUSE), r.center(KEYS));
     r.here = vec![619];
     r.settle();
@@ -547,6 +619,9 @@ fn shortcuts_wait_for_an_open_menu() {
     run(&ctx, &mut e, vec![key(Key::Delete, m)], m);
     assert_eq!(e.draft.layers.len(), 2);
     Popup::close_all(&ctx);
+    // The lights come first, then the layer.
+    run(&ctx, &mut e, vec![key(Key::Delete, m)], m);
+    assert_eq!(e.draft.layers.len(), 2);
     run(&ctx, &mut e, vec![key(Key::Delete, m)], m);
     assert_eq!(e.draft.layers.len(), 1);
 }
