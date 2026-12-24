@@ -3,6 +3,8 @@
 //! devices with a known layout and release sequence have dedicated players.
 pub mod adaptive;
 mod ambient;
+#[cfg(all(test, windows))]
+mod bench;
 pub mod check;
 mod cooler;
 pub mod firefly;
@@ -143,7 +145,7 @@ impl Takeover {
                 "This device is showing custom lighting from another app. UnSynapsed cannot read it back or restore it, and no saved effect could be read. When you stop, the last colors stay until you choose another effect or reconnect the device. Close other lighting apps first."
             }
             Self::Unreadable => {
-                "This keyboard cannot report its current colors, so UnSynapsed cannot restore them. It shows one color at a time on the whole keyboard. When you stop, the last color stays until you choose another one or the computer sleeps."
+                "This keyboard cannot report its current colors, so UnSynapsed cannot restore them. When you stop, the last colors stay until you choose another effect or the computer sleeps."
             }
             Self::Mat => {
                 "This mouse mat cannot report its current colors, so UnSynapsed cannot restore them. When you stop, the last colors stay until you choose another effect or reconnect the mat. Close other lighting apps first."
@@ -234,11 +236,12 @@ impl Panel {
                 let Control::Zone { zone, .. } = region else {
                     bail!("Invalid region")
                 };
-                let (r, frame) = match Region::find(l, tx, zone) {
-                    // The keyboard plays without the logo beside it.
-                    Err(_) if static_frame::playable(pid) && !framed(pid, tx, zone) => continue,
-                    found => found?,
-                };
+                // The lid logo beside this keyboard accepts an effect without
+                // confirming it, which would stop the keyboard as well.
+                if static_frame::playable(pid) && !framed(pid, tx, zone) {
+                    continue;
+                }
+                let (r, frame) = Region::find(l, tx, zone)?;
                 ensure!(zones.insert(zone, r).is_none(), "Ambiguous lighting zone");
                 if frame.color == matrix::CUSTOM
                     && prior
@@ -588,7 +591,7 @@ fn pixel(
     Ok(color.map(|x| adaptive::scale(x, level)))
 }
 /// How often a playing scene checks that its onboard profile is still active.
-const PROFILE_CHECK: Duration = Duration::from_millis(100);
+const PROFILE_CHECK: Duration = Duration::from_millis(500);
 struct Player {
     link: Link,
     key: Profile,
@@ -600,7 +603,8 @@ struct Player {
     checked: Option<Instant>,
     due: Option<Instant>,
     scale: u8,
-    meter: Option<meter::Meter>,
+    /// The sound level for effects that follow it, measured for all devices.
+    sound: Result<f32, String>,
     ambient: ambient::Ambient,
     stream: Option<matrix::Stream>,
     keyboard: Board,
@@ -720,7 +724,6 @@ impl Player {
                 },
             );
         }
-        let meter = program.audio().then(meter::open).transpose()?;
         Ok(Self {
             link,
             key,
@@ -728,7 +731,7 @@ impl Player {
             token: group.token,
             program,
             start: group.start,
-            meter,
+            sound: Ok(0.),
             ambient: Default::default(),
             stream,
             keyboard: Board::default(),
@@ -741,10 +744,10 @@ impl Player {
             scale: 100,
         })
     }
-    /// These models read a zone before each changed frame, and only they get
-    /// smooth frames. Every other device keeps the slower, proven pace.
+    /// Only models that were seen to keep up get smooth frames. Every other
+    /// device keeps the slower, proven pace.
     fn fast(&self) -> bool {
-        self.stream.is_some() && matrix::fast(self.link.pid)
+        self.firefly.is_some() || self.stream.is_some() && matrix::fast(self.link.pid)
     }
     fn frame(&mut self) -> Result<()> {
         let every = if self.fast() {
@@ -764,12 +767,11 @@ impl Player {
         if self.game.is_some() {
             return self.game_frame(full);
         }
-        let peak = self
-            .meter
-            .as_mut()
-            .map(meter::Meter::peak)
-            .transpose()?
-            .unwrap_or(0.);
+        let peak = if self.program.audio() {
+            self.sound.clone().map_err(anyhow::Error::msg)?
+        } else {
+            0.
+        };
         self.ambient.refresh(&mut self.program)?;
         if let Some(s) = &mut self.nommo {
             let rgb = nommo::render(
@@ -901,7 +903,57 @@ fn paced(frame: impl FnOnce() -> Result<()>, fast: bool) -> Result<Instant> {
     })
 }
 #[derive(Default)]
-pub struct Bank(BTreeMap<Output, Player>, Option<Box<cooler::Cooler>>);
+pub struct Bank(
+    BTreeMap<Output, Player>,
+    Option<Box<cooler::Cooler>>,
+    Option<meter::Meter>,
+);
+
+/// Devices that share one receiver. They take turns, or their replies could
+/// be mistaken for each other.
+struct Line<'a>(Vec<(Output, &'a mut Player)>);
+/// These builds have transports that cannot move to another thread.
+const ALONE: bool = cfg!(any(test, feature = "test-support", target_os = "macos"));
+// SAFETY: with `ALONE`, `together` runs every line on the calling thread. Only
+// the timing test turns that off, and it opens real devices, which can move.
+#[cfg(any(test, feature = "test-support", target_os = "macos"))]
+unsafe impl Send for Line<'_> {}
+#[cfg(test)]
+static TIMING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+fn alone() -> bool {
+    #[cfg(test)]
+    if TIMING.load(std::sync::atomic::Ordering::Relaxed) {
+        return false;
+    }
+    ALONE
+}
+/// Do all of the work at the same time and wait for the slowest.
+fn together<T: Send, R: Send>(
+    mut work: Vec<T>,
+    alone: bool,
+    run: impl Fn(T) -> R + Sync,
+) -> Vec<R> {
+    if alone || work.len() < 2 {
+        return work.into_iter().map(run).collect();
+    }
+    let last = work.pop();
+    let run = &run;
+    std::thread::scope(|s| {
+        let others: Vec<_> = work
+            .into_iter()
+            .map(|w| s.spawn(super::units::scoped(move || run(w))))
+            .collect();
+        let last = last.map(run);
+        others
+            .into_iter()
+            .map(|t| {
+                t.join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+            })
+            .chain(last)
+            .collect()
+    })
+}
 impl Bank {
     pub fn probe(&mut self, pid: u16, routes: &radio::Routes) -> Result<Panel> {
         if pid == hanbo::PID
@@ -1033,6 +1085,9 @@ impl Bank {
                     })?));
                     return Ok(());
                 }
+                if program.audio() && self.2.is_none() {
+                    self.2 = Some(meter::open()?);
+                }
                 let prior = self.0.get(&target);
                 ensure!(
                     PRODUCTS.get(&panel.pid).is_some_and(|p| p.model == model)
@@ -1142,8 +1197,25 @@ impl Bank {
         }
         self.tick()
     }
-    /// Draws the devices that are due. One failed device stops alone. Every
-    /// failure is reported.
+    /// Measure the sound once for every device that follows it.
+    fn listen(&mut self) {
+        if !self.0.values().any(|p| p.program.audio()) {
+            self.2 = None;
+            return;
+        }
+        let sound = (|| {
+            if self.2.is_none() {
+                self.2 = Some(meter::open()?);
+            }
+            self.2.as_mut().context("No sound level")?.peak()
+        })()
+        .map_err(|e: anyhow::Error| format!("{e:#}"));
+        for p in self.0.values_mut() {
+            p.sound.clone_from(&sound);
+        }
+    }
+    /// Draws the devices that are due, all at the same time. One failed device
+    /// stops alone. Every failure is reported.
     pub fn tick(&mut self) -> Result<()> {
         let waits = |due: Option<Instant>| due.is_some_and(|t| t > Instant::now());
         let mut errors = Vec::new();
@@ -1159,24 +1231,32 @@ impl Bank {
             }
             self.1 = None;
         }
-        for (t, p) in self.0.extract_if(.., |t, p| {
-            if waits(p.due) {
-                return false;
+        self.listen();
+        let mut lines = BTreeMap::<u16, Line>::new();
+        for (&t, p) in &mut self.0 {
+            if !waits(p.due) {
+                let port = p.link.io.paired_receiver().map_or(p.link.pid, |r| r.0);
+                let line = lines.entry(port).or_insert_with(|| Line(Vec::new()));
+                line.0.push((t, p));
             }
-            let fast = p.fast();
-            match paced(|| p.frame(), fast) {
-                Ok(due) => {
-                    p.due = Some(due);
-                    false
-                }
-                Err(e) => {
-                    let e = e.context(format!("Stopped lighting for {}", t.name()));
-                    errors.push(format!("{e:#}"));
-                    true
+        }
+        let failed = together(lines.into_values().collect(), alone(), |line: Line| {
+            let mut failed = Vec::new();
+            for (t, p) in line.0 {
+                let fast = p.fast();
+                match paced(|| p.frame(), fast) {
+                    Ok(due) => p.due = Some(due),
+                    Err(e) => failed.push((t, e)),
                 }
             }
-        }) {
-            if let Err(e) = p.restore() {
+            failed
+        });
+        for (t, e) in failed.into_iter().flatten() {
+            let e = e.context(format!("Stopped lighting for {}", t.name()));
+            errors.push(format!("{e:#}"));
+            if let Some(p) = self.0.remove(&t)
+                && let Err(e) = p.restore()
+            {
                 let e = e.context(format!("{}. {check}", t.name()));
                 unrestored.push(format!("{e:#}"));
             }

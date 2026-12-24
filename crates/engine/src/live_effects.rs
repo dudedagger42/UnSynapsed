@@ -20,7 +20,7 @@ pub fn next_frame(start: Instant, end: Instant, quiet: Duration) -> Instant {
 /// Studio frames, about 30 per second. The pause leaves room for settings,
 /// battery reads and other requests between two frames.
 pub const STUDIO_FRAME: Duration = Duration::from_millis(33);
-const STUDIO_PAUSE: Duration = Duration::from_millis(12);
+const STUDIO_PAUSE: Duration = Duration::from_millis(5);
 pub fn next_studio_frame(start: Instant, end: Instant) -> Instant {
     (start + STUDIO_FRAME).max(end + STUDIO_PAUSE)
 }

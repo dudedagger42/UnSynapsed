@@ -485,6 +485,28 @@ impl Drop for Worker {
 
 const PAIR_POLL: Duration = Duration::from_millis(40);
 const TICK: Duration = Duration::from_secs(1);
+/// The next request, or a timeout at `until`. A channel wakes up to 16 ms late
+/// on Windows, which shows as uneven motion. Playing effects need `exact`.
+fn wait<T>(requests: &Receiver<T>, until: Instant, exact: bool) -> Result<T, RecvTimeoutError> {
+    const LATE: Duration = Duration::from_millis(16);
+    loop {
+        let left = until.saturating_duration_since(Instant::now());
+        if !exact || left.is_zero() {
+            return requests.recv_timeout(left);
+        }
+        if left > LATE {
+            match requests.recv_timeout(left - LATE) {
+                Err(RecvTimeoutError::Timeout) => continue,
+                received => return received,
+            }
+        }
+        match requests.try_recv() {
+            Ok(request) => return Ok(request),
+            Err(TryRecvError::Disconnected) => return Err(RecvTimeoutError::Disconnected),
+            Err(TryRecvError::Empty) => thread::sleep(left.min(Duration::from_millis(1))),
+        }
+    }
+}
 const PRESENCE_INTERVAL: Duration = Duration::from_secs(2);
 const PRESENCE_LIMIT: Duration = Duration::from_secs(10);
 const POWER_INTERVAL: Duration = Duration::from_secs(5);
@@ -693,7 +715,7 @@ impl Worker {
                         .get()
                         .is_some_and(|s| s.listening() || state.games.active());
                 let wake = if watching { wake.min(sdk_poll) } else { wake };
-                let received = request.recv_timeout(wake.saturating_duration_since(Instant::now()));
+                let received = wait(&request, wake, state.panels.animated());
                 // Recheck on both queued requests and timer wakes, before
                 // another frame, profile operation or shutdown restoration.
                 state.manage_lighting(!blocked.load(std::sync::atomic::Ordering::Acquire));

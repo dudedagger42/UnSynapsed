@@ -229,9 +229,9 @@ fn a_stuck_call_keeps_the_finished_sections_and_stops_later_requests() {
             seen: seen.clone(),
             last: [0; 90],
         })),
-        until: Rc::new(Cell::new(Instant::now() + LIGHTING)),
+        until: Shared::new(Instant::now() + LIGHTING),
         stop: stop.clone(),
-        replies: Default::default(),
+        replies: Shared::new(Default::default()),
     };
     let mut read = [0; 90];
     read[7] = 0x82;
