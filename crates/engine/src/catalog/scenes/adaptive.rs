@@ -889,14 +889,14 @@ mod tests {
         let target = Output::Product(0xf2c);
         scenes.0.insert(target, p);
         r.apply(&mut scenes, 25)?;
-        scenes.tick()?;
+        scenes.tick_all()?;
         assert_eq!(
             scenes.0[&target].zones[&26].last.level,
             Value::Brightness(7)
         );
         assert_eq!(levels(&mut r)?, [127, 32]);
         r.restore(&mut scenes)?;
-        scenes.tick()?;
+        scenes.tick_all()?;
         assert_eq!(
             scenes.0[&target].zones[&26].last.level,
             Value::Brightness(26)

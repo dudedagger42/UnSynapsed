@@ -72,6 +72,7 @@ pub(super) struct Cooler {
     lights: Lights,
     start: Instant,
     verified: Instant,
+    pub(super) due: Option<Instant>,
     meter: Option<meter::Meter>,
 }
 impl Cooler {
@@ -119,6 +120,7 @@ impl Cooler {
             token: g.token,
             start: g.start,
             verified: Instant::now(),
+            due: None,
             meter: p.audio().then(meter::open).transpose()?,
             lights: Lights::open(previous.map(|s| &s.lights))?,
         })

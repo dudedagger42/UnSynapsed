@@ -25,6 +25,7 @@ use super::units::{Scope, Unit};
 use super::{Control, Link, PRODUCTS, Readings, Session, Value, effect_control, onboard, regions};
 use crate::link::{Delivery, Undelivered};
 use crate::{
+    live_effects::{next_frame, next_studio_frame},
     meter,
     model::{Light, Slot},
     pairing::radio,
@@ -494,7 +495,7 @@ struct Retry {
 }
 impl Retry {
     /// `false` means that this frame was skipped.
-    fn accept(&mut self, sent: Result<Delivery>) -> Result<bool> {
+    fn accept(&mut self, sent: Result<Delivery>, limit: u8) -> Result<bool> {
         match sent {
             Ok(delivery) => {
                 *self = Self {
@@ -506,8 +507,8 @@ impl Retry {
             }
             Err(e) if self.shown && e.is::<Undelivered>() => {
                 self.failed += 1;
-                if self.failed >= FAILURES {
-                    return Err(e.context(format!("{FAILURES} frames in a row failed")));
+                if self.failed >= limit {
+                    return Err(e.context(format!("{limit} frames in a row failed")));
                 }
                 Ok(false)
             }
@@ -537,7 +538,10 @@ impl Zone {
         // Only a color that keeps changing needs the fast pace. The first
         // frame and a still color use the pace confirmed on a keyboard.
         let moving = board.color.is_some_and(|last| last != rgb);
-        if board.retry.accept(static_frame::send(l, rgb, moving))? {
+        if board
+            .retry
+            .accept(static_frame::send(l, rgb, moving), FAILURES)?
+        {
             board.color = Some(rgb);
             self.foreign = false;
         } else {
@@ -583,6 +587,8 @@ fn pixel(
     };
     Ok(color.map(|x| adaptive::scale(x, level)))
 }
+/// How often a playing scene checks that its onboard profile is still active.
+const PROFILE_CHECK: Duration = Duration::from_millis(100);
 struct Player {
     link: Link,
     key: Profile,
@@ -591,6 +597,8 @@ struct Player {
     program: Program,
     start: Instant,
     verified: Instant,
+    checked: Option<Instant>,
+    due: Option<Instant>,
     scale: u8,
     meter: Option<meter::Meter>,
     ambient: ambient::Ambient,
@@ -728,12 +736,28 @@ impl Player {
             firefly,
             game: None,
             verified: Instant::now(),
+            checked: None,
+            due: None,
             scale: 100,
         })
     }
+    /// These models read a zone before each changed frame, and only they get
+    /// smooth frames. Every other device keeps the slower, proven pace.
+    fn fast(&self) -> bool {
+        self.stream.is_some() && matrix::fast(self.link.pid)
+    }
     fn frame(&mut self) -> Result<()> {
-        let full = self.verified.elapsed() >= Duration::from_secs(1);
-        self.key.check(&mut self.link, full)?;
+        let every = if self.fast() {
+            matrix::full_check(self.link.pid)
+        } else {
+            Duration::from_secs(1)
+        };
+        let full = self.verified.elapsed() >= every;
+        // Fast frames come more often than the profile needs to be checked.
+        if full || !self.fast() || self.checked.is_none_or(|t| t.elapsed() >= PROFILE_CHECK) {
+            self.key.check(&mut self.link, full)?;
+            self.checked = Some(Instant::now());
+        }
         if full {
             self.verified = Instant::now();
         }
@@ -862,6 +886,19 @@ pub fn describe(failed: &Failures) -> String {
         .map(|(t, reason)| format!("{}: {reason}", t.name()))
         .collect::<Vec<_>>()
         .join("\n")
+}
+/// The pause after a frame on devices without a fast pace.
+const PAUSE: Duration = Duration::from_millis(80);
+/// Draws one frame and returns when this device is due again.
+fn paced(frame: impl FnOnce() -> Result<()>, fast: bool) -> Result<Instant> {
+    let start = Instant::now();
+    frame()?;
+    let end = Instant::now();
+    Ok(if fast {
+        next_studio_frame(start, end)
+    } else {
+        next_frame(start, end, PAUSE)
+    })
 }
 #[derive(Default)]
 pub struct Bank(BTreeMap<Output, Player>, Option<Box<cooler::Cooler>>);
@@ -1086,13 +1123,35 @@ impl Bank {
         }
         error.map_or(Ok(()), Err)
     }
-    /// One failed device stops alone. Every failure is reported.
+    /// When to call `tick` again after one that ran from `start` to `end`.
+    pub fn next(&self, start: Instant, end: Instant) -> Instant {
+        if self.0.values().any(Player::fast) {
+            next_studio_frame(start, end)
+        } else {
+            next_frame(start, end, PAUSE)
+        }
+    }
+    /// Draws every device now, for tests that don't wait for the next frame.
+    #[cfg(test)]
+    fn tick_all(&mut self) -> Result<()> {
+        for p in self.0.values_mut() {
+            p.due = None;
+        }
+        if let Some(l) = self.1.as_mut() {
+            l.due = None;
+        }
+        self.tick()
+    }
+    /// Draws the devices that are due. One failed device stops alone. Every
+    /// failure is reported.
     pub fn tick(&mut self) -> Result<()> {
+        let waits = |due: Option<Instant>| due.is_some_and(|t| t > Instant::now());
         let mut errors = Vec::new();
         let mut unrestored = Vec::new();
         let check = "Check device lighting before playing again";
         if let Some(l) = self.1.as_mut()
-            && let Err(e) = l.frame()
+            && !waits(l.due)
+            && let Err(e) = paced(|| l.frame(), false).map(|due| l.due = Some(due))
         {
             errors.push(format!("{:#}", e.context("Stopped cooler lighting")));
             if let Err(e) = l.stop() {
@@ -1100,12 +1159,21 @@ impl Bank {
             }
             self.1 = None;
         }
-        for (t, p) in self.0.extract_if(.., |t, p| match p.frame() {
-            Ok(()) => false,
-            Err(e) => {
-                let e = e.context(format!("Stopped lighting for {}", t.name()));
-                errors.push(format!("{e:#}"));
-                true
+        for (t, p) in self.0.extract_if(.., |t, p| {
+            if waits(p.due) {
+                return false;
+            }
+            let fast = p.fast();
+            match paced(|| p.frame(), fast) {
+                Ok(due) => {
+                    p.due = Some(due);
+                    false
+                }
+                Err(e) => {
+                    let e = e.context(format!("Stopped lighting for {}", t.name()));
+                    errors.push(format!("{e:#}"));
+                    true
+                }
             }
         }) {
             if let Err(e) = p.restore() {

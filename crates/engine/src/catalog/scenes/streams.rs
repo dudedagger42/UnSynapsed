@@ -342,12 +342,12 @@ fn a_game_waits_for_a_scene_on_the_blade_and_then_sends_frames() -> Result<()> {
     let mut bank = Bank::default();
     bank.0.insert(Output::Product(0x029f), p);
     bank.game(0x029f, &paint(0x0000ff), true, &routes)?;
-    bank.tick()?;
-    bank.tick()?;
+    bank.tick_all()?;
+    bank.tick_all()?;
     // The same color is not sent again before the regular refresh.
     assert_eq!(blade_frames(&state), [[0, 255, 0], [255, 0, 0]]);
     bank.game(0x029f, &paint(0xff0000), false, &routes)?;
-    bank.tick()?;
+    bank.tick_all()?;
     assert_eq!(bank.probe(0x029f, &routes)?.takeover(), None);
     bank.end_games(&Default::default())?;
     // The scene returns, and the game never changed the brightness.
@@ -394,19 +394,19 @@ fn a_passing_refusal_skips_a_frame_and_repeated_ones_stop() -> Result<()> {
             p.frame()?;
             // A full check resends everything, so every frame has a report.
             let mut next = || {
-                p.verified = Instant::now() - Duration::from_secs(2);
+                p.verified = Instant::now() - Duration::from_secs(5);
                 p.frame()
             };
             for _ in 0..2 {
                 refuse(3);
-                for _ in 1..FAILURES {
+                for _ in 1..matrix::failures(pid) {
                     next()?;
                 }
                 refuse(2);
                 next()?;
             }
             refuse(3);
-            for _ in 1..FAILURES {
+            for _ in 1..matrix::failures(pid) {
                 next()?;
             }
             let error = format!("{:#}", next().unwrap_err());
@@ -560,7 +560,7 @@ fn an_unexpected_effect_reply_is_quoted() -> Result<()> {
         .borrow_mut()
         .live
         .insert(5, vec![0, 5, 8, 0, 0, 1, 7, 7, 7]);
-    p.verified = Instant::now() - Duration::from_secs(2);
+    p.verified = Instant::now() - Duration::from_secs(5);
     let error = format!("{:#}", p.frame().unwrap_err());
     assert!(error.contains("Zone 5 changed"), "{error}");
     assert!(error.contains("00 05 08 00 00 01 07 07 07"), "{error}");
@@ -683,14 +683,35 @@ fn one_device_that_cannot_start_does_not_stop_the_others() -> Result<()> {
             .is_empty()
     );
     devices[&0x0226].borrow_mut().row_status = 3;
-    let error = (0..FAILURES)
+    let error = (0..matrix::failures(0x0226))
         .find_map(|_| {
             std::thread::sleep(Duration::from_millis(30));
-            bank.tick().err()
+            bank.tick_all().err()
         })
         .expect("Repeated refusals must stop the keyboard")
         .to_string();
     assert!(error.contains(PRODUCTS[&0x0226].name), "{error}");
     assert_eq!(bank.tokens().count(), 2);
+    Ok(())
+}
+
+#[test]
+fn only_smooth_models_get_fast_frames_and_the_others_keep_their_pace() -> Result<()> {
+    for (pid, setup, fast) in [(0x0226, &HUNTSMAN[..], true), (0x029f, &BLADE[..], false)] {
+        let state = device(setup);
+        let mut p = player(pid, &state, program(Kind::Wave, [0; 3]))?;
+        assert_eq!(p.fast(), fast);
+        p.frame()?;
+        let mut bank = Bank::default();
+        bank.0.insert(Output::Product(PRODUCTS[&pid].model), p);
+        let start = Instant::now();
+        bank.tick()?;
+        let due = bank.0.values().next().unwrap().due.unwrap();
+        assert!(due >= start + Duration::from_millis(if fast { 33 } else { 100 }));
+        // Not due yet, so nothing is sent.
+        let reports = state.borrow().writes.len();
+        bank.tick()?;
+        assert_eq!(state.borrow().writes.len(), reports);
+    }
     Ok(())
 }

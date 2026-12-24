@@ -373,9 +373,9 @@ mod tests {
             bank.0.insert(Output::Product(pid), p);
             assert!(bank.animated());
             s.borrow_mut().fail_row = true;
-            assert!(bank.tick().is_err());
+            assert!(bank.tick_all().is_err());
             assert!(bank.tokens().next().is_none());
-            bank.tick()?;
+            bank.tick_all()?;
             let writes = s.borrow().writes();
             assert_eq!(writes.len(), 2);
             assert_eq!(writes[0][..3], [41, 15, 3]);
@@ -407,7 +407,7 @@ mod tests {
                 let mut bank = Bank::default();
                 bank.0.insert(target, p);
                 bank.game(pid, &paint, true, &radio::Routes::new())?;
-                bank.tick()?;
+                bank.tick_all()?;
                 let writes = s.borrow().writes();
                 let rgb = &writes.last().unwrap()[8..];
                 assert_eq!(rgb[..18], [0x44, 0x55, 0x66].repeat(6));
