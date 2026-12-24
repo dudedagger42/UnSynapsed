@@ -123,7 +123,7 @@ pub struct Panel {
     foreign: BTreeMap<u8, Option<Value>>,
 }
 /// Another program, or a frame it left behind, owns the live lighting. Its
-/// picture cannot be read back, so replacing it needs the user's consent.
+/// picture cannot be read back, so only the Apply button replaces it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Takeover {
     /// Stopping returns every zone to the effect stored in the active profile.
@@ -681,7 +681,7 @@ impl Player {
         );
         ensure!(
             group.takeover || foreign.is_empty(),
-            "The current lighting cannot be restored. Confirm the takeover in Studio first."
+            "The current lighting cannot be restored. Press Apply in Studio first."
         );
         ensure!(
             foreign.is_empty() || foreign == panel.foreign,

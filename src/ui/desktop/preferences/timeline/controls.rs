@@ -368,7 +368,7 @@ impl App {
         let title = if name.is_empty() { "Studio" } else { name }.to_owned();
         if update {
             // An edit never takes a device back from a game or another scene.
-            // Nor does it replace another app's lighting. Only the button asks.
+            // Nor does it replace another app's lighting. Only the button does.
             targets.retain(|&t, _| {
                 self.yields(t, old) && (self.playing_on(t) || self.needs_takeover(t).is_none())
             });
@@ -384,10 +384,6 @@ impl App {
             self.update_scene(title, targets);
         } else {
             self.request_scene(title, targets);
-            if self.asking() {
-                self.desk.prefs.studio.asked = Some(draft);
-                return;
-            }
         }
         self.studio_sent(draft);
     }
@@ -402,14 +398,6 @@ impl App {
             at: Instant::now(),
             token,
         });
-    }
-    /// Once the user allows a takeover, edits follow as usual.
-    pub(in crate::ui) fn studio_answered(&mut self, allowed: bool) {
-        if let Some(draft) = self.desk.prefs.studio.asked.take()
-            && allowed
-        {
-            self.studio_sent(draft);
-        }
     }
     pub(in crate::ui) fn studio_released(&mut self) {
         self.desk.prefs.studio.sent = None;
@@ -448,7 +436,7 @@ mod tests {
     }
 
     #[test]
-    fn only_the_button_asks_to_replace_other_lighting_and_edits_never_do() {
+    fn only_the_button_replaces_other_lighting_and_edits_never_do() {
         const PID: u16 = 0x02D7;
         let mut app = App::workspace(&Context::default());
         app.online = false;
@@ -460,7 +448,6 @@ mod tests {
         let out = Output::Product(crate::catalog::PRODUCTS[&PID].model);
         let devices = app.room_devices();
         assert_eq!(devices[0].state, RoomState::Ready);
-        assert!(devices[0].note.as_ref().unwrap().contains("another app"));
         assert_eq!(app.studio_blocked(&devices), None);
 
         // An edit of playing lighting leaves the other app's picture alone.
@@ -478,28 +465,14 @@ mod tests {
         // Right after a replug the button says why nothing starts.
         app.hardware.arrivals.clear();
         app.send_studio(false);
-        assert!(!app.asking() && app.starting().is_none());
+        assert!(app.starting().is_none());
         let shown = app.desk.message.take().unwrap_or_default();
         assert!(shown.contains("Refresh the device"), "{shown}");
         app.hardware.arrivals.insert(PID, unit(1));
 
-        // The button asks. Nothing is sent before the answer.
+        // Pressing Apply is the decision. Nothing asks again.
         app.send_studio(false);
-        assert!(app.asking());
-        let Some(crate::worker::Job::Scene(group, arrivals)) = app.confirmation.take() else {
-            panic!("no question");
-        };
-        assert!(group.takeover && group.targets.contains_key(&out));
-        assert_eq!(arrivals[&PID], unit(1));
-        assert!(app.starting().is_none());
-        assert!(app.desk.prefs.studio.asked.is_some());
-        assert!(app.desk.prefs.studio.sent.is_none());
-        // Unplugging a device closes the question and forgets it.
-        app.confirmation = Some(crate::worker::Job::Scene(group, arrivals));
-        app.disconnect_catalog(PID);
         assert!(app.confirmation.is_none());
-        assert!(!app.asking() && app.starting().is_none());
-        assert!(app.desk.prefs.studio.asked.is_none());
 
         // An effect that this keyboard can't play is named as the reason.
         app.hardware.connected = vec![PID];
@@ -509,14 +482,6 @@ mod tests {
         let why = app.studio_blocked(&app.studio_devices()).unwrap();
         assert!(why.contains("BlackWidow") && why.contains("cannot play"));
         app.desk.prefs.studio.draft.layers[0].change(crate::studio::Kind::Wave);
-
-        // After a yes, edits follow the new scene.
-        let draft = app.desk.prefs.studio.draft.clone();
-        app.desk.prefs.studio.asked = Some(draft);
-        app.studio.start_sample(4, app.studio_program());
-        assert!(app.studio_live(), "Stop is available while it starts");
-        app.studio_answered(true);
-        assert_eq!(app.desk.prefs.studio.sent.as_ref().unwrap().token, 4);
     }
 
     #[test]

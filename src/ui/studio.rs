@@ -78,7 +78,6 @@ pub(super) struct State {
     pending: Option<Pending>,
     requested: BTreeMap<Output, Link>,
     // Waiting for consent to replace another app's custom lighting.
-    review: Option<Run>,
     /// Scenes to stop as soon as the worker is free, one at a time.
     release: BTreeSet<u64>,
     /// The scene that the pending one takes over from.
@@ -392,12 +391,8 @@ impl App {
                 match self.studio.panels.get(&pid) {
                     None => RoomState::Checking,
                     Some(Err(why)) => RoomState::Unavailable(why.clone()),
-                    Some(Ok(panel)) => {
-                        note = panel
-                            .takeover()
-                            .filter(|_| !self.playing_on(output))
-                            .map(|t| t.notice().into())
-                            .or(problem);
+                    Some(Ok(_)) => {
+                        note = problem;
                         self.room_state(output, RoomState::Ready)
                     }
                 }
@@ -515,9 +510,8 @@ impl App {
             edit: true,
         });
     }
-    /// Start from a visible Play button. If another app's custom lighting
-    /// would be replaced, ask first. Everything else uses `start_scene`,
-    /// which never replaces it.
+    /// Start from a visible Play button. Only this may replace another app's
+    /// custom lighting.
     pub(super) fn request_scene(&mut self, title: String, targets: BTreeMap<Output, Program>) {
         let mut run = Run {
             title,
@@ -528,50 +522,14 @@ impl App {
             skipped: Default::default(),
             edit: false,
         };
-        // Forget a question that closed without an answer.
-        self.takeover_answer(false);
-        if self.takeovers(&run).is_empty() {
+        let takeover = !self.takeovers(&run).is_empty();
+        if !takeover {
             self.play_scene(run);
         } else if let Some(group) = self.group(&mut run, true) {
-            let arrivals = run.routes.values().copied().collect();
-            self.studio.review = Some(run);
-            self.confirmation = Some(Job::Scene(group, arrivals));
+            self.launch(run, group);
         }
     }
-    /// The confirmation closed. Rebuild the request from the current state.
-    pub(super) fn takeover_answer(&mut self, accepted: bool) {
-        if let Some(mut run) = self.studio.review.take()
-            && accepted
-        {
-            run.start = Instant::now();
-            if let Some(group) = self.group(&mut run, true) {
-                self.launch(run, group);
-                self.studio_answered(true);
-            } else {
-                self.msg = "The lighting device changed. Try again.".into();
-            }
-        }
-        self.studio_answered(false);
-    }
-    /// Waiting for the user to allow a takeover.
-    pub(super) fn asking(&self) -> bool {
-        self.studio.review.is_some() && matches!(self.confirmation, Some(Job::Scene(..)))
-    }
-    pub(super) fn takeover_message(&self, group: &Group) -> String {
-        let mut text = String::from("Replace the live lighting?");
-        for panel in group.panels.values() {
-            if let Some(t) = panel.takeover() {
-                text.push_str(&format!(
-                    "\n\n{}\n{}",
-                    PRODUCTS[&panel.pid].name,
-                    t.notice()
-                ));
-            }
-        }
-        text.push_str("\n\nOnboard profiles stay unchanged.");
-        text
-    }
-    /// Devices that need consent for this run. Our own scenes never do.
+    /// Devices that show lighting from elsewhere. Our own scenes never do.
     fn takeovers(&self, run: &Run) -> Vec<Output> {
         run.targets
             .keys()

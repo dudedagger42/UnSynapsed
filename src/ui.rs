@@ -338,10 +338,6 @@ impl App {
         let Some(mut job) = self.confirmation.take() else {
             return;
         };
-        if matches!(job, Job::Scene(..)) {
-            self.takeover_answer(yes);
-            return;
-        }
         if !yes {
             if matches!(&job, Job::Button(..)) {
                 self.resume.revision = None;
@@ -731,7 +727,6 @@ impl App {
             )
         ) {
             self.confirmation = None;
-            self.takeover_answer(false);
         }
         self.msg = "Disconnected. Reconnect and refresh to read the mouse.".into();
     }
@@ -775,12 +770,10 @@ impl App {
             Some(Job::Memory(r)) => Some(r.pid()),
             Some(Job::Wheel(id, ..)) => Some(*id),
             Some(Job::QuickLighting(v)) => Some(v.pid),
-            Some(Job::Scene(g, _)) if g.panels.values().any(|p| p.pid == pid) => Some(pid),
             _ => None,
         };
         if confirmed == Some(pid) {
             self.confirmation = None;
-            self.takeover_answer(false);
             self.info("The device connection changed. Review the setting again.");
         }
     }
@@ -2289,7 +2282,6 @@ impl App {
                     rule.fullscreen
                 ),
                 Job::QuickLighting(plan) => plan.confirmation(),
-                Job::Scene(group, _) => self.takeover_message(group),
                 Job::Cooling(r) => r.confirmation(),
                 Job::Fans(r) => r.confirmation(),
                 Job::Screen(r) => r.confirmation(),
@@ -2494,7 +2486,7 @@ impl App {
                         "Confirm",
                         if let Job::StoreButton(plan) = job {
                             self.current_button_store(plan)
-                        } else if matches!(job, Job::SampleRate(..) | Job::Screen(_) | Job::Cooling(_) | Job::Fans(_) | Job::PowerLight(_) | Job::Change(_) | Job::QuickLighting(_) | Job::Scene(..) | Job::Button(..) | Job::LiveButtons(_) | Job::Polling(_) | Job::StopRate(..) | Job::Wheel(..)) {
+                        } else if matches!(job, Job::SampleRate(..) | Job::Screen(_) | Job::Cooling(_) | Job::Fans(_) | Job::PowerLight(_) | Job::Change(_) | Job::QuickLighting(_) | Job::Button(..) | Job::LiveButtons(_) | Job::Polling(_) | Job::StopRate(..) | Job::Wheel(..)) {
                             self.pending.is_none()
                         } else {
                             self.ready()

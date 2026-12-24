@@ -43,8 +43,6 @@ pub(super) struct Editor {
     colors: colors::Stops,
     /// What the devices were last asked to play from here.
     sent: Option<Sent>,
-    /// The draft that waits for the user to allow a takeover.
-    asked: Option<Timeline>,
     /// The button was pressed while the last edit was still on its way.
     wanted: bool,
 }
@@ -240,7 +238,6 @@ impl Default for Editor {
             rack: Default::default(),
             colors: Default::default(),
             sent: None,
-            asked: None,
             wanted: false,
         }
     }

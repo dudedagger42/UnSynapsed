@@ -116,7 +116,7 @@ fn custom_lighting_needs_consent_and_restores_the_stored_effect() -> Result<()> 
         assert_eq!(panel.takeover(), Some(Takeover::StoredEffect));
         assert!(panel.supports(&wave()));
         let error = player(pid, &state, false).err().unwrap().to_string();
-        assert!(error.contains("Confirm the takeover"), "{error}");
+        assert!(error.contains("Press Apply in Studio"), "{error}");
         assert!(state.borrow().writes.is_empty());
 
         let mut p = player(pid, &state, true)?;
