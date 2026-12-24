@@ -239,10 +239,10 @@ impl Editor {
         }
         let points = self.curve.0.map(xy);
         for w in points.windows(2) {
-            draw.line_segment([w[0], w[1]], Stroke::new(2., accent()));
+            draw.line_segment([w[0], w[1]], Stroke::new(2., GREEN));
         }
         for (i, dot) in points.into_iter().enumerate() {
-            draw.circle_filled(dot, 4., if self.point == Some(i) { INK } else { accent() });
+            draw.circle_filled(dot, 4., if self.point == Some(i) { INK } else { GREEN });
         }
         let x = u16::from(self.preview) * 1000;
         if x >= lo {
@@ -337,10 +337,10 @@ impl Editor {
                 if value != 0 {
                     let mut level = bar;
                     level.set_width(bar.width() * f32::from(value) / 255.);
-                    ui.painter().rect_filled(level, 2, accent());
+                    ui.painter().rect_filled(level, 2, GREEN);
                 }
                 ui.horizontal(|ui| {
-                    ui.colored_label(accent(), label);
+                    ui.colored_label(GREEN, label);
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if small(ui, "Release").clicked() {
                             self.preview = 0;
@@ -399,7 +399,7 @@ impl App {
                         SOFT
                     }))
                     .min_size(vec2(121., 26.))
-                    .fill(if valid { accent() } else { TILE }),
+                    .fill(if valid { GREEN } else { TILE }),
                 )
                 .clicked();
         });

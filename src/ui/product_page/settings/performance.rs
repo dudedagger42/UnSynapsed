@@ -288,11 +288,11 @@ fn presets(ui: &mut Ui, pid: u16, battery: bool, live: Option<Setting>, bank: &m
             let on = live.is_some_and(|v| v.code == m.code(battery));
             let mut name = RichText::new(m.name);
             if saved && !on {
-                name = name.color(accent());
+                name = name.color(GREEN);
             }
             let res = ui.selectable_label(on, name);
             if saved && !on {
-                border(ui, res.rect, 2, accent());
+                border(ui, res.rect, 2, GREEN);
             }
             if res.clicked() {
                 bank.mode = m.code(false);

@@ -527,7 +527,7 @@ impl App {
                                     c + vec2(4., sign * 2.),
                                     c - vec2(0., sign * 2.),
                                 ],
-                                if r.hovered() { accent() } else { INK },
+                                if r.hovered() { GREEN } else { INK },
                                 Stroke::NONE,
                             ));
                         }
@@ -605,7 +605,7 @@ impl App {
                     return None;
                 }
             }
-            border(ui, field, 0, accent());
+            border(ui, field, 0, GREEN);
         }
         if !open {
             self.editor.inline = None;

@@ -214,7 +214,7 @@ impl Editor {
             self.load(move |pid, kind| Picture::open(pid, kind, &path));
         }
         if let Some(name) = self.preset {
-            ui.label(RichText::new(name).color(accent()));
+            ui.label(RichText::new(name).color(GREEN));
         }
         if let Some(preview) = &mut self.preview {
             if self.kind == Kind::Banner {
@@ -256,7 +256,7 @@ impl Editor {
         ui.separator();
         let mut close = false;
         let top = ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new(format!("Edit {}", self.kind.label())).color(accent()));
+            ui.label(RichText::new(format!("Edit {}", self.kind.label())).color(GREEN));
             close = command(ui, "Close editor").clicked();
         });
         if self.jump {
@@ -359,7 +359,7 @@ impl App {
         if !language && self.hardware.displays.contains(&pid) {
             let mut stop = false;
             ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new("Live display").color(accent()));
+                ui.label(RichText::new("Live display").color(GREEN));
                 stop = ui
                     .add_enabled(self.pending.is_none(), Button::new("Stop live updates"))
                     .clicked();

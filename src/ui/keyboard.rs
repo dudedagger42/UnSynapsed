@@ -151,7 +151,7 @@ pub(super) fn field(ui: &mut Ui, label: &str, accept: impl Fn(u8, u8) -> bool) -
     let color = if invalid {
         Color32::LIGHT_RED
     } else if live || response.hovered() {
-        accent()
+        GREEN
     } else {
         INK
     };

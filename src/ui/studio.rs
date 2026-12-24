@@ -1029,7 +1029,7 @@ impl App {
                     .map(|t| t.name())
                     .collect::<Vec<_>>()
                     .join(" + ");
-                ui.colored_label(accent(), format!("{destination} · {}", run.title));
+                ui.colored_label(GREEN, format!("{destination} · {}", run.title));
                 if ui
                     .add_enabled(self.pending.is_none(), Button::new("Stop"))
                     .clicked()

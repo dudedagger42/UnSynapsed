@@ -261,7 +261,7 @@ fn axis(
                     c + vec2(4., sign * 2.),
                     c - vec2(0., sign * 2.),
                 ],
-                if button.hovered() { accent() } else { SOFT },
+                if button.hovered() { GREEN } else { SOFT },
                 Stroke::NONE,
             ));
             if button.clicked() {
@@ -274,18 +274,11 @@ fn axis(
     }
     let thumb = pos2(lerp(span.clone(), ruler.position(*value)), start.y);
     let track = r.shrink2(vec2(0., 7.));
-    ui.painter().rect_filled(track, 0, accent_fill());
+    ui.painter().rect_filled(track, 0, SELECTED);
     ui.painter()
-        .rect_filled(track.with_max_x(thumb.x), 0, accent());
+        .rect_filled(track.with_max_x(thumb.x), 0, GREEN);
     if let Some(grid) = ruler.grid {
-        let tick = |x| {
-            line(
-                ui,
-                pos2(x, start.y - 8.),
-                pos2(x, start.y + 8.),
-                accent_fill(),
-            )
-        };
+        let tick = |x| line(ui, pos2(x, start.y - 8.), pos2(x, start.y + 8.), SELECTED);
         let first = match grid {
             DpiGrid::Standard => 23,
             DpiGrid::Compact => 25,
@@ -310,7 +303,7 @@ fn axis(
             text(ui, pos2(x, start.y + 22.), align, n as u16, 11., INK);
         }
     }
-    ui.painter().circle_filled(thumb, radius, accent());
+    ui.painter().circle_filled(thumb, radius, GREEN);
     if separate {
         text(
             ui,
@@ -352,18 +345,14 @@ pub(super) fn preference(ui: &mut Ui, field: &Field, dpi: &mut u16) {
 fn xy_button(ui: &mut Ui, center: Pos2, i: usize, enabled: bool) -> bool {
     let r = Rect::from_center_size(center, Vec2::splat(32.));
     let res = hit(ui, r, ("split", i));
-    let color = if enabled || res.hovered() {
-        accent()
-    } else {
-        INK
-    };
+    let color = if enabled || res.hovered() { GREEN } else { INK };
     ui.painter().rect_filled(r, 5, PANEL);
     border(
         ui,
         r,
         5,
         if enabled || res.hovered() {
-            accent()
+            GREEN
         } else {
             EDGE
         },
@@ -445,7 +434,7 @@ fn rows(
                 SOFT,
             );
             let enabled = n < 5;
-            let color = if enabled { accent() } else { SOFT };
+            let color = if enabled { GREEN } else { SOFT };
             let mut fill = PANEL;
             if enabled {
                 let button = hit(ui, r, "add-stage");
@@ -457,7 +446,7 @@ fn rows(
                 }
             }
             ui.painter().rect_filled(r, 4, fill);
-            border(ui, r, 4, if enabled { accent() } else { EDGE });
+            border(ui, r, 4, if enabled { GREEN } else { EDGE });
             text(
                 ui,
                 r.center(),
@@ -510,7 +499,7 @@ fn rows(
             }
             let active = p.active == i;
             ui.painter()
-                .circle_filled(center, 15., if active { accent() } else { EDGE });
+                .circle_filled(center, 15., if active { GREEN } else { EDGE });
             text(
                 ui,
                 center + vec2(0., 2.),
@@ -565,7 +554,7 @@ fn rows(
             if can_edit && p.stages.len() > 1 {
                 let del = Rect::from_center_size(xy + vec2(40., 0.), Vec2::splat(28.));
                 let response = hit(ui, del, ("remove-stage", i));
-                let color = if response.hovered() { accent() } else { INK };
+                let color = if response.hovered() { GREEN } else { INK };
                 border(ui, del, 4, EDGE);
                 text(ui, del.center(), Align2::CENTER_CENTER, "−", 18., color);
                 if response.on_hover_text("Remove stage").clicked() {

@@ -110,7 +110,7 @@ impl Editor {
                 let title = label(pid, n);
                 let selected = *current == n;
                 let stroke = if selected {
-                    accent()
+                    GREEN
                 } else if self.editing == Some(n) {
                     INK
                 } else {
@@ -134,7 +134,7 @@ impl Editor {
                     Align2::CENTER_CENTER,
                     &title,
                     FontId::proportional(14.),
-                    if selected { accent() } else { INK },
+                    if selected { GREEN } else { INK },
                 );
                 let pick = Rect::from_min_max(rect.min, art.right_bottom() + vec2(7., 0.));
                 let main = ui
@@ -178,12 +178,8 @@ impl Editor {
                 show |= ui
                     .place(
                         right,
-                        Button::new(RichText::new(text).color(if selected {
-                            accent()
-                        } else {
-                            INK
-                        }))
-                        .frame(false),
+                        Button::new(RichText::new(text).color(if selected { GREEN } else { INK }))
+                            .frame(false),
                     )
                     .clicked();
                 if show {
@@ -239,7 +235,7 @@ impl Editor {
                     {
                         any = true;
                         let stroke = if self.preset == Some(art.name) {
-                            accent()
+                            GREEN
                         } else {
                             EDGE
                         };

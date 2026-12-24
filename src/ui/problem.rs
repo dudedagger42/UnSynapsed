@@ -106,7 +106,7 @@ impl Report {
                     });
                 match note {
                     Some(Ok(done)) => {
-                        ui.colored_label(accent(), done.as_str());
+                        ui.colored_label(GREEN, done.as_str());
                     }
                     Some(Err(e)) => {
                         ui.colored_label(Color32::LIGHT_RED, e.as_str());

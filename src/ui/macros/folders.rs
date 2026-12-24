@@ -318,12 +318,8 @@ impl App {
             .dnd_hover_payload::<Item>()
             .is_some_and(|v| v.can_move(dest, &self.library.folders))
         {
-            ui.painter().rect_stroke(
-                entry.rect,
-                2.,
-                Stroke::new(1., accent()),
-                StrokeKind::Inside,
-            );
+            ui.painter()
+                .rect_stroke(entry.rect, 2., Stroke::new(1., GREEN), StrokeKind::Inside);
             if let Some(item) = entry.dnd_release_payload::<Item>() {
                 *choice = Some(Choice::Move((*item).clone(), dest.clone()));
             }
@@ -342,7 +338,7 @@ impl App {
                         let text = format!("{}  {name}", if expanded { "▼" } else { "▶" });
                         let r = ui
                             .add(
-                                Button::selectable(false, RichText::new(text).color(accent()))
+                                Button::selectable(false, RichText::new(text).color(GREEN))
                                     .truncate()
                                     .sense(Sense::click_and_drag())
                                     .min_size(vec2(ui.available_width(), 25.)),

@@ -1412,7 +1412,7 @@ impl Editor {
         if arranging {
             for (i, b) in boards.iter().enumerate() {
                 let ink = if c.focus == Some(b.target) {
-                    accent()
+                    GREEN
                 } else if outline == Some(i) {
                     Color32::from_white_alpha(170)
                 } else {
@@ -1423,7 +1423,7 @@ impl Editor {
             }
             for (axis, guide) in guides.into_iter().enumerate() {
                 let Some((at, span)) = guide else { continue };
-                let pen = Stroke::new(1., accent());
+                let pen = Stroke::new(1., GREEN);
                 let a = origin[axis] + at * zoom;
                 let (from, to) = (
                     origin[1 - axis] + span.min * zoom - 14.,

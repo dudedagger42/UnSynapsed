@@ -103,7 +103,7 @@ impl Group {
         let color = if !active {
             EDGE
         } else if hover || custom {
-            accent()
+            GREEN
         } else {
             INK
         };
@@ -358,8 +358,8 @@ impl Board {
             regions::paint(
                 ui,
                 std::mem::take(&mut key.path),
-                if custom { accent_fill() } else { PANEL },
-                Stroke::new(1., if hover { accent() } else { EDGE }),
+                if custom { SELECTED } else { PANEL },
+                Stroke::new(1., if hover { GREEN } else { EDGE }),
             );
         }
         (hover, clicked)

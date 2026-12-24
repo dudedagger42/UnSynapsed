@@ -668,7 +668,7 @@ impl App {
                                     if self.linked_inputs_paused() {
                                         ui.colored_label(SOFT, "Automatic · Paused");
                                     } else {
-                                        ui.colored_label(accent(), "Automatic · Waiting for focus");
+                                        ui.colored_label(GREEN, "Automatic · Waiting for focus");
                                     }
                                 } else {
                                     ui.label("Mappings changed. Review before enabling again.");

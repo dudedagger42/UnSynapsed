@@ -120,7 +120,7 @@ impl Panel {
                     let w = ui.max_rect().width().clamp(24., 182.);
                     let (rect, r) = ui.allocate_exact_size(vec2(w, 30.), Sense::click());
                     let color = if i == usize::from(*selected) {
-                        accent()
+                        GREEN
                     } else if r.hovered() {
                         INK
                     } else {

@@ -27,12 +27,12 @@ fn compass(ui: &mut Ui, angle: &mut u16) {
             let tick = Vec2::angled(std::f32::consts::TAU * i as f32 / 8.) * 21.;
             p.circle_filled(c + tick, 1.2, Color32::from_gray(80));
         }
-        p.line_segment([c - way * 12., c + way * 14.], Stroke::new(2., accent()));
+        p.line_segment([c - way * 12., c + way * 14.], Stroke::new(2., GREEN));
         let tip = c + way * 20.;
         let across = vec2(-way.y, way.x) * 5.;
         p.add(Shape::convex_polygon(
             vec![tip, c + way * 11. + across, c + way * 11. - across],
-            accent(),
+            GREEN,
             Stroke::NONE,
         ));
         hit.on_hover_and_drag_cursor(CursorIcon::PointingHand)
@@ -48,7 +48,7 @@ impl Editor {
     pub(super) fn inspector(&mut self, ui: &mut Ui, room: &Room<'_>) {
         let l = &mut self.draft.layers[self.selected];
         ui.horizontal(|ui| {
-            ui.label(RichText::new(l.kind.label()).size(19.).color(accent()));
+            ui.label(RichText::new(l.kind.label()).size(19.).color(GREEN));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui
                     .small_button("Reset")

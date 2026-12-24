@@ -255,7 +255,7 @@ fn diagram(ui: &mut Ui, form: &mut Form, adjust: bool, focus: &mut Focus, playin
     painter.circle_filled(center, 18., Color32::from_gray(43));
     painter.line_segment(
         [center - vec2(0., 7.), center - vec2(0., 25.)],
-        Stroke::new(2., accent()),
+        Stroke::new(2., GREEN),
     );
     painter.circle_stroke(center, 18., Stroke::new(1.5, SOFT));
     let mut markers = Vec::<Pos2>::new();
@@ -300,7 +300,7 @@ fn diagram(ui: &mut Ui, form: &mut Form, adjust: bool, focus: &mut Focus, playin
         }
         let active = playing == Some(i as u8);
         let col = if active || r.hovered() || r.dragged() || focus.selected == i {
-            accent()
+            GREEN
         } else {
             SOFT
         };
@@ -312,7 +312,7 @@ fn diagram(ui: &mut Ui, form: &mut Form, adjust: bool, focus: &mut Focus, playin
         painter.circle(
             xy,
             bounds.width() * 0.5 - 1.,
-            if active { accent() } else { PANEL },
+            if active { GREEN } else { PANEL },
             Stroke::new(1.5, col),
         );
         painter.text(

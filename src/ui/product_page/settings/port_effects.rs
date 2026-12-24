@@ -70,9 +70,9 @@ fn additional(ui: &mut Ui, edit: &mut Editor, fill: bool) {
             };
             let area = Rect::from_two_pos(pos(0), pos(2));
             ui.painter()
-                .rect_filled(area, 2., accent().gamma_multiply(0.22));
+                .rect_filled(area, 2., GREEN.gamma_multiply(0.22));
             ui.painter()
-                .rect_stroke(area, 2., Stroke::new(1., accent()), StrokeKind::Inside);
+                .rect_stroke(area, 2., Stroke::new(1., GREEN), StrokeKind::Inside);
             if rect != before {
                 for (k, v) in SIZE_KEYS.into_iter().zip(rect) {
                     edit.0.insert(k, Preference::Number(v));

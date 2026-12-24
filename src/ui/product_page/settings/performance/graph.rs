@@ -298,13 +298,13 @@ fn chart(
         line.push(pos2(line.last().unwrap().x, area.top()));
     }
     line.push(pos2(area.right(), line.last().unwrap().y));
-    painter.add(Shape::line(line, Stroke::new(2., accent())));
+    painter.add(Shape::line(line, Stroke::new(2., GREEN)));
     for (i, p) in points.iter().enumerate() {
         let selected = state.selected == Some(i);
         painter.circle_filled(
             position(*p),
             if selected { 6. } else { 4.5 },
-            if selected { Color32::WHITE } else { accent() },
+            if selected { Color32::WHITE } else { GREEN },
         );
     }
     if let Some(p) = hover.or(state.selected).and_then(|i| points.get(i)) {

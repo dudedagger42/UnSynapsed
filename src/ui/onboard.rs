@@ -141,7 +141,7 @@ fn preview(ui: &mut Ui, review: &OnboardReview, library: &Library) -> bool {
             ""
         };
         let text = format!("Slot {n}    {label}{active}");
-        ui.colored_label(if slot == n { accent() } else { INK }, text);
+        ui.colored_label(if slot == n { GREEN } else { INK }, text);
     }
     if !allowed {
         ui.label("A different profile owns this slot. Go back and choose an empty slot or one with the same name.");

@@ -767,7 +767,7 @@ impl App {
                                         }
                                     }
                                     ui.colored_label(
-                                        if name == &set.selected { accent() } else { INK },
+                                        if name == &set.selected { GREEN } else { INK },
                                         name,
                                     );
                                     names::Dialog::actions(
@@ -955,7 +955,7 @@ impl App {
                 }
             });
             if let Some(e) = &self.load_error {
-                ui.colored_label(accent(), e);
+                ui.colored_label(GREEN, e);
                 if command(ui, "Review recovery").clicked() {
                     self.review_recovery();
                 }
@@ -1046,7 +1046,7 @@ impl App {
                                 load = Some((target, i, false));
                             }
                             ui.label(RichText::new(&p.name).color(if selected == p.name {
-                                accent()
+                                GREEN
                             } else {
                                 INK
                             }));

@@ -16,7 +16,7 @@ fn rates(ui: &mut Ui, o: Pos2, selected: &mut u16, supported: &[u16], smart: boo
             b,
             3,
             if *selected == n || (res.hovered() && available) {
-                accent()
+                GREEN
             } else {
                 EDGE
             },
@@ -615,7 +615,7 @@ impl App {
                 Align2::CENTER_CENTER,
                 "MOUSE MAT SURFACE CALIBRATION",
                 25.,
-                accent(),
+                GREEN,
             );
             for (y, t) in [
                 (

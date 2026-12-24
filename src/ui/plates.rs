@@ -152,14 +152,14 @@ pub(super) fn thumbnail_border(ui: &Ui, b: Rect, highlighted: bool) {
     ui.painter().rect_stroke(
         b,
         0,
-        Stroke::new(2., if highlighted { accent() } else { EDGE }),
+        Stroke::new(2., if highlighted { GREEN } else { EDGE }),
         StrokeKind::Inside,
     );
 }
 
 pub(super) fn attached(ui: &Ui, center: Pos2) {
     ui.painter().circle_filled(center, 9., PANEL);
-    ui.painter().circle_filled(center, 8., accent());
+    ui.painter().circle_filled(center, 8., GREEN);
     let knee = center + vec2(-1.5, 3.);
     let pen = Stroke::new(2., BLACK);
     ui.painter()

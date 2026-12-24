@@ -172,7 +172,7 @@ impl Capture {
                 } else {
                     "Press the first key".into()
                 };
-                ui.colored_label(accent(), &prompt);
+                ui.colored_label(GREEN, &prompt);
                 ComboBox::from_id_salt("choose-pair-key")
                     .width(124.)
                     .selected_text("Select key")

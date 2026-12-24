@@ -39,7 +39,7 @@ impl App {
                 if ui.is_rect_visible(tile) {
                     ui.painter().rect_filled(tile, 5, PANEL);
                     if response.hovered() {
-                        border(ui, tile, 5, accent());
+                        border(ui, tile, 5, GREEN);
                     }
                     let image =
                         Rect::from_center_size(tile.center() - vec2(0., 30.), vec2(220., 128.));
@@ -52,7 +52,7 @@ impl App {
                     }
                     for (y, line, col) in [
                         (161., title.to_uppercase(), INK),
-                        (182., profile.to_owned(), accent()),
+                        (182., profile.to_owned(), GREEN),
                     ] {
                         let caption = input_line(ui, &line, 14., tile.width() - 16., col);
                         let size = caption.size();

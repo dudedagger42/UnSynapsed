@@ -144,7 +144,7 @@ impl App {
                     for (title, name, value) in linked {
                         ui.push_id(name, |ui| {
                             let color = if active == Some(name) {
-                                accent()
+                                GREEN
                             } else {
                                 ui.visuals().text_color()
                             };

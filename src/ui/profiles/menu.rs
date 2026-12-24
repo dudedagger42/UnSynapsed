@@ -231,7 +231,7 @@ impl App {
             ui.painter().circle_filled(
                 c + vec2(x, 0.),
                 2.,
-                if response.hovered() { accent() } else { INK },
+                if response.hovered() { GREEN } else { INK },
             );
         }
         let Some(owner) = self.menu_owner(group, pid) else {

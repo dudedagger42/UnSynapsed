@@ -805,7 +805,7 @@ impl App {
                 let response = hit(ui, r, ("dashboard", item));
                 ui.painter().rect_filled(r, 5, PANEL);
                 if response.hovered() {
-                    border(ui, r, 5, accent());
+                    border(ui, r, 5, GREEN);
                 }
                 let peer = match item {
                     Tile::Unit(unit, pid) => self.devices.card(unit, pid),
@@ -893,7 +893,7 @@ impl App {
                             Align2::CENTER_CENTER,
                             format!("{pid:04X}"),
                             20.,
-                            accent(),
+                            GREEN,
                         );
                     }
                     if response.clicked() {
@@ -991,7 +991,7 @@ impl App {
                             .data(|d| d.get_temp::<f64>(copied))
                             .is_some_and(|end| end > now)
                         {
-                            ui.colored_label(accent(), "Copied");
+                            ui.colored_label(GREEN, "Copied");
                         }
                     });
                     ui.collapsing("Review command", |ui| {
@@ -1134,7 +1134,7 @@ impl App {
                         });
                     });
                     if let Some(e) = &self.load_error {
-                        ui.colored_label(accent(), e);
+                        ui.colored_label(GREEN, e);
                     }
                 });
                 #[cfg(target_os = "linux")]
@@ -1170,7 +1170,7 @@ fn stop_session(ui: &mut Ui, center: Pos2, wide: bool, label: &str, hint: &str) 
             Align2::LEFT_CENTER,
             label,
             13.,
-            accent(),
+            GREEN,
         );
         area = area.union(label);
     }
@@ -1178,7 +1178,7 @@ fn stop_session(ui: &mut Ui, center: Pos2, wide: bool, label: &str, hint: &str) 
     let color = if button.hovered() {
         Color32::WHITE
     } else {
-        accent()
+        GREEN
     };
     ui.painter()
         .circle_stroke(center, 10., Stroke::new(1.5, color));
@@ -1203,7 +1203,7 @@ fn card_content(
     job.wrap.max_rows = 2;
     let name = ui.painter().layout_job(job);
     let size = if artwork.is_some() { 12. } else { 13. };
-    let row = input_line(ui, status, size, width, accent());
+    let row = input_line(ui, status, size, width, GREEN);
     if name.elided {
         response
             .clone()
@@ -1214,7 +1214,7 @@ fn card_content(
     let profile = r.center_bottom() - vec2(0., 27.) - row.size() * 0.5;
     let at = pos2(r.center().x, profile.y - 5. - name.size().y);
     ui.painter().galley(at, name, INK);
-    ui.painter().galley(profile, row, accent());
+    ui.painter().galley(profile, row, GREEN);
 
     // Narrow mouse artwork can sit beside the battery. Wide photos need
     // the full width below both the percentage and the icon.
@@ -1235,7 +1235,7 @@ fn card_content(
 pub(super) fn tab(ui: &mut Ui, b: Rect, t: &str, current: bool) -> bool {
     let resp = hit(ui, b, ("section", t));
     if current {
-        ui.painter().rect_filled(b, 16, accent());
+        ui.painter().rect_filled(b, 16, GREEN);
     }
     text(
         ui,
