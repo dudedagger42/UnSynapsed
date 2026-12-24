@@ -5,6 +5,7 @@ pub mod adaptive;
 mod ambient;
 pub mod check;
 mod cooler;
+pub mod firefly;
 mod game;
 mod matrix;
 pub(super) mod nommo;
@@ -128,6 +129,8 @@ pub enum Takeover {
     KeepsLast,
     /// This keyboard never reports what it shows, whoever set it.
     Unreadable,
+    /// The same for a mouse mat with separate lights.
+    Mat,
 }
 impl Takeover {
     pub fn notice(self) -> &'static str {
@@ -140,6 +143,9 @@ impl Takeover {
             }
             Self::Unreadable => {
                 "This keyboard cannot report its current colors, so UnSynapsed cannot restore them. It shows one color at a time on the whole keyboard. When you stop, the last color stays until you choose another one or the computer sleeps."
+            }
+            Self::Mat => {
+                "This mouse mat cannot report its current colors, so UnSynapsed cannot restore them. When you stop, the last colors stay until you choose another effect or reconnect the mat. Close other lighting apps first."
             }
         }
     }
@@ -159,7 +165,10 @@ fn addresses(pid: u16) -> impl Iterator<Item = u8> {
         })
 }
 pub fn candidate(pid: u16) -> bool {
-    pid == hanbo::PID || nommo::supported(pid) || addresses(pid).next().is_some()
+    pid == hanbo::PID
+        || nommo::supported(pid)
+        || firefly::supported(pid)
+        || addresses(pid).next().is_some()
 }
 /// Catalog game players still need live zone validation. Dedicated devices
 /// use the worker's current link instead of opening a catalog endpoint.
@@ -197,6 +206,9 @@ impl Panel {
         let mut l = open(pid, routes)?;
         if nommo::supported(pid) {
             return nommo::probe(&mut l, routes);
+        }
+        if firefly::supported(pid) {
+            return firefly::probe(&mut l, routes, false);
         }
         Ok(Self::capture(&mut l, routes)?.0)
     }
@@ -276,7 +288,9 @@ impl Panel {
     pub fn takeover(&self) -> Option<Takeover> {
         (!self.foreign.is_empty()).then(|| {
             let framed = |id: &u8| self.zones.get(id).is_some_and(|r| r.framed(self.pid));
-            if self.foreign.keys().all(framed) {
+            if firefly::supported(self.pid) {
+                Takeover::Mat
+            } else if self.foreign.keys().all(framed) {
                 Takeover::Unreadable
             } else if self.foreign.values().all(Option::is_some) {
                 Takeover::StoredEffect
@@ -583,6 +597,7 @@ struct Player {
     stream: Option<matrix::Stream>,
     keyboard: Board,
     nommo: Option<nommo::Stream>,
+    firefly: Option<firefly::Stream>,
     game: Option<game::Layer>,
 }
 impl Player {
@@ -611,7 +626,12 @@ impl Player {
         program: Program,
         prior: Option<&Self>,
     ) -> Result<Self> {
-        let (mut fresh, key, original, nommo) = if nommo::supported(link.pid) {
+        let mut firefly = None;
+        let (mut fresh, key, original, nommo) = if firefly::supported(link.pid) {
+            let (panel, stream) = firefly::prepare(&mut link, routes, prior)?;
+            firefly = Some(stream);
+            (panel, Profile(None), BTreeMap::new(), None)
+        } else if nommo::supported(link.pid) {
             let (panel, stream) = nommo::prepare(&mut link, routes, prior)?;
             (panel, Profile(None), BTreeMap::new(), Some(stream))
         } else {
@@ -658,9 +678,9 @@ impl Player {
         if let Some(old) = prior {
             old.check_previous(&fresh, &key, &original)?;
         }
-        // Nommo exposes two render targets but no readable hardware
+        // Nommo and Firefly expose render targets but no readable hardware
         // effects. Never ask the generic zone player to own those regions.
-        let stream = if nommo.is_some() {
+        let stream = if nommo.is_some() || firefly.is_some() {
             fresh.zones.clear();
             None
         } else {
@@ -705,6 +725,7 @@ impl Player {
             stream,
             keyboard: Board::default(),
             nommo,
+            firefly,
             game: None,
             verified: Instant::now(),
             scale: 100,
@@ -734,6 +755,10 @@ impl Player {
                 peak,
                 self.scale,
             )?;
+            return s.show(&mut self.link, &rgb, full);
+        }
+        if let Some(s) = &mut self.firefly {
+            let rgb = firefly::render(&self.program, self.start.elapsed(), peak, self.scale)?;
             return s.show(&mut self.link, &rgb, full);
         }
         let elapsed = self.start.elapsed().as_millis();
@@ -859,6 +884,9 @@ impl Bank {
         if player.nommo.is_some() {
             return nommo::probe(&mut player.link, routes);
         }
+        if player.firefly.is_some() {
+            return firefly::probe(&mut player.link, routes, true);
+        }
         let (panel, key, frames) =
             Panel::capture_playing(&mut player.link, routes, Some(&player.zones))?;
         player.check_previous(&panel, &key, &frames)?;
@@ -880,7 +908,10 @@ impl Bank {
     }
     /// Devices of this scene that did not acknowledge their last frame.
     pub fn unconfirmed(&self, token: u64) -> Vec<Output> {
-        let stream = |p: &Player| p.stream.as_ref().is_some_and(matrix::Stream::unconfirmed);
+        let stream = |p: &Player| {
+            p.stream.as_ref().is_some_and(matrix::Stream::unconfirmed)
+                || p.firefly.as_ref().is_some_and(firefly::Stream::unconfirmed)
+        };
         self.0
             .iter()
             .filter(|(_, p)| p.token == token && (p.keyboard.retry.unconfirmed || stream(p)))
@@ -892,6 +923,7 @@ impl Bank {
             || self.0.values().any(|p| {
                 p.game.is_some()
                     || p.nommo.is_some()
+                    || p.firefly.is_some()
                     || p.stream.is_some()
                     || matches!(&p.program, Program::Layers(t) if !t.reactive())
             })

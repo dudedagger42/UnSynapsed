@@ -68,6 +68,9 @@ impl Player {
             }
             return s.show(&mut self.link, &rgb, full);
         }
+        if let Some(s) = &mut self.firefly {
+            return s.show(&mut self.link, &firefly::game(frame), full);
+        }
         if let Some(stream) = self.stream.as_mut().or(game.stream.as_mut()) {
             let data = stream.game_image(frame)?;
             return stream.update(&mut self.link, &self.key, &mut self.zones, data, None, full);
@@ -158,7 +161,7 @@ impl Bank {
             if let Some(layer) = p.game.as_mut() {
                 layer.paint = paint.clone();
             } else if begin {
-                if p.nommo.is_some() {
+                if p.nommo.is_some() || p.firefly.is_some() {
                     p.game = Some(Layer {
                         paint: paint.clone(),
                         stream: None,

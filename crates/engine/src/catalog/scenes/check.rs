@@ -190,9 +190,14 @@ pub(crate) fn steps(l: &mut Link) -> String {
         }
     }
     // The verdict comes from Studio's own check, not from the lines above.
-    let verdict = match Panel::capture(l, &Default::default()) {
+    let captured = if firefly::supported(l.pid) {
+        firefly::probe(l, &Default::default(), false)
+    } else {
+        Panel::capture(l, &Default::default()).map(|(panel, ..)| panel)
+    };
+    let verdict = match captured {
         Err(e) => format!("Studio is unavailable: {e:#}"),
-        Ok((panel, ..)) => {
+        Ok(panel) => {
             let mut text = if let Some(why) = blocked {
                 format!("Studio is blocked: {why}")
             } else if let Some(t) = panel.takeover() {

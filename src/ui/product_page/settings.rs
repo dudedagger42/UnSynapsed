@@ -1071,7 +1071,9 @@ impl App {
                 return;
             }
         }
+        // The Firefly has no readable zones. Studio sends its colors.
         if crate::catalog::scenes::candidate(p.pid)
+            && !crate::catalog::scenes::firefly::supported(p.pid)
             && section == "Lighting"
             && lighting::combined(
                 g,
@@ -1356,6 +1358,7 @@ impl App {
                 }
                 if crate::catalog::scenes::candidate(p.pid) && section == "Lighting"
                     && p.pid != crate::catalog::hanbo::PID && !crate::catalog::speakers::v2::lighting(p.pid)
+                    && !crate::catalog::scenes::firefly::supported(p.pid)
                 {
                     self.quick_lighting_apply(ui, p.pid, &mut form);
                     ui.add_space(12.);
