@@ -194,8 +194,8 @@ fn deathstalker_reactive_uses_the_advertised_preset_and_restores_both_values() -
     assert!(!bank.animated());
     assert_eq!(bank.sample_keys(), None);
     assert!(state.borrow().writes.is_empty());
-    bank.tick()?;
-    bank.tick()?;
+    bank.tick_all()?;
+    bank.tick_all()?;
     bank.stop(Some(group.token), None, None)?;
     assert_eq!(
         state.borrow().writes,

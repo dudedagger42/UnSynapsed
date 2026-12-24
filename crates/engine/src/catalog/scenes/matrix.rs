@@ -152,6 +152,19 @@ fn again(pid: u16) -> Option<(u8, u8)> {
         _ => None,
     }
 }
+pub(super) fn fast(pid: u16) -> bool {
+    again(pid).is_some()
+}
+/// Fast frames need more misses for the same time without contact.
+pub(super) fn failures(pid: u16) -> u8 {
+    if fast(pid) { 3 * FAILURES } else { FAILURES }
+}
+/// The full check takes long enough to see as a pause in the animation. Models
+/// that select custom mode again read a zone before every changed frame, so
+/// another controller is still noticed and the full check can be rarer.
+pub(super) fn full_check(pid: u16) -> Duration {
+    Duration::from_secs(if again(pid).is_some() { 4 } else { 1 })
+}
 pub(super) struct Levels {
     pub(super) override_level: Option<u8>,
     pub(super) scale: u8,
@@ -319,7 +332,7 @@ impl Stream {
         let refresh = full
             || self
                 .refresh
-                .is_none_or(|t| t.elapsed() >= Duration::from_secs(1));
+                .is_none_or(|t| t.elapsed() >= full_check(l.pid));
         if refresh {
             let regions = zones.iter().map(|(&id, z)| (id, z.region)).collect();
             ensure!(
@@ -359,7 +372,7 @@ impl Stream {
             return Ok(());
         }
         let sent = self.send(l, key, zones, &image, refresh);
-        if !self.retry.accept(sent)? {
+        if !self.retry.accept(sent, failures(l.pid))? {
             // Some rows may be missing, so nothing on the device is known.
             self.last.clear();
             return Ok(());
@@ -664,12 +677,12 @@ mod tests {
             serde_json::json!({"effect":"CHROMA_STATIC","param":{"color":1234}}),
         );
         bank.game(pid, &paint, true, &radio::Routes::new())?;
-        bank.tick()?;
+        bank.tick_all()?;
         assert_eq!(bank.game_owner(out), Some(paint.owner));
         let writes = state.borrow().writes.len();
         state.borrow_mut().external = true;
         bank.0.get_mut(&out).unwrap().verified = Instant::now() - Duration::from_secs(2);
-        assert!(bank.tick().is_err());
+        assert!(bank.tick_all().is_err());
         assert!(bank.game_owner(out).is_none());
         assert_eq!(state.borrow().writes.len(), writes);
         Ok(())
@@ -691,13 +704,13 @@ mod tests {
         );
         bank.game(0xc04, &paint, true, &radio::Routes::new())?;
         assert!(bank.sample_keys().is_none());
-        bank.tick()?;
+        bank.tick_all()?;
         assert_eq!(bank.tokens().collect::<Vec<_>>(), vec![(output, 1)]);
         assert_eq!(state.borrow().levels, level);
         let frame = state.borrow().writes.last().unwrap().clone();
         assert!(frame[7..].chunks_exact(3).all(|p| p == [0x56, 0x34, 0x12]));
         let writes = state.borrow().writes.len();
-        bank.tick()?;
+        bank.tick_all()?;
         assert_eq!(state.borrow().writes.len(), writes);
         bank.end_games(&Default::default())?;
         assert_eq!(state.borrow().writes.last(), Some(&original));

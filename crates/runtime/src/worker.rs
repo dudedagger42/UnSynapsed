@@ -1114,7 +1114,7 @@ impl Worker {
                                 state.games.interrupted(&state.live, &state.panels);
                                 send(Reply::Error(format!("{e:#}")));
                             }
-                            colors = next_frame(now, Instant::now(), Duration::from_millis(80));
+                            colors = state.panels.next(now, Instant::now());
                         }
                         if now >= frame || !state.live.animated() {
                             state.manage_lighting(
@@ -2881,6 +2881,15 @@ mod delivery_tests {
         assert_eq!(next_frame(start, loaded, quiet), loaded + quiet);
         let overrun = start + Duration::from_millis(281);
         assert_eq!(next_frame(start, overrun, quiet), overrun + quiet);
+    }
+    #[test]
+    fn studio_frames_are_smooth_and_always_leave_a_pause() {
+        use crate::live_effects::next_studio_frame;
+        let start = Instant::now();
+        let ms = Duration::from_millis;
+        assert_eq!(next_studio_frame(start, start + ms(5)), start + ms(33));
+        assert_eq!(next_studio_frame(start, start + ms(30)), start + ms(42));
+        assert_eq!(next_studio_frame(start, start + ms(281)), start + ms(293));
     }
 }
 
