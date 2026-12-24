@@ -249,6 +249,9 @@ fn row(
     area.min.x = eye_rect.right();
     let body = ui.interact(area, ui.id().with("layer"), Sense::click_and_drag());
     let visible = ui.interact(eye_rect, ui.id().with("visible"), Sense::click());
+    let mut more = area;
+    more.min.x = area.right() - 22.;
+    let more = ui.interact(more, ui.id().with("more"), Sense::click());
     let active = selected == i && !item.folder;
     let color = if active {
         accent()
@@ -263,7 +266,7 @@ fn row(
         6,
         if active {
             Color32::from_gray(46)
-        } else if body.hovered() || visible.hovered() {
+        } else if body.hovered() || visible.hovered() || more.hovered() {
             Color32::from_gray(38)
         } else {
             Color32::TRANSPARENT
@@ -304,9 +307,10 @@ fn row(
     }
     let galley = input_line(ui, name, 14., area.right() - start.x - 33., color);
     p.galley(start + vec2(15., -galley.size().y / 2.), galley, color);
-    if body.hovered() || active {
+    if body.hovered() || more.hovered() || active {
+        let color = if more.hovered() { INK } else { SOFT };
         for n in -1..=1 {
-            p.circle_filled(area.right_center() + vec2(-10., n as f32 * 4.), 1.1, SOFT);
+            p.circle_filled(area.right_center() + vec2(-10., n as f32 * 4.), 1.1, color);
         }
     }
     if body.double_clicked() && !item.folder {
@@ -330,8 +334,8 @@ fn row(
             action = Some(Action::Drop(*drag, below));
         }
     }
-    let select = !item.folder && (body.clicked() || body.secondary_clicked());
-    body.context_menu(|ui| {
+    let select = !item.folder && (body.clicked() || body.secondary_clicked() || more.clicked());
+    let mut menu = |ui: &mut Ui| {
         if ui.button("Rename").clicked() {
             action = Some(Action::Rename);
         }
@@ -371,7 +375,12 @@ fn row(
         if action.is_some() {
             ui.close();
         }
-    });
+    };
+    body.context_menu(&mut menu);
+    more.context_menu(&mut menu);
+    eframe::egui::Popup::menu(&more)
+        .id(more.id.with("menu"))
+        .show(&mut menu);
     body.on_hover_text(format!(
         "{name} · Drag to reorder or right-click for options"
     ));
@@ -643,6 +652,71 @@ mod tests {
                 assert!((hub + a).to_vec2().length() < 7.5);
             }
             assert!((turn - std::f32::consts::TAU).abs() < 0.01);
+        }
+    }
+    #[test]
+    fn the_three_dots_open_the_same_menu_as_a_right_click() {
+        for (button, dots) in [
+            (PointerButton::Primary, true),
+            (PointerButton::Secondary, true),
+            (PointerButton::Secondary, false),
+        ] {
+            let ctx = Context::default();
+            let mut e = Editor::default();
+            let mut frame = |events| {
+                let input = RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(212., 700.))),
+                    events,
+                    ..Default::default()
+                };
+                let shown = crate::ui::offscreen_frame(&ctx, input, |ui| e.layer_panel(ui));
+                let mut circles = vec![];
+                let mut words = vec![];
+                for s in &shown.shapes {
+                    match &s.shape {
+                        Shape::Circle(c) if c.radius == 1.1 => circles.push(c.center),
+                        Shape::Text(t) => words.push((
+                            t.galley.text().to_owned(),
+                            t.visual_bounding_rect().center(),
+                        )),
+                        _ => {}
+                    }
+                }
+                (circles, words, e.draft.layers.len())
+            };
+            let press = |pos, button| {
+                [true, false].map(|pressed| {
+                    vec![
+                        Event::PointerMoved(pos),
+                        Event::PointerButton {
+                            pos,
+                            button,
+                            pressed,
+                            modifiers: Modifiers::NONE,
+                        },
+                    ]
+                })
+            };
+            frame(vec![]);
+            let (circles, words, _) = frame(vec![]);
+            assert_eq!(circles.len(), 3);
+            assert!(!words.iter().any(|w| w.0 == "Duplicate"));
+            let away = if dots { 0. } else { 60. };
+            for events in press(circles[1] - vec2(away, 0.), button) {
+                frame(events);
+            }
+            frame(vec![]);
+            let (_, words, _) = frame(vec![]);
+            for name in ["Rename", "Change effect", "Delete"] {
+                assert!(words.iter().any(|w| w.0 == name), "{name}");
+            }
+            let copy = words.iter().find(|w| w.0 == "Duplicate").unwrap().1;
+            for events in press(copy, PointerButton::Primary) {
+                frame(events);
+            }
+            let (_, words, layers) = frame(vec![]);
+            assert_eq!(layers, 2);
+            assert!(!words.iter().any(|w| w.0 == "Duplicate"), "the menu closes");
         }
     }
     #[test]
