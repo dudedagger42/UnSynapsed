@@ -81,8 +81,30 @@ struct Carry {
     riders: Vec<(Output, Vec2)>,
     moved: bool,
 }
+/// Which lights a layer covers, without its effect.
+pub(super) type Lights = (
+    Option<Output>,
+    BTreeSet<u8>,
+    Option<Selection>,
+    BTreeMap<Output, Part>,
+);
+pub(super) fn lights(l: &Layer) -> Lights {
+    (l.target, l.mask.clone(), l.pixels.clone(), l.parts.clone())
+}
+/// Lights that were just selected, and what the effect covered before.
+struct Choice {
+    before: Layer,
+    after: Lights,
+}
 #[derive(Default)]
 pub(super) struct Canvas {
+    choice: Option<Choice>,
+    /// What was left the last time a selection was cleared. It isn't a new
+    /// selection, so a second press changes nothing.
+    cleared: Option<Lights>,
+    /// Delete, Backspace or Escape was pressed for the selection.
+    clear: bool,
+    cancel: bool,
     // Preview only the canvas pointer. No keyboard input in the editor.
     pulse: Option<(Output, u16, Instant, Rgb)>,
     hover_key: Option<(Output, u16)>,
@@ -182,6 +204,61 @@ impl Canvas {
         self.drawing = None;
         self.sweep = false;
     }
+    /// Remember what the effect covered before these lights are selected.
+    fn choosing(&mut self, l: &Layer) {
+        let now = lights(l);
+        if everything(l) || self.choice.as_ref().is_none_or(|c| c.after != now) {
+            self.choice = Some(Choice {
+                before: l.clone(),
+                after: now,
+            });
+        }
+    }
+    fn chosen(&mut self, l: &Layer) {
+        if let Some(c) = &mut self.choice {
+            c.after = lights(l);
+        }
+    }
+    /// The selection is what the effect covers from now on.
+    pub(super) fn settle(&mut self) {
+        self.choice = None;
+        self.cleared = None;
+    }
+    /// Something is selected that can be cleared.
+    fn selection(&self, l: &Layer) -> bool {
+        !everything(l) && !nothing(l) && self.cleared.as_ref() != Some(&lights(l))
+    }
+    /// Turn this effect off on the selected lights. It stays on the others that
+    /// it covered before.
+    fn clear_selection(&mut self, l: &mut Layer, boards: &[Board<'_>]) {
+        if !self.selection(l) {
+            return;
+        }
+        let now = lights(l);
+        let before = self.choice.as_ref().filter(|c| c.after == now);
+        let before = before.map(|c| {
+            if everything(&c.before) {
+                boards.iter().map(|b| (b.target, b.layout.all())).collect()
+            } else {
+                picked(&c.before, boards)
+            }
+        });
+        let left = Op::Remove.combine(&before.unwrap_or_default(), &picked(l, boards));
+        if left.is_empty() {
+            deselect(l);
+        } else {
+            assign(l, &left, boards);
+        }
+        self.cleared = Some(lights(l));
+    }
+    /// Forget the selection. The effect covers what it covered before.
+    fn cancel_selection(&mut self, l: &mut Layer) {
+        let now = lights(l);
+        if let Some(c) = self.choice.take_if(|c| c.after == now) {
+            let old = c.before;
+            (l.target, l.mask, l.pixels, l.parts) = (old.target, old.mask, old.pixels, old.parts);
+        }
+    }
     fn pick(&mut self, tool: Tool) {
         if self.tool == Tool::Arrange && tool != Tool::Arrange {
             self.fit = None;
@@ -229,16 +306,10 @@ impl Canvas {
         if arranging && key(Modifiers::NONE, Key::Escape) {
             self.pick(Tool::Select);
         }
-        let layer = &mut t.layers[*active];
-        if !arranging
-            && !everything(layer)
-            && !nothing(layer)
-            && [Key::Delete, Key::Backspace, Key::Escape]
-                .into_iter()
-                .filter(|&k| k != Key::Escape || !typing && !self.center)
-                .any(|k| key(Modifiers::NONE, k))
-        {
-            deselect(layer);
+        let layer = &t.layers[*active];
+        if !arranging && !everything(layer) && !nothing(layer) {
+            self.clear = key(Modifiers::NONE, Key::Delete) || key(Modifiers::NONE, Key::Backspace);
+            self.cancel = !typing && !self.center && key(Modifiers::NONE, Key::Escape);
         }
         if !arranging
             && !held
@@ -696,6 +767,7 @@ impl Editor {
         };
         ui.add(Label::new(RichText::new(text).size(14.).color(INK)).truncate());
         let mut next = None;
+        let mut clear = false;
         ui.horizontal_wrapped(|ui| {
             if ui
                 .add_enabled(!whole, Button::new("Everything"))
@@ -704,10 +776,11 @@ impl Editor {
             {
                 next = Some(Picks::new());
             }
-            if ui.add_enabled(!whole, Button::new("Invert")).clicked() {
-                let all = boards.iter().map(|b| (b.target, b.layout.all())).collect();
-                next = Some(Op::Remove.combine(&all, &picks)).filter(|p| !p.is_empty());
-            }
+            let selected = self.canvas.selection(layer);
+            clear = ui
+                .add_enabled(selected, Button::new("Clear selection"))
+                .on_hover_text("Turn this effect off on the selected lights. Delete or Backspace")
+                .clicked();
             let bits = boards
                 .iter()
                 .filter(|b| b.pixels)
@@ -742,8 +815,13 @@ impl Editor {
                 });
             }
         });
+        let layer = &mut self.draft.layers[self.selected];
         if let Some(next) = next {
-            assign(&mut self.draft.layers[self.selected], &next, &boards);
+            self.canvas.choosing(layer);
+            assign(layer, &next, &boards);
+            self.canvas.chosen(layer);
+        } else if clear {
+            self.canvas.clear_selection(layer, &boards);
         }
     }
     /// Let a moving effect travel from one device to the next.
@@ -772,7 +850,10 @@ impl Editor {
         let boards = self.boards(room.zones, room.maps);
         if let Some(b) = boards.iter().find(|b| b.target == target) {
             let hits = [(target, b.layout.all())].into();
-            assign(&mut self.draft.layers[self.selected], &hits, &boards);
+            let layer = &mut self.draft.layers[self.selected];
+            self.canvas.choosing(layer);
+            assign(layer, &hits, &boards);
+            self.canvas.chosen(layer);
         }
     }
 
@@ -899,6 +980,13 @@ impl Editor {
     pub(super) fn canvas(&mut self, ui: &mut Ui, room: &Room<'_>) {
         self.canvas.input(ui, &mut self.draft, &mut self.selected);
         let mut boards = self.boards(room.zones, room.maps);
+        let layer = &mut self.draft.layers[self.selected];
+        if std::mem::take(&mut self.canvas.clear) {
+            self.canvas.clear_selection(layer, &boards);
+        }
+        if std::mem::take(&mut self.canvas.cancel) {
+            self.canvas.cancel_selection(layer);
+        }
         ui.horizontal(|ui| self.canvas_bar(ui, &boards, room));
         self.nudge(ui, &mut boards);
         let (frame, response) =
@@ -1202,6 +1290,7 @@ impl Editor {
             if op == Op::Remove && initial.is_empty() && !nothing(layer) {
                 initial = boards.iter().map(|b| (b.target, b.layout.all())).collect();
             }
+            c.choosing(layer);
             c.drawing = Some(StrokeState {
                 origin: from,
                 last: from,
@@ -1262,6 +1351,9 @@ impl Editor {
                     assign(layer, &next, boards);
                 }
             }
+        }
+        if c.drawing.is_some() {
+            c.chosen(layer);
         }
         if !ui.input(|i| i.pointer.primary_down()) {
             c.drawing = None;

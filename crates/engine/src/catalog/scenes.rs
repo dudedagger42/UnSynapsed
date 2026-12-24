@@ -902,6 +902,16 @@ fn paced(frame: impl FnOnce() -> Result<()>, fast: bool) -> Result<Instant> {
         next_frame(start, end, PAUSE)
     })
 }
+/// Devices whose lighting stopped by itself, and why.
+#[derive(Debug)]
+pub struct Interrupted(pub Vec<(u16, String)>);
+impl std::fmt::Display for Interrupted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let text: Vec<_> = self.0.iter().map(|(_, text)| text.as_str()).collect();
+        f.write_str(&text.join("\n"))
+    }
+}
+impl std::error::Error for Interrupted {}
 #[derive(Default)]
 pub struct Bank(
     BTreeMap<Output, Player>,
@@ -1227,9 +1237,12 @@ impl Bank {
             && !waits(l.due)
             && let Err(e) = paced(|| l.frame(), false).map(|due| l.due = Some(due))
         {
-            errors.push(format!("{:#}", e.context("Stopped cooler lighting")));
+            errors.push((
+                hanbo::PID,
+                format!("{:#}", e.context("Stopped cooler lighting")),
+            ));
             if let Err(e) = l.stop() {
-                unrestored.push(format!("{:#}", e.context(check)));
+                unrestored.push((hanbo::PID, format!("{:#}", e.context(check))));
             }
             self.1 = None;
         }
@@ -1263,17 +1276,22 @@ impl Bank {
         });
         for (t, e) in failed.into_iter().flatten() {
             let e = e.context(format!("Stopped lighting for {}", t.name()));
-            errors.push(format!("{e:#}"));
-            if let Some(p) = self.0.remove(&t)
-                && let Err(e) = p.restore()
-            {
+            let Some(p) = self.0.remove(&t) else {
+                continue;
+            };
+            let pid = p.link.pid;
+            errors.push((pid, format!("{e:#}")));
+            if let Err(e) = p.restore() {
                 let e = e.context(format!("{}. {check}", t.name()));
-                unrestored.push(format!("{e:#}"));
+                unrestored.push((pid, format!("{e:#}")));
             }
         }
         errors.append(&mut unrestored);
-        ensure!(errors.is_empty(), "{}", errors.join("\n"));
-        Ok(())
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(Interrupted(errors).into())
+        }
     }
 }
 

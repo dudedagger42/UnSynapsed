@@ -64,6 +64,8 @@ impl Run {
         }
     }
 }
+/// Reads that may fail right after a device is plugged in.
+const QUICK_READS: u8 = 3;
 enum Pending {
     Start(u64, Run),
     Stop(u64, Option<Output>),
@@ -72,12 +74,13 @@ enum Pending {
 pub(super) struct State {
     panels: BTreeMap<u16, Result<Panel, String>>,
     probing: Option<(u16, Unit)>,
+    /// Failed reads in a row for each connection, and when the last one ended.
+    failures: BTreeMap<u16, (u8, Instant)>,
     token: u64,
     current: BTreeMap<u64, Run>,
     paused: BTreeMap<Output, Run>,
     pending: Option<Pending>,
     requested: BTreeMap<Output, Link>,
-    // Waiting for consent to replace another app's custom lighting.
     /// Scenes to stop as soon as the worker is free, one at a time.
     release: BTreeSet<u64>,
     /// The scene that the pending one takes over from.
@@ -155,9 +158,27 @@ impl State {
     }
     pub(super) fn disconnected(&mut self, pid: u16) {
         self.panels.remove(&pid);
+        self.failures.remove(&pid);
         if let Some(p) = PRODUCTS.get(&pid) {
             self.forget(Output::Product(p.model), pid);
+            // The dongle could not reach a keyboard on its cable. Now it can.
+            let same = |id: &u16| PRODUCTS.get(id).is_some_and(|q| q.model == p.model);
+            self.panels.retain(|id, r| r.is_ok() || !same(id));
+            self.failures.retain(|id, _| !same(id));
         }
+    }
+    /// How long to wait before a failed read is tried again. A device needs a
+    /// moment after it is plugged in, and one on a dongle can wake up later.
+    fn patience(&self, pid: u16, wireless: bool) -> Option<Duration> {
+        let (count, at) = self.failures.get(&pid)?;
+        let wait = if *count <= QUICK_READS {
+            2
+        } else if wireless {
+            15
+        } else {
+            return None;
+        };
+        Some(Duration::from_secs(wait).saturating_sub(at.elapsed()))
     }
     fn forget(&mut self, target: Output, pid: u16) {
         if let Some((id, run)) = self.running(target) {
@@ -178,6 +199,7 @@ impl State {
     }
     pub(super) fn retry(&mut self) {
         self.panels.retain(|_, p| p.is_ok());
+        self.failures.clear();
     }
     pub(super) fn has_game_links(&self) -> bool {
         !self.requested.is_empty() || self.current.values().any(|s| s.game)
@@ -231,10 +253,26 @@ impl App {
                 | Screen::LinkedDevices
         ) || self.desk.games_open;
         for &pid in &self.hardware.connected {
-            if self.studio.panels.contains_key(&pid)
-                || !scenes::candidate(pid)
-                || !self.hardware.allows_lighting(pid)
-            {
+            let known = match self.studio.panels.get(&pid) {
+                None => false,
+                Some(Ok(_)) => true,
+                // Another connection may already light the same device.
+                Some(Err(_)) => {
+                    let p = &PRODUCTS[&pid];
+                    let wireless =
+                        p.variant == "Receiver" || self.hardware.radios.contains_key(&pid);
+                    match self.studio.patience(pid, wireless) {
+                        Some(wait) if self.panel(p.model).is_none() => {
+                            if !wait.is_zero() {
+                                ctx.request_repaint_after(wait);
+                            }
+                            !wait.is_zero()
+                        }
+                        _ => true,
+                    }
+                }
+            };
+            if known || !scenes::candidate(pid) || !self.hardware.allows_lighting(pid) {
                 continue;
             }
             let output = Output::Product(PRODUCTS[&pid].model);
@@ -277,6 +315,16 @@ impl App {
             && self.hardware.arrival(pid) == Some(unit)
             && self.hardware.connected.contains(&pid)
         {
+            if r.is_ok() {
+                self.studio.failures.remove(&pid);
+            } else {
+                let failed = self
+                    .studio
+                    .failures
+                    .entry(pid)
+                    .or_insert((0, Instant::now()));
+                *failed = (failed.0.saturating_add(1), Instant::now());
+            }
             self.studio.panels.insert(pid, r);
         }
     }
@@ -390,6 +438,16 @@ impl App {
             } else {
                 match self.studio.panels.get(&pid) {
                     None => RoomState::Checking,
+                    // It was just plugged in and is tried again by itself.
+                    Some(Err(_))
+                        if self
+                            .studio
+                            .failures
+                            .get(&pid)
+                            .is_some_and(|f| f.0 <= QUICK_READS) =>
+                    {
+                        RoomState::Checking
+                    }
                     Some(Err(why)) => RoomState::Unavailable(why.clone()),
                     Some(Ok(_)) => {
                         note = problem;
@@ -1030,6 +1088,42 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_dongle_is_read_again_by_itself_and_after_the_cable_is_gone() {
+        const CABLE: u16 = 0x02d7;
+        const DONGLE: u16 = 0x02d5;
+        let ctx = Context::default();
+        let mut app = App::workspace(&ctx);
+        app.online = false;
+        app.welcome = None;
+        app.page = Screen::GamerRoom;
+        app.hardware.connected = vec![DONGLE];
+        let unit = Unit::new(DONGLE, b"dongle", 1);
+        app.hardware.arrivals.insert(DONGLE, unit);
+        let fail = |app: &mut App| {
+            app.studio.probing = Some((DONGLE, unit));
+            app.panel_result(DONGLE, Err("device status 4".into()));
+        };
+        for n in 1..=QUICK_READS {
+            fail(&mut app);
+            assert_eq!(app.room_devices()[0].state, RoomState::Checking);
+            assert_eq!(app.studio.failures[&DONGLE].0, n);
+            assert!(app.studio.patience(DONGLE, false).is_some());
+        }
+        fail(&mut app);
+        assert!(matches!(
+            app.room_devices()[0].state,
+            RoomState::Unavailable(_)
+        ));
+        // Only a wireless device can still turn up later.
+        assert!(app.studio.patience(DONGLE, false).is_none());
+        assert!(app.studio.patience(DONGLE, true).unwrap() > Duration::from_secs(10));
+        // Without the cable, the dongle starts over.
+        app.studio.disconnected(CABLE);
+        assert!(app.studio.panels.is_empty() && app.studio.failures.is_empty());
+        assert_eq!(app.room_devices()[0].state, RoomState::Checking);
+    }
+
     #[test]
     fn focus_changes_use_saved_dock_light_independently_of_unsupported_mouse_effects() {
         use crate::games::{Game, Games, effective};

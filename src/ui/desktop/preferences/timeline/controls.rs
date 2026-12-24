@@ -90,12 +90,7 @@ fn lit(draft: &Timeline) -> Timeline {
 /// Other lights were picked than the ones that play. Picking is only
 /// preparation, so nothing reaches the devices before Apply.
 fn picking(playing: &Timeline, draft: &Timeline) -> bool {
-    let lights = |t: &Timeline| -> Vec<_> {
-        t.layers
-            .iter()
-            .map(|l| (l.target, l.mask.clone(), l.pixels.clone(), l.parts.clone()))
-            .collect()
-    };
+    let lights = |t: &Timeline| t.layers.iter().map(canvas::lights).collect::<Vec<_>>();
     let mut free = lights(playing);
     let new = lights(draft);
     if new.len() == free.len() {
@@ -410,6 +405,7 @@ impl App {
             self.update_scene(title, targets);
         } else {
             self.request_scene(title, targets);
+            self.desk.prefs.studio.canvas.settle();
         }
         self.studio_sent(draft);
     }

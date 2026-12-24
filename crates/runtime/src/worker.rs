@@ -509,6 +509,8 @@ fn wait<T>(requests: &Receiver<T>, until: Instant, exact: bool) -> Result<T, Rec
 }
 const PRESENCE_INTERVAL: Duration = Duration::from_secs(2);
 const PRESENCE_LIMIT: Duration = Duration::from_secs(10);
+/// Windows needs a moment to drop an unplugged device from its list.
+const UNPLUG: Duration = Duration::from_millis(300);
 const POWER_INTERVAL: Duration = Duration::from_secs(5);
 const INVENTORY_INTERVAL: Duration = Duration::from_secs(20);
 
@@ -1135,7 +1137,13 @@ impl Worker {
                             );
                             if let Err(e) = state.panels.tick() {
                                 state.games.interrupted(&state.live, &state.panels);
-                                send(Reply::Error(format!("{e:#}")));
+                                match e.downcast() {
+                                    Ok(failed) => {
+                                        state.check_unplugged(now, failed);
+                                        tick = tick.min(now + UNPLUG);
+                                    }
+                                    Err(e) => send(Reply::Error(format!("{e:#}"))),
+                                }
                             }
                             colors = state.panels.next(now, Instant::now());
                         }
@@ -1172,6 +1180,9 @@ impl Worker {
                         input_modes.tick();
                         if let Some(scan) = state.background_scan() {
                             send(Reply::Products(scan.map_err(|e| e.to_string()), false));
+                        }
+                        if let Some(e) = state.stopped_lighting() {
+                            send(Reply::Error(e));
                         }
                         state.extra.tick(&send);
                         if let Some(monitor) = &mut state.browser
@@ -1320,6 +1331,8 @@ struct Session {
     last_presence: Option<Instant>,
     /// A device scan on its own thread, so playing effects never wait for it.
     presence: Option<Receiver<Result<crate::catalog::units::Discovery>>>,
+    /// Lighting that stopped, until a scan shows whether it was unplugged.
+    interrupted: Option<(Instant, crate::catalog::scenes::Interrupted)>,
     units: Vec<crate::catalog::units::Unit>,
     arrivals: BTreeMap<u16, crate::catalog::units::Unit>,
     usb: Vec<u16>,
@@ -1414,6 +1427,34 @@ impl Session {
         self.presence = None;
         let found = crate::catalog::units::discover()?;
         Ok(self.scan_usb(found))
+    }
+
+    /// Lighting stopped. Look soon whether the device is still there.
+    fn check_unplugged(&mut self, now: Instant, failed: crate::catalog::scenes::Interrupted) {
+        if let Some((_, waiting)) = &mut self.interrupted {
+            waiting.0.extend(failed.0);
+        } else {
+            self.interrupted = Some((now, failed));
+        }
+        if self.last_presence.is_some() {
+            // A scan that already runs can still list the device.
+            self.presence = None;
+            self.last_presence = (now + UNPLUG).checked_sub(PRESENCE_INTERVAL);
+        }
+    }
+    /// Why lighting stopped on devices that are still connected. An unplugged
+    /// one only leaves the device list.
+    fn stopped_lighting(&mut self) -> Option<String> {
+        let (at, _) = self.interrupted.as_ref()?;
+        let scanned = self.presence.is_none() && self.last_presence.is_some_and(|t| t > *at);
+        if !scanned && at.elapsed() < PRESENCE_INTERVAL * 2 {
+            return None;
+        }
+        let (_, mut failed) = self.interrupted.take()?;
+        failed
+            .0
+            .retain(|(pid, _)| self.usb.contains(pid) || self.radios.contains_key(pid));
+        (!failed.0.is_empty()).then(|| failed.to_string())
     }
 
     // Check USB presence without reading settings or invalidating an in-flight
@@ -2962,6 +3003,29 @@ mod delivery_tests {
             wait(&requests, later, true),
             Err(RecvTimeoutError::Disconnected)
         );
+    }
+    #[test]
+    fn unplugged_devices_leave_without_an_error_and_others_say_why() {
+        use crate::catalog::scenes::Interrupted;
+        let mut s = Session {
+            last_presence: Some(Instant::now()),
+            usb: vec![0x02d5],
+            ..Default::default()
+        };
+        let now = Instant::now();
+        let failed = |pid| Interrupted(vec![(pid, format!("Stopped {pid:04x}"))]);
+        // The cable is gone from the list, the receiver is not.
+        s.check_unplugged(now, failed(0x02d7));
+        s.check_unplugged(now, failed(0x02d5));
+        assert!(s.last_presence.unwrap() < now, "the next scan comes early");
+        assert_eq!(s.stopped_lighting(), None, "nothing is said before it");
+        s.last_presence = Some(Instant::now() + Duration::from_millis(1));
+        assert_eq!(s.stopped_lighting().unwrap(), "Stopped 02d5");
+        assert_eq!(s.stopped_lighting(), None);
+        s.check_unplugged(Instant::now(), failed(0x02d7));
+        s.last_presence = Some(Instant::now() + Duration::from_millis(1));
+        assert_eq!(s.stopped_lighting(), None);
+        assert!(s.interrupted.is_none());
     }
     #[test]
     fn studio_frames_are_smooth_and_always_leave_a_pause() {

@@ -90,12 +90,6 @@ impl Editor {
                     l.motion.palette = true;
                 }
             }
-            if ui
-                .add_enabled(!canvas::nothing(l), Button::new("Deselect"))
-                .clicked()
-            {
-                canvas::deselect(l);
-            }
         });
         self.colors.show(ui, l);
         ui.add_space(6.);

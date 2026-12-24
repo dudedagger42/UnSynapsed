@@ -55,6 +55,8 @@ pub(super) struct Browser {
     // A hotplug can arrive during a save. Consume a new connection once,
     // when the previous operation has finished. Never reopen on every scan.
     pub(super) arriving: Option<u16>,
+    /// A wireless device that answered nothing, how often, and since when.
+    silent: Option<(u16, u8, Instant)>,
     pub(super) reading: Option<u16>,
     draft_profile: (u16, String, bool),
     pub(super) refresh_preview: bool,
@@ -365,6 +367,16 @@ impl Browser {
         self.recalled = false;
         self.message.clear();
         self.refresh_preview = true;
+        let wireless = self.radios.contains_key(&pid)
+            || PRODUCTS.get(&pid).is_some_and(|p| p.variant == "Receiver");
+        let silent = match &result {
+            Ok(rows) => !rows.is_empty() && rows.iter().all(|(_, v)| v.is_err()),
+            Err(_) => true,
+        };
+        self.silent = (wireless && silent).then(|| {
+            let tries = self.silent.filter(|s| s.0 == pid).map_or(0, |s| s.1);
+            (pid, tries.saturating_add(1), Instant::now())
+        });
         let drafts = std::mem::take(&mut self.readings);
         self.readings = result
             .unwrap_or_else(|e| {
@@ -757,6 +769,20 @@ impl App {
             {
                 self.send(Job::Open(id));
                 return;
+            }
+        }
+        // A device that just moved to its dongle needs a moment to answer.
+        if self.hardware.queued.is_none()
+            && self.page == Screen::Product
+            && let Some((pid, tries, at)) = self.hardware.silent
+            && self.hardware.selected == Some(pid)
+        {
+            let pause = Duration::from_secs(if tries <= 5 { 2 } else { 15 });
+            let wait = pause.saturating_sub(at.elapsed());
+            if wait.is_zero() {
+                self.hardware.queue_read(pid);
+            } else {
+                ctx.request_repaint_after(wait);
             }
         }
         let Some(pid) = self.hardware.queued else {
