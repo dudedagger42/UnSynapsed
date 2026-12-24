@@ -485,7 +485,7 @@ impl App {
                 | Job::StopRate(..)
                 | Job::Wheel(..)
         );
-        if self.pending.is_some() {
+        if self.pending.is_some() || self.remembered_write(&job) {
             let message = "Another device operation is in progress. Try again after it finishes.";
             if browser {
                 self.hardware.message = message.into()

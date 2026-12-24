@@ -67,9 +67,33 @@ pub(super) struct Browser {
     family: String,
     pub message: String,
     pub readings: Vec<(Control, Result<Value, String>, Option<Value>)>,
+    /// The last reading of each connected device that is not selected.
+    remembered: std::collections::BTreeMap<u16, Readings>,
+    /// The readings on screen are remembered ones, until the device answers.
+    recalled: bool,
 }
 
 impl Browser {
+    /// Remembered readings are only for display. They never permit a write.
+    pub(super) fn recalled(&self) -> bool {
+        self.recalled && !self.readings.is_empty()
+    }
+    /// The device may have changed while another one was selected.
+    pub(super) fn forget_reading(&mut self, pid: u16) {
+        self.remembered.remove(&pid);
+    }
+    fn show_batteries(&mut self) {
+        let Some(pid) = self.selected else { return };
+        for (control, value, _) in &mut self.readings {
+            if matches!(control, Control::Battery(_)) {
+                *value = self
+                    .batteries
+                    .get(&pid)
+                    .map(|&(n, c)| Value::Battery(n, c))
+                    .ok_or_else(|| "Battery temporarily unavailable".to_owned());
+            }
+        }
+    }
     #[cfg(target_os = "linux")]
     fn lost_raptor(&self, next: &crate::worker::Inventory) -> bool {
         self.raptor.as_ref().map_or_else(
@@ -216,6 +240,9 @@ impl Browser {
     ) {
         match result {
             Ok(mut data) => {
+                for pid in self.lost_connections(&data) {
+                    self.forget_reading(pid);
+                }
                 let previous = self.editor_route().map(|r| r.id);
                 data.usb.extend(data.radios.keys().copied());
                 let changed = previous.is_some_and(|pid| {
@@ -281,17 +308,7 @@ impl Browser {
                     self.owners = data.owners;
                 }
                 self.plates = data.plates;
-                if let Some(pid) = self.selected {
-                    for (control, value, _) in &mut self.readings {
-                        if matches!(control, Control::Battery(_)) {
-                            *value = self
-                                .batteries
-                                .get(&pid)
-                                .map(|&(n, c)| Value::Battery(n, c))
-                                .ok_or_else(|| "Battery temporarily unavailable".to_owned());
-                        }
-                    }
-                }
+                self.show_batteries();
             }
             Err(e) => self.discovered(Err(e)),
         }
@@ -304,6 +321,7 @@ impl Browser {
         self.message.clear();
         self.screen = None;
         self.readings.clear();
+        self.remembered.clear();
         self.mixer = Default::default();
         self.rates = Default::default();
         self.connected = result.unwrap_or_else(|e| {
@@ -335,8 +353,16 @@ impl Browser {
             }
         }
         if self.selected != Some(pid) {
+            // The user already went to another tab.
+            match result {
+                Ok(rows) if !rows.is_empty() && self.connected.contains(&pid) => {
+                    self.remembered.insert(pid, rows);
+                }
+                _ => self.forget_reading(pid),
+            }
             return;
         }
+        self.recalled = false;
         self.message.clear();
         self.refresh_preview = true;
         let drafts = std::mem::take(&mut self.readings);
@@ -436,6 +462,21 @@ impl Browser {
             })
         {
             self.queued = Some(pid);
+            // Show what the device last said while it is read again.
+            if self.readings.is_empty()
+                && let Some(rows) = self.remembered.remove(&pid)
+            {
+                self.readings = rows
+                    .into_iter()
+                    .map(|(control, value)| {
+                        let edit = value.as_ref().ok().copied();
+                        (control, value, edit)
+                    })
+                    .collect();
+                self.recalled = true;
+                self.refresh_preview = true;
+                self.show_batteries();
+            }
         }
     }
     pub(super) fn started(&mut self, pid: u16) {
@@ -455,6 +496,7 @@ impl Browser {
         self.drafts.clear();
         self.draft_profile = Default::default();
         self.selected = None;
+        self.forget_reading(crate::catalog::display::FAST);
         self.select(crate::catalog::display::FAST);
     }
     pub fn select(&mut self, pid: u16) {
@@ -463,7 +505,13 @@ impl Browser {
             self.queued = None;
             self.message.clear();
             self.screen = None;
-            self.readings.clear();
+            let rows = std::mem::take(&mut self.readings);
+            if let Some(old) = self.selected.filter(|old| self.connected.contains(old))
+                && !rows.is_empty()
+            {
+                let rows = rows.into_iter().map(|(c, value, _)| (c, value)).collect();
+                self.remembered.insert(old, rows);
+            }
             self.mixer = Default::default();
             self.rates = Default::default();
             self.selected = Some(pid);
@@ -672,6 +720,19 @@ impl App {
             self.hardware.message = "Checking paired Bluetooth devices…".into();
         }
     }
+    /// Whether this write relies on a reading from before the last switch.
+    pub(super) fn remembered_write(&self, job: &Job) -> bool {
+        let pid = match job {
+            Job::Change(change) => change.pid,
+            Job::QuickLighting(plan) => plan.pid,
+            Job::PowerLight(request) => request.pid,
+            Job::Cooling(request) => request.pid,
+            Job::Fans(request) => request.pid,
+            Job::Boss(_) => crate::product::boss::MODEL,
+            _ => return false,
+        };
+        self.hardware.selected == Some(pid) && self.hardware.recalled()
+    }
     // Do not steal an open editor if a second transport becomes available.
     pub(super) fn poll_controls(&mut self, ctx: &Context) {
         if self.online {
@@ -725,6 +786,9 @@ impl App {
             .get(&pid)
             .is_some_and(|s| s.replacing() != 0 && s.needs_mode())
         {
+            if self.hardware.recalled() {
+                self.hardware.readings.clear();
+            }
             self.hardware.message = "Stop local replacement to refresh hardware settings.".into();
             return;
         }
@@ -1276,6 +1340,7 @@ impl App {
         }
         let ready = online
             && self.hardware.selected == Some(pid)
+            && !self.hardware.recalled()
             && self.pending.is_none()
             && self.confirmation.is_none();
         let threshold_warning = if online && !preview {
@@ -4173,6 +4238,99 @@ mod tests {
         browser.queue_read(pid);
         browser.select(0xcc);
         assert_eq!(browser.queued, None);
+    }
+    #[test]
+    fn a_tab_seen_before_shows_its_last_reading_until_the_device_answers() {
+        let (mouse, keyboard) = (0xa8, 0x237);
+        let inventory = |usb| crate::worker::Inventory {
+            usb,
+            ..Default::default()
+        };
+        let sleep = |n| Ok(vec![(Control::Sleep(31), Ok(Value::Sleep(n)))]);
+        let mut browser = Browser::default();
+        browser.refresh(Ok(inventory(vec![mouse, keyboard])), true);
+        browser.select(mouse);
+        browser.received(mouse, sleep(300));
+        browser.readings[0].2 = Some(Value::Sleep(600));
+        assert!(!browser.recalled());
+        browser.select(keyboard);
+        assert!(browser.readings.is_empty());
+        browser.select(mouse);
+        assert!(browser.readings.is_empty());
+        browser.queue_read(mouse);
+        // Only the reading returns. An unfinished edit does not.
+        let old = Value::Sleep(300);
+        assert_eq!(browser.readings, [(Control::Sleep(31), Ok(old), Some(old))]);
+        assert!(browser.recalled());
+        assert_eq!(browser.queued, Some(mouse));
+        browser.started(mouse);
+        browser.received(mouse, sleep(240));
+        assert!(!browser.recalled());
+        assert_eq!(browser.readings[0].2, Some(Value::Sleep(240)));
+
+        // An answer in the background replaces it, a failed one ends it.
+        browser.select(keyboard);
+        browser.received(mouse, sleep(120));
+        browser.select(mouse);
+        browser.queue_read(mouse);
+        assert_eq!(browser.readings[0].1, Ok(Value::Sleep(120)));
+        browser.select(keyboard);
+        browser.received(mouse, Err("Asleep".into()));
+        browser.select(mouse);
+        browser.queue_read(mouse);
+        assert!(browser.readings.is_empty());
+
+        // So does a new connection, also when it has the same product ID.
+        browser.received(mouse, sleep(240));
+        browser.select(keyboard);
+        browser.refresh(Ok(inventory(vec![keyboard])), false);
+        browser.refresh(Ok(inventory(vec![mouse, keyboard])), false);
+        browser.select(mouse);
+        browser.queue_read(mouse);
+        assert!(browser.readings.is_empty());
+
+        let port = |path| crate::worker::Inventory {
+            arrivals: [(
+                mouse,
+                crate::catalog::units::Unit::new(mouse, b"port", path),
+            )]
+            .into(),
+            ..inventory(vec![mouse, keyboard])
+        };
+        browser.refresh(Ok(port(1)), false);
+        browser.received(mouse, sleep(240));
+        browser.select(keyboard);
+        browser.refresh(Ok(port(2)), false);
+        browser.select(mouse);
+        browser.queue_read(mouse);
+        assert!(browser.readings.is_empty());
+    }
+    #[test]
+    fn a_remembered_reading_never_permits_a_write() {
+        let ctx = Context::default();
+        let mut app = App::workspace(&ctx);
+        let pid = 0xa8;
+        app.hardware.connected = vec![pid, 0x237];
+        app.hardware.select(pid);
+        let control = Control::Sleep(31);
+        let read = || Ok(vec![(control, Ok(Value::Sleep(300)))]);
+        app.hardware.received(pid, read());
+        app.hardware.select(0x237);
+        app.hardware.select(pid);
+        app.hardware.queue_read(pid);
+        let change = || {
+            Job::Change(Change {
+                pid,
+                control,
+                previous: Value::Sleep(300),
+                next: Value::Sleep(600),
+            })
+        };
+        assert!(app.remembered_write(&change()));
+        app.send(change());
+        assert!(app.pending.is_none());
+        app.hardware.received(pid, read());
+        assert!(!app.remembered_write(&change()));
     }
     #[test]
     fn a_sent_keyboard_color_stays_selected_over_the_old_reading() {

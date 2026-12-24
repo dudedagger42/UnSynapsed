@@ -490,7 +490,7 @@ impl App {
         let offline = self.product.preview
             || self.catalog_preview(pid)
             || !self.hardware.connected.contains(&pid);
-        let live = (!offline)
+        let live = (!offline && !self.hardware.recalled())
             .then(|| {
                 self.hardware
                     .readings

@@ -891,6 +891,10 @@ impl App {
             return;
         };
         self.product.select(p);
+        // Nothing can be changed until the device was read again.
+        if self.hardware.recalled() && self.pending.is_none() {
+            ui.disable();
+        }
         let section = p.tabs()[self.product.section];
         let mapping = section == "Customize" && p.can_assign();
         ui.push_id((p.pid, section), |ui| {
@@ -2484,6 +2488,7 @@ impl App {
         });
         let connected =
             self.hardware.selected == Some(p.pid) && self.hardware.connected.contains(&p.pid);
+        let connected = connected && !self.hardware.recalled();
         let inspected = self.hardware.readings.iter().any(|(c, result, _)| {
             matches!(c, crate::catalog::Control::Dpi { .. })
                 && matches!(result, Ok(crate::catalog::Value::Dpi(..)))

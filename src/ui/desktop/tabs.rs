@@ -865,6 +865,9 @@ impl App {
         if let Some(destination) = action {
             self.desk.tabs.reopen = None;
             self.open_tab(destination);
+            // Start reading the device before this frame draws its page.
+            self.poll_controls(ui.ctx());
+            ui.ctx().request_repaint();
         }
         x
     }

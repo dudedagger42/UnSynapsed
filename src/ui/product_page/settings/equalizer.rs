@@ -154,7 +154,8 @@ impl App {
             .readings
             .iter()
             .find(|r| r.0 == control)
-            .filter(|_| online);
+            // An old curve must not seed the editor.
+            .filter(|_| online && !self.hardware.recalled());
         if let Some((_, Ok(Value::StoredEq(board)), _)) = row
             && !self.catalog_preview(p.pid)
         {

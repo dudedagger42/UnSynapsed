@@ -217,6 +217,8 @@ impl App {
             self.hardware.readings.clear();
             self.hardware.message = format!("Slot {slot} is active.");
             self.hardware.queue_read(pid);
+        } else {
+            self.hardware.forget_reading(pid);
         }
         let p = &PRODUCTS[&pid];
         if follow
@@ -240,6 +242,8 @@ impl App {
         if self.hardware.selected == Some(pid) {
             self.hardware.message.clear();
             self.hardware.readings.clear();
+        } else {
+            self.hardware.forget_reading(pid);
         }
         if visible {
             self.product.live = None;
