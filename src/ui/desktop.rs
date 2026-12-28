@@ -424,6 +424,18 @@ impl App {
         self.finish_jump(forward);
         true
     }
+    /// F5 refreshes on every page. An open menu, dialog, text field, key
+    /// capture or a macro recording that uses F5 keeps the key for itself.
+    fn refresh_key(&self, ui: &Ui) -> bool {
+        ui.is_enabled()
+            && !self.macro_wants_f5(ui.ctx())
+            && self.onboard.is_none()
+            && self.confirmation.is_none()
+            && !keyboard::listening(ui.ctx())
+            && !Popup::is_any_open(ui.ctx())
+            && ui.memory(|m| m.focused().is_none() && m.top_modal_layer().is_none())
+            && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F5))
+    }
     pub(super) fn header(&mut self, ui: &mut Ui) {
         if self.onboard.is_none() {
             self.desktop_input(ui);
@@ -489,43 +501,18 @@ impl App {
                 }
             }
         }
-        for i in 0..2 {
-            let c = o + vec2(18. + i as f32 * 40., 60.);
-            let res = hit(
-                ui,
-                Rect::from_center_size(c, Vec2::splat(30.)),
-                ("history", i),
-            );
-            let available = if i == 0 {
-                !self.desk.back.is_empty()
-            } else {
-                !self.desk.forward.is_empty()
-            };
-            let col = if !available {
-                EDGE
-            } else if res.hovered() {
-                GREEN
-            } else {
-                INK
-            };
-            let dx = if i == 0 { 2.5 } else { -2.5 };
-            for dy in [-5., 5.] {
-                ui.painter()
-                    .line_segment([c + vec2(dx, dy), c - vec2(dx, 0.)], Stroke::new(2., col));
-            }
-            if res.clicked() {
-                self.jump(i == 1);
-            }
+        let home = self.page == Screen::Dashboard;
+        let mut refresh = self.refresh_key(ui);
+        if home {
+            self.artwork.symbol(ui, "refresh", o + vec2(18., 60.), 19.);
+            refresh |= hit(ui, rect(o, 3., 45., 30., 30.), "refresh")
+                .on_hover_text(format!(
+                    "{} · F5",
+                    tr("Refresh devices and live settings. Keeps unsaved edits.")
+                ))
+                .clicked();
         }
-        self.artwork.symbol(ui, "refresh", o + vec2(98., 60.), 19.);
-        if hit(ui, rect(o, 83., 45., 30., 30.), "refresh")
-            .on_hover_text(match self.page {
-                Screen::Macro => tr("Refresh the macro library"),
-                Screen::Games | Screen::LinkedDevices => tr("Scan for installed games"),
-                _ => tr("Refresh devices and live settings. Keeps unsaved edits."),
-            })
-            .clicked()
-        {
+        if refresh {
             match self.page {
                 Screen::Macro => self.refresh_macros(),
                 Screen::Games | Screen::LinkedDevices => self.scan_games(ui.ctx()),
@@ -591,7 +578,7 @@ impl App {
         ui.painter().galley(title_rect.min, galley, SOFT);
         // Keep temporary system-wide changes visible on every page. Measure
         // against the actual title so long model names never cover Stop.
-        let mut start = o + vec2(135., 60.);
+        let mut start = o + vec2(if home { 55. } else { 22. }, 60.);
         let count = usize::from(self.surround.is_some())
             + usize::from(self.freyja.active())
             + usize::from(self.mixer.session.is_some())
@@ -674,10 +661,10 @@ impl App {
                 Rect::from_center_size(c, Vec2::splat(29.)),
                 ("utility", i),
             )
-            .on_hover_text(tr(["Devices & Modules", "Settings", "Local profiles"][i]))
+            .on_hover_text(tr(["Dashboard", "Settings", "Local profiles"][i]))
             .clicked()
             {
-                self.go([Screen::Devices, Screen::Settings, Screen::Profiles][i]);
+                self.go([Screen::Dashboard, Screen::Settings, Screen::Profiles][i]);
             }
         }
         let group = self.page.group();
@@ -1896,6 +1883,54 @@ mod tests {
             app.library.selected.insert(target, name.into());
         }
         app
+    }
+
+    #[test]
+    fn only_the_dashboard_shows_refresh_and_f5_works_everywhere() {
+        let ctx = Context::default();
+        let mut app = paired_app(&ctx, &[(Target::Mouse, "One")]);
+        let mut left = |page, own_f5: bool, events| {
+            app.page = page;
+            app.editor.record.shortcut =
+                own_f5.then_some(crate::hotkeys::Chord { usage: 62, mods: 0 });
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280., 126.))),
+                events,
+                ..Default::default()
+            };
+            let mut before = false;
+            let out = crate::ui::offscreen_frame(&ctx, input, |ui| {
+                before = app.refresh_key(ui);
+                app.header(ui);
+            });
+            // Nothing is drawn where the arrows and the button were.
+            let area = Rect::from_min_max(pos2(0., 44.), pos2(130., 78.));
+            let shown = out.shapes.iter().any(|s| {
+                let r = s.shape.visual_bounding_rect();
+                r.is_positive() && area.contains_rect(r)
+            });
+            (shown, before)
+        };
+        let f5 = |pressed| Event::Key {
+            key: Key::F5,
+            physical_key: Some(Key::F5),
+            pressed,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        for (page, shown) in [
+            (Screen::Dashboard, true),
+            (Screen::Macro, false),
+            (Screen::GamerRoom, false),
+            (Screen::Settings, false),
+        ] {
+            left(page, false, vec![]);
+            assert_eq!(left(page, false, vec![]), (shown, false), "{shown}");
+            assert!(left(page, false, vec![f5(true)]).1);
+            left(page, false, vec![f5(false)]);
+        }
+        // A recording shortcut on F5 still starts the recording.
+        assert!(!left(Screen::Macro, true, vec![f5(true)]).1);
     }
 
     #[test]
