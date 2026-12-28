@@ -106,6 +106,8 @@ struct Preferences {
     game_lighting: bool,
     #[serde(skip_serializing_if = "std::collections::BTreeSet::is_empty")]
     closed_tabs: std::collections::BTreeSet<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    tab_order: Vec<String>,
     #[serde(skip_serializing_if = "macros::RecordSettings::is_default")]
     record: macros::RecordSettings,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -201,6 +203,7 @@ impl Default for Preferences {
             lighting_excluded: Default::default(),
             game_lighting: false,
             closed_tabs: Default::default(),
+            tab_order: Vec::new(),
             record: Default::default(),
             tutorials: Vec::new(),
             start_in_tray: false,
@@ -704,6 +707,7 @@ impl App {
                     self.set_lighting_management(data.manage_lighting);
                     self.set_device_lighting(&data.lighting_excluded);
                     self.desk.tabs.closed.clone_from(&data.closed_tabs);
+                    self.desk.tabs.order.clone_from(&data.tab_order);
                 }
                 self.desk.hide_notices = data.hide_notices;
                 self.wifi.hue.presets = data.hue.clone();
@@ -775,6 +779,15 @@ impl App {
     ) -> bool {
         let mut next = self.desk.prefs.data.clone();
         next.closed_tabs = closed;
+        let previous = std::mem::take(&mut self.msg);
+        let saved = self.store_preferences(next);
+        self.msg = previous;
+        saved
+    }
+
+    pub(in crate::ui) fn save_tab_order(&mut self, order: Vec<String>) -> bool {
+        let mut next = self.desk.prefs.data.clone();
+        next.tab_order = order;
         let previous = std::mem::take(&mut self.msg);
         let saved = self.store_preferences(next);
         self.msg = previous;
@@ -3320,11 +3333,61 @@ mod tests {
         assert!(original.closed_tabs.is_empty());
         let mut next = original.clone();
         next.closed_tabs.insert("device-1234".into());
+        next.tab_order = vec!["module-12".into(), "device-1234".into()];
         std::fs::write(&file, serde_json::to_vec(&original)?)?;
         next.save(&file, &original)?;
         let loaded = Preferences::read(&file)?;
         assert_eq!(loaded.closed_tabs, next.closed_tabs);
+        assert_eq!(loaded.tab_order, next.tab_order);
         assert_eq!(loaded.extensions, original.extensions);
+        Ok(())
+    }
+
+    #[test]
+    fn tabs_of_an_earlier_build_load_with_their_order_and_nothing_else_is_lost() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("desktop.json");
+        std::fs::write(
+            &file,
+            br#"{
+                "schema_version": 1,
+                "language": "en",
+                "welcome_complete": true,
+                "manage_lighting": true,
+                "game_lighting": false,
+                "closed_tabs": ["device-00c0", "module-10"],
+                "tab_order": ["module-2", "module-12", "device-00c0", "module-11", "module-10"],
+                "tab_memory": {
+                    "last": "module-12",
+                    "spots": {"module-12": {"page": 12, "device": [0, 0, 0], "macro_tab": 0}},
+                    "studio_options": {"auto": true, "effects": 180.0}
+                },
+                "desk": {"Mouse": [12, -4]},
+                "accent": [68, 214, 44],
+                "start_in_tray": false,
+                "hide_notices": false,
+                "shortcuts": true,
+                "key_navigation": true,
+                "pages": [0, 13, 2, 10, 11, 12, 7, 19, 5],
+                "scenes": {}
+            }"#,
+        )?;
+        let mut app = App::workspace(&Context::default());
+        app.test_desktop(&dir);
+        assert_eq!(
+            app.desk.tabs.closed,
+            std::collections::BTreeSet::from(["device-00c0", "module-10"].map(String::from))
+        );
+        assert_eq!(app.desk.tabs.order[..2], ["module-2", "module-12"]);
+        let mut order = app.desk.tabs.order.clone();
+        order.swap(0, 1);
+        assert!(app.save_tab_order(order.clone()));
+        let loaded = Preferences::read(&file)?;
+        assert_eq!(loaded.tab_order, order);
+        assert_eq!(loaded.closed_tabs, app.desk.tabs.closed);
+        for key in ["tab_memory", "desk", "accent"] {
+            assert!(loaded.extensions.contains_key(key), "{key}");
+        }
         Ok(())
     }
 

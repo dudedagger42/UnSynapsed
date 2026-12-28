@@ -882,7 +882,7 @@ impl eframe::App for Window {
         #[cfg(windows)]
         let preferred = self.main.desktop_composition();
         let options = self.main.window_options();
-        let (next, lighting, tabs, language, request) = self.foreground(|a| {
+        let (next, lighting, tabs, order, language, request) = self.foreground(|a| {
             a.devices.window = options;
             #[cfg(windows)]
             {
@@ -898,6 +898,7 @@ impl eframe::App for Window {
                 a.devices.next.take(),
                 a.devices.lighting_request.take(),
                 a.desk.tabs.take_changes(),
+                a.desk.tabs.take_order(),
                 a.devices.language_request.take(),
                 a.devices.window_request.take(),
             )
@@ -924,6 +925,14 @@ impl eframe::App for Window {
             {
                 self.foreground(|app| {
                     app.info("Could not save tab visibility for the next launch.")
+                });
+            }
+            root.ctx().request_repaint();
+        }
+        if let Some(order) = order {
+            if !self.primary.run(|| self.main.save_tab_order(order)) && self.active.is_some() {
+                self.foreground(|app| {
+                    app.info("Could not save the tab order for the next launch.")
                 });
             }
             root.ctx().request_repaint();
