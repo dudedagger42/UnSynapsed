@@ -389,7 +389,7 @@ mod tests {
         let mut layer = Layer::new(kind, 4000);
         layer.target = Some(TARGET);
         if kind == Kind::Static {
-            layer.stops = [(0, color)].into();
+            layer.stops = [(0, color), (1000, color)].into();
         }
         layer.pixels = cells.map(|cells| layout::Selection {
             layout: 1,
