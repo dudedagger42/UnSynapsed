@@ -3,8 +3,9 @@
 //! pixel layout. Keep editor options and offline layouts in extensions.
 use super::Preferences;
 use crate::studio::{
-    Timeline,
+    Output, Timeline,
     ambient::{Extents, Preset},
+    layout::Part,
 };
 use crate::ui::studio::{offline_only, offline_output};
 use anyhow::{Result, ensure};
@@ -14,6 +15,7 @@ use std::{borrow::Cow, collections::BTreeMap};
 
 const EXTENSION: &str = "studio_ambient_v1";
 const PREVIEWS: &str = "studio_preview_v1";
+const PARTS: &str = "studio_parts_v1";
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -28,6 +30,25 @@ struct Options {
 struct Preview {
     timeline: Timeline,
     visible_in_legacy: bool,
+}
+
+/// The lights of each layer that plays on several devices. 0.6.0 keeps only
+/// the first device when it saves.
+#[derive(Serialize, Deserialize)]
+struct Parts {
+    scene: [u8; 32],
+    layers: BTreeMap<usize, BTreeMap<Output, Part>>,
+}
+fn has_parts(t: &Timeline) -> bool {
+    t.layers.iter().any(|l| !l.parts.is_empty())
+}
+/// The timeline as 0.6.0 writes it.
+fn without_parts(t: &Timeline) -> Timeline {
+    let mut plain = t.clone();
+    for l in &mut plain.layers {
+        l.parts.clear();
+    }
+    plain
 }
 
 fn needs_preview(t: &Timeline) -> bool {
@@ -82,13 +103,14 @@ impl Preferences {
         if !self
             .timelines
             .values()
-            .any(|t| t.has_ambient_settings() || needs_preview(t))
+            .any(|t| t.has_ambient_settings() || needs_preview(t) || has_parts(t))
         {
             return Ok(Cow::Borrowed(self));
         }
         let mut disk = self.clone();
         let mut options = BTreeMap::new();
         let mut previews = BTreeMap::new();
+        let mut parts = BTreeMap::new();
         for (name, mut t) in std::mem::take(&mut disk.timelines) {
             if needs_preview(&t) {
                 t.validate()?;
@@ -115,13 +137,32 @@ impl Preferences {
                 options.insert(
                     name.clone(),
                     Options {
-                        scene: identity(&t)?,
+                        scene: identity(&without_parts(&t))?,
                         extents,
                         preset,
                     },
                 );
             }
+            if has_parts(&t) {
+                parts.insert(
+                    name.clone(),
+                    Parts {
+                        scene: identity(&without_parts(&t))?,
+                        layers: t
+                            .layers
+                            .iter()
+                            .map(|l| l.parts.clone())
+                            .enumerate()
+                            .filter(|(_, parts)| !parts.is_empty())
+                            .collect(),
+                    },
+                );
+            }
             disk.timelines.insert(name, t);
+        }
+        if !parts.is_empty() {
+            disk.extensions
+                .insert(PARTS.into(), serde_json::to_value(parts)?);
         }
         if !options.is_empty() {
             disk.extensions
@@ -135,12 +176,28 @@ impl Preferences {
     }
 
     pub(super) fn restore_scene_options(&mut self) -> Result<()> {
+        if let Some(data) = self.extensions.remove(PARTS) {
+            let saved: BTreeMap<String, Parts> = serde_json::from_value(data)?;
+            for (name, saved) in saved {
+                // An edit in 0.6.0 wins.
+                if let Some(t) = self.timelines.get_mut(&name)
+                    && !has_parts(t)
+                    && identity(t)? == saved.scene
+                {
+                    for (i, parts) in saved.layers {
+                        if let Some(l) = t.layers.get_mut(i) {
+                            l.parts = parts;
+                        }
+                    }
+                }
+            }
+        }
         if let Some(data) = self.extensions.remove(EXTENSION) {
             let options: BTreeMap<String, Options> = serde_json::from_value(data)?;
             for (name, settings) in options {
                 if let Some(t) = self.timelines.get_mut(&name) {
                     ensure!(!t.has_ambient_settings(), "Duplicate lighting name");
-                    if identity(t)? == settings.scene {
+                    if identity(&without_parts(t))? == settings.scene {
                         t.extents = settings.extents;
                         t.ambient = settings.preset;
                     }
@@ -159,7 +216,9 @@ impl Preferences {
                 let restore = if preview.visible_in_legacy {
                     let view = legacy_view(&t);
                     view.validate()?;
-                    self.timelines.get(&name) == Some(&view)
+                    self.timelines
+                        .get(&name)
+                        .is_some_and(|now| *now == view || *now == without_parts(&view))
                 } else {
                     !self.scene_name_taken(&name)
                 };
@@ -414,6 +473,43 @@ mod tests {
         assert!(!loaded.timelines.contains_key("Night (3)"));
         assert_eq!(loaded.timelines["Dock (2)"], t);
         assert!(!loaded.timelines.contains_key("Dock"));
+        Ok(())
+    }
+
+    #[test]
+    fn lights_on_several_devices_survive_a_save_in_0_6_0() -> Result<()> {
+        let mut t = Timeline::default();
+        t.layers.push(t.layers[0].clone());
+        t.layers[1].cover(
+            [
+                (Output::Mouse, Part::Zones([4].into())),
+                (Output::Dock, Part::Zones([15].into())),
+            ]
+            .into(),
+        );
+        t.positions.insert(Output::Mouse, [0, 0]);
+        t.extents.insert(Output::Mouse, [300, 95]);
+        let mut prefs = Preferences::default();
+        prefs.timelines.insert("Desk".into(), t.clone());
+        let written = serde_json::to_value(prefs.portable_preferences()?)?;
+        let read =
+            |v: &serde_json::Value| Preferences::decode(Some(&serde_json::to_vec(v).unwrap()));
+        assert!(read(&written)? == prefs);
+        assert!(!read(&written)?.extensions.contains_key(PARTS));
+
+        // 0.6.0 drops the field and keeps settings it doesn't know.
+        let mut old = written.clone();
+        let layer = old["timelines"]["Desk"]["layers"][1]
+            .as_object_mut()
+            .unwrap();
+        assert!(layer.remove("parts").is_some());
+        assert_eq!(read(&old)?.timelines["Desk"], t);
+
+        // What was edited there stays as it was edited.
+        old["timelines"]["Desk"]["level"] = 80.into();
+        let edited = read(&old)?;
+        let edited = &edited.timelines["Desk"];
+        assert_eq!((edited.level, has_parts(edited)), (80, false));
         Ok(())
     }
 
