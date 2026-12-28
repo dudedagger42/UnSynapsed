@@ -356,7 +356,7 @@ impl App {
             self.hardware.readings.iter().any(|(c, v, _)| {
                 matches!(c, Control::Zone { .. } | Control::Chroma(_)) && v.is_err()
             });
-        let standalone = pid == static_frame::PID
+        let standalone = static_frame::supported(pid)
             || (matrix::supported(pid)
                 && !self
                     .hardware

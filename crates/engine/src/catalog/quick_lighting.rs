@@ -441,9 +441,9 @@ impl Plan {
             "Set brightness separately."
         );
         let write_only = match effect {
-            Some(Value::Effect(1, color)) if pid == static_frame::PID => Some(WriteOnly::Static(
-                static_frame::Frame::prepare(pid, actual, color)?,
-            )),
+            Some(Value::Effect(1, color)) if static_frame::supported(pid) => Some(
+                WriteOnly::Static(static_frame::Frame::prepare(pid, actual, color)?),
+            ),
             Some(v) if matrix::mask(pid, actual).is_some() => Some(WriteOnly::Standard(
                 matrix::Command::prepare(pid, actual, v)?,
             )),
