@@ -306,6 +306,59 @@ pub fn keyboard(slot: u8, mut level: u8, mut observe: impl FnMut(&[u8; 90]) + 's
     link
 }
 
+/// A keyboard with one backlight. All of its links reach the same lights, so a
+/// scene can replace another one.
+#[derive(Clone)]
+pub struct Backlight(std::rc::Rc<std::cell::RefCell<(u8, Vec<u8>)>>);
+impl Default for Backlight {
+    fn default() -> Self {
+        let green = vec![0, 5, 1, 0, 0, 1, 0, 255, 0];
+        Self(std::rc::Rc::new(std::cell::RefCell::new((200, green))))
+    }
+}
+impl Backlight {
+    pub const PID: u16 = 0x02e3;
+    pub fn rgb(&self) -> [u8; 3] {
+        self.0.borrow().1[6..9].try_into().unwrap()
+    }
+    pub fn link(&self) -> Link {
+        let lights = self.0.clone();
+        let key = Slot {
+            id: 1,
+            label: "Work".into(),
+            identity: Some([1; 16]),
+        };
+        let mut link = intercept(move |endpoint, d| {
+            assert_eq!(d[88], checksum(d));
+            let (level, effect) = &mut *lights.borrow_mut();
+            let data = match (d[6], d[7]) {
+                (5, 0x84) => vec![key.id],
+                (5, 0x88) => header_page(d, &key),
+                (0, 0x84) => vec![0, 0],
+                (15, 0x80) => vec![5, 1, 3, 16, 5],
+                (15, 0x81) => vec![5, 0, 1, 3],
+                (15, 0x82) => effect.clone(),
+                (15, 0x84) => vec![0, 5, *level],
+                (15, op @ (2 | 4)) => {
+                    assert_eq!([d[1], d[8], d[9]], [0x1f, 0, 5]);
+                    let data = d[8..8 + usize::from(d[5])].to_vec();
+                    if op == 4 {
+                        *level = data[2];
+                    } else {
+                        effect.clone_from(&data);
+                    }
+                    data
+                }
+                (class, op) => panic!("Unexpected keyboard command {class:02X}/{op:02X}"),
+            };
+            endpoint.reply = response(d, &data);
+            Ok(())
+        });
+        link.pid = Self::PID;
+        link
+    }
+}
+
 /// The Blade power rule darkens the live selector, never the stored one.
 pub fn blade_backlight(mut live: u8, mut observe: impl FnMut(&[u8; 90]) + 'static) -> Link {
     let mut link = intercept(move |endpoint, d| {

@@ -649,11 +649,11 @@ impl LiveEffects {
                 match s.frame_in(l, battery, slot, verified_now, batch) {
                     Ok(count) => changed += count,
                     Err(e) => {
-                        if let Some((token, _)) = self.previews.get(&target) {
+                        if let Some(&(token, _)) = self.previews.get(&target) {
                             if !displaced(&e) {
-                                self.lost.insert(target);
+                                self.lose(token);
                             }
-                            let _ = self.stop_preview(l, Some(*token));
+                            let _ = self.stop_preview(l, Some(token));
                         } else {
                             let _ = self.stop(l, target);
                         }
@@ -676,6 +676,51 @@ mod screen;
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_failed_frame_loses_every_light_of_its_scene() -> Result<()> {
+        use std::{cell::Cell, rc::Rc};
+        /// The dock's light stops answering, the rest still does.
+        struct Dark(Box<dyn crate::link::Transport>, Rc<Cell<bool>>);
+        impl crate::link::Transport for Dark {
+            fn send(&mut self, d: &[u8; 90]) -> Result<()> {
+                ensure!(
+                    !self.1.get() || d[6] != 15 || d[9] != DOCK_ZONE,
+                    "No response"
+                );
+                self.0.send(d)
+            }
+            fn recv(&mut self) -> Result<[u8; 90]> {
+                self.0.recv()
+            }
+        }
+        let dark = Rc::new(Cell::new(false));
+        let mut l = LiveEffects::lit_mock()?;
+        l.io = Box::new(Dark(l.io, dark.clone()));
+        let paint = |red| {
+            Program::Preset(Light {
+                effect: 1,
+                level: 40,
+                rgb: [red, 0, 0],
+                ..Default::default()
+            })
+        };
+        let mut live = LiveEffects::default();
+        let request = Request {
+            pid: l.pid,
+            slot: l.slot()?,
+            token: 3,
+            start: Instant::now(),
+            replacing: BTreeMap::new(),
+            targets: [(Target::Mouse, paint(9)), (Target::Dock, paint(9))].into(),
+        };
+        live.preview(&mut l, request, None)?;
+        dark.set(true);
+        live.previews.get_mut(&Target::Dock).unwrap().1.program = Some(paint(80));
+        assert!(live.tick(&mut l, None, &Default::default()).is_err());
+        assert!(live.tokens().is_empty());
+        assert_eq!(live.take_lost(), [Target::Mouse, Target::Dock].into());
+        Ok(())
+    }
     #[test]
     fn battery_effect_yields_and_never_updates_flash() {
         let mut l = crate::simulation::mock(false);

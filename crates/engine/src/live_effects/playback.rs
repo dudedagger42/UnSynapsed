@@ -30,6 +30,11 @@ impl LiveEffects {
     pub fn take_lost(&mut self) -> BTreeSet<Target> {
         std::mem::take(&mut self.lost)
     }
+    /// This scene ends on every target without anyone asking.
+    pub(super) fn lose(&mut self, token: u64) {
+        let own = self.previews.iter().filter(|(_, (id, _))| *id == token);
+        self.lost.extend(own.map(|(&target, _)| target));
+    }
     pub fn stop_preview(&mut self, l: &mut Link, token: Option<u64>) -> Result<()> {
         self.stop_targets(l, token, None)
     }
@@ -262,6 +267,10 @@ impl LiveEffects {
             })();
             if let Err(e) = result {
                 self.interrupt_ambient(Some(request.token), None);
+                self.lose(request.token);
+                if !displaced(&e) {
+                    self.lost.insert(target);
+                }
                 let first = scene.restore(l);
                 let others = self.stop_preview(l, Some(request.token));
                 if first.is_err() {
