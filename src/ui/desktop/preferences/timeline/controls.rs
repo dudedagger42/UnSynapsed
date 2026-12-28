@@ -161,10 +161,23 @@ impl Follow {
         self.edit = None;
     }
 }
-/// The lighting itself changed. Ambient has its own Start, and arranging
-/// devices starts nothing by itself.
+/// The lighting itself changed. Names, groups and hidden effects don't play.
+/// Ambient has its own Start, and arranging devices starts nothing by itself.
 fn edited(old: &Timeline, new: &Timeline, lit: bool) -> bool {
-    (old.length, old.level, &old.layers) != (new.length, new.level, &new.layers)
+    let playing = |t: &Timeline| -> Vec<Layer> {
+        t.layers
+            .iter()
+            .filter(|l| l.enabled())
+            .cloned()
+            .map(|l| Layer {
+                name: String::new(),
+                folder: None,
+                ..l
+            })
+            .collect()
+    };
+    (old.length, old.level) != (new.length, new.level)
+        || old.layers != new.layers && playing(old) != playing(new)
         || lit && old.positions != new.positions
 }
 
@@ -296,6 +309,17 @@ impl Editor {
             }
             ui.separator();
             ui.checkbox(&mut self.show_timeline, tr("Timeline"));
+            if !self.show_timeline {
+                let label = if self.paused {
+                    tr("Play preview")
+                } else {
+                    tr("Pause preview")
+                };
+                if ui.button(label).clicked() {
+                    self.paused = !self.paused;
+                    ui.close();
+                }
+            }
             let mut layers = !self.hide_layers;
             if ui.checkbox(&mut layers, tr("EFFECT LAYERS")).changed() {
                 self.hide_layers = !layers;
@@ -1312,6 +1336,27 @@ mod tests {
             assert!(!f.due(&old, false, false, later) && f.edit.is_none());
             f.drawn(5);
             assert!(!f.due(&new, false, false, later) && f.edit.is_none());
+        }
+        // These don't change what plays.
+        type Quiet = fn(&mut Timeline);
+        let quiet: [Quiet; 3] = [
+            |t| t.layers[0].name = "Mine".into(),
+            |t| {
+                t.layers[0].folder = Some(crate::studio::Folder {
+                    name: "Group".into(),
+                    visible: true,
+                })
+            },
+            |t| {
+                let mut hidden = Layer::new(Kind::Fire, t.length);
+                hidden.visible = false;
+                t.layers.insert(0, hidden);
+            },
+        ];
+        for change in quiet {
+            let mut new = old.clone();
+            change(&mut new);
+            assert!(!edited(&old, &new, true));
         }
         let mut f = Follow::default();
         let mut moved = old.clone();

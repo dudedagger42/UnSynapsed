@@ -111,10 +111,25 @@ impl Power<'_> {
     }
 }
 
+/// The picture changes while the lighting plays.
+fn moves(t: &Timeline) -> bool {
+    t.layers.iter().filter(|l| l.enabled()).any(|l| {
+        let whole = l.start == 0 && l.end == t.length && l.motion.cycles == 0;
+        match l.kind {
+            // A key press shows its own animation.
+            Kind::Reactive => false,
+            Kind::Static | Kind::Battery | Kind::Audio => !whole,
+            _ => !whole || l.motion.period != Some(0),
+        }
+    })
+}
+
 /// A click on a device, or a wish to read the failed ones again.
 #[derive(Default)]
 pub(super) struct Picked {
     pub(super) device: Option<(Output, Modifiers)>,
+    /// An effect from the list was dropped on a device.
+    pub(super) effect: Option<(Kind, Output)>,
     pub(super) again: bool,
 }
 pub(super) fn device_list(
@@ -139,8 +154,16 @@ pub(super) fn device_list(
         let (r, hit) = ui.allocate_exact_size(size, Sense::click());
         let p = ui.painter();
         let on = chosen == Some(*output);
-        if on || hit.hovered() {
+        let known = !matches!(state, DeviceState::Checking | DeviceState::Blocked(_));
+        let over = known && hit.dnd_hover_payload::<Kind>().is_some();
+        if on || over || hit.hovered() {
             p.rect_filled(r, 6, Color32::from_gray(if on { 46 } else { 36 }));
+        }
+        if over {
+            p.rect_stroke(r, 6, Stroke::new(2., GREEN), StrokeKind::Inside);
+            if let Some(kind) = hit.dnd_release_payload::<Kind>() {
+                out.effect = Some((*kind, *output));
+            }
         }
         let dot = pos2(r.left() + 11., r.top() + 13.);
         if matches!(state, DeviceState::Live) {
@@ -205,14 +228,18 @@ impl Editor {
                 self.remember(old);
             }
         }
-        // Without the timeline there is no Play button, so the effects always
-        // move. Nobody sees a minimized or hidden window.
-        if power.is_some()
-            && !self.show_timeline
-            && self.animation.is_none()
-            && ui.input(|i| i.viewport().visible() != Some(false))
-        {
-            self.animation = Some((Instant::now(), self.position));
+        // Without the timeline there is no Play button, so moving effects play
+        // until they're paused in the menu. They also play behind another
+        // window, but nobody sees a minimized or hidden one.
+        if power.is_some() && !self.show_timeline {
+            let plays = !self.paused
+                && moves(&self.draft)
+                && ui.input(|i| i.viewport().visible() != Some(false));
+            if !plays {
+                self.animation = None;
+            } else if self.animation.is_none() {
+                self.animation = Some((Instant::now(), self.position));
+            }
         }
         if let Some((since, at)) = self.animation {
             self.position = ((u128::from(at) + since.elapsed().as_millis())
@@ -265,5 +292,80 @@ impl Editor {
             }
         });
         original
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_moving_effects_animate() {
+        let still = |kind| {
+            !moves(&Timeline {
+                layers: vec![Layer::new(kind, 4000)],
+                ..Default::default()
+            })
+        };
+        for kind in [Kind::Static, Kind::Reactive, Kind::Battery] {
+            assert!(still(kind), "{kind:?}");
+        }
+        for kind in [Kind::Wave, Kind::Breathing, Kind::Fire, Kind::Gradient] {
+            assert!(!still(kind), "{kind:?}");
+        }
+        let mut t = Timeline {
+            layers: vec![Layer::new(Kind::Static, 2000)],
+            ..Default::default()
+        };
+        assert!(moves(&t), "it ends halfway");
+        t.layers = vec![Layer::new(Kind::Wave, 4000)];
+        t.layers[0].visible = false;
+        assert!(!moves(&t));
+    }
+
+    #[test]
+    fn an_effect_dropped_on_a_device_in_the_list_plays_there() {
+        let ctx = Context::default();
+        let target = Output::Product(0x226);
+        let devices = [(target, DeviceState::Ready)];
+        let frame = |events| {
+            let mut picked = Picked::default();
+            let shown = crate::ui::offscreen_frame(
+                &ctx,
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(240., 300.))),
+                    events,
+                    ..Default::default()
+                },
+                |ui| picked = device_list(ui, &devices, None),
+            );
+            (shown, picked)
+        };
+        let button = |pos, pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        frame(vec![]);
+        let (shown, _) = frame(vec![]);
+        let name = output_name(target);
+        let row = shown
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                Shape::Text(t) if t.galley.text() == name => {
+                    Some(t.visual_bounding_rect().center())
+                }
+                _ => None,
+            })
+            .expect("the device has a row");
+        let away = pos2(200., 280.);
+        frame(vec![Event::PointerMoved(away), button(away, true)]);
+        eframe::egui::DragAndDrop::set_payload(&ctx, Kind::Wave);
+        assert!(frame(vec![Event::PointerMoved(row)]).1.effect.is_none());
+        let (_, picked) = frame(vec![button(row, false)]);
+        assert_eq!(picked.effect, Some((Kind::Wave, target)));
+        assert!(picked.device.is_none());
     }
 }
