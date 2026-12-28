@@ -921,7 +921,7 @@ impl App {
         }
     }
     /// The worker's answer to an automatic change that skips some devices.
-    pub(super) fn scene_outputs(
+    pub(super) fn scene_reached(
         &mut self,
         token: u64,
         left: &BTreeSet<Output>,
@@ -2487,7 +2487,7 @@ mod tests {
             else {
                 panic!("nothing was sent");
             };
-            app.scene_outputs(id, &BTreeSet::new(), &BTreeSet::new());
+            app.scene_reached(id, &BTreeSet::new(), &BTreeSet::new());
             finish(app);
         };
         let free = |app: &mut App| {
@@ -2636,7 +2636,7 @@ mod tests {
         let Some(Pending::Start(id, _)) = app.studio.pending else {
             panic!("sent again");
         };
-        app.scene_outputs(id, &BTreeSet::new(), &[t].into());
+        app.scene_reached(id, &BTreeSet::new(), &[t].into());
         assert!(!app.studio.panels.contains_key(&pid), "read it again");
         answer(&mut app, Ok(()));
         assert!(level(&app).is_none() && app.studio.held.contains_key(&t));
@@ -2729,7 +2729,7 @@ mod tests {
         let Some(Pending::Start(id, _)) = app.studio.pending else {
             panic!("the edit was sent");
         };
-        app.scene_outputs(id, &BTreeSet::new(), &BTreeSet::new());
+        app.scene_reached(id, &BTreeSet::new(), &BTreeSet::new());
         finish(&mut app);
         app.test_auto_apply(false);
         app.studio.release(&[t].into());

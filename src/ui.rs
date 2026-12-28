@@ -1130,7 +1130,7 @@ impl App {
                 Reply::Scene(result) => self.scene_result(result),
                 Reply::SceneTokens(tokens, lost) => self.scene_tokens(&tokens, &lost),
                 Reply::SceneOutputs(token, left, failed) => {
-                    self.scene_outputs(token, &left, &failed)
+                    self.scene_reached(token, &left, &failed)
                 }
                 Reply::SceneReleased(free) => self.studio.release(&free),
                 Reply::Slots(pid, result) => self.linked_slots_read(pid, result),
