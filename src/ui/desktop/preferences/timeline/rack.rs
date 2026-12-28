@@ -239,7 +239,7 @@ fn row(
         r,
         0,
         if active {
-            Color32::from_rgb(31, 72, 27)
+            accent_shade(Color32::from_rgb(31, 72, 27), 0.27, 12.)
         } else if body.hovered() || visible.hovered() || ui.rect_contains_pointer(menu_rect) {
             Color32::from_gray(51)
         } else {

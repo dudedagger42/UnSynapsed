@@ -53,7 +53,7 @@ impl App {
         );
         close.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), tr("Close")));
         let ink = if close.hovered() || close.has_focus() {
-            GREEN
+            accent()
         } else {
             SOFT
         };

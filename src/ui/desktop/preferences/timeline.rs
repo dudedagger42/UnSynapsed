@@ -466,7 +466,7 @@ impl Editor {
                             r,
                             2,
                             if self.selected == i {
-                                Color32::from_rgb(31, 58, 29)
+                                accent_shade(Color32::from_rgb(31, 58, 29), 0.21, 13.)
                             } else {
                                 Color32::from_gray(34)
                             },
