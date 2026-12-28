@@ -242,6 +242,15 @@ impl Session {
             .chain(self.panels.tokens())
             .collect()
     }
+    pub(super) fn lost_scenes(&mut self) -> BTreeSet<Output> {
+        let mut lost = self.panels.take_lost();
+        lost.extend(self.live.take_lost().into_iter().filter_map(|t| match t {
+            Target::Mouse => Some(Output::Mouse),
+            Target::Dock => Some(Output::Dock),
+            Target::V2 => None,
+        }));
+        lost
+    }
     // Games and brightness gestures can open a new transport after
     // discovery. Bind it to the attachment that authorized lighting.
     pub(super) fn catalog_lighting_scope(

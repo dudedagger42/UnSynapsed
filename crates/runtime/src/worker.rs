@@ -302,7 +302,9 @@ pub enum Reply {
     #[cfg(windows)]
     InputSupport(u16, String),
     Panel(u16, Result<scenes::Panel, String>),
-    SceneTokens(BTreeMap<Output, u64>),
+    /// Every playing scene, and the outputs that lost theirs because the
+    /// device didn't answer. Any other missing scene was ended or replaced.
+    SceneTokens(BTreeMap<Output, u64>, std::collections::BTreeSet<Output>),
     LightingRules(scenes::adaptive::Status),
     #[cfg(any(target_os = "windows", target_os = "macos"))]
     DesktopPowerCapabilities(unsynapsed_base::power_events::Capabilities),
@@ -1121,9 +1123,10 @@ impl Worker {
                     send(Reply::LightingRules(rules));
                 }
                 let tokens = state.scene_tokens();
+                let lost = state.lost_scenes();
                 if tokens != last_tokens {
                     last_tokens.clone_from(&tokens);
-                    send(Reply::SceneTokens(tokens));
+                    send(Reply::SceneTokens(tokens, lost));
                 }
                 let released = state.released_lights();
                 if !released.is_empty() {

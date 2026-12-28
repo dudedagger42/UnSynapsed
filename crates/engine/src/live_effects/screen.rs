@@ -241,6 +241,39 @@ fn replacing_a_dark_preview_never_switches_a_zone_on() -> Result<()> {
 }
 
 #[test]
+fn a_device_that_stops_answering_only_loses_its_preview() -> Result<()> {
+    struct Asleep(Box<dyn Transport>);
+    impl Transport for Asleep {
+        fn send(&mut self, _: &[u8; 90]) -> Result<()> {
+            anyhow::bail!("No answer from the device")
+        }
+        fn recv(&mut self) -> Result<[u8; 90]> {
+            self.0.recv()
+        }
+    }
+    let mut l = LiveEffects::lit_mock()?;
+    let req = request(&mut l)?;
+    let mut live = LiveEffects::default();
+    live.preview_in(&mut l, req, None, &mut sample([35; 3]))?;
+    assert!(live.take_lost().is_empty());
+    l.io = Box::new(Asleep(l.io));
+    let mut batch = sample([92; 3]);
+    batch.advance(Duration::from_secs(1));
+    assert!(
+        live.tick_in(&mut l, None, &Default::default(), &mut batch)
+            .is_err()
+    );
+    assert!(live.tokens().is_empty());
+    assert!(
+        live.take_lost()
+            .into_iter()
+            .eq([Target::Mouse, Target::Dock])
+    );
+    assert!(live.take_lost().is_empty());
+    Ok(())
+}
+
+#[test]
 fn a_foreign_color_ends_the_group_without_overwriting_the_new_owner() -> Result<()> {
     let mut l = LiveEffects::lit_mock()?;
     let req = request(&mut l)?;
@@ -265,6 +298,7 @@ fn a_foreign_color_ends_the_group_without_overwriting_the_new_owner() -> Result<
             .is_err()
     );
     assert!(live.tokens().is_empty());
+    assert!(live.take_lost().is_empty(), "another app took the lights");
     let mut expected = before;
     expected[1] = foreign;
     assert_eq!(levels(&mut l, 0), expected);

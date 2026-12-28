@@ -1018,8 +1018,9 @@ impl App {
         }
     }
     /// The worker's list of playing scenes. Other lighting that the user chose
-    /// for a device ends its scene without a Stop.
-    pub(super) fn scene_tokens(&mut self, tokens: &BTreeMap<Output, u64>) {
+    /// for a device ends its scene without a Stop. A device that fell asleep
+    /// only lost it, and gets the next edit again.
+    pub(super) fn scene_tokens(&mut self, tokens: &BTreeMap<Output, u64>, lost: &BTreeSet<Output>) {
         if self.studio.pending.is_none() {
             let ended: Vec<_> = self
                 .studio
@@ -1029,6 +1030,7 @@ impl App {
                 .flat_map(|(id, run)| run.targets.keys().map(move |t| (id, t, run.routes.get(t))))
                 .filter(|&(id, &t, route)| {
                     tokens.get(&t) != Some(id)
+                        && !lost.contains(&t)
                         && route.is_some()
                         && self.scene_route(t).as_ref() == route
                 })
@@ -2338,6 +2340,15 @@ mod tests {
         finish(&mut app);
         free(&mut app);
         assert!(app.studio.pending.is_none() && level(&app).is_none());
+
+        // Asleep is not stopped, but other lighting is the user's choice.
+        for (lost, ended) in [([t].into(), false), (BTreeSet::new(), true)] {
+            edit(&mut app, 60);
+            finish(&mut app);
+            app.scene_tokens(&BTreeMap::new(), &lost);
+            assert!(level(&app).is_none());
+            assert_eq!(app.auto_apply_outputs(&program(70)).is_empty(), ended);
+        }
 
         // The same with a scene that is linked to the game.
         edit(&mut app, 60);
