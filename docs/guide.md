@@ -226,7 +226,7 @@ A [USB ID](controller-input.md) can identify a controller even when the system p
 
 ## First launch
 
-UnSynapsed checks your system language preferences once and chooses the first [supported language](../README.md#supported-languages), falling back to English. Use the flag in setup or beside the nine-dot menu to change it. The app saves your choice locally. Product names and the names of your profiles and macros stay as they are.
+UnSynapsed checks your system language preferences once and chooses the first [supported language](../README.md#supported-languages), falling back to English. On the first launch, use the flag in setup or beside the nine-dot menu to change it. The header flag goes away once you choose a language or close it. After that, change the language at the top of **Settings > General**. The app saves your choice locally. Product names and the names of your profiles and macros stay as they are.
 
 Start on **Connected hardware**. Choose **Continue to Dashboard** to start fresh, even if no devices are connected. If **Experimental features** appears, you can review what is available for your devices and open **About feature labels**. Viewing this list leaves your settings unchanged. You can reopen setup under **Settings → Profiles → Open setup**.
 

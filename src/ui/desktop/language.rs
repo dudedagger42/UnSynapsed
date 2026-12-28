@@ -7,6 +7,7 @@ const HEIGHT: f32 = 27.;
 const ROW: f32 = 29.;
 const FLAG: f32 = 19.;
 const INSET: f32 = 4.;
+const CLOSE: f32 = 24.;
 
 fn bounds(right: Pos2, width: f32) -> Rect {
     Rect::from_min_size(right - vec2(width, HEIGHT * 0.5), vec2(width, HEIGHT))
@@ -37,6 +38,36 @@ fn label(ui: &Ui, art: &art::Artwork, lang: Language, left: Pos2, ink: Color32) 
 }
 
 impl App {
+    /// The first launch offers the selector in the header until a choice or
+    /// its X. Returns the left edge of the space it takes.
+    pub(super) fn language_prompt(&mut self, ui: &mut Ui, right: Pos2) -> f32 {
+        if !self.desk.language_prompt {
+            return right.x;
+        }
+        let menu = self.language_menu(ui, right - vec2(CLOSE, 0.));
+        let c = right - vec2(CLOSE / 2., 0.);
+        let close = hit(
+            ui,
+            Rect::from_center_size(c, vec2(CLOSE, HEIGHT)),
+            "language-close",
+        );
+        close.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), tr("Close")));
+        let ink = if close.hovered() || close.has_focus() {
+            GREEN
+        } else {
+            SOFT
+        };
+        for d in [vec2(4., 4.), vec2(4., -4.)] {
+            ui.painter()
+                .line_segment([c - d, c + d], Stroke::new(1.6, ink));
+        }
+        if close.on_hover_text(tr("Close")).clicked() {
+            self.desk.language_prompt = false;
+            ui.ctx().request_repaint();
+        }
+        menu.left()
+    }
+
     pub(in crate::ui) fn language_menu(&mut self, ui: &mut Ui, right: Pos2) -> Rect {
         let id = ui.id().with("language-menu");
         let current = Language::current();
@@ -150,7 +181,9 @@ impl App {
                                     if selected || active { GREEN } else { INK },
                                 );
                                 if response.clicked() {
-                                    if !selected {
+                                    if selected {
+                                        self.desk.language_prompt = false;
+                                    } else {
                                         self.devices.language_request = Some(lang);
                                     }
                                     ui.close();
@@ -244,5 +277,50 @@ mod tests {
         frame(click(thai.center()));
         assert_eq!(frame(vec![]).0, closed);
         assert_eq!(app.devices.language_request, Some(Language::Thai));
+    }
+
+    #[test]
+    fn the_header_offers_a_language_only_until_it_is_closed_or_chosen() {
+        let ctx = Context::default();
+        configure(&ctx);
+        let mut app = App::workspace(&ctx);
+        let right = pos2(1135., 60.);
+        let mut frame = |app: &mut App, events| {
+            let mut left = 0.;
+            offscreen_frame(
+                &ctx,
+                RawInput {
+                    screen_rect: Some(rect(Pos2::ZERO, 0., 0., 1280., 740.)),
+                    events,
+                    ..Default::default()
+                },
+                |ui| left = app.language_prompt(ui, right),
+            );
+            left
+        };
+        let flag = pos2(right.x - CLOSE - CLOSED / 2., right.y);
+        let close = pos2(right.x - CLOSE / 2., right.y);
+        assert_eq!(frame(&mut app, vec![]), right.x);
+
+        app.desk.language_prompt = true;
+        assert_eq!(frame(&mut app, vec![]), right.x - CLOSE - CLOSED);
+        frame(&mut app, click(close));
+        assert!(!app.desk.language_prompt);
+        assert!(app.devices.language_request.is_none());
+        assert_eq!(frame(&mut app, vec![]), right.x);
+
+        // Confirming the detected language also finishes the choice.
+        app.desk.language_prompt = true;
+        frame(&mut app, vec![]);
+        frame(&mut app, click(flag));
+        frame(&mut app, vec![]);
+        let index = Language::ALL
+            .iter()
+            .position(|&lang| lang == Language::current())
+            .unwrap();
+        let row = right.y + HEIGHT / 2. + 3. + INSET + 1. + ROW * (index as f32 + 0.5);
+        frame(&mut app, click(pos2(flag.x, row)));
+        assert!(!app.desk.language_prompt);
+        assert!(app.devices.language_request.is_none());
     }
 }

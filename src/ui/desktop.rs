@@ -16,6 +16,9 @@ mod tabs;
 #[derive(Default)]
 pub(super) struct Desktop {
     pub(super) tabs: tabs::Visibility,
+    // Offered in the header only during the first launch. Settings keeps
+    // the permanent selector.
+    language_prompt: bool,
     #[cfg(target_os = "linux")]
     pub(super) raptor_jump: Option<bool>,
     #[cfg(target_os = "linux")]
@@ -579,9 +582,9 @@ impl App {
         } else {
             title
         };
-        let language = self.language_menu(ui, o + vec2(w - 145., 60.));
+        let language = self.language_prompt(ui, o + vec2(w - 145., 60.));
         let center = o + vec2(w / 2., 60.);
-        let width = (language.left() - center.x - 12.) * 2.;
+        let width = (language - center.x - 12.) * 2.;
         let galley = input_line(ui, &title, 14., width, SOFT);
         let title_rect = Rect::from_center_size(center, galley.size());
         if galley.elided {
