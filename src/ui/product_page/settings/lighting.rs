@@ -4,7 +4,7 @@ use super::*;
 use crate::catalog::{
     Control, Value, presets,
     quick_lighting::{Plan, StaticColor, Zone, matrix},
-    scenes::{dock, keeps_colors},
+    scenes::{dock, frames_only},
     system::static_frame,
 };
 use crate::studio::Output;
@@ -435,7 +435,7 @@ impl App {
         let mask =
             matrix::mask(p.pid, &actual).or_else(|| live.as_ref().and_then(|l| l.common_mask));
         let native = form.preset().ok().flatten();
-        if native.filter(|_| !keeps_colors(p.pid)).is_some_and(|v| {
+        if native.filter(|_| !frames_only(p.pid)).is_some_and(|v| {
             (matches!(v, Value::Effect(1, _)) && static_frame::available(p.pid, &actual))
                 || mask.is_some_and(|m| {
                     presets::supported_on(p.pid, m, v, live.as_ref().and_then(|l| l.effect))
@@ -531,7 +531,7 @@ impl App {
         let live = Live::read(p.pid, &actual);
         let preview = self.catalog_preview(p.pid);
         // It acknowledges built-in effects without showing them.
-        let whole = !level && keeps_colors(p.pid);
+        let whole = !level && frames_only(p.pid);
         let frame = !level && !whole && static_frame::available(p.pid, &actual);
         let standard = if level {
             None
@@ -921,7 +921,7 @@ impl App {
             &live,
             SavedLighting {
                 brightness: source.brightness || !levels,
-                effects: source.effects || !effects || keeps_colors(pid),
+                effects: source.effects || !effects || frames_only(pid),
             },
         );
         (available.any() && !edited.any()).then_some(available)
@@ -987,7 +987,7 @@ impl App {
         let levels = form.linked(product.model, true);
         // Frames play from the effect editor instead.
         let linked_effects = !crate::studio::quick::handles(pid)
-            && !keeps_colors(pid)
+            && !frames_only(pid)
             && form.linked(product.model, false);
         if live.is_some() && self.catalog_preview(pid) {
             return;

@@ -1,12 +1,17 @@
 //! Devices that take whole volatile frames but can't report the color they
-//! show. The 2023 Blade 16 keyboard (029F) acknowledges every Chroma effect
-//! and ignores it. It shows standard matrix rows instead.
+//! show. Every byte was confirmed on the real devices.
 //!
-//! Every byte was confirmed on a real keyboard:
+//! The 2023 Blade 16 keyboard (029F) acknowledges every Chroma effect and
+//! ignores it. It shows standard matrix rows instead:
 //! - `0F/80` lists the regions as `05 19 03 06 10 04 19 05 01 01`, the
 //!   keyboard and the logo on the lid. The logo is never touched.
 //! - `03/0B` with length 34h takes `[FF, row, 0, 0F]` and 16 colors.
 //! - `03/0A` with `[5, 0]` shows the rows without storing them.
+//!
+//! The first Firefly (0C00) takes a single row, as OpenRazer documents:
+//! - `03/0C` with length 32h takes `[0, 0E]` and 15 colors.
+//! - `03/0A` with `[5, 0]` shows them, like on the keyboard.
+//! - `03/83` with `[1, 5]` reads the brightness. Its effects stay available.
 //!
 //! There is no earlier color to return to, so stopping writes nothing and the
 //! device keeps the last frame. Brightness is only read. A scene dims its own
@@ -16,6 +21,7 @@ use crate::link::{Pace, Undelivered};
 use crate::studio::layout::{self, Layout};
 
 pub(super) const BLADE: u16 = 0x029f;
+pub(super) const MAT: u16 = 0x0c00;
 /// The confirmed pace. The usual ten frames per second look choppy here.
 const FRAME: Duration = Duration::from_millis(33);
 /// A device can miss a report in passing. This many failed frames in a row end
@@ -39,12 +45,27 @@ fn format(pid: u16) -> Option<Format> {
             cols: 16,
             mask: 0x10f,
         }),
+        MAT => Some(Format {
+            tx: 0xff,
+            zone: 5,
+            rows: 1,
+            cols: 15,
+            mask: 0xf,
+        }),
         _ => None,
     }
 }
 /// It plays whole frames only and keeps the last colors when it stops.
 pub fn keeps_colors(pid: u16) -> bool {
     format(pid).is_some()
+}
+/// It acknowledges its built-in effects without showing them.
+pub fn frames_only(pid: u16) -> bool {
+    pid == BLADE
+}
+#[cfg(feature = "test-support")]
+pub(super) fn transaction(pid: u16) -> Option<u8> {
+    format(pid).map(|f| f.tx)
 }
 fn known(pid: u16) -> Result<Format> {
     format(pid).context("No compatible lighting zones")
@@ -64,16 +85,32 @@ fn send(l: &mut Link, image: &[u8], moving: bool) -> Result<()> {
         (Pace::Still, Pace::Still)
     };
     for (row, colors) in (0u8..).zip(image.chunks_exact(width)) {
-        let mut args = vec![0xff, row, 0, f.cols - 1];
+        // A single row has a shorter report without a row number.
+        let (op, mut args) = if f.rows == 1 {
+            (12, vec![0, f.cols - 1])
+        } else {
+            (11, vec![0xff, row, 0, f.cols - 1])
+        };
         args.extend_from_slice(colors);
-        l.lighting_report(f.tx, (3, 11), args.len() as u8, &args, pace)?;
+        // Its length covers three more bytes than the 15 colors need.
+        let len = if f.rows == 1 { 0x32 } else { args.len() as u8 };
+        l.lighting_report(f.tx, (3, op), len, &args, pace)?;
     }
     l.lighting_report(f.tx, (3, 10), 2, &[5, 0], last)
 }
 
 fn brightness(l: &mut Link, f: &Format) -> Result<u8> {
-    let control = Region::new(f.tx, f.zone, f.mask).level();
-    let Value::Brightness(n) = control.read_at(l, 0)? else {
+    let value = if l.pid == MAT {
+        Control::Brightness {
+            tx: f.tx,
+            extended: false,
+            zone: f.zone,
+        }
+        .read(l)?
+    } else {
+        Region::new(f.tx, f.zone, f.mask).level().read_at(l, 0)?
+    };
+    let Value::Brightness(n) = value else {
         bail!("Invalid keyboard brightness");
     };
     Ok(n)
@@ -87,16 +124,21 @@ fn inspect(l: &mut Link, routes: &radio::Routes) -> Result<(Panel, u8)> {
         !routes.contains_key(&pid) && l.io.paired_receiver().is_none(),
         "Lighting connection changed"
     );
-    let raw = l.request(f.tx, 15, 0x80, 80, &[])?;
-    let mut boards = crate::catalog::region_records(&raw)?
-        .chunks_exact(5)
-        .filter(|r| r[0] == f.zone);
-    ensure!(
-        boards.next().is_some_and(|r| r[2..] == [3, f.rows, f.cols]) && boards.next().is_none(),
-        LAYOUT
-    );
     let model = PRODUCTS[&pid].model;
-    let id = matrix::edition(l, model, f.tx).context(LAYOUT)?;
+    // The mat has a single shape and can't list its regions.
+    let id = if pid == MAT {
+        0
+    } else {
+        let raw = l.request(f.tx, 15, 0x80, 80, &[])?;
+        let mut boards = crate::catalog::region_records(&raw)?
+            .chunks_exact(5)
+            .filter(|r| r[0] == f.zone);
+        ensure!(
+            boards.next().is_some_and(|r| r[2..] == [3, f.rows, f.cols]) && boards.next().is_none(),
+            LAYOUT
+        );
+        matrix::edition(l, model, f.tx).context(LAYOUT)?
+    };
     let map = layout::find(model, id).context(LAYOUT)?;
     ensure!(
         map.frames && (map.rows, map.cols) == (f.rows, f.cols),
@@ -136,7 +178,11 @@ pub(super) fn prepare(
     let (panel, level) = inspect(l, routes)?;
     ensure!(
         level > 0,
-        "Raise the keyboard brightness before playing lighting"
+        if l.pid == MAT {
+            "Raise the mat brightness before playing lighting"
+        } else {
+            "Raise the keyboard brightness before playing lighting"
+        }
     );
     let (id, _) = panel.lighting_map().context("Missing lighting layout")?;
     let map = layout::shared(PRODUCTS[&l.pid].model, id).context("Missing lighting layout")?;
@@ -643,6 +689,153 @@ mod tests {
             });
             assert!(program.is_some_and(|p| panel.supports(&p)), "{name}");
         }
+        Ok(())
+    }
+
+    /// The first Firefly. Panics on every other report.
+    struct Mat(Rc<RefCell<State>>, [u8; 90]);
+    impl Transport for Mat {
+        fn send(&mut self, b: &[u8; 90]) -> Result<()> {
+            let mut s = self.0.borrow_mut();
+            assert_eq!(b[..5], [0, 0xff, 0, 0, 0]);
+            self.1 = *b;
+            self.1[0] = 2;
+            match b[5..8] {
+                [3, 3, 0x83] => {
+                    assert_eq!(b[8..11], [1, 5, 0]);
+                    self.1[10] = s.level;
+                }
+                [0x32, 3, 12] | [2, 3, 10] => {
+                    s.writes.push(*b);
+                    self.1[0] = s.row_status;
+                }
+                _ => panic!("Unexpected report {:02X?}", &b[5..12]),
+            }
+            self.1[88] = self.1[2..88].iter().fold(0, |x, y| x ^ y);
+            Ok(())
+        }
+        fn recv(&mut self) -> Result<[u8; 90]> {
+            Ok(self.1)
+        }
+    }
+    const MAT_TARGET: Output = Output::Product(MAT);
+    fn mat(s: &Rc<RefCell<State>>) -> Link {
+        Link {
+            pid: MAT,
+            io: Box::new(Mat(s.clone(), [0; 90])),
+        }
+    }
+    fn mat_program(kind: Kind, color: [u8; 3], cells: Option<&[u16]>) -> Program {
+        let Program::Layers(mut t) = program(kind, color, cells) else {
+            unreachable!()
+        };
+        t.layers[0].target = Some(MAT_TARGET);
+        if let Some(saved) = &mut t.layers[0].pixels {
+            saved.layout = 0;
+        }
+        Program::Layers(t)
+    }
+    fn mat_player(
+        s: &Rc<RefCell<State>>,
+        program: Program,
+        prior: Option<&Player>,
+    ) -> Result<Player> {
+        let routes = radio::Routes::new();
+        let mut l = mat(s);
+        let panel = probe(&mut l, &routes)?;
+        assert!(panel.supports(&program));
+        let group = Group {
+            pid: MAT,
+            slot: 0,
+            token: if prior.is_none() { 1 } else { 2 },
+            targets: [(MAT_TARGET, program.clone())].into(),
+            panels: [(MAT, panel.clone())].into(),
+            replacing: prior.map(|p| (MAT_TARGET, p.token)).into_iter().collect(),
+            start: Instant::now(),
+        };
+        Player::prepare(l, &routes, &panel, &group, program, prior)
+    }
+    /// The two whole reports of one frame.
+    fn mat_reports(colors: &[u8]) -> Vec<[u8; 90]> {
+        let mut row = [0; 90];
+        row[1] = 0xff;
+        row[5..10].copy_from_slice(&[0x32, 3, 12, 0, 14]);
+        row[10..55].copy_from_slice(colors);
+        row[88] = row[2..88].iter().fold(0, |x, y| x ^ y);
+        let mut commit = [0; 90];
+        commit[1] = 0xff;
+        commit[5..10].copy_from_slice(&[2, 3, 10, 5, 0]);
+        commit[88] = 2 ^ 3 ^ 10 ^ 5;
+        vec![row, commit]
+    }
+
+    #[test]
+    fn the_first_firefly_is_listed_and_other_mats_keep_their_route() -> Result<()> {
+        assert!(candidate(MAT) && ambient_candidate(MAT) && !reset_candidate(MAT));
+        assert!(!adaptive::candidate(MAT) && !frames_only(MAT));
+        for pid in [0x0c01, 0x0c02, 0x0c04, 0x0068] {
+            assert!(!keeps_colors(pid), "{pid:04X}");
+        }
+        let s = keyboard();
+        let panel = probe(&mut mat(&s), &radio::Routes::new())?;
+        assert_eq!(panel.lighting_map(), Some((0, true)));
+        assert!(probe(&mut mat(&s), &[(MAT, 123)].into()).is_err());
+        s.borrow_mut().level = 0;
+        let red = mat_program(Kind::Static, [255, 0, 0], None);
+        let error = mat_player(&s, red, None).err().unwrap();
+        assert!(error.to_string().contains("mat brightness"));
+        assert!(sent(&s).is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn the_first_firefly_gets_its_exact_row_and_stop_writes_nothing() -> Result<()> {
+        let red = mat_program(Kind::Static, [255, 0, 0], None);
+        let s = keyboard();
+        let mut p = mat_player(&s, red.clone(), None)?;
+        assert!(sent(&s).is_empty());
+        p.frame()?;
+        assert_eq!(sent(&s), mat_reports(&[255, 0, 0].repeat(15)));
+        p.frame()?;
+        assert!(sent(&s).is_empty());
+        // The row starts in the top right corner and ends in the top left.
+        for (cell, led) in [(0x6, 0), (0x806, 4), (0x803, 7), (0x800, 10), (0, 14)] {
+            let one = mat_program(Kind::Static, [255, 0, 0], Some(&[cell]));
+            let mut next = mat_player(&s, one, Some(&p))?;
+            p.restore()?;
+            assert!(sent(&s).is_empty());
+            next.frame()?;
+            let mut colors = [0; 45];
+            colors[led * 3] = 255;
+            assert_eq!(sent(&s), mat_reports(&colors));
+        }
+        s.borrow_mut().row_status = 3;
+        assert!(mat_player(&s, red, None)?.frame().is_err());
+        assert_eq!(sent(&s).len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn a_wave_moves_along_the_mat_and_games_reach_every_light() -> Result<()> {
+        let s = keyboard();
+        let mut p = mat_player(&s, mat_program(Kind::Wave, [0; 3], None), None)?;
+        p.frame()?;
+        let first = sent(&s);
+        assert_ne!(first[0][10..13], first[0][31..34]);
+        p.start -= Duration::from_millis(1000);
+        p.frame()?;
+        assert_ne!(sent(&s)[0], first[0]);
+        let colors: Vec<u32> = (1..=15).collect();
+        let paint = crate::chroma::fixture(
+            crate::chroma::Kind::Mousepad,
+            serde_json::json!({"effect": "CHROMA_CUSTOM", "param": colors}),
+        );
+        let image = p.unread.as_ref().unwrap().game_image(&paint.frame)?;
+        // The right edge comes first, the left edge last and none stays dark.
+        let red: Vec<_> = image.iter().step_by(3).copied().collect();
+        assert!(red[..4].iter().all(|n| (1..=5).contains(n)), "{red:?}");
+        assert!(red[4..11].iter().all(|n| (6..=10).contains(n)), "{red:?}");
+        assert!(red[11..].iter().all(|n| (11..=15).contains(n)), "{red:?}");
         Ok(())
     }
 }

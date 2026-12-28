@@ -28,10 +28,7 @@ impl Device {
                 // Only editions with identical visual IDs, geometry and key maps.
                 matches!(
                     (model, edition, layout),
-                    (_, 0, _)
-                        | (0x0221, 128 | 129, 1 | 3 | 4 | 6 | 7)
-                        | (0x0221, 129, 11 | 12)
-                        | (0x0c00, 1, 0)
+                    (_, 0, _) | (0x0221, 128 | 129, 1 | 3 | 4 | 6 | 7) | (0x0221, 129, 11 | 12)
                 )
             } else {
                 crate::catalog::scenes::supports_edition(pid, model, layout, edition)

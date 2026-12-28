@@ -51,7 +51,7 @@ use std::{
     collections::BTreeMap,
     time::{Duration, Instant},
 };
-pub use unread::keeps_colors;
+pub use unread::{frames_only, keeps_colors};
 
 mod diagnostics;
 pub use diagnostics::frame_debug;
@@ -323,6 +323,7 @@ pub fn candidate(pid: u16) -> bool {
     pid == hanbo::PID
         || pid == kraken::HUB
         || nommo::supported(pid)
+        || keeps_colors(pid)
         || addresses(pid).next().is_some()
 }
 /// Explicit recovery is available only for catalog devices with a discoverable
@@ -456,7 +457,8 @@ fn open(pid: u16, routes: &radio::Routes) -> Result<Link> {
 impl Panel {
     #[cfg(feature = "test-support")]
     pub fn static_sample(pid: u16, id: u8) -> Self {
-        let region = Region::new(addresses(pid).next().unwrap(), id, 2);
+        let tx = addresses(pid).next().or(unread::transaction(pid));
+        let region = Region::new(tx.unwrap(), id, 2);
         Self {
             pid,
             receiver: None,
@@ -728,7 +730,7 @@ impl Panel {
         let native = super::presets::from_preferences(&get)
             .ok()
             .flatten()
-            .filter(|_| !keeps_colors(self.pid));
+            .filter(|_| !frames_only(self.pid));
         if native.is_some_and(|v| {
             self.zones
                 .values()
