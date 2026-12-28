@@ -24,6 +24,11 @@ pub(in crate::catalog) fn supports_max_fan(pid: u16) -> bool {
     matches!(pid, 0x029d..=0x02a0 | 0x02b6..=0x02b8)
 }
 
+/// Turning the switch on was only written and read back on this Blade 16.
+pub fn can_start_max_fan(pid: u16) -> bool {
+    pid == 0x029f
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Limits {
     pub min: u8,
@@ -174,16 +179,21 @@ impl Setting {
         mode_name(self.pid, self.code)
     }
     pub fn stop_max_fan(self) -> Option<Self> {
-        (supports_max_fan(self.pid)
-            && self.max_fan == Some(true)
-            && !self.battery
-            && self.adequate()
-            && self.code == 4
-            && !self.fixed())
-        .then_some(Self {
-            max_fan: Some(false),
-            ..self
-        })
+        (supports_max_fan(self.pid) && self.max_fan == Some(true) && self.max_fan_switchable())
+            .then_some(Self {
+                max_fan: Some(false),
+                ..self
+            })
+    }
+    pub fn start_max_fan(self) -> Option<Self> {
+        (can_start_max_fan(self.pid) && self.max_fan == Some(false) && self.max_fan_switchable())
+            .then_some(Self {
+                max_fan: Some(true),
+                ..self
+            })
+    }
+    fn max_fan_switchable(self) -> bool {
+        !self.battery && self.adequate() && self.code == 4 && !self.fixed()
     }
     pub fn fan_warning(self) -> Option<&'static str> {
         match self.max_fan {
@@ -265,10 +275,17 @@ impl Setting {
     pub fn validate_change(self, next: Self) -> Result<()> {
         ensure!(self != next, "No change");
         if self.max_fan != next.max_fan {
-            ensure!(
-                self.stop_max_fan() == Some(next),
-                "Turn off Max fan separately while plugged in and in Custom mode."
-            );
+            if next.max_fan == Some(true) {
+                ensure!(
+                    self.start_max_fan() == Some(next),
+                    "Max fan needs Custom mode, automatic fans and the recommended power adapter."
+                );
+            } else {
+                ensure!(
+                    self.stop_max_fan() == Some(next),
+                    "Turn off Max fan separately while plugged in and in Custom mode."
+                );
+            }
             return Ok(());
         }
         if (self.code != next.code || self.fans != next.fans)
@@ -904,12 +921,24 @@ fn change_with(link: &mut Link, power: Power, old: Setting, new: Setting) -> Res
         // Never replay this write or restore a stale copy of unrelated bits.
         let before = super::get_byte(link, 15).context("Could not read Max fan status")?;
         ensure_power(link, power, old)?;
+        let on = new.max_fan == Some(true);
+        let (after, changed, unconfirmed) = if on {
+            (
+                before | MAX_FAN,
+                "Power controls changed. Refresh before turning on Max fan.",
+                "Could not confirm Max fan was turned on. Refresh before trying again.",
+            )
+        } else {
+            (
+                before & !MAX_FAN,
+                "Power controls changed. Refresh before turning off Max fan.",
+                "Could not confirm Max fan was turned off. Refresh before trying again.",
+            )
+        };
         ensure!(
-            before & MAX_FAN != 0 && super::get_byte(link, 15)? == before && !power()?,
-            "Power controls changed. Refresh before turning off Max fan."
+            before != after && super::get_byte(link, 15)? == before && !power()?,
+            "{changed}"
         );
-        let after = before & !MAX_FAN;
-        let unconfirmed = "Could not confirm Max fan was turned off. Refresh before trying again.";
         link.request(TX, 7, 15, 1, &[after]).context(unconfirmed)?;
         ensure!(
             super::get_byte(link, 15).context(unconfirmed)? == after

@@ -541,6 +541,29 @@ impl App {
                     tr("Review the mode in Performance Modes before applying a speed."),
                 );
             }
+            if full && !battery && v.fan_warning().is_none() && cooling::can_start_max_fan(pid) {
+                let next = v.start_max_fan().filter(|_| {
+                    self.pending.is_none()
+                        && !self.hardware.pending_read(pid)
+                        && !self.hardware.fan_sessions.contains_key(&pid)
+                        && self.confirmation.is_none()
+                });
+                ui.add_enabled_ui(next.is_some(), |ui| {
+                    if command(ui, tr("Turn on Max fan…")).clicked()
+                        && let Some(next) = next
+                    {
+                        self.confirmation = Some(Job::Change(change(pid, v, next)));
+                    }
+                });
+                if v.start_max_fan().is_none() {
+                    caption(
+                        ui,
+                        tr(
+                            "Max fan needs Custom mode, automatic fans and the recommended power adapter.",
+                        ),
+                    );
+                }
+            }
             if let Some(reason) = v.fan_warning() {
                 caption(ui, notice(reason));
                 if full
@@ -622,6 +645,95 @@ fn performance_reading_expires_only_after_a_known_power_transition() {
         assert!(!source_changed(battery, Some(Source::Shared)));
         assert_eq!(source_changed(battery, Some(Source::Plugged)), battery);
         assert_eq!(source_changed(battery, Some(Source::Battery)), !battery);
+    }
+}
+
+#[test]
+fn max_fan_can_be_turned_on_for_the_verified_blade_in_custom_mode() {
+    use crate::catalog::system::banks::Supply;
+    use std::time::Instant;
+    for (pid, code, offered, ready) in [
+        (0x029f_u16, 4, true, true),
+        (0x029f, 0, true, false),
+        (0x02b7, 4, false, false),
+    ] {
+        let ctx = Context::default();
+        let mut app = App::workspace(&ctx);
+        let p = &PRODUCTS[&pid];
+        app.hardware.selected = Some(pid);
+        app.hardware.connected = vec![pid];
+        let cards = groups(&app, p, "Performance");
+        let group = cards
+            .iter()
+            .find(|g| g.name == "Performance Modes")
+            .unwrap();
+        let live: Setting = serde_json::from_value(serde_json::json!({
+            "pid": pid, "battery": false, "adapter": [17, 17], "code": code, "max_fan": false,
+            "fans": [{"id":1,"target":0},{"id":2,"target":0},{"id":0,"target":0},{"id":0,"target":0}],
+            "limits": {"min":33,"default":43,"max":54}, "levels": null
+        }))
+        .unwrap();
+        app.hardware.readings = vec![(
+            Control::PerformanceMode,
+            Ok(Value::PerformanceMode(live)),
+            None,
+        )];
+        let mut form = Form::default();
+        let mut draw = |app: &mut App, events| {
+            crate::ui::offscreen_frame(
+                &ctx,
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(500., 2000.))),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    ui.data_mut(|d| {
+                        d.insert_temp(
+                            Id::new("current system supply"),
+                            (
+                                Instant::now(),
+                                Supply {
+                                    source: Some(Source::Plugged),
+                                    percent: None,
+                                },
+                            ),
+                        )
+                    });
+                    ui.set_width(360.);
+                    app.cooling_card(ui, p, group, &mut form);
+                },
+            )
+        };
+        let find = |frame: &FullOutput, label: &str| {
+            frame.shapes.iter().find_map(|s| match &s.shape {
+                Shape::Text(t) if t.galley.text() == label => {
+                    Some(t.visual_bounding_rect().center())
+                }
+                _ => None,
+            })
+        };
+        let frame = draw(&mut app, vec![]);
+        let at = find(&frame, tr("Turn on Max fan…"));
+        assert_eq!(at.is_some(), offered, "{pid:04x}");
+        let Some(pos) = at else { continue };
+        let press = |pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        draw(&mut app, vec![Event::PointerMoved(pos), press(true)]);
+        draw(&mut app, vec![press(false)]);
+        assert!(app.pending.is_none());
+        match app.confirmation {
+            Some(Job::Change(edit)) if ready => {
+                let next = live.start_max_fan().unwrap();
+                assert_eq!(edit.next, Value::PerformanceMode(next));
+            }
+            None if !ready => {}
+            _ => panic!("unexpected review for {pid:04x} in mode {code}"),
+        }
     }
 }
 

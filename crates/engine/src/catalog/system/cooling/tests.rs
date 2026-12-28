@@ -1011,10 +1011,74 @@ fn max_fan_off_preserves_other_power_controls_and_requires_ac_custom() -> Result
         assert!(fixed.display().contains("Max fan"));
         assert!(fixed.stop_max_fan().is_none());
         assert!(old.validate_change(Setting { code: 0, ..new }).is_err());
-        assert!(new.validate_change(old).is_err());
+        assert_eq!(new.validate_change(old).is_ok(), pid == 0x29f);
         change_with(&mut link, ac, old, new)?;
         assert_eq!(ec.borrow().writes, [vec![0xe9]]);
         assert_eq!(read_with(&mut link, ac)?, new);
+    }
+    Ok(())
+}
+
+#[test]
+fn max_fan_on_sets_only_its_bit_on_the_verified_blade_in_ac_custom() -> Result<()> {
+    let start = |pid, code, drift, ignore, fail| -> Result<_> {
+        let (mut link, ec) = mock();
+        link.pid = pid;
+        ec.borrow_mut().mode.fill([code, 0]);
+        ec.borrow_mut().power = 0xe9;
+        let old = read_with(&mut link, ac)?;
+        ec.borrow_mut().power_drift = drift;
+        ec.borrow_mut().ignore_power = ignore;
+        ec.borrow_mut().fail = fail;
+        Ok((link, ec, old))
+    };
+    let (mut link, ec, old) = start(0x29f, 4, None, false, 0)?;
+    let new = old.start_max_fan().unwrap();
+    for blocked in [
+        Setting {
+            battery: true,
+            ..old
+        },
+        Setting {
+            adapter: Some([7, 17]),
+            ..old
+        },
+        Setting { code: 0, ..old },
+        Setting {
+            max_fan: None,
+            ..old
+        },
+        new,
+    ] {
+        assert!(blocked.start_max_fan().is_none());
+    }
+    let mut fixed = old;
+    fixed.set_rpm(40);
+    assert!(fixed.start_max_fan().is_none());
+    assert!(old.validate_change(Setting { code: 0, ..new }).is_err());
+    change_with(&mut link, ac, old, new)?;
+    assert_eq!(ec.borrow().writes, [vec![0xeb]]);
+    assert_eq!(read_with(&mut link, ac)?, new);
+    // A second press has nothing to change.
+    assert!(change_with(&mut link, ac, old, new).is_err());
+    assert_eq!(ec.borrow().writes.len(), 1);
+
+    // An ignored or interrupted write is reported and never replayed.
+    for (ignore, fail) in [(true, 0), (false, 1)] {
+        let (mut link, ec, old) = start(0x29f, 4, None, ignore, fail)?;
+        assert!(change_with(&mut link, ac, old, old.start_max_fan().unwrap()).is_err());
+        assert_eq!(ec.borrow().writes.len(), 1);
+    }
+    for pid in [0x29d, 0x29e, 0x2a0, 0x2b6, 0x2b7, 0x2b8] {
+        let (mut link, ec, old) = start(pid, 4, None, false, 0)?;
+        assert_eq!(old.max_fan, Some(false));
+        assert!(old.start_max_fan().is_none());
+        let on = Setting {
+            max_fan: Some(true),
+            ..old
+        };
+        assert!(change_with(&mut link, ac, old, on).is_err());
+        assert!(ec.borrow().writes.is_empty());
     }
     Ok(())
 }
