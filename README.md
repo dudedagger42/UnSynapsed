@@ -56,7 +56,7 @@ You can also [export a portable backup](docs/guide.md#portable-backup-beta) of s
 
 ## Supported languages
 
-On first launch, UnSynapsed uses your system’s first supported language or falls back to English. Use the flag next to **Devices & Modules** to switch languages. UnSynapsed remembers your choice.
+On first launch, UnSynapsed uses your system’s first supported language or falls back to English. Choose another with the flag next to **Devices & Modules**, or later at the top of **Settings > General**. UnSynapsed remembers your choice.
 
 | English name | Native name |
 | --- | --- |

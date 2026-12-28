@@ -743,13 +743,19 @@ impl App {
         }
         let language = detect();
         self.save_language(language);
+        // Later launches find the saved language and never ask again.
+        self.desk.language_prompt = !self.desk.prefs.data.welcome_complete;
         language
     }
 
     pub(in crate::ui) fn save_language(&mut self, language: Language) -> bool {
         let mut next = self.desk.prefs.data.clone();
         next.language = Some(language.code().into());
-        self.store_preserving_status(next)
+        let saved = self.store_preserving_status(next);
+        if saved {
+            self.desk.language_prompt = false;
+        }
+        saved
     }
 
     // First launch, language selection and version bookkeeping must not
@@ -1595,6 +1601,7 @@ impl App {
     }
 
     fn application_settings(&mut self, left: &mut Ui) {
+        self.language_settings(left);
         card(left, |ui| {
             heading(ui, tr("Auto-launch"));
             let status = self
@@ -1882,7 +1889,6 @@ impl App {
     }
 
     fn navigation_settings(&mut self, right: &mut Ui) {
-        self.language_settings(right);
         card(right, |ui| {
             heading(ui, tr("Keyboard navigation"));
             let mut enabled = self.key_navigation();
@@ -3654,15 +3660,18 @@ mod tests {
             app.initial_language(|| Language::Japanese),
             Language::Japanese
         );
+        assert!(app.desk.language_prompt);
         let mut reopened = App::workspace(&ctx);
         reopened.test_desktop(&temp);
         assert_eq!(
             reopened.initial_language(|| panic!("detected twice")),
             Language::Japanese
         );
+        assert!(!reopened.desk.language_prompt);
         assert!(reopened.save_language(Language::Ukrainian));
         // The stale desktop still holds the Japanese preference.
         assert!(!app.save_language(Language::English));
+        assert!(app.desk.language_prompt, "a failed save can be retried");
         assert_eq!(app.initial_language(|| unreachable!()), Language::Japanese);
         app.test_desktop(&temp);
         assert_eq!(app.initial_language(|| unreachable!()), Language::Ukrainian);
@@ -3680,6 +3689,7 @@ mod tests {
         let mut app = App::workspace(&Context::default());
         app.test_desktop(&temp);
         assert_eq!(app.initial_language(|| Language::Thai), Language::Thai);
+        assert!(!app.desk.language_prompt);
         let prefs = Preferences::read(&path).unwrap();
         assert_eq!(prefs.language.as_deref(), Some("th"));
         assert!(prefs.welcome_complete && !prefs.manage_lighting);
