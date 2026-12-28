@@ -24,6 +24,7 @@ enum Action {
     Ungroup,
     Leave,
     Drop(Entry, bool),
+    Add(Kind, bool),
 }
 fn choices() -> impl Iterator<Item = Kind> {
     Kind::ALL
@@ -47,8 +48,7 @@ const TILES: [Option<Kind>; 11] = [
 ];
 /// Effects outside Synapse's eleven, kept behind the More effects disclosure.
 const MORE: [Kind; 3] = [Kind::Gradient, Kind::Tidal, Kind::Battery];
-fn badge(ui: &Ui, center: Pos2, kind: Kind) {
-    let p = ui.painter();
+fn badge(p: &Painter, center: Pos2, kind: Kind) {
     let col = match kind {
         Kind::Fire => [255, 97, 35],
         Kind::Tidal => [60, 173, 241],
@@ -119,6 +119,21 @@ fn badge(ui: &Ui, center: Pos2, kind: Kind) {
             }
         }
     }
+}
+/// The effect under the pointer while it is dragged.
+fn ghost(ui: &Ui, kind: Kind, name: &str) {
+    let Some(at) = ui.input(|i| i.pointer.interact_pos()) else {
+        return;
+    };
+    ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
+    let p = ui
+        .ctx()
+        .layer_painter(LayerId::new(Order::Tooltip, Id::new("effect-drag")));
+    let name = p.layout_no_wrap(name.to_owned(), FontId::proportional(13.), INK);
+    let r = Rect::from_min_size(at + vec2(10., 6.), vec2(name.size().x + 34., 28.));
+    p.rect_filled(r, 6, Color32::from_gray(52));
+    badge(&p, r.left_center() + vec2(14., 0.), kind);
+    p.galley(r.left_center() + vec2(26., -name.size().y / 2.), name, INK);
 }
 fn eye(ui: &Ui, rect: Rect, visible: bool) {
     let p = ui.painter();
@@ -260,7 +275,7 @@ fn row(
         if group.is_some() {
             start.x += 16.;
         }
-        badge(ui, start, layer.kind);
+        badge(p, start, layer.kind);
     }
     let galley = input_line(ui, name, 14., area.right() - start.x - 16., color);
     p.galley(start + vec2(15., -galley.size().y / 2.), galley, color);
@@ -271,9 +286,9 @@ fn row(
         rack.closed.insert(name.to_owned());
     }
     body.dnd_set_drag_payload(item);
-    if let Some(drag) = body.dnd_hover_payload::<Entry>()
-        && *drag != item
-    {
+    let entry = body.dnd_hover_payload::<Entry>().filter(|e| **e != item);
+    let effect = body.dnd_hover_payload::<Kind>();
+    if entry.is_some() || effect.is_some() {
         let below = ui.input(|i| i.pointer.hover_pos().is_some_and(|p| p.y > r.center().y));
         let y = if below { r.bottom() - 1. } else { r.top() + 1. };
         line(ui, pos2(r.left(), y), pos2(r.right(), y), GREEN);
@@ -281,8 +296,15 @@ fn row(
         if r.top() < clip.top() + 8. || r.bottom() > clip.bottom() - 8. {
             ui.scroll_to_rect(r.expand(16.), None);
         }
-        if body.dnd_release_payload::<Entry>().is_some() {
-            action = Some(Action::Drop(*drag, below));
+        if let Some(entry) = entry
+            && body.dnd_release_payload::<Entry>().is_some()
+        {
+            action = Some(Action::Drop(*entry, below));
+        }
+        if let Some(kind) = effect
+            && body.dnd_release_payload::<Kind>().is_some()
+        {
+            action = Some(Action::Add(*kind, below));
         }
     }
     let select = !item.folder && (body.clicked() || body.secondary_clicked());
@@ -319,7 +341,41 @@ fn row(
     ));
     (select, action)
 }
+/// Where something dropped on this row goes, and in which folder.
+fn beside(item: Entry, below: bool, group: Option<Folder>) -> (usize, Option<Folder>) {
+    match (item.folder, below) {
+        (true, false) => (item.index, None),
+        (true, true) => (item.index, group),
+        (false, _) => (item.index + usize::from(below), group),
+    }
+}
 impl Editor {
+    /// Add an effect at this place in the list, for these lights or for all.
+    pub(super) fn place(
+        &mut self,
+        kind: Kind,
+        at: usize,
+        folder: Option<Folder>,
+        cover: Option<&Layer>,
+    ) {
+        if self.draft.layers.len() >= 32 {
+            return;
+        }
+        if let Some(f) = &folder {
+            self.rack.closed.remove(&f.name);
+        }
+        let mut l = Layer::new(kind, self.draft.length);
+        if let Some(cover) = cover {
+            l.copy_selection(cover);
+        }
+        l.folder = folder;
+        self.draft.layers.insert(at, l);
+        self.selected = at;
+    }
+    fn place_on_selection(&mut self, kind: Kind, at: usize, folder: Option<Folder>) {
+        let cover = self.canvas.picks.as_ref().map(|p| p.cover().clone());
+        self.place(kind, at, folder, cover.as_ref());
+    }
     fn act(&mut self, item: Entry, action: Action) {
         let i = item.index;
         let t = &mut self.draft;
@@ -348,22 +404,17 @@ impl Editor {
                         if below { other.end } else { other.start },
                         t.layers[src.index].folder.clone(),
                     )
-                } else if item.folder && !below {
-                    (i, None)
                 } else {
-                    (
-                        if item.folder {
-                            i
-                        } else {
-                            i + usize::from(below)
-                        },
-                        group,
-                    )
+                    beside(item, below, group)
                 };
                 if let Some(f) = &into {
                     self.rack.closed.remove(&f.name);
                 }
                 self.selected = t.move_layers(moved, gap, into);
+            }
+            Action::Add(kind, below) => {
+                let (at, into) = beside(item, below, group);
+                self.place_on_selection(kind, at, into);
             }
             Action::Leave => self.selected = t.move_layers(range, t.folder_range(i).end, None),
             Action::Ungroup => t.group(range, None),
@@ -550,18 +601,26 @@ impl Editor {
         let size = vec2(width, (galley.size().y + 3.).max(31.));
         let (r, response) = ui.allocate_exact_size(
             size,
-            if enabled {
+            if enabled && kind.is_some() {
+                Sense::click_and_drag()
+            } else if enabled {
                 Sense::click()
             } else {
                 Sense::hover()
             },
         );
+        if let Some(kind) = kind.filter(|_| enabled) {
+            response.dnd_set_drag_payload(kind);
+        }
         if response.hovered() {
             ui.painter().rect_filled(r, 2, Color32::from_gray(46));
         }
         let center = r.left_center() + vec2(10., 0.);
         if let Some(kind) = kind {
-            badge(ui, center, kind);
+            badge(ui.painter(), center, kind);
+            if response.dragged() {
+                ghost(ui, kind, label);
+            }
         } else {
             let stroke = Stroke::new(1.4, GREEN);
             ui.painter().rect_stroke(
@@ -585,7 +644,7 @@ impl Editor {
             .on_hover_text(if kind.is_none() {
                 tr("Blend Ambient over this timeline").to_owned()
             } else {
-                trf!("Add {0}", label)
+                trf!("Add {0}. Or drag it to a layer or device", label)
             })
             .clicked()
         {
@@ -593,18 +652,15 @@ impl Editor {
                 self.rack.open_ambient = true;
                 return;
             };
-            let mut l = Layer::new(kind, self.draft.length);
-            let current = &self.draft.layers[self.selected];
             // A new effect lands on the selected lights.
-            match &self.canvas.picks {
-                Some(picks) => picks.apply(&mut l),
-                None => l.copy_selection(current),
+            let current = &self.draft.layers[self.selected];
+            let folder = current.folder.clone();
+            let cover = match &self.canvas.picks {
+                Some(picks) => picks.cover(),
+                None => current,
             }
-            l.folder = current.folder.clone();
-            if let Some(f) = &l.folder {
-                self.rack.closed.remove(&f.name);
-            }
-            self.draft.layers.insert(self.selected, l);
+            .clone();
+            self.place(kind, self.selected, folder, Some(&cover));
         }
     }
 }

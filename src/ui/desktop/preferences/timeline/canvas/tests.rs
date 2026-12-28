@@ -559,6 +559,100 @@ fn selecting_changes_no_effect_until_a_button_or_a_new_effect_uses_it() {
     e.draft.validate().unwrap();
 }
 #[test]
+fn effects_can_be_dragged_to_the_selection_the_device_or_a_layer() {
+    let ctx = Context::default();
+    let mut e = keyboard();
+    let plain = Modifiers::NONE;
+    run(&ctx, &mut e, vec![], plain);
+    let f = run(&ctx, &mut e, vec![], plain);
+    let (w, a) = (label(&f, "W"), label(&f, "A"));
+    let drag = |e: &mut Editor, name: &str, to: Pos2| {
+        let f = run(&ctx, e, vec![], plain);
+        let from = label(&f, name);
+        run(
+            &ctx,
+            e,
+            vec![Event::PointerMoved(from), pointer(from, true, plain)],
+            plain,
+        );
+        run(
+            &ctx,
+            e,
+            vec![Event::PointerMoved(from.lerp(to, 0.5))],
+            plain,
+        );
+        run(&ctx, e, vec![Event::PointerMoved(to)], plain);
+        run(&ctx, e, vec![pointer(to, false, plain)], plain);
+    };
+    click(&ctx, &mut e, w, plain);
+    drag(&mut e, "Wave", w);
+    assert_eq!(e.draft.layers.len(), 2);
+    assert_eq!(e.draft.layers[0].kind, Kind::Wave);
+    assert_eq!(selected(&e), [26]);
+    // Outside the selection it covers the whole device.
+    drag(&mut e, "Fire", a);
+    let layer = &e.draft.layers[0];
+    assert_eq!(layer.kind, Kind::Fire);
+    assert_eq!(layer.target, Some(Output::Product(619)));
+    assert!(layer.pixels.is_none() && !layer.selection_cleared());
+    assert_eq!(picked(&e), [26], "the selection stays");
+    // On a layer it takes that place in the list.
+    let f = run(&ctx, &mut e, vec![], plain);
+    let row = label(&f, "Gradient") + vec2(0., 6.);
+    drag(&mut e, "Static", row);
+    let kinds: Vec<_> = e.draft.layers.iter().map(|l| l.kind).collect();
+    assert_eq!(
+        kinds,
+        [Kind::Fire, Kind::Wave, Kind::Gradient, Kind::Static]
+    );
+    assert_eq!(e.selected, 3);
+    // Letting go beside every target adds nothing.
+    drag(&mut e, "Starlight", pos2(1025., 1195.));
+    assert_eq!(e.draft.layers.len(), 4);
+    e.draft.validate().unwrap();
+}
+#[test]
+fn an_effect_dropped_on_a_card_lights_that_device_and_beside_them_all_devices() {
+    let ctx = Context::default();
+    let (keys, mouse) = (Output::Product(0x226), Output::Product(0x0c00));
+    let zones = Zones::from([
+        (keys, vec![(5, "Backlight")]),
+        (mouse, vec![(0, "All zones")]),
+    ]);
+    let maps = Maps::new();
+    let mut e = Editor::default();
+    let frame = |e: &mut Editor, events| {
+        crate::ui::offscreen_frame(
+            &ctx,
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(700., 700.))),
+                events,
+                ..Default::default()
+            },
+            |ui| e.canvas(ui, &zones, &maps, None),
+        )
+    };
+    let m = Modifiers::NONE;
+    let shown = frame(&mut e, vec![]);
+    let card = label(&shown, output_name(keys));
+    for (to, target) in [(card, Some(keys)), (pos2(350., 60.), None)] {
+        // The first layer covers every device, so all of them are shown.
+        let count = e.draft.layers.len();
+        e.selected = count - 1;
+        let from = pos2(690., 690.);
+        frame(
+            &mut e,
+            vec![Event::PointerMoved(from), pointer(from, true, m)],
+        );
+        eframe::egui::DragAndDrop::set_payload(&ctx, Kind::Wave);
+        frame(&mut e, vec![Event::PointerMoved(to)]);
+        frame(&mut e, vec![pointer(to, false, m)]);
+        assert_eq!(e.draft.layers.len(), count + 1);
+        assert_eq!(e.draft.layers[0].kind, Kind::Wave);
+        assert_eq!(e.draft.layers[0].target, target);
+    }
+}
+#[test]
 fn reactive_can_be_added_previewed_and_edited_without_opening_the_keyboard() {
     let ctx = Context::default();
     let mut e = keyboard();
