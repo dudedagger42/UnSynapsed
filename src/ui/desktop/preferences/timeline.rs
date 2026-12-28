@@ -797,7 +797,8 @@ impl Editor {
         p: &Preferences,
         zones: &Zones,
         maps: &canvas::Maps,
-    ) -> (bool, bool, Option<controls::Intent>, Timeline) {
+        apply: Option<&crate::ui::studio::ApplyButton>,
+    ) -> (bool, bool, Option<controls::Intent>, Timeline, bool) {
         // A tab/device change can interrupt a gesture while the Studio is
         // hidden. Commit that edit once, but never reorder on a later click.
         if !ui.input(|i| i.pointer.primary_down() || i.pointer.primary_released()) {
@@ -817,6 +818,7 @@ impl Editor {
         let mut copy = false;
         let mut request: Option<controls::Intent> = None;
         let mut original = None;
+        let mut applied = false;
         ui.spacing_mut().item_spacing.x = 5.;
         ui.spacing_mut().button_padding.x = 8.;
         ui.horizontal_wrapped(|ui| {
@@ -824,6 +826,7 @@ impl Editor {
             save |= enter;
             copy = duplicated;
             request = action;
+            applied = apply.is_some_and(|button| button.show(ui));
             self.toolbar(ui);
             original = Some(self.draft.clone());
             self.canvas
@@ -860,14 +863,14 @@ impl Editor {
             }
         });
         let original = original.expect("the studio shell draws its first row");
-        (save, copy, request, original)
+        (save, copy, request, original, applied)
     }
 
     #[cfg(test)]
     fn draw(&mut self, ui: &mut Ui, zones: &Zones, maps: &canvas::Maps, battery: Option<u8>) {
         let prefs = Preferences::default();
         let available = ui.available_height();
-        let (_, _, _, original) = self.shell(ui, &prefs, zones, maps);
+        let (_, _, _, original, _) = self.shell(ui, &prefs, zones, maps, None);
         let _ = self.draw_workspace(
             ui,
             &prefs,

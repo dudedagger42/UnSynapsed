@@ -387,17 +387,38 @@ impl App {
         let mut request = None;
         let mut save = false;
         let mut copy = false;
+        let mut applied = false;
+        let apply = {
+            let state = &self.desk.prefs.studio;
+            let program = (state.draft.validate().is_ok() && !self.studio_modal_open())
+                .then(|| crate::ui::studio::saved_playback(&state.draft));
+            self.studio_apply(&state.name, program.as_ref())
+        };
         let original = {
             let prefs = &mut self.desk.prefs;
             compact_card(ui, |ui| {
-                let (enter, duplicated, action, original) =
-                    prefs.studio.shell(ui, &prefs.data, &zones, &maps);
+                let (enter, duplicated, action, original, clicked) =
+                    prefs
+                        .studio
+                        .shell(ui, &prefs.data, &zones, &maps, Some(&apply));
+                applied = clicked;
                 save = enter;
                 copy = duplicated;
                 request = action;
                 original
             })
         };
+        if applied {
+            // The current draft plays as it is. Saving stays a separate choice.
+            let state = &self.desk.prefs.studio;
+            let program = crate::ui::studio::saved_playback(&state.draft);
+            let title = match state.name.trim() {
+                "" => tr("Timeline").to_owned(),
+                name => name.to_owned(),
+            };
+            let targets = apply.targets.iter().map(|&t| (t, program.clone()));
+            self.start_scene(title, targets.collect(), false);
+        }
         // Keep the stop controls reachable while editing or scrolling.
         ScrollArea::vertical()
             .id_salt("studio-running-and-diagnostics")
@@ -965,6 +986,79 @@ mod tests {
         }
         assert!(!app.confirming_studio_exit());
         assert!(!app.closing && app.studio_dirty());
+    }
+
+    #[test]
+    fn apply_is_in_view_and_plays_an_unnamed_draft_without_saving_it() {
+        use crate::catalog::{scenes::Panel, units::Unit};
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = Context::default();
+        let mut app = App::workspace(&ctx);
+        app.test_desktop(&dir);
+        let pid = 0x28d;
+        let target = Output::Product(pid);
+        let frame = |app: &mut App, events| {
+            crate::ui::offscreen_frame(
+                &ctx,
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280., 740.))),
+                    events,
+                    ..Default::default()
+                },
+                |ui| app.gamer_room(ui),
+            )
+        };
+        let button = |app: &mut App| {
+            frame(app, vec![]);
+            frame(app, vec![])
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    Shape::Text(t) if t.galley.text() == tr("Apply") => {
+                        let at = t.visual_bounding_rect();
+                        assert!(s.clip_rect.contains_rect(at), "Apply is out of view");
+                        Some(at.center())
+                    }
+                    _ => None,
+                })
+                .expect("Missing Apply")
+        };
+        let event = |pos, pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        // Nothing connected: visible, but it does nothing.
+        app.open_studio(target);
+        let at = button(&mut app);
+        frame(&mut app, vec![Event::PointerMoved(at), event(at, true)]);
+        frame(&mut app, vec![event(at, false)]);
+        assert!(!app.studio.test_pending());
+
+        let connect = |app: &mut App, id: &[u8], number| {
+            let unit = Unit::new(pid, id, number);
+            app.hardware.connected = vec![pid];
+            app.hardware.arrivals.insert(pid, unit);
+            app.studio
+                .test_panel(pid, unit, Panel::static_sample(pid, 5));
+        };
+        connect(&mut app, b"keyboard", 1);
+        // A keyboard replaced during the press gets nothing.
+        let at = button(&mut app);
+        frame(&mut app, vec![Event::PointerMoved(at), event(at, true)]);
+        connect(&mut app, b"replacement", 2);
+        frame(&mut app, vec![event(at, false)]);
+        assert!(!app.studio.test_pending());
+
+        let at = button(&mut app);
+        frame(&mut app, vec![Event::PointerMoved(at), event(at, true)]);
+        frame(&mut app, vec![event(at, false)]);
+        assert!(app.studio.test_pending());
+        assert!(app.timelines().is_empty());
+        app.pending = None;
+        app.scene_result(Ok(()));
+        assert!(app.playing_on(target));
     }
 
     #[test]

@@ -1080,6 +1080,43 @@ impl App {
         stop
     }
 
+    /// Connected devices that can play this now.
+    fn playable_outputs(&self, program: &Program) -> Vec<Output> {
+        self.scene_outputs()
+            .into_iter()
+            .filter(|&t| {
+                self.can_play_target(t)
+                    && self.scene_route(t).is_some()
+                    && self.scene_supported(program, t)
+            })
+            .collect()
+    }
+
+    /// The Studio's Apply button. A press is bound to the devices that were
+    /// shown, so a device replaced in between never gets the lighting.
+    pub(super) fn studio_apply(&self, name: &str, program: Option<&Program>) -> ApplyButton {
+        let targets = program.map_or_else(Vec::new, |p| self.playable_outputs(p));
+        let blocked = if self.hardware.lighting_disabled {
+            Some(
+                "Scenes are saved locally. Enable Manage device lighting in Settings to play them on devices.",
+            )
+        } else if program.is_some() && targets.is_empty() {
+            Some("No compatible lighting zones")
+        } else {
+            None
+        };
+        ApplyButton {
+            scope: self.scene_command_scope(targets.iter().copied()).with((
+                "studio-apply",
+                name,
+                &targets,
+            )),
+            ready: self.scene_ready() && !targets.is_empty(),
+            blocked,
+            targets,
+        }
+    }
+
     pub(super) fn scene_play_controls(
         &mut self,
         ui: &mut Ui,
@@ -1096,15 +1133,7 @@ impl App {
             );
             return;
         }
-        let targets: Vec<_> = self
-            .scene_outputs()
-            .into_iter()
-            .filter(|&t| {
-                self.can_play_target(t)
-                    && self.scene_route(t).is_some()
-                    && self.scene_supported(program, t)
-            })
-            .collect();
+        let targets = self.playable_outputs(program);
         // Live targets remain stoppable even if the new draft is incompatible.
         let displayed: BTreeSet<_> = targets
             .iter()
@@ -1274,6 +1303,25 @@ impl App {
                 false,
             );
         }
+    }
+}
+
+pub(super) struct ApplyButton {
+    scope: Id,
+    ready: bool,
+    blocked: Option<&'static str>,
+    pub(super) targets: Vec<Output>,
+}
+impl ApplyButton {
+    pub(super) fn show(&self, ui: &mut Ui) -> bool {
+        ui.push_id(self.scope, |ui| {
+            let button = ui.scope(|ui| primary(ui, tr("Apply"), self.ready));
+            if let Some(reason) = self.blocked {
+                button.response.on_hover_text(tr(reason));
+            }
+            button.inner
+        })
+        .inner
     }
 }
 
