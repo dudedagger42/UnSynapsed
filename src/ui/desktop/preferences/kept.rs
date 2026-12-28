@@ -16,6 +16,8 @@ const MAPS: &[&str] = &[
     EXTENSION,
     "startup_lighting",
     "games",
+    "stand",
+    "hue",
     "local_playback",
     "media_rows",
     "active_profiles",
@@ -25,16 +27,27 @@ const MAPS: &[&str] = &[
     "tested_switches",
 ];
 const LISTS: &[&str] = &["global", "speaker_pairs", "mouse_settings"];
+// These only make sense as a whole. Shortcuts name a mixer preset.
+const WHOLE: &[&str] = &["mixer", "calibrations"];
+
+/// Where a kept item goes once something newer is saved in its place. No
+/// version reads this key, and every version writes it back.
+const REPLACED: &str = "set_aside_v1";
+
+/// The Firefly Hard Edition. Test builds before 0.5 numbered its lights 0 to
+/// 14. Two of those numbers now belong to other lights.
+const MAT: u16 = 0x0c00;
 
 #[derive(Clone, Default, PartialEq, Eq)]
 pub(super) struct Kept {
     maps: BTreeMap<String, BTreeMap<String, Value>>,
     lists: BTreeMap<String, Vec<Value>>,
+    whole: BTreeMap<String, Value>,
 }
 
 impl Kept {
     pub(super) fn is_empty(&self) -> bool {
-        self.maps.is_empty() && self.lists.is_empty()
+        self.maps.is_empty() && self.lists.is_empty() && self.whole.is_empty()
     }
 
     pub(super) fn names_scene(&self, name: &str) -> bool {
@@ -43,6 +56,34 @@ impl Kept {
                 .get(*section)
                 .is_some_and(|m| m.contains_key(name))
         })
+    }
+
+    /// Does a waiting game, shortcut or approval start a scene of this name?
+    /// It must not attach to another scene once it works again.
+    pub(super) fn links_scene(&self, name: &str) -> bool {
+        let items = |section: &str| self.maps.get(section).into_iter().flat_map(|m| m.values());
+        items("games").any(|game| mentions(&game["scenes"], name))
+            || items("startup_lighting").any(|item| item["name"] == name)
+            || items("stand")
+                .chain(items("hue"))
+                .any(|item| mentions(item, name))
+            || self
+                .lists
+                .get("global")
+                .is_some_and(|links| links.iter().any(|link| mentions(&link["action"], name)))
+    }
+
+    /// Waiting Studio scenes that aren't partly playable under their name.
+    pub(super) fn studio_count(&self, playable: &BTreeMap<String, Timeline>) -> usize {
+        self.studio()
+            .map(|(name, _)| name)
+            .filter(|name| !playable.contains_key(*name))
+            .collect::<BTreeSet<_>>()
+            .len()
+    }
+
+    pub(super) fn scene_count(&self, playable: &BTreeMap<String, Timeline>) -> usize {
+        self.studio_count(playable) + self.maps.get("scenes").map_or(0, BTreeMap::len)
     }
 
     /// Studio scenes by name, as they were saved.
@@ -61,18 +102,35 @@ impl Kept {
         }
     }
 
-    /// Anything the user saved since under the same name wins.
+    /// Anything saved since in the same place wins. The kept item then moves
+    /// to a key of its own.
     pub(super) fn put_back(&self, file: &mut Value) {
         let Some(file) = file.as_object_mut() else {
             return;
         };
+        let mut replaced = Vec::new();
+        for (section, item) in &self.whole {
+            match file.get(section) {
+                None => {
+                    file.insert(section.clone(), item.clone());
+                }
+                Some(new) if new == item => {}
+                Some(_) => replaced.push((section, "", item)),
+            }
+        }
         for (section, items) in &self.maps {
             let slot = file
                 .entry(section.clone())
                 .or_insert_with(|| Value::Object(Map::new()));
             if let Some(slot) = slot.as_object_mut() {
                 for (key, item) in items {
-                    slot.entry(key.clone()).or_insert_with(|| item.clone());
+                    match slot.get(key) {
+                        None => {
+                            slot.insert(key.clone(), item.clone());
+                        }
+                        Some(new) if new == item => {}
+                        Some(_) => replaced.push((section, key.as_str(), item)),
+                    }
                 }
             }
         }
@@ -84,22 +142,67 @@ impl Kept {
                 slot.extend(items.iter().cloned());
             }
         }
+        for (section, key, item) in replaced {
+            let all = file
+                .entry(REPLACED)
+                .or_insert_with(|| Value::Array(Vec::new()));
+            let entry = serde_json::json!({"section": section, "key": key, "value": item});
+            if let Some(all) = all.as_array_mut()
+                && !all.contains(&entry)
+            {
+                all.push(entry);
+            }
+        }
     }
 }
 
+fn mentions(item: &Value, name: &str) -> bool {
+    match item {
+        Value::String(text) => text == name,
+        Value::Array(items) => items.iter().any(|item| mentions(item, name)),
+        Value::Object(items) => items.values().any(|item| mentions(item, name)),
+        _ => false,
+    }
+}
+
+/// Every selection of single lights in a saved layer, also in its parts.
+fn selections(layer: &Value) -> Vec<(Output, layout::Selection)> {
+    let read = |target: &Value, lights: &Value| {
+        let target = Output::deserialize(target).ok()?;
+        Some((target, layout::Selection::deserialize(lights).ok()?))
+    };
+    let mut all = Vec::from_iter(read(&layer["target"], &layer["pixels"]));
+    if let Some(parts) = layer["parts"].as_object() {
+        all.extend(
+            parts
+                .iter()
+                .filter_map(|(target, part)| read(&target.as_str().into(), &part["Lights"])),
+        );
+    }
+    all
+}
+
+fn layers(scene: &Value) -> impl Iterator<Item = &Value> {
+    scene["layers"].as_array().into_iter().flatten()
+}
+
+// Since 0.5 a selection on this mat is only written to the preview section, so
+// one inside a timeline with nothing but old numbers is from a test build.
+fn renumbered(target: Output, saved: &layout::Selection) -> bool {
+    target == Output::Product(MAT) && saved.layout == 0 && saved.cells.iter().all(|id| *id < 15)
+}
+
 fn reason(scene: &Value) -> String {
-    let device = scene["layers"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .find_map(|layer| {
-            let target = Output::deserialize(&layer["target"]).ok()?;
+    let device = layers(scene)
+        .flat_map(selections)
+        .find_map(|(target, saved)| {
             let Output::Product(model) = target else {
                 return None;
             };
-            let saved = layout::Selection::deserialize(&layer["pixels"]).ok()?;
-            let fits = layout::design::find(model, saved.layout)
-                .is_some_and(|map| map.individual_lights() && saved.cells.is_subset(&map.all()));
+            let fits = !renumbered(target, &saved)
+                && layout::design::find(model, saved.layout).is_some_and(|map| {
+                    map.individual_lights() && saved.cells.is_subset(&map.all())
+                });
             (!fits).then(|| output_name(target))
         });
     match device {
@@ -113,26 +216,80 @@ fn reason(scene: &Value) -> String {
 
 /// Read the file. One item this version can't use never takes the rest down.
 pub(super) fn read(bytes: &[u8]) -> Result<Preferences> {
+    let mut aside = BTreeSet::new();
+    loop {
+        let prefs = attempt(bytes, &aside)?;
+        // A scene that can't be written would block every later save.
+        let stuck: Vec<_> = prefs
+            .unwritable_previews()
+            .filter(|name| !aside.contains(*name))
+            .cloned()
+            .collect();
+        if stuck.is_empty() {
+            return Ok(prefs);
+        }
+        aside.extend(stuck);
+    }
+}
+
+fn attempt(bytes: &[u8], aside: &BTreeSet<String>) -> Result<Preferences> {
     let all = Preferences::parse(bytes, Kept::default());
-    // An effect on several devices still loads where only one is supported,
-    // but the next save would forget the others.
-    let parts = bytes.windows(7).any(|w| w == b"\"parts\"");
-    if all.is_ok() && !parts {
+    // These load, but wrongly. An effect on several devices would forget the
+    // others on the next save, and the lights of the mat got new numbers.
+    let doubtful = [&b"\"parts\""[..], &b"\"Product-0C00\""[..]]
+        .iter()
+        .any(|text| bytes.windows(text.len()).any(|w| w == *text));
+    if all.is_ok() && !doubtful && aside.is_empty() {
         return all;
     }
-    match sift(bytes) {
+    match sift(bytes, aside) {
         Some((rest, kept)) => Preferences::parse(&rest, kept),
         None => all,
     }
 }
 
-pub(super) fn has_key(bytes: &[u8], key: &str) -> bool {
-    serde_json::from_slice::<BTreeMap<String, serde::de::IgnoredAny>>(bytes)
-        .is_ok_and(|file| file.contains_key(key))
+/// Did a version without the Device lighting page write this file last? Those
+/// test builds used its number for Modules. They kept the changelog option of
+/// a newer version, but wrote it with the other unknown keys at the start.
+pub(super) fn before_device_lighting(bytes: &[u8]) -> bool {
+    struct Keys(Vec<String>);
+    impl<'de> Deserialize<'de> for Keys {
+        fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+            struct Order;
+            impl<'de> serde::de::Visitor<'de> for Order {
+                type Value = Keys;
+                fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                    f.write_str("settings")
+                }
+                fn visit_map<A: serde::de::MapAccess<'de>>(
+                    self,
+                    mut map: A,
+                ) -> std::result::Result<Keys, A::Error> {
+                    let mut keys = Vec::new();
+                    while let Some((key, _)) = map.next_entry::<String, serde::de::IgnoredAny>()? {
+                        keys.push(key);
+                    }
+                    Ok(Keys(keys))
+                }
+            }
+            d.deserialize_map(Order)
+        }
+    }
+    let Ok(Keys(keys)) = serde_json::from_slice(bytes) else {
+        return false;
+    };
+    let at = |name: &str| keys.iter().position(|key| key == name);
+    let Some(option) = at("show_changelog_after_updates") else {
+        return true;
+    };
+    // A file with items set aside is written in alphabetical order, where the
+    // schema never comes first.
+    at("schema_version") == Some(0) && at("welcome_complete").is_some_and(|own| option < own)
 }
 
-/// Split off every item that fails on its own. None if there's no such item.
-fn sift(bytes: &[u8]) -> Option<(Vec<u8>, Kept)> {
+/// Split off every item that fails on its own, and the timelines named in
+/// `aside`. None if there's no such item.
+fn sift(bytes: &[u8], aside: &BTreeSet<String>) -> Option<(Vec<u8>, Kept)> {
     let Value::Object(mut file) = serde_json::from_slice(bytes).ok()? else {
         return None;
     };
@@ -144,6 +301,14 @@ fn sift(bytes: &[u8]) -> Option<(Vec<u8>, Kept)> {
         return None;
     }
     let mut kept = Kept::default();
+    for &section in WHOLE {
+        if let Some(item) = file.get(section).cloned()
+            && !usable(&file, section, item.clone())
+        {
+            file.remove(section);
+            kept.whole.insert(section.into(), item);
+        }
+    }
     for &section in MAPS {
         let items = match file.remove(section) {
             Some(Value::Object(items)) => items,
@@ -167,8 +332,9 @@ fn sift(bytes: &[u8]) -> Option<(Vec<u8>, Kept)> {
         } else {
             BTreeSet::new()
         };
+        let away = if section == "timelines" { aside } else { &away };
         let waits = |key: &str, item: &Value| {
-            let scene = if section == EXTENSION {
+            let scene = if matches!(section, "timelines" | EXTENSION) {
                 Some(key)
             } else {
                 item["name"].as_str()
@@ -204,14 +370,18 @@ fn sift(bytes: &[u8]) -> Option<(Vec<u8>, Kept)> {
         let Some(Value::Array(items)) = file.get(section).cloned() else {
             continue;
         };
-        if usable(&file, section, Value::Array(items.clone())) {
+        // Preset numbers of a waiting mixer mean nothing in the default one.
+        let mixer = kept.whole.contains_key("mixer");
+        let unmixed = |item: &Value| mixer && !item["action"]["Mixer"].is_null();
+        if !items.iter().any(unmixed) && usable(&file, section, Value::Array(items.clone())) {
             continue;
         }
         // Two entries can also exclude each other. The first one stays.
         let mut good = Vec::new();
         for item in items {
+            let waits = unmixed(&item);
             good.push(item);
-            if !usable(&file, section, Value::Array(good.clone())) {
+            if waits || !usable(&file, section, Value::Array(good.clone())) {
                 kept.lists
                     .entry(section.into())
                     .or_default()
@@ -229,17 +399,17 @@ fn sift(bytes: &[u8]) -> Option<(Vec<u8>, Kept)> {
 /// Would these items load on their own? This runs the same checks as the whole
 /// file, so a new check in `Preferences::parse` applies here as well.
 fn usable(file: &Map<String, Value>, section: &str, items: Value) -> bool {
-    if matches!(section, "timelines" | PREVIEWS)
-        && items.as_object().is_some_and(|items| {
-            items.values().any(|item| {
-                loses_parts(if section == PREVIEWS {
-                    &item["timeline"]
-                } else {
-                    item
-                })
-            })
-        })
-    {
+    let misread = |item: &Value| match section {
+        "timelines" => {
+            loses_parts(item)
+                || layers(item)
+                    .flat_map(selections)
+                    .any(|(target, saved)| renumbered(target, &saved))
+        }
+        PREVIEWS => loses_parts(&item["timeline"]),
+        _ => false,
+    };
+    if items.as_object().is_some_and(|m| m.values().any(misread)) {
         return false;
     }
     let mut small = Map::new();
@@ -265,15 +435,10 @@ fn loses_parts(scene: &Value) -> bool {
     let Ok(written) = serde_json::to_value(read) else {
         return false;
     };
-    scene["layers"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .enumerate()
-        .any(|(n, layer)| {
-            layer["parts"].as_object().is_some_and(|p| !p.is_empty())
-                && written["layers"][n]["parts"].is_null()
-        })
+    layers(scene).enumerate().any(|(n, layer)| {
+        layer["parts"].as_object().is_some_and(|p| !p.is_empty())
+            && written["layers"][n]["parts"].is_null()
+    })
 }
 
 #[cfg(test)]

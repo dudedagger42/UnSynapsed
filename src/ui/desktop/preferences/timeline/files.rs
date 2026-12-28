@@ -236,6 +236,10 @@ impl Transfer {
                     }
                 }
             });
+            let waiting = p.kept.studio_count(&p.timelines);
+            if waiting > 0 {
+                caption(ui, format!("{} ({waiting})", tr("Skipped")));
+            }
         } else {
             ui.label(tr(
                 "Choose a .ChromaEffects file or .unsynapsed-lighting backup.",

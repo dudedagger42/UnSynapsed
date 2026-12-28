@@ -144,10 +144,17 @@ fn approvals_and_games_of_a_waiting_scene_stay_saved_but_never_start_it() -> Res
             "content": vec![7; 32]
         }
     });
+    let mut game = crate::games::Game::new_link();
+    game.scenes.insert(Output::Product(0x29f), "Keys".into());
+    file["games"] = json!({"game.exe": game});
     let prefs = decode(&file)?;
     assert!(prefs.startup_lighting.is_empty());
+    // The game stays linked, but its scene isn't there to start.
+    assert!(prefs.games.contains_key("game.exe") && prefs.scene_linked("Keys"));
+    assert!(!prefs.timelines.contains_key("Keys"));
     let written = prefs.file()?;
     assert_eq!(written["startup_lighting"], file["startup_lighting"]);
+    assert_eq!(written["games"], file["games"]);
     assert_eq!(written["timelines"], file["timelines"]);
     Ok(())
 }
@@ -204,11 +211,156 @@ fn an_unreadable_permission_or_schema_still_rejects_the_file() {
 fn the_modules_shortcut_of_test_builds_never_opens_device_lighting() -> Result<()> {
     let mut file = saved();
     assert_eq!(decode(&file)?.pages[1], MODULES);
-    // Only 0.5 and later write this option, where 19 is Device lighting.
+    // Versions with this option use 19 for Device lighting.
     file["show_changelog_after_updates"] = json!(true);
     file["pages"][2] = json!(36);
     let prefs = decode(&file)?;
     assert_eq!(prefs.pages[1], Screen::LightingSettings as usize);
     assert_eq!(prefs.file()?["pages"], file["pages"]);
+    // A newer version writes its option after the welcome. A test build that
+    // saved the same file later moved it to the start, as an unknown key.
+    let pages = r#""pages":[0,19,2,10,11,12,7,1,5]"#;
+    let option = r#""show_changelog_after_updates":true"#;
+    for (file, page) in [
+        (
+            format!(r#"{{"schema_version":1,"welcome_complete":true,{option},{pages}}}"#),
+            Screen::LightingSettings as usize,
+        ),
+        (
+            format!(r#"{{"schema_version":1,{option},"welcome_complete":true,{pages}}}"#),
+            MODULES,
+        ),
+        // Alphabetical, as this version writes a file with waiting items.
+        (
+            format!(r#"{{{pages},"schema_version":1,{option},"welcome_complete":true}}"#),
+            Screen::LightingSettings as usize,
+        ),
+    ] {
+        assert_eq!(Preferences::decode(Some(file.as_bytes()))?.pages[1], page);
+    }
+    let mut own = Preferences::default();
+    own.pages[1] = Screen::LightingSettings as usize;
+    assert!(Preferences::decode(Some(&serde_json::to_vec(&own)?))? == own);
+    Ok(())
+}
+
+#[test]
+fn old_numbers_of_the_mat_never_select_other_lights_or_block_a_save() -> Result<()> {
+    let ctx = Context::default();
+    let mut game = crate::games::Game::new_link();
+    game.scenes.insert(Output::Product(MAT), "Mat".into());
+    for cells in [vec![0], vec![6], vec![0, 6]] {
+        let lights = json!({"layout": 0, "cells": cells});
+        let mut shared = layer("Mouse", Value::Null);
+        shared.as_object_mut().unwrap().remove("pixels");
+        shared["mask"] = json!([4]);
+        shared["parts"] = json!({
+            "Mouse": {"Zones": [4]},
+            "Product-0C00": {"Lights": lights.clone()}
+        });
+        for layer in [layer("Product-0C00", lights), shared] {
+            for linked in [false, true] {
+                let mut file = saved();
+                file["timelines"] = json!({"Mat": scene(vec![layer.clone()])});
+                if linked {
+                    file["games"] = json!({"game.exe": game.clone()});
+                }
+                let dir = tempfile::tempdir()?;
+                let path = dir.path().join("desktop.json");
+                std::fs::write(&path, serde_json::to_vec(&file)?)?;
+                let mut app = App::workspace(&ctx);
+                app.test_desktop(&dir);
+                assert!(app.timelines().is_empty());
+                let mut next = app.desk.prefs.data.clone();
+                next.hide_notices = true;
+                assert!(app.store_preferences(next));
+                let written: Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+                assert_eq!(written["timelines"], file["timelines"]);
+                assert!(written.get(PREVIEWS).is_none());
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_linked_offline_preview_waits_until_its_link_is_gone() -> Result<()> {
+    let mut game = crate::games::Game::new_link();
+    game.scenes.insert(Output::Product(MAT), "Mat".into());
+    let mut file = saved();
+    let preview = layer("Product-0C00", json!({"layout": 0, "cells": [512]}));
+    file["timelines"] = json!({"Mat": scene(vec![preview]), "Mouse": playable()});
+    file["games"] = json!({"game.exe": game});
+    let prefs = decode(&file)?;
+    assert_eq!(prefs.timelines.keys().collect::<Vec<_>>(), ["Mouse"]);
+    assert_eq!(prefs.file()?["timelines"], file["timelines"]);
+    let mut next = prefs.clone();
+    next.games.clear();
+    let next = next.settled()?;
+    assert!(next.kept.is_empty() && next.timelines.contains_key("Mat"));
+    assert!(decode(&next.file()?)? == next);
+    Ok(())
+}
+
+#[test]
+fn a_replaced_item_moves_aside_in_the_file() -> Result<()> {
+    let mut file = saved();
+    file["games"] = json!({"game.exe": {"title": 5}});
+    file["tested_switches"] = json!({"unit": "all"});
+    file["mixer"] = json!("later");
+    file["global"] = json!([
+        {"chord": {"usage": 58, "mods": 0}, "action": {"Mixer": 1}, "enabled": true}
+    ]);
+    let prefs = decode(&file)?;
+    assert!(prefs.mixer == MixerBank::default() && prefs.global.is_empty());
+    assert_eq!(prefs.file()?["global"], file["global"]);
+    let mut next = prefs.clone();
+    next.games
+        .insert("game.exe".into(), crate::games::Game::new_link());
+    next.tested_switches.insert("unit".into(), [3].into());
+    next.mixer.add(false)?;
+    let next = next.settled()?;
+    assert!(next.games["game.exe"].while_focused);
+    assert!(next.tested_switches["unit"].contains(&3));
+    assert!(next.mixer != MixerBank::default());
+    let written = next.file()?;
+    let replaced = written[REPLACED].as_array().unwrap();
+    assert_eq!(replaced.len(), 3);
+    for (section, key) in [
+        ("games", "game.exe"),
+        ("tested_switches", "unit"),
+        ("mixer", ""),
+    ] {
+        let value = if key.is_empty() {
+            &file[section]
+        } else {
+            &file[section][key]
+        };
+        let entry = json!({"section": section, "key": key, "value": value});
+        assert!(replaced.contains(&entry), "{section}");
+    }
+    // Another start and save neither loses nor repeats them.
+    let again = decode(&written)?;
+    assert!(again == next);
+    assert_eq!(again.file()?[REPLACED], written[REPLACED]);
+    Ok(())
+}
+
+#[test]
+fn names_in_waiting_links_stay_reserved() -> Result<()> {
+    let mut file = saved();
+    file["games"] = json!({"game.exe": {"title": 5, "scenes": {"Mouse": "Raid"}}});
+    file["global"] = json!([
+        {"chord": {"usage": 0, "mods": 0}, "action": {"Room": {"Specific": "Rain"}}, "enabled": true}
+    ]);
+    file["hue"] = json!({"bridge": {"areas": {"1": {"scene": {"Studio": "Party"}, "level": "x"}}}});
+    let prefs = decode(&file)?;
+    assert!(prefs.games.is_empty() && prefs.global.is_empty() && prefs.hue.empty());
+    for name in ["Raid", "Rain", "Party"] {
+        assert!(prefs.scene_name_taken(name), "{name}");
+        assert!(!prefs.scene_linked(name), "{name}");
+    }
+    assert!(!prefs.scene_name_taken("Free"));
+    assert_eq!(prefs.kept.scene_count(&prefs.timelines), 2);
     Ok(())
 }
