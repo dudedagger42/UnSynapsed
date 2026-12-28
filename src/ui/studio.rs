@@ -823,6 +823,7 @@ impl App {
         }
         for t in self.playable_outputs(program) {
             if let Some(route) = self.scene_route(t)
+                && !leaving.contains(&t)
                 && !self.studio.ended.contains(&t)
                 && self.studio.running(t).is_some_and(|(_, run)| run.game)
             {
