@@ -13,6 +13,7 @@ const MAPS: &[&str] = &[
     "scenes",
     "timelines",
     PREVIEWS,
+    PARTS,
     EXTENSION,
     "startup_lighting",
     "games",
@@ -29,6 +30,9 @@ const MAPS: &[&str] = &[
 const LISTS: &[&str] = &["global", "speaker_pairs", "mouse_settings"];
 // These only make sense as a whole. Shortcuts name a mixer preset.
 const WHOLE: &[&str] = &["mixer", "calibrations"];
+
+/// Lights on several devices, which newer versions also store by scene name.
+const PARTS: &str = "studio_parts_v1";
 
 /// Where a kept item goes once something newer is saved in its place. No
 /// version reads this key, and every version writes it back.
@@ -320,7 +324,7 @@ fn sift(bytes: &[u8], aside: &BTreeSet<String>) -> Option<(Vec<u8>, Kept)> {
         };
         // Options and start-up approvals belong to a scene. Loading them
         // without it would drop them on the next save.
-        let away: BTreeSet<String> = if matches!(section, EXTENSION | "startup_lighting") {
+        let away: BTreeSet<String> = if matches!(section, PARTS | EXTENSION | "startup_lighting") {
             kept.studio()
                 .map(|(name, _)| name)
                 .filter(|name| {
@@ -334,7 +338,7 @@ fn sift(bytes: &[u8], aside: &BTreeSet<String>) -> Option<(Vec<u8>, Kept)> {
         };
         let away = if section == "timelines" { aside } else { &away };
         let waits = |key: &str, item: &Value| {
-            let scene = if matches!(section, "timelines" | EXTENSION) {
+            let scene = if matches!(section, "timelines" | PARTS | EXTENSION) {
                 Some(key)
             } else {
                 item["name"].as_str()
@@ -415,7 +419,7 @@ fn usable(file: &Map<String, Value>, section: &str, items: Value) -> bool {
     let mut small = Map::new();
     let related = match section {
         "timelines" => Some("scenes"),
-        EXTENSION => Some("timelines"),
+        PARTS | EXTENSION => Some("timelines"),
         "global" => Some("mixer"),
         _ => None,
     };

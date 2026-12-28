@@ -127,10 +127,12 @@ fn effects_on_several_devices_never_lose_a_device() -> Result<()> {
     zones["parts"] = json!({"Mouse": {"Zones": [4]}, "Dock": {"Zones": [1]}});
     let mut file = saved();
     file["timelines"] = json!({"Keys": scene(vec![keys]), "Zones": scene(vec![zones])});
+    file[PARTS] = json!({"Keys": {"scene": vec![0; 32], "layers": {}}});
     let prefs = decode(&file)?;
     assert!(!prefs.timelines.contains_key("Keys"));
     // Playable only in a version that keeps both devices.
     assert_eq!(prefs.file()?["timelines"], file["timelines"]);
+    assert_eq!(prefs.file()?[PARTS]["Keys"], file[PARTS]["Keys"]);
     assert!(decode(&prefs.file()?)? == prefs);
     Ok(())
 }
