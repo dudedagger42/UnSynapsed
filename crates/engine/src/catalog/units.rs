@@ -374,7 +374,7 @@ fn physical() -> Result<Vec<Unit>> {
             continue;
         };
         if let Ok(node) = Node::locate(&id)
-            && let Ok(container) = node.container()
+            && let Ok(container) = node.unit(pid)
             && let Ok(arrival) = node.arrival()
         {
             list.push(Unit::new(pid, &container, arrival));
@@ -394,15 +394,16 @@ fn windows_unit(pid: u16, container: [u8; 16]) -> Option<Unit> {
 
 #[cfg(windows)]
 pub(super) fn usb_hid_unit(d: &hidapi::DeviceInfo) -> Option<Unit> {
+    let pid = d.product_id();
     windows_unit(
-        d.product_id(),
-        super::devnode::interface_container(d.path().to_str().ok()?).ok()?,
+        pid,
+        super::devnode::interface_unit(pid, d.path().to_str().ok()?).ok()?,
     )
 }
 #[cfg(windows)]
 pub(crate) fn matches_input(pid: u16, path: &str, token: [u8; 24]) -> bool {
     token == [0; 24]
-        || super::devnode::interface_container(path)
+        || super::devnode::interface_unit(pid, path)
             .ok()
             .and_then(|c| windows_unit(pid, c))
             .is_some_and(|u| u.token() == token)
@@ -410,10 +411,7 @@ pub(crate) fn matches_input(pid: u16, path: &str, token: [u8; 24]) -> bool {
 #[cfg(windows)]
 pub fn node(pid: u16, id: &str) -> bool {
     accepts(pid, || {
-        windows_unit(
-            pid,
-            super::devnode::Node::locate(id).ok()?.container().ok()?,
-        )
+        windows_unit(pid, super::devnode::Node::locate(id).ok()?.unit(pid).ok()?)
     })
 }
 

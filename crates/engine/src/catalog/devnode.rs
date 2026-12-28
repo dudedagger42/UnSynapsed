@@ -16,6 +16,19 @@ use windows_sys::Win32::{
     Foundation::DEVPROPKEY,
 };
 
+/// Windows gives this container to everything built into the computer, such as
+/// a laptop's own keyboard.
+const BUILT_IN: [u8; 16] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255,
+];
+/// Laptops whose own keyboard may be told apart by its product ID alone.
+fn built_in(pid: u16) -> bool {
+    pid == 0x029f
+}
+
+pub(super) fn interface_unit(pid: u16, path: &str) -> Result<[u8; 16]> {
+    Node::locate(&instance_id(path)?)?.unit(pid)
+}
 pub(super) fn interface_container(path: &str) -> Result<[u8; 16]> {
     Node::locate(&instance_id(path)?)?.container()
 }
@@ -52,6 +65,14 @@ pub(super) fn instance_id(path: &str) -> Result<String> {
         "Invalid interface instance ID"
     );
     Ok(String::from_utf16(&id[..id.len() - 1])?)
+}
+
+fn physical(id: [u8; 16], built_in: bool) -> Result<[u8; 16]> {
+    ensure!(
+        id != [0; 16] && id != [255; 16] && (built_in || id != BUILT_IN),
+        "Missing physical device identity"
+    );
+    Ok(id)
 }
 
 fn property_size(
@@ -158,17 +179,16 @@ impl Node {
         Ok(u64::from_le_bytes(date))
     }
     pub(super) fn container(&self) -> Result<[u8; 16]> {
+        physical(self.container_id()?, false)
+    }
+    /// The container that tells this product's units apart. The keyboard of a
+    /// known laptop has the one shared by all built-in devices.
+    pub(super) fn unit(&self, pid: u16) -> Result<[u8; 16]> {
+        physical(self.container_id()?, built_in(pid))
+    }
+    fn container_id(&self) -> Result<[u8; 16]> {
         let (id, n) = self.property::<16>(&DEVPKEY_Device_ContainerId, DEVPROP_TYPE_GUID)?;
-        ensure!(
-            n == 16
-                && id != [0; 16]
-                && id != [255; 16]
-                && id
-                    != [
-                        0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255
-                    ],
-            "Missing physical device identity"
-        );
+        ensure!(n == 16, "Missing physical device identity");
         Ok(id)
     }
     pub(super) fn contains(&self, key: &DEVPROPKEY, kind: u32, service: &str) -> Result<bool> {
@@ -183,6 +203,18 @@ mod tests {
     use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
         CR_ACCESS_DENIED, CR_BUFFER_SMALL,
     };
+
+    #[test]
+    fn only_the_known_laptop_keyboard_may_share_the_built_in_container() {
+        assert!(physical(BUILT_IN, built_in(0x029f)).is_ok());
+        for pid in [0x029e, 0x02b7, 0x02c6, 0x0226] {
+            assert!(physical(BUILT_IN, built_in(pid)).is_err());
+        }
+        for id in [[0; 16], [255; 16]] {
+            assert!(physical(id, true).is_err());
+        }
+        assert!(physical([7; 16], false).is_ok());
+    }
 
     #[test]
     fn only_an_absent_filter_property_is_an_empty_list() -> Result<()> {
