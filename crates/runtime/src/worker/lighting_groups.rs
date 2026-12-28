@@ -499,8 +499,15 @@ impl Session {
             self.extra.stop_power(panel.pid)?;
             self.adaptive.release(panel.pid, &mut self.panels)?;
         }
-        self.panels
-            .start_in(&group, &self.radios, arrivals, batch)?;
+        let automatic = self.automatic == Some(group.token);
+        let mut failed = if automatic {
+            self.panels
+                .start_each(&group, &self.radios, arrivals, batch)?
+        } else {
+            self.panels
+                .start_in(&group, &self.radios, arrivals, batch)?;
+            Default::default()
+        };
         if let Some(r) = request {
             let result = self
                 .link
@@ -508,11 +515,38 @@ impl Session {
                 .context("Connect the device first.")
                 .and_then(|l| self.live.preview_in(l, r, self.power.0, batch));
             if let Err(e) = result {
+                if automatic {
+                    // The other devices keep playing.
+                    let own: BTreeSet<_> = group
+                        .targets
+                        .keys()
+                        .copied()
+                        .filter(|out| out.dedicated().is_some())
+                        .collect();
+                    let products = failed.keys().copied().collect();
+                    let left = |out: &Output| !own.contains(out) && !failed.contains_key(out);
+                    let left: BTreeSet<_> = group.targets.keys().copied().filter(left).collect();
+                    let nothing = left.is_empty();
+                    self.reached = Some(Reply::SceneOutputs(group.token, left, products));
+                    self.held_lights.extend(&own);
+                    self.asleep.extend(own);
+                    return if nothing { Err(e) } else { Ok(()) };
+                }
                 self.panels.interrupt_ambient(group.token, None);
                 self.panels.lose(group.token);
                 if let Err(failure) = self.panels.stop(Some(group.token), None, None) {
                     return Err(e).context(format!("Could not restore all lights. {failure:#}"));
                 }
+                return Err(e);
+            }
+        }
+        if !failed.is_empty() {
+            let left = group.targets.keys().copied();
+            let left: BTreeSet<_> = left.filter(|out| !failed.contains_key(out)).collect();
+            let products = failed.keys().copied().collect();
+            let nothing = left.is_empty();
+            self.reached = Some(Reply::SceneOutputs(group.token, left, products));
+            if nothing && let Some((_, e)) = failed.pop_first() {
                 return Err(e);
             }
         }
@@ -529,11 +563,11 @@ impl Session {
     fn covered(&self, out: Output) -> bool {
         self.in_game(out) || out.dedicated().is_some_and(|t| self.lighting.overriding(t))
     }
-    /// The outputs `leave_held` skipped that are free again, each only once.
+    /// The outputs left out that are free or awake again, each only once.
     pub(super) fn released_lights(&mut self) -> BTreeSet<Output> {
         let (held, free) = std::mem::take(&mut self.held_lights)
             .into_iter()
-            .partition(|&out| self.covered(out));
+            .partition(|out| self.covered(*out) || self.asleep.contains(out));
         self.held_lights = held;
         free
     }
@@ -580,6 +614,8 @@ impl Session {
                     .filter(|out| group.targets.contains_key(out) && !held.contains(out))
                     .collect();
                 if !own.is_empty() && !self.dedicated_answers(&group) {
+                    self.held_lights.extend(&own);
+                    self.asleep.extend(&own);
                     held.extend(own);
                 }
                 if !held.is_empty() {
@@ -597,13 +633,14 @@ impl Session {
                     arrivals.retain(|&pid, _| {
                         route == Some(pid) || group.panels.values().any(|p| p.pid == pid)
                     });
-                    send(Reply::SceneOutputs(group.token, left));
+                    send(Reply::SceneOutputs(group.token, left, BTreeSet::new()));
                 }
+                self.automatic = Some(group.token);
                 (!group.targets.is_empty()).then_some(Job::Scene(group, arrivals))
             }
             Job::AutoStop(token, out) if self.in_game(out) => {
                 self.held_lights.insert(out);
-                send(Reply::SceneOutputs(token, BTreeSet::new()));
+                send(Reply::SceneOutputs(token, BTreeSet::new(), BTreeSet::new()));
                 None
             }
             Job::AutoStop(token, out) => Some(Job::StopScene(token, Some(out))),
@@ -1156,7 +1193,7 @@ mod tests {
         let arrivals = session.arrivals.clone();
         let told = std::cell::RefCell::new(Vec::new());
         let send = |r: Reply| {
-            if let Reply::SceneOutputs(token, left) = r {
+            if let Reply::SceneOutputs(token, left, _) = r {
                 told.borrow_mut().push((token, left));
             }
         };
@@ -1244,14 +1281,14 @@ mod tests {
         session.link = Some(link);
 
         // One edit in the Studio, as the worker's loop takes it.
-        let edit = |session: &mut Session, token: u64| {
+        let group = |session: &Session, token: u64| {
             let light = crate::studio::Program::Preset(Light {
                 effect: 1,
                 level: 40,
                 rgb: [token as u8; 3],
                 ..Default::default()
             });
-            let group = Group {
+            Group {
                 token,
                 targets: [Output::Mouse, Output::Dock, out]
                     .map(|t| (t, light.clone()))
@@ -1260,19 +1297,29 @@ mod tests {
                 panels: [(pid, panel.clone())].into(),
                 start: Instant::now(),
                 ..base.clone()
-            };
-            let arrivals = session.arrivals.clone();
-            let job = session.leave_held(Job::AutoScene(group, arrivals), &|_| ());
+            }
+        };
+        let edit = |session: &mut Session, token: u64| {
+            let job = Job::AutoScene(group(session, token), session.arrivals.clone());
+            let job = session.leave_held(job, &|_| ());
             job.expect("the keyboard is awake")
         };
-        let play = |session: &mut Session, job: Job| -> Result<()> {
+        let told = std::cell::RefCell::new(None);
+        let send = |r: Reply| {
+            if let Reply::SceneOutputs(_, left, failed) = r {
+                told.replace(Some((left, failed)));
+            }
+        };
+        let play_on = |session: &mut Session, job: Job, link: Link| -> Result<()> {
             session.before_lighting_change(&job)?;
-            let reply = with_control_links(vec![keys.link()], || session.dispatch(job))?;
-            let Reply::Scene(result) = reply else {
+            let (reply, ..) =
+                with_control_links(vec![link], || session.dispatch_editor(job, &send));
+            let Reply::Scene(result) = reply? else {
                 panic!("the answer to a scene");
             };
             result.map_err(anyhow::Error::msg)
         };
+        let play = |session: &mut Session, job: Job| play_on(session, job, keys.link());
         let all = |token| BTreeMap::from([Output::Mouse, Output::Dock, out].map(|t| (t, token)));
         let first = edit(&mut session, 1);
         play(&mut session, first)?;
@@ -1293,23 +1340,52 @@ mod tests {
             assert!(session.lost_scenes().is_empty());
         }
 
-        // Awake again, it gets the next edit.
+        // Awake again, the next poll offers it what it missed.
+        session.tick();
+        assert!(session.released_lights().is_empty());
         asleep.set(false);
+        session.tick();
+        let own = BTreeSet::from([Output::Mouse, Output::Dock]);
+        assert_eq!(session.released_lights(), own);
         let next = edit(&mut session, 4);
         play(&mut session, next)?;
         assert_eq!((session.scene_tokens(), keys.rgb()), (all(4), [4; 3]));
 
-        // It falls asleep right after the check. The keyboard's scene ends
-        // with the failed start, but nobody stopped it.
+        // It falls asleep right after the check. The keyboard keeps the edit.
         let next = edit(&mut session, 5);
         asleep.set(true);
-        assert!(play(&mut session, next).is_err());
+        assert!(told.take().is_none());
+        play(&mut session, next)?;
+        assert_eq!((session.scene_tokens()[&out], keys.rgb()), (5, [5; 3]));
+        assert_eq!(told.take(), Some(([out].into(), BTreeSet::new())));
+        session.lost_scenes();
+        asleep.set(false);
+        session.tick();
+        assert_eq!(session.released_lights(), own);
+
+        // The keyboard sleeps instead. The mouse and its dock still get it.
+        let next = edit(&mut session, 6);
+        let mut link = keys.link();
+        link.io = Box::new(Sleepy(link.io, Rc::new(Cell::new(true))));
+        play_on(&mut session, next, link)?;
+        assert_eq!(told.take(), Some((own, [out].into())));
+        assert_eq!(session.scene_tokens()[&Output::Mouse], 6);
+        assert_eq!(session.scene_tokens()[&out], 5, "it still has the last one");
+        let next = edit(&mut session, 7);
+        play(&mut session, next)?;
+        assert_eq!((session.scene_tokens(), keys.rgb()), (all(7), [7; 3]));
+
+        // A press that fails halfway ends the scene on every device, but
+        // nobody stopped it.
+        let press = Job::Scene(group(&session, 8), session.arrivals.clone());
+        asleep.set(true);
+        assert!(play(&mut session, press).is_err());
         assert!(!session.scene_tokens().contains_key(&out));
         assert_eq!(session.lost_scenes(), [out].into());
         assert_eq!(keys.rgb(), before);
-        let next = edit(&mut session, 6);
+        let next = edit(&mut session, 9);
         play(&mut session, next)?;
-        assert_eq!((session.scene_tokens()[&out], keys.rgb()), (6, [6; 3]));
+        assert_eq!((session.scene_tokens()[&out], keys.rgb()), (9, [9; 3]));
         Ok(())
     }
 

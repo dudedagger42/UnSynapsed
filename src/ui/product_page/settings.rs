@@ -463,6 +463,13 @@ pub(crate) fn superseded(p: &Product, name: &str, label: &str, fast: bool) -> bo
             )
 }
 
+/// The shared cards edit live zones. The first Firefly has only its stored
+/// brightness and effects for the whole mat.
+fn zone_cards(pid: u16) -> bool {
+    use crate::catalog::scenes;
+    scenes::candidate(pid) && (scenes::frames_only(pid) || !scenes::keeps_colors(pid))
+}
+
 fn matrix_editor(pid: u16, section: &str, name: &str) -> bool {
     section == "Lighting"
         && name == "Effects"
@@ -1297,7 +1304,7 @@ impl App {
                             .iter()
                             .any(|f| f.label == "Enabled" && f.kind == "toggle"))))
                 || (g.name == "Brightness"
-                    && crate::catalog::scenes::candidate(p.pid)
+                    && zone_cards(p.pid)
                     && !power_sources::panel(p.pid, g.name)
                     && !special_brightness
                     && lighting::combined(g, has_zones)));
@@ -1484,9 +1491,7 @@ impl App {
             }
         }
         if matrix_editor(p.pid, section, g.name)
-            || (section == "Lighting"
-                && crate::catalog::scenes::candidate(p.pid)
-                && lighting::combined(g, has_zones))
+            || (section == "Lighting" && zone_cards(p.pid) && lighting::combined(g, has_zones))
         {
             if g.name == "Effects" {
                 let id = ui.id().with("lighting-effect-view");
@@ -2162,6 +2167,12 @@ pub(in crate::ui) fn experimental(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_first_firefly_keeps_its_own_brightness_and_effect_cards() {
+        assert!(!zone_cards(0x0c00) && matrix_editor(0x0c00, "Lighting", "Effects"));
+        assert!(zone_cards(0x029f) && zone_cards(0x0226) && !zone_cards(0x000e));
+    }
 
     #[test]
     fn every_keyboard_has_one_snap_tap_path_and_local_pairs_compile_without_a_layout()

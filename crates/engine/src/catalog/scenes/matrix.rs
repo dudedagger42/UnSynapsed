@@ -28,7 +28,7 @@ pub(super) struct Map {
     pub(super) frames: Result<(), FrameIssue>,
     pub(super) ports: Option<strips::Ports>,
 }
-fn edition(l: &mut Link, model: u16, tx: u8) -> Option<u8> {
+pub(super) fn edition(l: &mut Link, model: u16, tx: u8) -> Option<u8> {
     if layout::find(model, 0).is_some() {
         return Some(0);
     }
@@ -55,6 +55,7 @@ pub(crate) fn supports_edition(pid: u16, model: u16, id: u8, edition: u8) -> boo
         (0x0293, 16..=18) | (0x02b1, 2 | 10 | 16 | 18) => edition == 128,
         (0x0298, 5) => matches!((pid, edition), (0x0296, 128 | 130) | (0x0298, 128)),
         _ if edition == 0 => true,
+        (0x0c00, _) => edition == 1,
         (0x0228, 4 | 10 | 15..=18) => edition == 128,
         (0x024e, 1 | 7 | 8 | 9 | 11 | 12 | 19) => edition == 134,
         (0x0228, 2 | 5 | 8 | 9 | 11)

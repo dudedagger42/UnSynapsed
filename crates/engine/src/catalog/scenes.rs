@@ -34,6 +34,7 @@ mod port;
 mod profile;
 pub use profile::ProfileLighting;
 mod reactive;
+mod unread;
 use super::hanbo;
 use super::strips;
 use super::units::{Scope, Unit};
@@ -50,6 +51,7 @@ use std::{
     collections::BTreeMap,
     time::{Duration, Instant},
 };
+pub use unread::{frames_only, keeps_colors};
 
 mod diagnostics;
 pub use diagnostics::frame_debug;
@@ -321,6 +323,7 @@ pub fn candidate(pid: u16) -> bool {
     pid == hanbo::PID
         || pid == kraken::HUB
         || nommo::supported(pid)
+        || keeps_colors(pid)
         || addresses(pid).next().is_some()
 }
 /// Explicit recovery is available only for catalog devices with a discoverable
@@ -330,6 +333,7 @@ pub fn reset_candidate(pid: u16) -> bool {
         && pid != hanbo::PID
         && pid != kraken::HUB
         && !nommo::supported(pid)
+        && !keeps_colors(pid)
 }
 
 /// Recover a live Custom Frame mode (or select Static explicitly). Never
@@ -453,7 +457,8 @@ fn open(pid: u16, routes: &radio::Routes) -> Result<Link> {
 impl Panel {
     #[cfg(feature = "test-support")]
     pub fn static_sample(pid: u16, id: u8) -> Self {
-        let region = Region::new(addresses(pid).next().unwrap(), id, 2);
+        let tx = addresses(pid).next().or(unread::transaction(pid));
+        let region = Region::new(tx.unwrap(), id, 2);
         Self {
             pid,
             receiver: None,
@@ -516,6 +521,9 @@ impl Panel {
         }
         if nommo::supported(pid) {
             return nommo::probe(&mut l, routes);
+        }
+        if keeps_colors(pid) {
+            return unread::probe(&mut l, routes);
         }
         Ok(Self::capture(&mut l, routes)?.0)
     }
@@ -718,7 +726,11 @@ impl Panel {
         if crate::studio::quick::handles(self.pid) || self.frame_check().is_err() {
             return None;
         }
-        let native = super::presets::from_preferences(&get).ok().flatten();
+        // An effect that the device only acknowledges is no alternative.
+        let native = super::presets::from_preferences(&get)
+            .ok()
+            .flatten()
+            .filter(|_| !frames_only(self.pid));
         if native.is_some_and(|v| {
             self.zones
                 .values()
@@ -1002,6 +1014,7 @@ struct Player {
     shared_argb_ports: Option<strips::Ports>,
     nommo: Option<nommo::Stream>,
     kraken: Option<kraken::Stream>,
+    unread: Option<unread::Stream>,
     game: Option<game::Layer>,
 }
 // The verified long-frame USB ARGB path can request a shorter interval
@@ -1187,6 +1200,7 @@ impl Player {
         program: Program,
         prior: Option<&Self>,
     ) -> Result<Self> {
+        let mut unread = None;
         let (mut fresh, key, original, nommo, kraken) = if link.pid == kraken::HUB {
             ensure!(group.token != 0, "Unexpected headset lighting target");
             let (panel, stream) = kraken::prepare(&mut link, routes, prior)?;
@@ -1194,6 +1208,10 @@ impl Player {
         } else if nommo::supported(link.pid) {
             let (panel, stream) = nommo::prepare(&mut link, routes, prior)?;
             (panel, Profile(None), BTreeMap::new(), Some(stream), None)
+        } else if keeps_colors(link.pid) {
+            let (panel, stream) = unread::prepare(&mut link, routes, prior, group.token)?;
+            unread = Some(stream);
+            (panel, Profile(None), BTreeMap::new(), None, None)
         } else {
             let (panel, key, original) = Panel::capture_playing(
                 &mut link,
@@ -1218,9 +1236,9 @@ impl Player {
         if let Some(old) = prior {
             old.check_previous(&fresh, &key, &original)?;
         }
-        // The speaker and headset targets have dedicated frame protocols.
+        // These targets have dedicated frame protocols.
         // Never let the generic zone player own those regions.
-        let stream = if nommo.is_some() || kraken.is_some() {
+        let stream = if nommo.is_some() || kraken.is_some() || unread.is_some() {
             fresh.zones.clear();
             None
         } else {
@@ -1287,6 +1305,7 @@ impl Player {
             shared_argb_ports,
             nommo,
             kraken,
+            unread,
             game: None,
             verified: Instant::now(),
             scale: 100,
@@ -1349,6 +1368,10 @@ impl Player {
                 self.scale,
             )?;
             return s.show(&mut self.link, &rgb, full);
+        }
+        if let Some(s) = &mut self.unread {
+            let image = s.render(&self.program, self.start.elapsed(), peak, self.scale)?;
+            return s.show(&mut self.link, image, full);
         }
         let elapsed = self.start.elapsed().as_millis();
         if let (Some(stream), Program::Layers(t)) = (&mut self.stream, &self.program) {
@@ -1432,7 +1455,8 @@ impl Player {
         }
         #[cfg(target_os = "linux")]
         self.ambient.interrupt();
-        if management::revoked() {
+        // Nothing is known about the colors before the scene.
+        if management::revoked() || self.unread.is_some() {
             return Ok(());
         }
         self.key.check(&mut self.link, true)?;
@@ -1641,6 +1665,8 @@ pub struct Bank(
     /// Scenes that ended because the device didn't answer.
     std::collections::BTreeSet<Output>,
 );
+/// The devices an automatic start left out, and why.
+pub type Failed = BTreeMap<Output, anyhow::Error>;
 impl Bank {
     /// The scenes that ended without anyone asking since the last call.
     pub fn take_lost(&mut self) -> std::collections::BTreeSet<Output> {
@@ -1757,6 +1783,9 @@ impl Bank {
         if player.kraken.is_some() {
             return kraken::probe(&mut player.link, routes);
         }
+        if player.unread.is_some() {
+            return unread::probe(&mut player.link, routes);
+        }
         let follow_levels = player.follows_frame_levels();
         let (panel, key, frames) = Panel::capture_playing(
             &mut player.link,
@@ -1833,6 +1862,8 @@ impl Bank {
             // Only a game override replaces its timeline.
             if p.game.is_some() {
                 Some(crate::live_effects::FRAME)
+            } else if p.unread.is_some() {
+                Some(unread::Stream::interval(&p.program))
             } else if p.nommo.is_some()
                 || p.kraken.is_some()
                 || p.stream.is_some()
@@ -1864,7 +1895,11 @@ impl Bank {
         FrameDeadline::native(
             earliest,
             self.0.values().map(|player| {
-                if player.game.is_some() || player.nommo.is_some() || player.kraken.is_some() {
+                if player.game.is_some()
+                    || player.nommo.is_some()
+                    || player.kraken.is_some()
+                    || player.unread.is_some()
+                {
                     return None;
                 }
                 Some((
@@ -1880,6 +1915,7 @@ impl Bank {
                 p.game.is_some()
                     || p.nommo.is_some()
                     || p.kraken.is_some()
+                    || p.unread.is_some()
                     || p.stream.is_some()
                     || matches!(&p.program, Program::Layers(t) if !t.reactive())
             })
@@ -1940,6 +1976,83 @@ impl Bank {
         arrivals: &BTreeMap<u16, Unit>,
         batch: &mut AmbientBatch,
     ) -> Result<()> {
+        self.start_checked(group, routes, arrivals, batch, None)
+    }
+    /// A start that nobody pressed. A device that fails, for example because
+    /// it's asleep, is left out and returned, and the others still play.
+    pub fn start_each(
+        &mut self,
+        group: &Group,
+        routes: &radio::Routes,
+        arrivals: &BTreeMap<u16, Unit>,
+        batch: &mut AmbientBatch,
+    ) -> Result<Failed> {
+        let mut failed = Failed::new();
+        self.start_checked(group, routes, arrivals, batch, Some(&mut failed))?;
+        Ok(failed)
+    }
+    fn prepare_player(
+        &self,
+        target: Output,
+        program: &Program,
+        group: &Group,
+        routes: &radio::Routes,
+        arrivals: &BTreeMap<u16, Unit>,
+    ) -> Result<Player> {
+        let Output::Product(model) = target else {
+            bail!("The lighting target changed.")
+        };
+        let panel = group.panels.get(&model).context("Inspect lighting first")?;
+        // A grouped preview may open several transports. Pin each one
+        // to its own physical arrival, including any input stream.
+        let unit = *arrivals
+            .get(&panel.pid)
+            .context("Refresh the lighting device.")?;
+        let prior = self.0.get(&target);
+        ensure!(
+            PRODUCTS.get(&panel.pid).is_some_and(|p| p.model == model)
+                && prior.map(|p| p.token) == group.replacing.get(&target).copied()
+                && prior.is_none_or(|p| p.token != group.token),
+            "The lighting target changed."
+        );
+        let mut selected = program.clone();
+        self.prepare_dock(panel.pid, &mut selected)?;
+        Scope::Device(unit).run(|| {
+            Player::prepare(
+                open(panel.pid, routes)?,
+                routes,
+                panel,
+                group,
+                selected,
+                prior,
+            )
+        })
+    }
+    fn prepare_cooler(
+        &self,
+        program: &Program,
+        group: &Group,
+        arrivals: &BTreeMap<u16, Unit>,
+    ) -> Result<cooler::Cooler> {
+        let panel = group
+            .panels
+            .get(&hanbo::PID)
+            .context("Inspect lighting first")?;
+        let unit = *arrivals
+            .get(&panel.pid)
+            .context("Refresh the lighting device.")?;
+        Scope::Device(unit)
+            .run(|| cooler::Cooler::prepare(self.1.as_deref(), panel, group, program))
+    }
+    /// With `failed`, a device that can't start doesn't stop the others.
+    fn start_checked(
+        &mut self,
+        group: &Group,
+        routes: &radio::Routes,
+        arrivals: &BTreeMap<u16, Unit>,
+        batch: &mut AmbientBatch,
+        mut failed: Option<&mut Failed>,
+    ) -> Result<()> {
         ensure!(
             group.token != 0 && !group.targets.is_empty(),
             "No lighting destination"
@@ -1964,42 +2077,25 @@ impl Bank {
         let mut lights = None;
         for (&target, program) in &group.targets {
             require_management()?;
-            let Output::Product(model) = target else {
-                continue;
-            };
-            let panel = group.panels.get(&model).context("Inspect lighting first")?;
-            // A grouped preview may open several transports. Pin each one
-            // to its own physical arrival, including any input stream.
-            let unit = *arrivals
-                .get(&panel.pid)
-                .context("Refresh the lighting device.")?;
-            let scope = Scope::Device(unit);
-            if target == cooler::TARGET {
-                lights = Some(Box::new(scope.run(|| {
-                    cooler::Cooler::prepare(self.1.as_deref(), panel, group, program)
-                })?));
+            if target.dedicated().is_some() {
                 continue;
             }
-            let prior = self.0.get(&target);
-            ensure!(
-                PRODUCTS.get(&panel.pid).is_some_and(|p| p.model == model)
-                    && prior.map(|p| p.token) == group.replacing.get(&target).copied()
-                    && prior.is_none_or(|p| p.token != group.token),
-                "The lighting target changed."
-            );
-            let mut selected = program.clone();
-            self.prepare_dock(panel.pid, &mut selected)?;
-            let p = scope.run(|| {
-                Player::prepare(
-                    open(panel.pid, routes)?,
-                    routes,
-                    panel,
-                    group,
-                    selected,
-                    prior,
-                )
-            })?;
-            next.insert(target, p);
+            let prepared = if target == cooler::TARGET {
+                self.prepare_cooler(program, group, arrivals)
+                    .map(|scene| lights = Some(Box::new(scene)))
+            } else {
+                self.prepare_player(target, program, group, routes, arrivals)
+                    .map(|player| {
+                        next.insert(target, player);
+                    })
+            };
+            if let Err(e) = prepared {
+                let Some(failed) = failed.as_deref_mut() else {
+                    return Err(e);
+                };
+                require_management()?;
+                failed.insert(target, e);
+            }
         }
         for (t, mut player) in next {
             require_management()?;
@@ -2021,6 +2117,15 @@ impl Bank {
                 // Revocation transfers ownership without restoring the
                 // old colors. The worker relinquishes all remaining players.
                 require_management()?;
+                if let Some(failed) = failed.as_deref_mut() {
+                    if !crate::live_effects::displaced(&e) {
+                        self.3.insert(t);
+                    }
+                    // A device that doesn't answer can't be restored either.
+                    let _ = player.restore();
+                    failed.insert(t, e);
+                    continue;
+                }
                 self.failed_start(group.token, t, &e);
                 let own = player.restore();
                 let others = self.stop(Some(group.token), None, None);
@@ -2044,6 +2149,17 @@ impl Bank {
         if let Some(mut scene) = lights {
             require_management()?;
             if let Err(err) = scene.activate(self.1.as_deref_mut()) {
+                if let Some(failed) = failed {
+                    if !crate::live_effects::displaced(&err) {
+                        self.3.insert(cooler::TARGET);
+                    }
+                    if let Some(mut old) = self.1.take() {
+                        let _ = old.stop();
+                    }
+                    let _ = scene.stop();
+                    failed.insert(cooler::TARGET, err);
+                    return Ok(());
+                }
                 self.failed_start(group.token, cooler::TARGET, &err);
                 let before = self.1.take().map(|mut v| v.stop()).transpose();
                 let failed = scene.stop();
@@ -2523,6 +2639,7 @@ mod tests {
             shared_argb_ports: panel.map.as_ref().and_then(|m| m.ports),
             nommo: None,
             kraken: None,
+            unread: None,
             game: None,
         };
         // An external mode must not be overwritten during Stop.
@@ -2749,6 +2866,7 @@ mod frame_quick_tests {
             shared_argb_ports: None,
             nommo: None,
             kraken: None,
+            unread: None,
             game: None,
         };
         let mut bank = Bank::default();

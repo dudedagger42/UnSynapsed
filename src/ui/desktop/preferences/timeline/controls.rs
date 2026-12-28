@@ -656,6 +656,7 @@ impl App {
             auto: &mut auto,
             live: self.scenes_running(),
             can_stop: self.scene_ready(),
+            after: self.after_stop(),
         };
         let prefs = &mut self.desk.prefs;
         let (asks, original) = prefs.studio.shell(ui, &prefs.data, Some(power));

@@ -706,6 +706,10 @@ fn frame_quick_startup_restores_only_the_approved_profile_and_connection() {
     app.remember_frame_quick_startup(target, &expected);
     assert_eq!(app.startup_lighting().get(&target), Some(&approval));
     assert!(app.studio.startup.is_empty());
+    // The Blade 16 can't go back to its earlier color, so it never opts in.
+    let blade = Output::Product(0x029f);
+    app.remember_frame_quick_startup(blade, &expected);
+    assert!(!app.startup_lighting().contains_key(&blade));
 
     let mut reboot = App::workspace(&ctx);
     reboot.test_desktop(&dir);

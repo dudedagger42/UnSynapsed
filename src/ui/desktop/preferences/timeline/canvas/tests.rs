@@ -172,7 +172,7 @@ fn move_uses_the_connected_edition_and_keeps_offline_defaults_offline() {
 #[test]
 fn legacy_visual_maps_stay_editable_without_offering_live_checks() {
     let ctx = Context::default();
-    for (model, id) in [(0x0221, 1), (0x005c, 0), (0x0c00, 0)] {
+    for (model, id) in [(0x0221, 1), (0x005c, 0)] {
         let target = Output::Product(model);
         let map = layout::design::find(model, id).unwrap();
         let mut editor = Editor::default();
@@ -614,7 +614,7 @@ fn effects_can_be_dragged_to_the_selection_the_device_or_a_layer() {
 }
 #[test]
 fn a_change_on_one_device_keeps_the_effect_on_the_others() {
-    let (keys, mouse) = (Output::Product(619), Output::Product(0x0c00));
+    let (keys, mouse) = (Output::Product(619), Output::Product(0x005c));
     let zones = Zones::from([
         (keys, vec![(5, "Backlight")]),
         (mouse, vec![(0, "All zones")]),
@@ -681,7 +681,7 @@ fn a_change_on_one_device_keeps_the_effect_on_the_others() {
 #[test]
 fn tools_and_clear_change_an_effect_on_everything_only_on_the_device_in_view() {
     let ctx = Context::default();
-    let (keys, mouse) = (Output::Product(619), Output::Product(0x0c00));
+    let (keys, mouse) = (Output::Product(619), Output::Product(0x005c));
     let zones = Zones::from([
         (keys, vec![(5, "Backlight")]),
         (mouse, vec![(0, "All zones")]),
@@ -734,7 +734,7 @@ fn tools_and_clear_change_an_effect_on_everything_only_on_the_device_in_view() {
 #[test]
 fn an_effect_dropped_on_a_card_lights_that_device_and_beside_them_all_devices() {
     let ctx = Context::default();
-    let (keys, mouse) = (Output::Product(0x226), Output::Product(0x0c00));
+    let (keys, mouse) = (Output::Product(0x226), Output::Product(0x005c));
     let zones = Zones::from([
         (keys, vec![(5, "Backlight")]),
         (mouse, vec![(0, "All zones")]),

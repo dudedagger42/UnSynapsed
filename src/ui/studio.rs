@@ -202,7 +202,7 @@ impl Run {
     }
 }
 /// What a device gets once the game that covers it has ended.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Held {
     /// The Studio's latest lighting, or none to get its own lighting back.
     next: Option<Run>,
@@ -211,9 +211,35 @@ struct Held {
     released: bool,
     /// The first try after the release. The device may not be ready yet.
     tried: Option<Instant>,
+    /// The worker has it. Only a start that worked takes it out.
+    sent: bool,
+    /// How often the worker got it.
+    sends: u8,
+    /// No other try before this.
+    again: Option<Instant>,
+}
+impl Held {
+    fn send(&mut self) {
+        self.tried.get_or_insert_with(Instant::now);
+        self.sent = true;
+        self.sends += 1;
+    }
+    /// The device didn't take it.
+    fn failed(&mut self) {
+        self.sent = false;
+        self.again = Some(Instant::now() + HELD_PAUSE);
+    }
+    fn given_up(&self) -> bool {
+        self.sends >= HELD_SENDS || self.tried.is_some_and(|at| at.elapsed() >= HELD_RETRY)
+    }
 }
 /// How long a free device can take to get ready for what was held.
 const HELD_RETRY: Duration = Duration::from_secs(10);
+const HELD_PAUSE: Duration = Duration::from_secs(2);
+const HELD_SENDS: u8 = 5;
+/// The first wait before a device that couldn't be read is read again. It
+/// doubles up to 16 times this.
+const PROBE_PAUSE: Duration = Duration::from_secs(15);
 enum Pending {
     Start(u64, Run),
     Stop(u64, Option<Output>, Option<Box<Run>>),
@@ -225,6 +251,8 @@ pub(super) struct State {
     battery: battery::Resume,
     panels: BTreeMap<u16, (Unit, Result<Panel, String>)>,
     probing: Option<(u16, Unit)>,
+    /// When a panel was last read without success, and how often in a row.
+    unread: BTreeMap<u16, (Instant, u32)>,
     token: u64,
     current: BTreeMap<u64, Run>,
     /// Scenes that Stop still has to end.
@@ -322,7 +350,19 @@ impl State {
             .map(|(&id, run)| (id, run))
     }
     /// Games and rules kept the other devices of an automatic start or stop.
-    pub(super) fn trim(&mut self, token: u64, left: &BTreeSet<Output>) {
+    /// The worker doesn't come back to the ones in `failed`.
+    fn trim(&mut self, token: u64, left: &BTreeSet<Output>, failed: &BTreeSet<Output>) {
+        let mut refused = |t: Output, new: Held| match self.held.get_mut(&t) {
+            Some(held) if held.sent && failed.contains(&t) => held.failed(),
+            Some(held) if held.sent => {
+                held.sent = false;
+                held.released = false;
+                held.tried = None;
+            }
+            _ => {
+                self.held.insert(t, new);
+            }
+        };
         match &mut self.pending {
             Some(Pending::Start(id, run)) if *id == token => {
                 for &t in run.targets.keys().filter(|t| !left.contains(t)) {
@@ -332,7 +372,7 @@ impl State {
                         edit: run.origin == Origin::Edit,
                         ..Held::default()
                     };
-                    self.held.insert(t, held);
+                    refused(t, held);
                 }
                 run.targets.retain(|t, _| left.contains(t));
                 run.routes.retain(|t, _| left.contains(t));
@@ -344,7 +384,7 @@ impl State {
                         edit: self.by_itself,
                         ..Held::default()
                     };
-                    self.held.insert(*t, held);
+                    refused(*t, held);
                 }
             }
             _ => {}
@@ -369,7 +409,10 @@ impl State {
     pub(super) fn tokens(&mut self, tokens: &BTreeMap<Output, u64>) {
         for (id, run) in self.current.iter().filter(|(_, run)| run.game) {
             for t in run.targets.keys().filter(|t| tokens.get(t) != Some(id)) {
-                self.held.remove(t);
+                // What follows the game may have ended its scene already.
+                if self.held.get(t).is_some_and(|held| held.sends == 0) {
+                    self.held.remove(t);
+                }
             }
         }
         self.current.retain(|&id, r| {
@@ -392,6 +435,14 @@ impl State {
         }
         for &t in run.targets.keys() {
             if run.game {
+                if let Some(held) = self.held.get_mut(&t) {
+                    // It waits for the end of this game now.
+                    *held = Held {
+                        next: held.next.take(),
+                        edit: held.edit,
+                        ..Held::default()
+                    };
+                }
                 if let Some((_, old)) = self.running(t)
                     && !old.game
                     // Capture always requires an explicit Start Ambient.
@@ -430,6 +481,7 @@ impl State {
     pub(super) fn disconnected(&mut self, pid: u16) {
         self.battery.disconnected(pid);
         self.panels.remove(&pid);
+        self.unread.remove(&pid);
         if let Some(p) = PRODUCTS.get(&pid) {
             self.forget(Output::Product(p.model), pid);
         }
@@ -451,6 +503,14 @@ impl State {
     }
     pub(super) fn refresh_panel(&mut self, pid: u16) {
         self.panels.remove(&pid);
+    }
+    /// A device that couldn't be read may have been asleep.
+    fn read_again(&self, pid: u16, held: bool) -> bool {
+        matches!(self.panels.get(&pid), Some((_, Err(_))))
+            && self.unread.get(&pid).is_some_and(|&(at, failures)| {
+                let pause = PROBE_PAUSE * 2_u32.pow(failures.saturating_sub(1).min(4));
+                at.elapsed() >= if held { HELD_PAUSE } else { pause }
+            })
     }
     pub(super) fn check_panel_slot(&mut self, pid: u16, slot: Option<&Slot>) {
         // The first explicit controls read can confirm an earlier Studio
@@ -572,20 +632,23 @@ impl App {
                 .is_some_and(|(old, _)| *old != unit)
             {
                 self.studio.refresh_panel(pid);
+                self.studio.unread.remove(&pid);
             }
+            let output = Output::Product(product.model);
+            let held = self.studio.held.get(&output).is_some_and(|h| h.released);
             let resume = self.battery_due(pid);
             if self.studio.panels.contains_key(&pid) {
                 if let Some((unit, name)) = resume {
                     self.resume_battery(unit, name);
                     return;
                 }
-                continue;
+                if !self.studio.read_again(pid, held) {
+                    continue;
+                }
             }
             if !scenes::candidate(pid) || !self.hardware.allows_lighting(pid) {
                 continue;
             }
-            let output = Output::Product(product.model);
-            let held = self.studio.held.get(&output).is_some_and(|h| h.released);
             let accessory = self.page == Screen::Product
                 && self.product.opened(pid)
                 && (wanted == Some((pid, unit))
@@ -623,6 +686,12 @@ impl App {
             && self.hardware.arrival(pid) == Some(unit)
             && self.hardware.connected.contains(&pid)
         {
+            if r.is_ok() {
+                self.studio.unread.remove(&pid);
+            } else {
+                let last = self.studio.unread.get(&pid).map_or(0, |&(_, n)| n);
+                self.studio.unread.insert(pid, (Instant::now(), last + 1));
+            }
             self.studio.panels.insert(pid, (unit, r));
         }
     }
@@ -851,14 +920,29 @@ impl App {
             self.studio.held.retain(|_, held| !held.edit);
         }
     }
-    /// Send what a game kept from a device, now that the device is free.
+    /// The worker's answer to an automatic change that skips some devices.
+    pub(super) fn scene_reached(
+        &mut self,
+        token: u64,
+        left: &BTreeSet<Output>,
+        failed: &BTreeSet<Output>,
+    ) {
+        self.studio.trim(token, left, failed);
+        for &t in failed {
+            if let Some((pid, _)) = self.scene_route(t)
+                && (crate::studio::quick::handles(pid) || !self.quick_port_playing(t, pid))
+            {
+                self.studio.refresh_panel(pid);
+            }
+        }
+    }
+    /// Send what was kept from a device, now that the device is free or awake.
+    /// It stays here until it plays, but not for long.
     pub(super) fn resume_held(&mut self, ctx: &Context) {
         self.forget_held_edits();
         let held = self.studio.held.iter().filter(|(_, held)| held.released);
-        let released: Vec<_> = held
-            .map(|(&t, held)| (t, held.edit, held.next.clone()))
-            .collect();
-        for (t, edit, next) in released {
+        let released: Vec<_> = held.map(|(&t, held)| (t, held.clone())).collect();
+        for (t, held) in released {
             if !self.scene_ready() {
                 return;
             }
@@ -869,30 +953,38 @@ impl App {
             }
             let mine = running.filter(|(_, run)| run.origin != Origin::Other);
             let stop = mine.map(|(id, _)| id);
-            if self.studio.ended.contains(&t) || next.is_none() && stop.is_none() {
+            let nothing = held.next.is_none() && stop.is_none();
+            if self.studio.ended.contains(&t) || nothing || held.given_up() {
                 self.studio.held.remove(&t);
                 continue;
             }
-            if let Some(run) = next {
+            let now = Instant::now();
+            if let Some(at) = held.again.filter(|&at| at > now) {
+                ctx.request_repaint_after(at - now);
+                continue;
+            }
+            if let Some(mut run) = held.next {
+                if run.origin == Origin::Studio {
+                    // A game may have taken the lights in the meantime.
+                    run.origin = Origin::Edit;
+                }
                 if self.can_play_target(t) && self.scene_route(t).is_some() {
                     self.play_scene(run);
                 }
             } else if let Some(id) = stop {
-                self.studio.by_itself = edit;
+                self.studio.by_itself = held.edit;
                 self.end_scene(id, Some(t), Stopper::Studio);
             }
-            if self.studio.pending.is_some() {
-                self.studio.held.remove(&t);
-                return;
-            }
+            let sent = self.studio.pending.is_some();
             let Some(held) = self.studio.held.get_mut(&t) else {
                 continue;
             };
-            if held.tried.get_or_insert_with(Instant::now).elapsed() < HELD_RETRY {
-                ctx.request_repaint_after(Duration::from_millis(250));
-            } else {
-                self.studio.held.remove(&t);
+            if sent {
+                held.send();
+                return;
             }
+            held.tried.get_or_insert(now);
+            ctx.request_repaint_after(Duration::from_millis(250));
         }
     }
     fn scene_route(&self, target: Output) -> Option<(u16, Unit)> {
@@ -1052,7 +1144,12 @@ impl App {
                         .collect();
                     self.studio.ended.extend(ended);
                 }
+                // What follows the game's scene still has to start.
+                let next = only
+                    .filter(|_| stopper == Stopper::Game)
+                    .and_then(|t| Some((t, self.studio.held.remove(&t)?)));
                 self.studio.stopped(token, only);
+                self.studio.held.extend(next);
                 if let (Some(target), Some(previous)) = (only, resume)
                     && let Some(&route) = previous.routes.get(&target)
                     && self.scene_route(target) == Some(route)
@@ -1069,6 +1166,9 @@ impl App {
             _ => {}
         }
         if let Err(e) = result {
+            for held in self.studio.held.values_mut().filter(|held| held.sent) {
+                held.failed();
+            }
             self.studio.stopping.clear();
             self.studio.leaving.clear();
             self.info(e);
@@ -1158,19 +1258,14 @@ impl App {
         // manual scene. A manual stop or an external write wins on exit.
         self.studio.requested.retain(|t, _| wanted.contains_key(t));
         if let Some((target, id)) = self.studio.retiring(&wanted) {
-            let paused = self.studio.paused.remove(&target);
             // The Studio may have moved on from what played before the game.
-            let previous = match self.studio.held.remove(&target) {
-                Some(held) => held.next.map(|run| Run {
-                    origin: Origin::Studio,
-                    ..run
-                }),
-                None => paused,
-            };
-            if let Some(previous) = previous {
+            if !self.studio.held.contains_key(&target)
+                && let Some(previous) = self.studio.paused.get(&target).cloned()
+            {
                 // A startup grant never authorizes replacing another session. Stop
                 // the game first, then run all the startup checks again.
                 if previous.startup.is_some() {
+                    self.studio.paused.remove(&target);
                     self.end_scene(id, Some(target), Stopper::Game);
                     if !wanted.contains_key(&target)
                         && let Some(Pending::Stop(_, _, resume)) = &mut self.studio.pending
@@ -1179,13 +1274,38 @@ impl App {
                     }
                     return;
                 }
-                self.play_scene(previous);
+                let held = Held {
+                    next: Some(previous),
+                    ..Held::default()
+                };
+                self.studio.held.insert(target, held);
             }
-            // If resuming isn't possible, or a queued resume failed on
+            self.studio
+                .held
+                .retain(|&t, held| t != target || held.next.is_some());
+            let next = self.studio.held.get_mut(&target).and_then(|held| {
+                held.released = true;
+                held.next.clone().filter(|_| held.sends == 0)
+            });
+            if let Some(mut run) = next
+                && self.can_play_target(target)
+                && self.scene_route(target).is_some()
+            {
+                if run.origin == Origin::Edit {
+                    run.origin = Origin::Studio;
+                }
+                self.play_scene(run);
+            }
+            if self.studio.pending.is_some() {
+                if let Some(held) = self.studio.held.get_mut(&target) {
+                    held.send();
+                }
+                return;
+            }
+            // If resuming isn't possible yet, or a queued resume failed on
             // the previous tick, release just this game's original token.
-            if self.studio.pending.is_none() {
-                self.end_scene(id, Some(target), Stopper::Game);
-            }
+            // `resume_held` tries again after that.
+            self.end_scene(id, Some(target), Stopper::Game);
             return;
         }
         let mut start = BTreeMap::new();
@@ -1462,6 +1582,42 @@ impl App {
             }
         }
     }
+    /// What Stop does to the devices that are lit now.
+    pub(super) fn after_stop(&self) -> String {
+        let lit = self.studio.current.values().flat_map(|r| r.targets.keys());
+        let (keep, back): (BTreeSet<_>, BTreeSet<_>) = lit
+            .copied()
+            .partition(|t| matches!(t, Output::Product(model) if scenes::keeps_colors(*model)));
+        let mut lines = Vec::new();
+        if !back.is_empty() || keep.is_empty() {
+            lines.push(tr("Give each device back its own lighting").to_owned());
+        }
+        lines.extend(keep.into_iter().map(|t| {
+            trf!(
+                "{0} keeps the last colors, because it can’t report earlier ones.",
+                output_name(t)
+            )
+        }));
+        lines.join("\n")
+    }
+    /// Why a connected device isn't in the Studio, or `None` while it's about
+    /// to be read.
+    fn unusable(&self, pid: u16) -> Option<&'static str> {
+        if !scenes::candidate(pid) {
+            return Some("No compatible lighting zones");
+        }
+        if self.hardware.lighting_paused(pid) {
+            return Some("Manage device lighting is off in Settings → Lighting.");
+        }
+        #[cfg(windows)]
+        if let Some(why) = crate::catalog::dynamic_lighting::blocked(&self.hardware.owners, pid) {
+            return Some(why);
+        }
+        self.hardware
+            .arrival(pid)
+            .is_none()
+            .then_some("Could not identify this device’s connection. Refresh the device list.")
+    }
     /// The devices for the Studio's list, in the order of the page.
     pub(super) fn studio_devices(&self) -> Vec<(Output, DeviceState)> {
         let mut list = BTreeMap::new();
@@ -1487,6 +1643,27 @@ impl App {
         {
             list.entry(Output::Product(p.model))
                 .or_insert(DeviceState::Checking);
+        }
+        let mut other = BTreeMap::new();
+        for &pid in &self.hardware.connected {
+            if let Some(p) = PRODUCTS.get(&pid)
+                && !p.dedicated()
+                && !self.hardware.receiver_beside_cable(pid)
+                && !list.contains_key(&Output::Product(p.model))
+            {
+                let state = match self.unusable(pid) {
+                    Some(why) => DeviceState::Unusable(why),
+                    None => DeviceState::Checking,
+                };
+                other.insert(Output::Product(p.model), (scenes::candidate(pid), state));
+            }
+        }
+        // Name a device without lights only if nothing else would be listed.
+        let empty = list.is_empty() && !other.values().any(|(lights, _)| *lights);
+        for (target, (lights, state)) in other {
+            if lights || empty {
+                list.insert(target, state);
+            }
         }
         list.into_iter().collect()
     }
@@ -1724,6 +1901,8 @@ pub(super) enum DeviceState {
     Off,
     Checking,
     Blocked(String),
+    /// Connected, but the Studio has no way to light it right now.
+    Unusable(&'static str),
 }
 pub(super) struct ApplyButton {
     scope: Id,
@@ -2295,19 +2474,68 @@ mod tests {
         }
     }
     #[test]
+    fn a_connected_device_without_a_way_to_light_it_says_why() {
+        let mut app = App::workspace(&Context::default());
+        let blade = Output::Product(0x029f);
+        let why = |app: &App| match app.studio_devices().as_slice() {
+            [] => None,
+            [(t, DeviceState::Unusable(why))] => Some((*t, *why)),
+            [(t, DeviceState::Checking)] => Some((*t, "Checking")),
+            [(t, DeviceState::Live | DeviceState::Ready)] => Some((*t, "")),
+            _ => panic!("Unexpected device list"),
+        };
+        assert_eq!(why(&app), None);
+        app.hardware.connected = vec![0x029f];
+        let (t, reason) = why(&app).unwrap();
+        assert!(t == blade && reason.contains("connection"), "{reason}");
+        let unit = Unit::new(0x029f, b"built in", 1);
+        app.hardware.arrivals.insert(0x029f, unit);
+        app.hardware.lighting_disabled = true;
+        assert!(why(&app).unwrap().1.contains("Manage device lighting"));
+        app.hardware.lighting_disabled = false;
+        assert_eq!(why(&app), Some((blade, "Checking")));
+        let panel = Panel::ambient_sample(0x029f, 5, 1, true);
+        app.studio.panels.insert(0x029f, (unit, Ok(panel)));
+        assert_eq!(why(&app), Some((blade, "")));
+        // A device without lights is named only when the list is empty.
+        app.hardware.connected.push(0x000e);
+        assert_eq!(why(&app), Some((blade, "")));
+        app.hardware.connected = vec![0x000e];
+        app.studio.panels.clear();
+        assert_eq!(
+            why(&app),
+            Some((Output::Product(0x000e), "No compatible lighting zones"))
+        );
+    }
+
+    #[test]
+    fn stop_names_the_devices_that_keep_their_last_colors() {
+        let mut app = App::workspace(&Context::default());
+        let own = tr("Give each device back its own lighting");
+        assert_eq!(app.after_stop(), own);
+        let blade = Output::Product(0x029f);
+        app.studio.started(4, run("Studio", &[blade], false));
+        assert!(!app.after_stop().contains(own));
+        assert!(app.after_stop().starts_with(output_name(blade)));
+        app.studio.started(5, run("Studio", &[Output::Dock], false));
+        let both = app.after_stop();
+        assert!(both.starts_with(own) && both.contains(output_name(blade)));
+    }
+
+    #[test]
     fn an_automatic_start_only_counts_where_the_worker_played_it() {
         let mut state = State::default();
         let both = [Output::Mouse, Output::Dock];
         state.pending = Some(Pending::Start(3, run("Studio", &both, false)));
-        state.trim(2, &BTreeSet::new());
-        state.trim(3, &[Output::Dock].into());
+        state.trim(2, &BTreeSet::new(), &BTreeSet::new());
+        state.trim(3, &[Output::Dock].into(), &BTreeSet::new());
         let Some(Pending::Start(_, left)) = state.pending.take() else {
             panic!("the start is still on its way");
         };
         assert!(left.targets.keys().eq([&Output::Dock]));
         // A game covers the scene that should end.
         state.pending = Some(Pending::Stop(3, Some(Output::Dock), None));
-        state.trim(3, &BTreeSet::new());
+        state.trim(3, &BTreeSet::new(), &BTreeSet::new());
         assert!(state.kept);
 
         // Only lighting from the Studio is the Studio's to end.
@@ -2367,7 +2595,7 @@ mod tests {
             else {
                 panic!("nothing was sent");
             };
-            app.studio.trim(id, &BTreeSet::new());
+            app.scene_reached(id, &BTreeSet::new(), &BTreeSet::new());
             finish(app);
         };
         let free = |app: &mut App| {
@@ -2452,6 +2680,119 @@ mod tests {
         assert!(app.studio.held.is_empty() && app.studio.pending.is_none());
     }
     #[test]
+    fn a_failed_start_after_a_game_is_tried_again_but_not_forever() {
+        use crate::studio::{Kind, Layer, Timeline};
+        let ctx = Context::default();
+        let mut app = App::workspace(&ctx);
+        app.test_auto_apply(true);
+        let pid = 0x28d;
+        let t = Output::Product(pid);
+        let unit = Unit::new(pid, b"keyboard", 1);
+        app.hardware.connected = vec![pid];
+        app.hardware.arrivals.insert(pid, unit);
+        let ready = |app: &mut App| {
+            app.studio
+                .test_panel(pid, unit, Panel::static_sample(pid, 5));
+        };
+        ready(&mut app);
+        let program = |level| {
+            saved_playback(&Timeline {
+                level,
+                layers: vec![Layer::new(Kind::Static, 4000)],
+                ..Default::default()
+            })
+        };
+        let answer = |app: &mut App, result: Result<(), String>| {
+            assert!(app.studio.pending.is_some());
+            app.pending = None;
+            app.scene_result(result);
+        };
+        let level = |app: &App| match &app.studio.running(t)?.1.targets[&t] {
+            Program::Layers(timeline) => Some(timeline.level),
+            _ => None,
+        };
+        // The pause between two tries is over, and the device was read again.
+        let later = |app: &mut App| {
+            ready(app);
+            app.studio.held.get_mut(&t).unwrap().again = None;
+            app.resume_held(&ctx);
+        };
+        let game = |app: &mut App| {
+            app.start_scene("Game".into(), [(t, program(10))].into(), true);
+            answer(app, Ok(()));
+        };
+        let edit = |app: &mut App, level| {
+            let title = "Studio".to_owned();
+            app.play_studio(title, &program(level), vec![], [].into(), true);
+            app.linked_lighting(&[]);
+        };
+        // The start that follows the game fails. The game's scene ends, and
+        // then the edit is sent again until it plays.
+        game(&mut app);
+        edit(&mut app, 70);
+        answer(&mut app, Err("No response".into()));
+        ready(&mut app);
+        app.linked_lighting(&[]);
+        assert!(matches!(app.studio.pending, Some(Pending::Stop(..))));
+        answer(&mut app, Ok(()));
+        app.resume_held(&ctx);
+        assert!(app.studio.pending.is_none(), "not right away");
+        later(&mut app);
+        answer(&mut app, Err("No response".into()));
+        // The worker leaves it out of a start.
+        later(&mut app);
+        let Some(Pending::Start(id, _)) = app.studio.pending else {
+            panic!("sent again");
+        };
+        app.scene_reached(id, &BTreeSet::new(), &[t].into());
+        assert!(!app.studio.panels.contains_key(&pid), "read it again");
+        answer(&mut app, Ok(()));
+        assert!(level(&app).is_none() && app.studio.held.contains_key(&t));
+        later(&mut app);
+        answer(&mut app, Ok(()));
+        assert_eq!(level(&app), Some(70));
+        assert!(app.studio.held.is_empty());
+
+        // It gives up at some point.
+        game(&mut app);
+        edit(&mut app, 80);
+        answer(&mut app, Err("No response".into()));
+        ready(&mut app);
+        app.linked_lighting(&[]);
+        answer(&mut app, Ok(()));
+        for _ in 1..HELD_SENDS {
+            later(&mut app);
+            answer(&mut app, Err("No response".into()));
+        }
+        later(&mut app);
+        assert!(app.studio.pending.is_none() && app.studio.held.is_empty());
+    }
+    #[test]
+    fn a_device_that_could_not_be_read_is_read_again_later() {
+        let ctx = Context::default();
+        let mut app = App::workspace(&ctx);
+        app.go(Screen::GamerRoom);
+        let pid = 0x28d;
+        let unit = Unit::new(pid, b"keyboard", 1);
+        app.hardware.connected = vec![pid];
+        app.hardware.arrivals.insert(pid, unit);
+        for (failures, wait) in [(1, 15), (2, 30), (3, 60)] {
+            app.poll_panels(&ctx);
+            assert_eq!(app.studio.probing, Some((pid, unit)));
+            app.pending = None;
+            app.panel_result(pid, Err("No response".into()));
+            app.poll_panels(&ctx);
+            assert_eq!(app.studio.probing, None);
+            let (at, count) = app.studio.unread.get_mut(&pid).unwrap();
+            assert_eq!(*count, failures);
+            *at = at.checked_sub(Duration::from_secs(wait)).unwrap();
+        }
+        app.poll_panels(&ctx);
+        app.pending = None;
+        app.panel_result(pid, Ok(Panel::static_sample(pid, 5)));
+        assert!(app.studio.unread.is_empty());
+    }
+    #[test]
     fn switching_auto_apply_off_drops_its_waiting_edits() {
         use crate::studio::{Kind, Layer, Timeline};
         let ctx = Context::default();
@@ -2496,7 +2837,7 @@ mod tests {
         let Some(Pending::Start(id, _)) = app.studio.pending else {
             panic!("the edit was sent");
         };
-        app.studio.trim(id, &BTreeSet::new());
+        app.scene_reached(id, &BTreeSet::new(), &BTreeSet::new());
         finish(&mut app);
         app.test_auto_apply(false);
         app.studio.release(&[t].into());
@@ -2521,6 +2862,19 @@ mod tests {
             finish(&mut app);
             assert_eq!(level(&app), Some(60));
         }
+
+        // What Auto apply was already playing comes back like any lighting
+        // from before the game. Only the edit during the game doesn't.
+        app.test_auto_apply(true);
+        play(&mut app, 50, true);
+        finish(&mut app);
+        app.start_scene("Game".into(), [(t, program(10))].into(), true);
+        finish(&mut app);
+        play(&mut app, 80, true);
+        app.test_auto_apply(false);
+        app.linked_lighting(&[]);
+        finish(&mut app);
+        assert_eq!(level(&app), Some(50));
 
         // With Auto apply on, a device that was left out goes dark.
         app.test_auto_apply(true);

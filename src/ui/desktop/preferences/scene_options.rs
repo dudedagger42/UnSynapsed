@@ -3,7 +3,7 @@
 //! pixel layout. Keep editor options and offline layouts in extensions.
 use super::Preferences;
 use crate::studio::{
-    Output, Timeline,
+    Layer, Output, Timeline,
     ambient::{Extents, Preset},
     layout::Part,
 };
@@ -62,10 +62,15 @@ pub(super) fn scene_identity(scene: &serde_json::Value) -> Option<[u8; 32]> {
     identity(&t).ok()
 }
 
+/// 0.6.0 can only draw this mat. Its scenes stay where that version reads them.
+/// Their place also tells its lights from the old numbers of test builds.
+fn preview_output(target: Output) -> bool {
+    offline_output(target) || target == Output::Product(super::kept::MAT)
+}
 fn needs_preview(t: &Timeline) -> bool {
     t.layers.iter().any(|l| {
         l.targets()
-            .any(|t| offline_output(t) && l.on(t).is_some_and(|l| l.pixels.is_some()))
+            .any(|t| preview_output(t) && l.on(t).is_some_and(|l| l.pixels.is_some()))
     })
 }
 
@@ -76,10 +81,10 @@ fn legacy_view(t: &Timeline) -> Timeline {
     let mut view = t.clone();
     view.layers.retain_mut(|l| {
         if l.parts.is_empty() {
-            return l.target.is_none_or(|t| !offline_output(t));
+            return l.target.is_none_or(|t| !preview_output(t));
         }
         let mut parts = l.parts.clone();
-        parts.retain(|t, _| !offline_output(*t));
+        parts.retain(|t, _| !preview_output(*t));
         let keep = !parts.is_empty();
         if keep && parts.len() < l.parts.len() {
             l.cover(parts);
@@ -100,6 +105,16 @@ fn identity(t: &Timeline) -> Result<[u8; 32]> {
 }
 
 impl Preferences {
+    /// Does this scene go into a section of its own? A linked scene that only
+    /// lights the mat can't, because its links need a scene that plays.
+    fn set_apart(&self, name: &str, t: &Timeline) -> bool {
+        let offline = |l: &Layer| l.targets().any(offline_output);
+        needs_preview(t)
+            && (!self.scene_linked(name)
+                || t.layers.iter().any(offline)
+                || legacy_view(t).validate().is_ok())
+    }
+
     pub(super) fn check_preview_link(&self, name: &str, t: &Timeline) -> Result<()> {
         // Removing the last supported layer would leave a game or shortcut
         // pointing to a free name in 0.4.0, where it could be reused.
@@ -115,7 +130,7 @@ impl Preferences {
         self.timelines
             .iter()
             .filter(|(name, t)| {
-                needs_preview(t)
+                self.set_apart(name, t)
                     && self.scene_linked(name)
                     && (self.check_preview_link(name, t).is_err()
                         || legacy_view(t).validate().is_err())
@@ -137,7 +152,7 @@ impl Preferences {
         let mut shared = BTreeMap::new();
         let mut parts = BTreeMap::new();
         for (name, mut t) in std::mem::take(&mut disk.timelines) {
-            if needs_preview(&t) {
+            if self.set_apart(&name, &t) {
                 t.validate()?;
                 let visible_in_legacy = self.scene_linked(&name);
                 if visible_in_legacy {
@@ -287,7 +302,7 @@ impl Preferences {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::studio::{Kind, Layer, Output, Program, ambient::Rate, layout};
+    use crate::studio::{Kind, Program, ambient::Rate, layout};
     use crate::ui::studio::{Startup, StartupScope, saved_playback};
 
     fn preview(model: u16, id: u8) -> Timeline {
@@ -349,6 +364,7 @@ mod tests {
         std::fs::write(&path, serde_json::to_vec(&prefs)?)?;
         assert!(Preferences::read(&path)? == prefs);
         prefs.save(&path, &prefs)?;
+        // The mat plays now, but its scenes stay in the same place.
         let mut old = legacy(&prefs)?;
         assert_eq!(old.timelines.len(), 1);
         assert_eq!(old.timelines["Day"], prefs.timelines["Day"]);

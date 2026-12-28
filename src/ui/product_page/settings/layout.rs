@@ -271,6 +271,9 @@ impl App {
             ("Lighting", "Effects") if crate::studio::quick::handles(p.pid) => Some(tr(
                 "Live effects run while UnSynapsed is open. Stop to restore the previous lighting.",
             )),
+            ("Lighting", "Effects") if crate::catalog::scenes::keeps_colors(p.pid) => Some(tr(
+                "Live effects run while UnSynapsed is open. This device can’t report its colors, so it keeps the last ones when you stop.",
+            )),
             ("Lighting", "Effects") if crate::catalog::scenes::candidate(p.pid) => Some(tr(
                 "Live effects run while UnSynapsed is open. Stop to restore the previous lighting.",
             )),

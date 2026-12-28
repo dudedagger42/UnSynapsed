@@ -293,8 +293,14 @@ pub enum Reply {
     GlobalBrightness(crate::brightness::Report),
     Backlight(u16, Result<u8, String>),
     Scene(Result<(), String>),
-    SceneOutputs(u64, std::collections::BTreeSet<Output>),
-    /// No game covers these any more. An automatic change had left them alone.
+    /// The devices that an automatic change reaches, and the ones among the
+    /// others that failed. `SceneReleased` never follows for those.
+    SceneOutputs(
+        u64,
+        std::collections::BTreeSet<Output>,
+        std::collections::BTreeSet<Output>,
+    ),
+    /// These are free or awake again. An automatic change had left them alone.
     SceneReleased(std::collections::BTreeSet<Output>),
     ObservedDpi(sensitivity::Change),
     #[cfg(windows)]
@@ -2278,6 +2284,12 @@ struct Session {
     live: crate::live_effects::LiveEffects,
     /// Covered outputs that `leave_held` took out of an automatic change.
     held_lights: std::collections::BTreeSet<Output>,
+    /// The held ones that didn't answer. The next successful poll frees them.
+    asleep: std::collections::BTreeSet<Output>,
+    /// The scene that `leave_held` let through, which nobody pressed for.
+    automatic: Option<u64>,
+    /// What that scene reached, once a device failed.
+    reached: Option<Reply>,
     panels: scenes::Bank,
     games: game_lights::Games,
     headset_lights: crate::catalog::nxp::GameLights,
@@ -4210,6 +4222,7 @@ impl Session {
         if self.observed_slot != Some(slot) {
             return self.refresh_slot(slot);
         }
+        self.asleep.clear();
         // A single cheap read catches contact changes between level samples.
         // Always re-read the actual charging flag, even at 100% battery.
         let poll = self.power.0.is_none()

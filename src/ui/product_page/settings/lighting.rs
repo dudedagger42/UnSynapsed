@@ -4,7 +4,7 @@ use super::*;
 use crate::catalog::{
     Control, Value, presets,
     quick_lighting::{Plan, StaticColor, Zone, matrix},
-    scenes::dock,
+    scenes::{dock, frames_only},
     system::static_frame,
 };
 use crate::studio::Output;
@@ -434,7 +434,8 @@ impl App {
         let live = Live::read(p.pid, &actual);
         let mask =
             matrix::mask(p.pid, &actual).or_else(|| live.as_ref().and_then(|l| l.common_mask));
-        if form.preset().ok().flatten().is_some_and(|v| {
+        let native = form.preset().ok().flatten();
+        if native.filter(|_| !frames_only(p.pid)).is_some_and(|v| {
             (matches!(v, Value::Effect(1, _)) && static_frame::available(p.pid, &actual))
                 || mask.is_some_and(|m| {
                     presets::supported_on(p.pid, m, v, live.as_ref().and_then(|l| l.effect))
@@ -529,7 +530,9 @@ impl App {
         let actual = self.live_rows(p.pid);
         let live = Live::read(p.pid, &actual);
         let preview = self.catalog_preview(p.pid);
-        let frame = !level && static_frame::available(p.pid, &actual);
+        // It acknowledges built-in effects without showing them.
+        let whole = !level && frames_only(p.pid);
+        let frame = !level && !whole && static_frame::available(p.pid, &actual);
         let standard = if level {
             None
         } else {
@@ -540,7 +543,11 @@ impl App {
             caption(ui, tr("Read the live brightness levels first"));
             return;
         }
-        let can_write = (live.is_some() || frame || standard.is_some()) && !preview;
+        let can_write = (live.is_some()
+            || frame
+            || standard.is_some()
+            || whole && self.hardware.connected.contains(&p.pid))
+            && !preview;
         let extras = g
             .fields
             .iter()
@@ -581,7 +588,11 @@ impl App {
             );
             return;
         }
-        let mut mask = standard.or_else(|| live.as_ref().and_then(|state| state.common_mask));
+        let mut mask = if whole {
+            Some(0)
+        } else {
+            standard.or_else(|| live.as_ref().and_then(|state| state.common_mask))
+        };
         let receiver = self.hardware.radios.get(&p.pid).copied();
         let global_wave = !level
             && crate::catalog::quick_lighting::global_wave_available(p.pid, receiver, &actual);
@@ -639,7 +650,7 @@ impl App {
                         )
                     },
                 );
-            } else if mask.is_some_and(|m| m & 2 == 0) {
+            } else if !whole && mask.is_some_and(|m| m & 2 == 0) {
                 caption(
                     ui,
                     tr(
@@ -910,7 +921,7 @@ impl App {
             &live,
             SavedLighting {
                 brightness: source.brightness || !levels,
-                effects: source.effects || !effects,
+                effects: source.effects || !effects || frames_only(pid),
             },
         );
         (available.any() && !edited.any()).then_some(available)
@@ -974,8 +985,10 @@ impl App {
             return;
         };
         let levels = form.linked(product.model, true);
-        let linked_effects =
-            !crate::studio::quick::handles(pid) && form.linked(product.model, false);
+        // Frames play from the effect editor instead.
+        let linked_effects = !crate::studio::quick::handles(pid)
+            && !frames_only(pid)
+            && form.linked(product.model, false);
         if live.is_some() && self.catalog_preview(pid) {
             return;
         }

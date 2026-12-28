@@ -350,10 +350,11 @@ fn fixed(pid: u16) -> impl Iterator<Item = Control> {
         })
 }
 pub fn candidate(pid: u16) -> bool {
-    // The Nommo and Kraken hub expose stored brightness. Never change it
+    // The Nommo, Kraken hub and Firefly expose stored brightness. Never change it
     // for an idle/display rule that requires the live selector.
     !super::nommo::supported(pid)
         && pid != super::kraken::HUB
+        && pid != super::unread::MAT
         && (super::candidate(pid) || fixed(pid).next().is_some())
 }
 /// Desktop power rules require both a live lighting route and a working listener.
@@ -552,10 +553,12 @@ impl Rule {
         // Changing between two dimmed states always starts from that base.
         let mut levels = Vec::new();
         for &c in &self.controls {
+            // Whole frames get darker themselves. Don't dim them twice.
             if scene.as_ref().is_some_and(|s| {
-                s.zones
-                    .values()
-                    .any(|z| live_selector(c) == z.region.level())
+                s.unread.is_some()
+                    || s.zones
+                        .values()
+                        .any(|z| live_selector(c) == z.region.level())
             }) {
                 continue;
             }
@@ -1867,7 +1870,7 @@ mod tests {
     }
     #[test]
     fn brightness_only_does_not_publish_unsupported_effects_or_legacy_commands() {
-        for pid in [0x46, 0x50, 0x53, 0x203, 0xf51, 0x59f, 0x5ad] {
+        for pid in [0x46, 0x50, 0x53, 0x203, 0xc00, 0xf51, 0x59f, 0x5ad] {
             assert!(!candidate(pid), "{pid:04X}");
         }
         let mut models = BTreeSet::new();

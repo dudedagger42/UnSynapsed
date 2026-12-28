@@ -38,7 +38,7 @@ const REPLACED: &str = "set_aside_v1";
 
 /// The Firefly Hard Edition. Test builds before 0.5 numbered its lights 0 to
 /// 14. Two of those numbers now belong to other lights.
-const MAT: u16 = 0x0c00;
+pub(super) const MAT: u16 = 0x0c00;
 
 #[derive(Clone, Default, PartialEq, Eq)]
 pub(super) struct Kept {

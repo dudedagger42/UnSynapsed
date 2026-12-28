@@ -707,7 +707,11 @@ Add **Reactive** and hover over a key on the canvas to preview its fade. Fast, M
 
 Individual keys, random colors and layered fades use live frames on compatible keyboards and keypads. While the scene runs, UnSynapsed samples the selected keys without recording text or blocking input. A very short tap between frames can be missed. Windows and macOS combine keyboard state, so the same key on another keyboard can trigger the effect. macOS needs Input Monitoring. Linux uses the selected USB device and needs read access to its keyboard input or a matching local X11 device.
 
-On a 2023 or 2024 Blade 16 (USB ID `029F` or `02B7`), link the keyboard zones, select **Static** under **Quick Effect** and confirm the color. The app sends a temporary color to the whole keyboard. The keyboard acknowledges the commands but cannot report that color back. Sleep or reconnect can reset it.
+The keyboard of the 2023 Blade 16 (USB ID `029F`) plays Studio scenes and linked quick effects as temporary live frames, on the whole keyboard or on individual keys. It cannot report its colors. After you stop, it keeps the last ones, and sleep can reset them. Brightness and stored lighting stay unchanged, and the logo on the lid is left alone. A game can only take over the keyboard while a Studio scene is playing on it.
+
+The Firefly Hard Edition (USB ID `0C00`) plays Studio scenes in the same way, with 15 separate lights. It also keeps the last colors when you stop. To return to one of its own effects, use **Write lighting preview** on its page.
+
+On a 2024 Blade 16 (USB ID `02B7`), link the keyboard zones, select **Static** under **Quick Effect** and confirm the color. The app sends a temporary color to the whole keyboard. The keyboard acknowledges the commands but cannot report that color back. Sleep or reconnect can reset it.
 
 To adjust **lift-off distance (LOD)** on the wired Cobra or original Viper Mini, choose **Read controls** and open **Calibration**. These experimental settings use relative levels from 1 to 10. Lower levels stop tracking sooner when you lift the mouse. The actual distance depends on the surface. Neither model offers a separate landing adjustment.
 
@@ -747,7 +751,7 @@ Manage **Startup lighting** under **Settings > Lighting**. Add and open **Wi-Fi 
 2. Choose **Review**. Expand the layer count to see groups, effects, devices, opacity and LED counts or zone IDs. Check the warnings for skipped lights and effects. If a scene exceeds 32 layers, Studio separates it by device and splits larger groups into numbered timelines. Each timeline plays separately.
 3. Synapse 3 timelines start unchecked. Pick the ones you want or choose **Select all**, then **Import selected**. Studio skips identical copies and gives different timelines with the same name unique names. Import saves your choices locally without starting playback or changing the hardware.
 
-The BlackWidow Chroma V2, DeathAdder Elite and Firefly Hard Edition have **offline preview only** for these timelines. You can edit compatible Synapse 3 layouts and save them locally. This is separate from the lighting controls on their device pages.
+The BlackWidow Chroma V2 and DeathAdder Elite have **offline preview only** for these timelines. You can edit compatible Synapse 3 layouts and save them locally. This is separate from the lighting controls on their device pages.
 
 Timelines with only offline previews stay in Studio. If an edit would remove the last playable layer from a linked timeline, use **Save as copy** to keep the original links.
 
