@@ -150,7 +150,7 @@ pub(super) fn device_list(
             DeviceState::Live | DeviceState::Ready => (GREEN, None),
             DeviceState::Off => (SOFT, None),
             DeviceState::Checking => (SOFT, Some(tr("Checking…").to_owned())),
-            DeviceState::Blocked(why) => (AMBER, Some(notice(why))),
+            DeviceState::Blocked(why) | DeviceState::Refused(why) => (AMBER, Some(notice(why))),
             DeviceState::Unusable(why) => (SOFT, Some(tr(why).to_owned())),
         };
         let size = vec2(ui.available_width(), if note.is_some() { 38. } else { 26. });
@@ -190,7 +190,7 @@ pub(super) fn device_list(
         if hit.clicked() {
             out.device = Some((*output, ui.input(|i| i.modifiers)));
         }
-        failed |= matches!(state, DeviceState::Blocked(_));
+        failed |= matches!(state, DeviceState::Blocked(_) | DeviceState::Refused(_));
         hit.on_hover_ui(|ui| {
             ui.set_max_width(300.);
             ui.label(output_name(*output));
@@ -204,7 +204,7 @@ pub(super) fn device_list(
                 DeviceState::Checking => {
                     ui.label(tr("Reading what this device supports."));
                 }
-                DeviceState::Blocked(why) => {
+                DeviceState::Blocked(why) | DeviceState::Refused(why) => {
                     ui.label(notice(why));
                 }
                 DeviceState::Unusable(why) => {

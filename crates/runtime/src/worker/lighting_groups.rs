@@ -523,7 +523,7 @@ impl Session {
                         .copied()
                         .filter(|out| out.dedicated().is_some())
                         .collect();
-                    let products = failed.keys().copied().collect();
+                    let products = failed.iter().map(|(&t, e)| (t, format!("{e:#}"))).collect();
                     let left = |out: &Output| !own.contains(out) && !failed.contains_key(out);
                     let left: BTreeSet<_> = group.targets.keys().copied().filter(left).collect();
                     let nothing = left.is_empty();
@@ -543,7 +543,7 @@ impl Session {
         if !failed.is_empty() {
             let left = group.targets.keys().copied();
             let left: BTreeSet<_> = left.filter(|out| !failed.contains_key(out)).collect();
-            let products = failed.keys().copied().collect();
+            let products = failed.iter().map(|(&t, e)| (t, format!("{e:#}"))).collect();
             let nothing = left.is_empty();
             self.reached = Some(Reply::SceneOutputs(group.token, left, products));
             if nothing && let Some((_, e)) = failed.pop_first() {
@@ -633,14 +633,14 @@ impl Session {
                     arrivals.retain(|&pid, _| {
                         route == Some(pid) || group.panels.values().any(|p| p.pid == pid)
                     });
-                    send(Reply::SceneOutputs(group.token, left, BTreeSet::new()));
+                    send(Reply::SceneOutputs(group.token, left, BTreeMap::new()));
                 }
                 self.automatic = Some(group.token);
                 (!group.targets.is_empty()).then_some(Job::Scene(group, arrivals))
             }
             Job::AutoStop(token, out) if self.in_game(out) => {
                 self.held_lights.insert(out);
-                send(Reply::SceneOutputs(token, BTreeSet::new(), BTreeSet::new()));
+                send(Reply::SceneOutputs(token, BTreeSet::new(), BTreeMap::new()));
                 None
             }
             Job::AutoStop(token, out) => Some(Job::StopScene(token, Some(out))),
@@ -1307,7 +1307,7 @@ mod tests {
         let told = std::cell::RefCell::new(None);
         let send = |r: Reply| {
             if let Reply::SceneOutputs(_, left, failed) = r {
-                told.replace(Some((left, failed)));
+                told.replace(Some((left, failed.into_keys().collect::<BTreeSet<_>>())));
             }
         };
         let play_on = |session: &mut Session, job: Job, link: Link| -> Result<()> {

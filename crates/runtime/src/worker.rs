@@ -294,11 +294,12 @@ pub enum Reply {
     Backlight(u16, Result<u8, String>),
     Scene(Result<(), String>),
     /// The devices that an automatic change reaches, and the ones among the
-    /// others that failed. `SceneReleased` never follows for those.
+    /// others that failed, with the reason. `SceneReleased` never follows for
+    /// those.
     SceneOutputs(
         u64,
         std::collections::BTreeSet<Output>,
-        std::collections::BTreeSet<Output>,
+        BTreeMap<Output, String>,
     ),
     /// These are free or awake again. An automatic change had left them alone.
     SceneReleased(std::collections::BTreeSet<Output>),
