@@ -203,6 +203,13 @@ fn verify(
             let captured = l.pid == 0x0298
                 && r == [5, 0x19, 3, 6, 22]
                 && (layout.rows, layout.cols) == (6, 17);
+            // A real BlackWidow V4 Tenkeyless has room for 22 columns, like
+            // the full-size models. Its LED table ends at column 18.
+            let captured = captured
+                || (matches!(l.pid, 0x02d5 | 0x02d7)
+                    && id == 5
+                    && dimensions == [6, 22]
+                    && (layout.rows, layout.cols) == (6, 18));
             if (keyboard || !dimensions.contains(&0))
                 && !captured
                 && dimensions != [layout.cols, layout.rows]
@@ -347,6 +354,12 @@ pub(super) fn render_argb(t: &Timeline, layout: &Layout, ids: &[u8], ms: u32) ->
         }
     }
     Ok(image)
+}
+
+/// A BlackWidow V4 Tenkeyless, on its cable or its own receiver, kept the old
+/// picture until custom mode was selected again after the rows.
+fn repeats_custom(pid: u16) -> bool {
+    matches!(pid, 0x02d5 | 0x02d7)
 }
 
 pub(super) struct Stream {
@@ -723,6 +736,7 @@ impl Stream {
         }
         let stride = self.layout.cols as usize * 3;
         let mut guard = Instant::now();
+        let mut changed = false;
         for (i, row) in image.chunks_exact(stride).enumerate() {
             if !refresh && self.last.get(i * stride..(i + 1) * stride) == Some(row) {
                 continue;
@@ -738,6 +752,18 @@ impl Stream {
                 eprintln!("[FRAME {:04X}] 0F/03 row={i} FAILED: {e:#}", l.pid);
             }
             result?;
+            changed = true;
+        }
+        if changed && repeats_custom(l.pid) {
+            // Repeating the mode must never take the lighting back from
+            // another controller, so look right before every repeat.
+            for (id, z) in zones.iter() {
+                ensure!(
+                    z.region.color().read_at(l, 0)? == CUSTOM,
+                    "Zone {id} changed in another controller"
+                );
+            }
+            l.show_lighting_rows(self.tx)?;
         }
         self.last = image;
         if refresh {
@@ -752,6 +778,53 @@ mod legacy;
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn blackwidow_v4_tkl_shows_each_changed_frame_but_never_takes_lighting_back() -> Result<()> {
+        const CUSTOM_MODE: [u8; 8] = [15, 2, 0, 0, 8, 0, 0, 0];
+        let found: Vec<_> = PRODUCTS
+            .keys()
+            .copied()
+            .filter(|&pid| repeats_custom(pid))
+            .collect();
+        assert_eq!(found, [0x02d5, 0x02d7]);
+        let (mut player, state) = super::super::mode_tests::keyboard_player(0x02d7, 6, 22, 0x62)?;
+        player.frame()?;
+        {
+            let writes = &state.borrow().writes;
+            assert_eq!(writes[0], CUSTOM_MODE);
+            assert_eq!(writes.last().unwrap(), &CUSTOM_MODE);
+            assert_eq!(writes.iter().filter(|w| **w == CUSTOM_MODE).count(), 2);
+            // The reported grid is wider than the rows this model takes.
+            let rows: Vec<_> = writes.iter().filter(|w| w[1] == 3).collect();
+            assert_eq!(rows.len(), 6);
+            assert!(rows.iter().all(|w| w[6] == 17 && w.len() == 7 + 18 * 3));
+        }
+        // An unchanged picture sends nothing, a changed row is shown.
+        let before = state.borrow().writes.len();
+        player.frame()?;
+        assert_eq!(state.borrow().writes.len(), before);
+        let edit = |player: &mut Player, rgb| {
+            let Program::Layers(t) = &mut player.program else {
+                unreachable!()
+            };
+            t.layers[0].stops.insert(0, rgb);
+        };
+        edit(&mut player, [1, 2, 3]);
+        player.frame()?;
+        {
+            let writes = &state.borrow().writes[before..];
+            assert_eq!(writes.len(), 2);
+            assert_eq!((writes[0][1], writes[0][4]), (3, 3));
+            assert_eq!(writes[1], CUSTOM_MODE);
+        }
+        // Another controller changed the zone since the last full check.
+        state.borrow_mut().custom_echo = Some(vec![0, 5, 1, 0, 0, 1, 10, 11, 12]);
+        let before = state.borrow().writes.len();
+        edit(&mut player, [4, 5, 6]);
+        assert!(player.frame().is_err());
+        assert!(state.borrow().writes[before..].iter().all(|w| w[1] == 3));
+        Ok(())
+    }
     use crate::{
         link::Transport,
         studio::{Layer, layout::Selection},

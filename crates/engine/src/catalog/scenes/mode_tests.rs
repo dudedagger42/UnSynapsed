@@ -12,7 +12,7 @@ pub(super) struct State {
     variant: u8,
     pub(super) regions: Vec<u8>,
     frames: bool,
-    custom_echo: Option<Vec<u8>>,
+    pub(super) custom_echo: Option<Vec<u8>>,
     paired: bool,
     drop_row: Option<u8>,
     slot: u8,
@@ -42,7 +42,7 @@ impl Transport for Device {
             ensure!(*remaining != 0, "Simulated interrupted lighting report");
         }
         let tx = match self.lights.pid {
-            0x290 | 0x296 => 0x80,
+            0x290 | 0x296 | 0x2d5 => 0x80,
             0xa4 => 0xff,
             0xa7 => 0x1f,
             _ => 0,
@@ -554,6 +554,30 @@ fn wired_tkl_and_tartarus_grid_reports_are_scoped_to_one_verified_backlight() {
             assert!(!valid(&mut link, &zones));
         }
         assert!(state.borrow().writes.is_empty());
+    }
+}
+
+#[test]
+fn blackwidow_v4_tkl_accepts_its_wider_grid_by_cable_and_receiver() {
+    for (pid, tx) in [(0x02d7, 0x1f), (0x02d5, 0x9f)] {
+        for (size, expected) in [
+            ([6, 22], true),
+            ([6, 18], true),
+            ([18, 6], true),
+            ([22, 6], false),
+            ([6, 21], false),
+            ([7, 22], false),
+        ] {
+            let (mut link, state) = device(pid, &[3]);
+            let zones = BTreeMap::from([(5, Region::new(tx, 5, 0x12b))]);
+            state.borrow_mut().regions = vec![5, 1, 3, size[0], size[1]];
+            assert_eq!(
+                matrix::probe(&mut link, &zones).unwrap().frames.is_ok(),
+                expected,
+                "{pid:04X} {size:?}"
+            );
+            assert!(state.borrow().writes.is_empty());
+        }
     }
 }
 
