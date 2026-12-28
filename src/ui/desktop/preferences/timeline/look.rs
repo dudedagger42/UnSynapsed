@@ -1,0 +1,269 @@
+//! The Studio's rounded look, its top row and the device list.
+use super::*;
+use crate::ui::studio::{ApplyButton, DeviceState};
+
+const AMBER: Color32 = Color32::from_rgb(240, 180, 84);
+pub(super) const DESK: Color32 = Color32::from_gray(19);
+const SIDE: Color32 = Color32::from_gray(26);
+/// Space between the panels, wide enough to drag.
+pub(super) const GAP: f32 = 8.;
+pub(super) const LEFT: f32 = 236.;
+pub(super) const RIGHT: f32 = 262.;
+
+/// Rounder and quieter than the rest of the app, so the lights stand out.
+pub(super) fn soften(ui: &mut Ui) {
+    let s = ui.style_mut();
+    s.spacing.item_spacing = vec2(6., 6.);
+    s.spacing.button_padding = vec2(10., 5.);
+    let w = &mut s.visuals.widgets;
+    for (state, fill, ink) in [
+        (&mut w.inactive, Color32::from_gray(41), INK),
+        (&mut w.hovered, Color32::from_gray(56), Color32::WHITE),
+        (&mut w.active, SELECTED, GREEN),
+        (&mut w.open, Color32::from_gray(56), Color32::WHITE),
+    ] {
+        state.corner_radius = CornerRadius::same(6);
+        state.bg_fill = fill;
+        state.weak_bg_fill = fill;
+        state.bg_stroke = Stroke::NONE;
+        state.fg_stroke = Stroke::new(1.5, ink);
+    }
+    // Checkboxes and sliders use this one. Buttons use the weaker fill.
+    w.inactive.bg_fill = Color32::from_gray(62);
+    w.noninteractive.bg_stroke = Stroke::new(1., Color32::from_gray(42));
+    s.visuals.selection.stroke = Stroke::new(1., GREEN);
+}
+pub(super) fn section(ui: &mut Ui, title: &str) {
+    ui.label(
+        RichText::new(title)
+            .size(11.5)
+            .strong()
+            .color(Color32::from_gray(128)),
+    );
+}
+pub(super) fn side(ui: &mut Ui, r: Rect, id: &'static str, contents: impl FnOnce(&mut Ui)) {
+    ui.painter().rect_filled(r, 8, SIDE);
+    contents(&mut child(ui, r.shrink2(vec2(12., 11.)), id));
+}
+
+/// What the page's top row asks for.
+#[derive(Default)]
+pub(super) struct Asks {
+    pub(super) save: bool,
+    pub(super) copy: bool,
+    pub(super) request: Option<controls::Intent>,
+    pub(super) applied: bool,
+    pub(super) stop: bool,
+}
+/// Apply, Auto apply and Stop, always in the top right corner.
+pub(super) struct Power<'a> {
+    pub(super) apply: &'a ApplyButton,
+    pub(super) auto: &'a mut bool,
+    pub(super) live: bool,
+    pub(super) can_stop: bool,
+}
+impl Power<'_> {
+    /// A narrow window has the switch in the menu instead.
+    pub(super) fn roomy(bar: Rect) -> bool {
+        bar.width() > 760.
+    }
+    /// Returns the left edge of the buttons.
+    fn bar(&mut self, ui: &mut Ui, bar: Rect, asks: &mut Asks) -> f32 {
+        let mut ui = child(ui, bar, "studio-power");
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            asks.applied = self.apply.show(ui);
+            if self.live {
+                let label = RichText::new(tr("Stop")).size(14.5).strong().color(INK);
+                let stop = Button::new(label)
+                    .fill(Color32::from_gray(46))
+                    .corner_radius(8)
+                    .min_size(vec2(74., 34.));
+                asks.stop = ui
+                    .add_enabled(self.can_stop, stop)
+                    .on_hover_text(tr("Give each device back its own lighting"))
+                    .clicked();
+            }
+            if Self::roomy(bar) {
+                ui.add_space(4.);
+                controls::auto_apply(ui, self.auto);
+            }
+            ui.min_rect().left()
+        })
+        .inner
+    }
+    /// Why the devices can't be lit, right under the button. The line is
+    /// always there, so the page doesn't jump while a device is busy.
+    fn note(&self, ui: &Ui, bar: Rect) -> f32 {
+        let Some(why) = self.apply.blocked() else {
+            return 16.;
+        };
+        let mut job = text::LayoutJob::simple(
+            tr(why).into(),
+            FontId::proportional(12.5),
+            AMBER,
+            bar.width(),
+        );
+        job.halign = Align::RIGHT;
+        let text = ui.painter().layout_job(job);
+        let height = text.size().y.max(16.);
+        ui.painter().galley(bar.right_bottom(), text, AMBER);
+        height
+    }
+}
+
+/// A click on a device, or a wish to read the failed ones again.
+#[derive(Default)]
+pub(super) struct Picked {
+    pub(super) device: Option<(Output, Modifiers)>,
+    pub(super) again: bool,
+}
+pub(super) fn device_list(
+    ui: &mut Ui,
+    devices: &[(Output, DeviceState)],
+    chosen: Option<Output>,
+) -> Picked {
+    let mut out = Picked::default();
+    section(ui, tr("DEVICES"));
+    if devices.is_empty() {
+        caption(ui, tr("No lighting devices connected"));
+    }
+    let mut failed = false;
+    for (output, state) in devices {
+        let (color, note) = match state {
+            DeviceState::Live | DeviceState::Ready => (GREEN, None),
+            DeviceState::Off => (SOFT, None),
+            DeviceState::Checking => (SOFT, Some(tr("Checking…").to_owned())),
+            DeviceState::Blocked(why) => (AMBER, Some(notice(why))),
+        };
+        let size = vec2(ui.available_width(), if note.is_some() { 38. } else { 26. });
+        let (r, hit) = ui.allocate_exact_size(size, Sense::click());
+        let p = ui.painter();
+        let on = chosen == Some(*output);
+        if on || hit.hovered() {
+            p.rect_filled(r, 6, Color32::from_gray(if on { 46 } else { 36 }));
+        }
+        let dot = pos2(r.left() + 11., r.top() + 13.);
+        if matches!(state, DeviceState::Live) {
+            p.circle_filled(dot, 7., GREEN.gamma_multiply(0.25));
+        }
+        p.circle_filled(dot, 3.5, color);
+        let width = r.width() - 28.;
+        let name = input_line(ui, output_name(*output), 14., width, INK);
+        p.galley(
+            pos2(r.left() + 23., r.top() + 13. - name.size().y / 2.),
+            name,
+            INK,
+        );
+        if let Some(note) = &note {
+            let text = input_line(ui, note, 11.5, width, color);
+            p.galley(pos2(r.left() + 23., r.top() + 22.), text, color);
+        }
+        if hit.clicked() {
+            out.device = Some((*output, ui.input(|i| i.modifiers)));
+        }
+        failed |= matches!(state, DeviceState::Blocked(_));
+        hit.on_hover_ui(|ui| {
+            ui.set_max_width(300.);
+            ui.label(output_name(*output));
+            match state {
+                DeviceState::Live => {
+                    ui.label(tr("Playing now. Click to select its lights."));
+                }
+                DeviceState::Ready => {
+                    ui.label(tr("Ready. Click to select its lights."));
+                }
+                DeviceState::Checking => {
+                    ui.label(tr("Reading what this device supports."));
+                }
+                DeviceState::Blocked(why) => {
+                    ui.label(notice(why));
+                }
+                DeviceState::Off => {}
+            }
+        });
+    }
+    if failed && ui.small_button(tr("Check again")).clicked() {
+        out.again = true;
+    }
+    out
+}
+
+impl Editor {
+    /// Keep saving and the device controls above the workspace. Returns the
+    /// draft after undo or redo and before any other change.
+    pub(super) fn shell(
+        &mut self,
+        ui: &mut Ui,
+        p: &Preferences,
+        mut power: Option<Power<'_>>,
+    ) -> (Asks, Timeline) {
+        // A tab/device change can interrupt a gesture while the Studio is
+        // hidden. Commit that edit once, but never reorder on a later click.
+        if !ui.input(|i| i.pointer.primary_down() || i.pointer.primary_released()) {
+            self.moving = None;
+            if let Some(old) = self.edit_start.take() {
+                self.remember(old);
+            }
+        }
+        // Without the timeline there is no Play button, so the effects always
+        // move. Nobody sees a minimized or hidden window.
+        if power.is_some()
+            && !self.show_timeline
+            && self.animation.is_none()
+            && ui.input(|i| i.viewport().visible() != Some(false))
+        {
+            self.animation = Some((Instant::now(), self.position));
+        }
+        if let Some((since, at)) = self.animation {
+            self.position = ((u128::from(at) + since.elapsed().as_millis())
+                % u128::from(self.draft.length)) as u32;
+            ui.ctx().request_repaint_after(Duration::from_millis(30));
+        }
+        self.selected = self.selected.min(self.draft.layers.len() - 1);
+        self.position = self.position.min(self.draft.length - 1);
+        let mut asks = Asks::default();
+        let all = ui.available_rect_before_wrap();
+        let top = all.with_max_y(all.top() + 38.);
+        // The button is placed first. Everything else gets what is left.
+        let (edge, note) = match &mut power {
+            Some(power) => (power.bar(ui, top, &mut asks), power.note(ui, top)),
+            None => (top.right(), 0.),
+        };
+        let title = top.with_max_x((edge - GAP).max(top.left() + 40.));
+        let two_rows = title.width() < 640.;
+        let auto = power.filter(|_| !Power::roomy(top)).map(|power| power.auto);
+        let mut original = None;
+        child(ui, title, "studio-top").horizontal_centered(|ui| {
+            self.title_bar(ui, p, auto, &mut asks);
+            if !two_rows {
+                ui.add_space(8.);
+                original = Some(self.edit_bar(ui));
+            }
+        });
+        let mut bottom = top.bottom() + note;
+        if two_rows {
+            let row = Rect::from_x_y_ranges(all.x_range(), bottom..=bottom + 34.);
+            child(ui, row, "studio-edit").horizontal_centered(|ui| {
+                original = Some(self.edit_bar(ui));
+            });
+            bottom = row.bottom() + GAP;
+        }
+        ui.advance_cursor_after_rect(all.with_max_y(bottom));
+        let original = original.unwrap_or_else(|| self.draft.clone());
+        (asks, original)
+    }
+    /// Undo, redo and brightness.
+    fn edit_bar(&mut self, ui: &mut Ui) -> Timeline {
+        self.toolbar(ui);
+        let original = self.draft.clone();
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.add_space(4.);
+            ui.spacing_mut().slider_width = 135.;
+            ui.add(Slider::new(&mut self.draft.level, 0..=100).suffix("%"));
+            if ui.available_width() > 70. {
+                ui.label(RichText::new(tr("Brightness")).size(13.).color(SOFT));
+            }
+        });
+        original
+    }
+}

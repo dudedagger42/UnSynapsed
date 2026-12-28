@@ -179,6 +179,8 @@ pub(super) struct State {
     probing: Option<(u16, Unit)>,
     token: u64,
     current: BTreeMap<u64, Run>,
+    /// Scenes that Stop still has to end.
+    stopping: BTreeSet<u64>,
     paused: BTreeMap<Output, Run>,
     pending: Option<Pending>,
     requested: BTreeMap<Output, Link>,
@@ -780,10 +782,12 @@ impl App {
                     self.studio.startup.insert(target, Some(route));
                 }
                 self.msg = "Stopped live lighting.".into();
+                self.stop_next_scene();
             }
             _ => {}
         }
         if let Err(e) = result {
+            self.studio.stopping.clear();
             self.info(e);
         }
     }
@@ -1110,6 +1114,54 @@ impl App {
                 .collect()
         })
     }
+    pub(super) fn scenes_running(&self) -> bool {
+        !self.studio.current.is_empty()
+    }
+    /// Stop one scene after the other. Each stop waits for the previous one.
+    pub(super) fn stop_all_scenes(&mut self) {
+        self.studio.stopping = self.studio.current.keys().copied().collect();
+        self.stop_next_scene();
+    }
+    fn stop_next_scene(&mut self) {
+        while let Some(id) = self.studio.stopping.pop_first() {
+            if self.studio.current.contains_key(&id) {
+                self.stop_scene(id, None);
+                return;
+            }
+        }
+    }
+    /// The devices for the Studio's list, in the order of the page.
+    pub(super) fn studio_devices(&self) -> Vec<(Output, DeviceState)> {
+        let mut list = BTreeMap::new();
+        for t in self.scene_outputs() {
+            let live = self.studio.running(t).is_some();
+            let ready = self.can_play_target(t);
+            if live {
+                list.insert(t, DeviceState::Live);
+            } else if ready {
+                list.insert(t, DeviceState::Ready);
+            } else if matches!(t, Output::Product(_)) {
+                list.insert(t, DeviceState::Off);
+            }
+        }
+        for (pid, (_, panel)) in &self.studio.panels {
+            if let (Some(p), Err(why)) = (PRODUCTS.get(pid), panel) {
+                list.entry(Output::Product(p.model))
+                    .or_insert_with(|| DeviceState::Blocked(why.clone()));
+            }
+        }
+        if let Some((pid, _)) = self.studio.probing
+            && let Some(p) = PRODUCTS.get(&pid)
+        {
+            list.entry(Output::Product(p.model))
+                .or_insert(DeviceState::Checking);
+        }
+        list.into_iter().collect()
+    }
+    /// Read the devices again that couldn't be read.
+    pub(super) fn retry_panels(&mut self) {
+        self.studio.panels.retain(|_, (_, panel)| panel.is_ok());
+    }
     pub(super) fn output_connected(&self, target: Output) -> bool {
         self.scene_route(target).is_some()
     }
@@ -1328,6 +1380,15 @@ impl App {
     }
 }
 
+/// How a device can take part in the Studio right now.
+pub(super) enum DeviceState {
+    Live,
+    Ready,
+    /// Lighting is turned off in Settings.
+    Off,
+    Checking,
+    Blocked(String),
+}
 pub(super) struct ApplyButton {
     scope: Id,
     ready: bool,
@@ -1337,13 +1398,19 @@ pub(super) struct ApplyButton {
 impl ApplyButton {
     pub(super) fn show(&self, ui: &mut Ui) -> bool {
         ui.push_id(self.scope, |ui| {
-            let button = ui.scope(|ui| primary(ui, tr("Apply"), self.ready));
-            if let Some(reason) = self.blocked {
-                button.response.on_hover_text(tr(reason));
-            }
-            button.inner
+            // The largest control on the page, because people look for it.
+            let label = RichText::new(tr("Apply")).size(14.5).strong().color(BLACK);
+            let button = Button::new(label)
+                .fill(GREEN)
+                .corner_radius(8)
+                .min_size(vec2(110., 34.));
+            ui.add_enabled(self.ready, button).clicked()
         })
         .inner
+    }
+    /// Why nothing can be lit.
+    pub(super) fn blocked(&self) -> Option<&'static str> {
+        self.blocked
     }
 }
 

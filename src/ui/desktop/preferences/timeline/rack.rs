@@ -535,14 +535,17 @@ impl Editor {
         p.rect_filled(knob, 2, ink);
         (all.with_max_y(grip.top()), all.with_min_y(grip.bottom()))
     }
-    pub(super) fn layer_panel(&mut self, ui: &mut Ui, height: f32) {
+    pub(super) fn layer_panel(&mut self, ui: &mut Ui, height: f32, above: impl FnOnce(&mut Ui)) {
         let all = ui.available_rect_before_wrap();
         let all = Rect::from_min_size(all.min, vec2(all.width(), (height - 20.).max(1.)));
         let (upper, lower) = self.divide(ui, all);
         ScrollArea::vertical()
             .id_salt("layers")
             .auto_shrink([false, false])
-            .show(&mut child(ui, upper, "studio-layers"), |ui| self.layers(ui));
+            .show(&mut child(ui, upper, "studio-layers"), |ui| {
+                above(ui);
+                self.layers(ui);
+            });
         ScrollArea::vertical()
             .id_salt("effects")
             .auto_shrink([false, false])
@@ -552,11 +555,7 @@ impl Editor {
         ui.advance_cursor_after_rect(all);
     }
     fn layers(&mut self, ui: &mut Ui) {
-        ui.horizontal(|ui| {
-            let (title, _) =
-                ui.allocate_exact_size(vec2(ui.available_width().max(1.), 32.), Sense::hover());
-            fit_label(ui, title, Align::LEFT, tr("EFFECT LAYERS"), 14., GREEN);
-        });
+        look::section(ui, tr("EFFECT LAYERS"));
         self.rename_group(ui);
         let mut action = None;
         ui.scope(|ui| {
@@ -617,7 +616,7 @@ impl Editor {
         });
     }
     fn effects(&mut self, ui: &mut Ui) {
-        overline(ui, tr("ADD EFFECT"));
+        look::section(ui, tr("ADD EFFECT"));
         ui.horizontal_wrapped(|ui| {
             for kind in TILES {
                 if kind.is_none_or(|kind| choices().any(|k| k == kind)) {
@@ -824,7 +823,7 @@ mod tests {
                     |ui| {
                         ui.horizontal_top(|ui| {
                             panel(ui, "layers-panel", width, 800., true, |ui| {
-                                e.layer_panel(ui, 800.);
+                                e.layer_panel(ui, 800., |_| {});
                             });
                         });
                     },
@@ -864,7 +863,7 @@ mod tests {
                 },
                 |ui| {
                     ui.set_width(width);
-                    e.layer_panel(ui, 900.);
+                    e.layer_panel(ui, 900., |_| {});
                 },
             )
         };
@@ -921,7 +920,7 @@ mod tests {
                     events,
                     ..Default::default()
                 },
-                |ui| e.layer_panel(ui, 700.),
+                |ui| e.layer_panel(ui, 700., |_| {}),
             )
         };
         let pointer = |pos, pressed| Event::PointerButton {
@@ -977,7 +976,7 @@ mod tests {
                 },
                 |ui| {
                     ui.set_width(width);
-                    e.layer_panel(ui, 620.);
+                    e.layer_panel(ui, 620., |_| {});
                 },
             )
         };

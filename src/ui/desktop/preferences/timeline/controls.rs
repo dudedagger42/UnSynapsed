@@ -213,70 +213,88 @@ impl Editor {
     }
     /// Row A of the Studio shell: the Chroma Effect selector, its misc menu
     /// and the timeline name field.
-    pub(super) fn header(&mut self, ui: &mut Ui, p: &Preferences) -> (bool, bool, Option<Intent>) {
-        let mut action = None;
-        let mut save = false;
-        let mut copy = false;
-        overline(ui, tr("STUDIO"));
-        let width = (text_width(ui, tr("New timeline"), 14.) + 44.).max(175.);
-        ComboBox::from_id_salt("scene-list")
-            .width(width)
-            .truncate()
-            .selected_text(self.loaded.as_deref().unwrap_or(tr("New timeline")))
-            .show_ui(ui, |ui| {
-                if ui
-                    .selectable_label(self.loaded.is_none(), tr("New timeline"))
-                    .clicked()
-                {
-                    action = Some(Intent::New(None));
-                }
+    /// Saved lighting, its name and Save. Rarely used controls are in the menu.
+    pub(super) fn title_bar(
+        &mut self,
+        ui: &mut Ui,
+        p: &Preferences,
+        auto: Option<&mut bool>,
+        asks: &mut look::Asks,
+    ) {
+        ui.menu_button("☰", |ui| {
+            ui.set_min_width(210.);
+            if let Some(auto) = auto {
+                auto_apply(ui, auto);
+                ui.separator();
+            }
+            if ui.button(tr("New lighting")).clicked() {
+                asks.request = Some(Intent::New(None));
+                ui.close();
+            }
+            if !p.timelines.is_empty() {
+                ui.separator();
+            }
+            ScrollArea::vertical().max_height(320.).show(ui, |ui| {
                 for name in p.timelines.keys() {
-                    if ui
-                        .selectable_label(self.loaded.as_ref() == Some(name), name)
-                        .clicked()
-                        && self.loaded.as_ref() != Some(name)
-                    {
-                        action = Some(Intent::Load(name.clone()));
+                    let on = self.loaded.as_ref() == Some(name);
+                    if ui.selectable_label(on, name).clicked() {
+                        if !on {
+                            asks.request = Some(Intent::Load(name.clone()));
+                        }
+                        ui.close();
                     }
                 }
             });
-        ui.menu_button("•••", |ui| {
-            if ui.button(tr("New timeline")).clicked() {
-                action = Some(Intent::New(None));
-                ui.close();
-            }
+            ui.separator();
             if ui.button(tr("Rename")).clicked() {
                 self.focus_name = true;
                 ui.close();
             }
-            copy = ui
+            if ui
                 .add_enabled(
                     self.loaded.is_some() && self.draft.validate().is_ok(),
                     Button::new(tr("Save as copy")),
                 )
-                .clicked();
+                .clicked()
+            {
+                asks.copy = true;
+                ui.close();
+            }
+            self.transfer_buttons(ui, p);
             if let Some(name) = &self.loaded
                 && ui.button(tr("Remove")).clicked()
             {
-                action = Some(Intent::Delete(name.clone()));
+                asks.request = Some(Intent::Delete(name.clone()));
                 ui.close();
             }
             ui.separator();
-            self.transfer_buttons(ui, p);
-        });
-        let width = (text_width(ui, tr("Timeline name"), 14.) + 16.).max(175.);
+            ui.checkbox(&mut self.show_timeline, tr("Timeline"));
+            let mut layers = !self.hide_layers;
+            if ui.checkbox(&mut layers, tr("EFFECT LAYERS")).changed() {
+                self.hide_layers = !layers;
+            }
+            let mut properties = !self.hide_properties;
+            if ui.checkbox(&mut properties, tr("PROPERTIES")).changed() {
+                self.hide_properties = !properties;
+            }
+        })
+        .response
+        .on_hover_text(tr("Saved lighting"));
+        let can_save = self.changed(p) && self.validate(p).is_ok();
+        let save = text_width(ui, tr("Save"), 14.) + 40.;
+        let width = (ui.available_width() - save).clamp(40., 190.);
         let field = title_field(ui, &mut self.name, "Timeline name", width);
         if std::mem::take(&mut self.focus_name) {
             field.request_focus();
         }
-        let can_save = self.changed(p) && self.validate(p).is_ok();
-        save |= can_save && field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-        (save, copy, action)
-    }
-    /// The primary Save button sits at the bottom of the right column.
-    pub(super) fn save_button(&mut self, ui: &mut Ui, p: &Preferences) -> bool {
-        let can_save = self.changed(p) && self.validate(p).is_ok();
-        primary(ui, tr("Save"), can_save)
+        asks.save |= can_save && field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+        let mut button = ui.add_enabled(can_save, Button::new(tr("Save")));
+        if self.changed(p)
+            && let Err(error) = self.validate(p)
+        {
+            button = button.on_disabled_hover_text(notice(error.to_string()));
+        }
+        asks.save |= button.clicked();
     }
 }
 impl App {
@@ -520,18 +538,25 @@ impl App {
         self.play_draft(targets);
     }
     pub(in super::super) fn studio_editor(&mut self, ui: &mut Ui) {
+        let all = ui.available_rect_before_wrap();
+        ui.painter().rect_filled(all, 8, look::DESK);
+        let mut page = child(ui, all.shrink2(vec2(12., 10.)), "studio-page");
+        look::soften(&mut page);
+        self.studio_page(&mut page);
+        ui.advance_cursor_after_rect(all);
+    }
+    fn studio_page(&mut self, ui: &mut Ui) {
         let zones = self.studio_zones();
         let maps = zones
             .keys()
             .filter_map(|&t| self.studio_map(t).map(|layout| (t, layout)))
             .collect();
-        let mut request = None;
-        let mut save = false;
-        let mut copy = false;
-        let mut applied = false;
-        // The size is saved when the line is let go.
+        let devices = self.studio_devices();
+        // Layout choices are saved when the pointer lets go.
         if !ui.input(|i| i.pointer.primary_down() || i.pointer.primary_released()) {
-            self.desk.prefs.studio.rack.effects = self.desk.prefs.data.studio_effects_height;
+            let prefs = &mut self.desk.prefs;
+            prefs.studio.rack.effects = prefs.data.studio_effects_height;
+            prefs.studio.show_timeline = prefs.data.studio_timeline;
         }
         let mut auto = self.desk.prefs.data.studio_auto_apply;
         let apply = {
@@ -540,38 +565,44 @@ impl App {
                 .then(|| crate::ui::studio::saved_playback(&state.draft));
             self.studio_apply(&state.name, program.as_ref())
         };
-        let original = {
-            let prefs = &mut self.desk.prefs;
-            compact_card(ui, |ui| {
-                let (enter, duplicated, action, original, clicked) =
-                    prefs
-                        .studio
-                        .shell(ui, &prefs.data, &zones, &maps, Some((&apply, &mut auto)));
-                applied = clicked;
-                save = enter;
-                copy = duplicated;
-                request = action;
-                original
-            })
+        let power = look::Power {
+            apply: &apply,
+            auto: &mut auto,
+            live: self.scenes_running(),
+            can_stop: self.scene_ready(),
         };
+        let prefs = &mut self.desk.prefs;
+        let (asks, original) = prefs.studio.shell(ui, &prefs.data, Some(power));
+        let look::Asks {
+            mut save,
+            copy,
+            request,
+            applied,
+            stop,
+        } = asks;
         if applied {
             // The current draft plays as it is. Saving stays a separate choice.
             self.desk.prefs.studio.follow.stopped.clear();
             self.play_draft(apply.targets);
+        }
+        if stop {
+            self.stop_all_scenes();
         }
         if auto != self.desk.prefs.data.studio_auto_apply {
             let mut next = self.desk.prefs.data.clone();
             next.studio_auto_apply = auto;
             self.store_preferences(next);
         }
-        // Keep the stop controls reachable while editing or scrolling.
-        ScrollArea::vertical()
-            .id_salt("studio-running-and-diagnostics")
-            .max_height(144.)
-            .show(ui, |ui| {
-                self.scene_stop_controls(ui);
-                self.studio.panel_status(ui);
-            });
+        {
+            let prefs = &self.desk.prefs;
+            let state = &prefs.studio;
+            if state.changed(&prefs.data)
+                && !state.name.trim().is_empty()
+                && let Err(error) = state.validate(&prefs.data)
+            {
+                ui.colored_label(Color32::LIGHT_RED, notice(error.to_string()));
+            }
+        }
         ScrollArea::both()
             .id_salt("studio-workspace")
             .auto_shrink([false, false])
@@ -580,42 +611,34 @@ impl App {
                 // card padding. A fixed 1000-point workspace hid Properties
                 // at the app's minimum window width.
                 let min_width = self.desk.prefs.studio.workspace_min_width();
-                ui.set_width(viewport.width().max(min_width + 32.));
+                ui.set_width(viewport.width().max(min_width));
                 let prefs = &mut self.desk.prefs;
                 let state = &mut prefs.studio;
                 let mut swatches = prefs.data.color_swatches.clone();
-                compact_card(ui, |ui| {
-                    ui.set_min_width(min_width);
-                    save |= state.draw_workspace(
-                        ui,
-                        &prefs.data,
-                        &zones,
-                        &maps,
-                        self.snap.battery,
-                        original,
-                        viewport.height(),
-                        Palette {
-                            swatches: &mut swatches,
-                            studio: &mut self.studio,
-                        },
-                    );
-                    save |= state.canvas.save && state.changed(&prefs.data);
-                    if state.changed(&prefs.data)
-                        && let Err(error) = state.validate(&prefs.data)
-                    {
-                        if state.name.trim().is_empty() {
-                            caption(ui, notice(error.to_string()));
-                        } else {
-                            ui.colored_label(Color32::LIGHT_RED, notice(error.to_string()));
-                        }
-                    }
-                });
+                let again = state.draw_workspace(
+                    ui,
+                    &devices,
+                    &zones,
+                    &maps,
+                    self.snap.battery,
+                    original,
+                    viewport.height(),
+                    Palette {
+                        swatches: &mut swatches,
+                        studio: &mut self.studio,
+                    },
+                );
+                save |= state.canvas.save && state.changed(&prefs.data);
                 if let Some(model) = state.canvas.retry_lighting.take()
                     && let Some(pid) = self.hardware.profile_connection(model)
                 {
                     self.studio.refresh_panel(pid);
                 }
                 let open_ambient = state.rack.open_ambient;
+                if again {
+                    self.retry_panels();
+                }
+                let prefs = &self.desk.prefs;
                 if swatches != prefs.data.color_swatches {
                     let mut next = prefs.data.clone();
                     next.color_swatches = swatches;
@@ -640,6 +663,8 @@ impl App {
                 if saved && let Some(action) = request {
                     self.studio_request(action);
                 }
+                // Scroll down for one device at a time.
+                self.scene_stop_controls(ui);
                 let state = &self.desk.prefs.studio;
                 if state.draft.validate().is_ok() {
                     let name = if state.name.is_empty() {
@@ -660,12 +685,15 @@ impl App {
                 }
                 crate::ui::focus::reveal(ui);
             });
-        let effects = self.desk.prefs.studio.rack.effects;
-        if effects != self.desk.prefs.data.studio_effects_height
+        let state = &self.desk.prefs.studio;
+        let (effects, timeline) = (state.rack.effects, state.show_timeline);
+        let data = &self.desk.prefs.data;
+        if (effects, timeline) != (data.studio_effects_height, data.studio_timeline)
             && !ui.input(|i| i.pointer.primary_down())
         {
-            let mut next = self.desk.prefs.data.clone();
+            let mut next = data.clone();
             next.studio_effects_height = effects;
+            next.studio_timeline = timeline;
             self.store_preferences(next);
         }
         self.follow_edits(ui);

@@ -15,6 +15,7 @@ struct Palette<'a> {
 mod controls;
 mod effect;
 mod files;
+mod look;
 mod panel;
 mod rack;
 use crate::studio::{Blend, Kind, Layer, Output, Program, Rgb, Timeline};
@@ -102,12 +103,10 @@ pub(super) struct Editor {
     /// The misc menu asked for the timeline name field to take focus.
     focus_name: bool,
     follow: controls::Follow,
-}
-
-// Keep Visibility and Opacity above the palette in a narrow window.
-// Undo the app's automatic zoom to recover the native logical width.
-fn studio_narrow(ui: &Ui) -> bool {
-    ui.ctx().content_rect().width() * ui.ctx().zoom_factor() < 1000.
+    /// The timeline under the canvas. Off until the user asks for it.
+    show_timeline: bool,
+    /// More options starts open.
+    more: bool,
 }
 
 // Egui can wrap just the slider track, leaving the value and caption
@@ -166,6 +165,7 @@ fn preview_level(ms: u32, length: u32) -> f32 {
 
 // Reserve a bounded rectangle before drawing any panel. Long layer lists
 // and properties scroll within their own column, not over the timeline.
+#[cfg(test)]
 fn panel(
     ui: &mut Ui,
     id: &'static str,
@@ -199,7 +199,7 @@ fn grip_line(ui: &Ui, r: Rect, handle: &Response) {
         .vline(r.center().x, r.y_range(), Stroke::new(2., ink));
 }
 
-/// The COLOR section of the right column (overline, stops editor and the
+/// The COLOR section of the right column (title, stops editor and the
 /// Ambient eyedropper). Split out so narrow windows can draw it after the
 /// core properties, keeping Visible and Opacity above the fold.
 fn color_section(
@@ -215,7 +215,7 @@ fn color_section(
         *colors = colors::Stops::default();
         return;
     }
-    overline(ui, &crate::i18n::uppercase(tr("Color")));
+    look::section(ui, &crate::i18n::uppercase(tr("Color")));
     ui.add_space(4.);
     colors.show(
         ui,
@@ -238,7 +238,7 @@ fn color_section(
 fn workspace_height(available: f32) -> f32 {
     // Allow a compact but usable editor on short windows; the outer
     // workspace can scroll if even that minimum does not fit.
-    (available - 36.).clamp(344., 720.)
+    available.clamp(344., 1000.)
 }
 
 fn title_field(ui: &mut Ui, title: &mut String, placeholder: &str, width: f32) -> Response {
@@ -305,6 +305,7 @@ impl Editor {
             },
             draft: t,
             follow: self.follow.reopened(),
+            show_timeline: self.show_timeline,
             ..Default::default()
         };
         self.canvas.preview_height = preview_height;
@@ -360,24 +361,20 @@ impl Editor {
         {
             self.history.push(std::mem::replace(&mut self.draft, next));
         }
-        let playing = self.animation.is_some();
-        if command(
-            ui,
-            if playing {
-                tr("Pause preview")
-            } else {
-                tr("Play preview")
-            },
-        )
-        .clicked()
-        {
-            self.animation = (!playing).then(|| (Instant::now(), self.position));
-        }
     }
-    /// Rewind, play position, duration and brightness stay with the timeline
+    /// Preview, rewind, play position and duration stay with the timeline
     /// strip under the canvas.
     fn timeline_controls(&mut self, ui: &mut Ui) {
         ui.horizontal_wrapped(|ui| {
+            let playing = self.animation.is_some();
+            let label = if playing {
+                tr("Pause preview")
+            } else {
+                tr("Play preview")
+            };
+            if command(ui, label).clicked() {
+                self.animation = (!playing).then(|| (Instant::now(), self.position));
+            }
             if command(ui, tr("Rewind")).clicked() {
                 self.animation = None;
                 self.position = 0;
@@ -396,12 +393,6 @@ impl Editor {
             {
                 self.resize(length);
             }
-            ui.spacing_mut().slider_width = 135.;
-            labeled_slider(
-                ui,
-                Slider::new(&mut self.draft.level, 0..=100).suffix("%"),
-                tr("Brightness"),
-            );
         });
     }
     fn tracks(&mut self, ui: &mut Ui) {
@@ -628,23 +619,19 @@ impl Editor {
             self.moving = None;
         }
     }
-    fn properties(&mut self, ui: &mut Ui, zones: &Zones, palette: &mut Palette<'_>) {
+    /// The selected effect. Where it plays, its color and its motion come
+    /// first. Everything else waits under More options.
+    fn properties(
+        &mut self,
+        ui: &mut Ui,
+        zones: &Zones,
+        maps: &canvas::Maps,
+        palette: &mut Palette<'_>,
+    ) {
         let l = &mut self.draft.layers[self.selected];
-        overline(ui, &crate::i18n::uppercase(effect_label(l.kind)));
-        ui.add_space(7.);
         ui.spacing_mut().slider_width = 109.;
         ui.spacing_mut().combo_width = 80.;
-        ui.horizontal_wrapped(|ui| {
-            let mut label = layer_label(l).to_owned();
-            let name_response =
-                title_field(ui, &mut label, "Layer name", ui.available_width() - 10.);
-            if name_response.changed() {
-                l.name = label;
-            }
-            if std::mem::take(&mut self.canvas.rename) {
-                name_response.request_focus();
-            }
-        });
+        ui.label(RichText::new(effect_label(l.kind)).size(19.).color(GREEN));
         ui.horizontal_wrapped(|ui| {
             ComboBox::from_id_salt("kind")
                 .width((text_width(ui, effect_label(l.kind), 14.) + 44.).clamp(84., 224.))
@@ -661,41 +648,27 @@ impl Editor {
                         }
                     }
                 });
-            ComboBox::from_id_salt("blend")
-                .width((text_width(ui, blend_label(l.blend), 14.) + 44.).clamp(84., 224.))
-                .selected_text(blend_label(l.blend))
-                .show_ui(ui, |ui| {
-                    for b in Blend::ALL {
-                        ui.selectable_value(&mut l.blend, b, blend_label(b));
-                    }
-                });
-        });
-        let narrow = studio_narrow(ui);
-        if !narrow {
-            color_section(
-                ui,
-                l,
-                &mut self.colors,
-                self.position,
-                self.selected,
-                self.draft.ambient,
-                palette,
-            );
-        }
-        overline(ui, tr("PROPERTIES"));
-        ui.add_space(4.);
-        ui.horizontal_wrapped(|ui| {
-            ui.checkbox(l.editor_visible_mut(), tr("Visible"));
             if small(ui, tr("Reset effect")).clicked() {
                 l.reset();
             }
         });
+        ui.add_space(4.);
+        look::section(ui, tr("LIGHTS"));
+        self.coverage(ui, zones, maps);
+        ui.add_space(6.);
+        ui.separator();
+        let l = &mut self.draft.layers[self.selected];
+        color_section(
+            ui,
+            l,
+            &mut self.colors,
+            self.position,
+            self.selected,
+            self.draft.ambient,
+            palette,
+        );
+        look::section(ui, tr("PROPERTIES"));
         ui.horizontal_wrapped(|ui| {
-            labeled_slider(
-                ui,
-                Slider::new(&mut l.opacity, 0..=100).suffix("%"),
-                tr("Opacity"),
-            );
             let spec = panel::spec(l.kind);
             match spec.reverse {
                 panel::ReverseRule::Hidden => {}
@@ -711,6 +684,40 @@ impl Editor {
                 ui.add(DragValue::new(&mut l.angle).range(0..=359).suffix("°"));
             }
         });
+        effect::properties(ui, l, &mut self.canvas.center);
+        ui.add_space(4.);
+        CollapsingHeader::new(RichText::new(tr("More options")).size(13.).color(SOFT))
+            .id_salt("more")
+            .default_open(self.more)
+            .open(self.canvas.rename.then_some(true))
+            .show(ui, |ui| self.more_options(ui, zones));
+    }
+    fn more_options(&mut self, ui: &mut Ui, zones: &Zones) {
+        let l = &mut self.draft.layers[self.selected];
+        let mut label = layer_label(l).to_owned();
+        let name_response = title_field(ui, &mut label, "Layer name", ui.available_width() - 10.);
+        if name_response.changed() {
+            l.name = label;
+        }
+        if std::mem::take(&mut self.canvas.rename) {
+            name_response.request_focus();
+        }
+        ui.horizontal_wrapped(|ui| {
+            ui.checkbox(l.editor_visible_mut(), tr("Visible"));
+            ComboBox::from_id_salt("blend")
+                .width((text_width(ui, blend_label(l.blend), 14.) + 44.).clamp(84., 224.))
+                .selected_text(blend_label(l.blend))
+                .show_ui(ui, |ui| {
+                    for b in Blend::ALL {
+                        ui.selectable_value(&mut l.blend, b, blend_label(b));
+                    }
+                });
+        });
+        labeled_slider(
+            ui,
+            Slider::new(&mut l.opacity, 0..=100).suffix("%"),
+            tr("Opacity"),
+        );
         ui.horizontal_wrapped(|ui| {
             if let Some(Output::Product(model)) = l.target
                 && crate::studio::layout::design::preview_only(model)
@@ -755,20 +762,7 @@ impl Editor {
                 }
             }
         });
-        if narrow {
-            color_section(
-                ui,
-                l,
-                &mut self.colors,
-                self.position,
-                self.selected,
-                self.draft.ambient,
-                palette,
-            );
-        }
-        effect::properties(ui, l, &mut self.canvas.center);
-        overline(ui, tr("PLAYBACK"));
-        ui.add_space(4.);
+        look::section(ui, tr("PLAYBACK"));
         Grid::new("layer-time").num_columns(2).show(ui, |ui| {
             ui.label(tr("Start time"));
             ui.add(
@@ -803,98 +797,19 @@ impl Editor {
             }
         });
     }
-    /// Keep the save and device controls above the scrollable canvas.
-    /// Capture the draft after undo/redo and before any selection change.
-    fn shell(
-        &mut self,
-        ui: &mut Ui,
-        p: &Preferences,
-        zones: &Zones,
-        maps: &canvas::Maps,
-        apply: Option<(&crate::ui::studio::ApplyButton, &mut bool)>,
-    ) -> (bool, bool, Option<controls::Intent>, Timeline, bool) {
-        // A tab/device change can interrupt a gesture while the Studio is
-        // hidden. Commit that edit once, but never reorder on a later click.
-        if !ui.input(|i| i.pointer.primary_down() || i.pointer.primary_released()) {
-            self.moving = None;
-            if let Some(old) = self.edit_start.take() {
-                self.remember(old);
-            }
-        }
-        if let Some((since, at)) = self.animation {
-            self.position = ((u128::from(at) + since.elapsed().as_millis())
-                % u128::from(self.draft.length)) as u32;
-            ui.ctx().request_repaint_after(Duration::from_millis(30));
-        }
-        self.selected = self.selected.min(self.draft.layers.len() - 1);
-        self.position = self.position.min(self.draft.length - 1);
-        let mut save = false;
-        let mut copy = false;
-        let mut request: Option<controls::Intent> = None;
-        let mut original = None;
-        let mut applied = false;
-        ui.spacing_mut().item_spacing.x = 5.;
-        ui.spacing_mut().button_padding.x = 8.;
-        ui.horizontal_wrapped(|ui| {
-            let (enter, duplicated, action) = self.header(ui, p);
-            save |= enter;
-            copy = duplicated;
-            request = action;
-            if let Some((button, auto)) = apply {
-                applied = button.show(ui);
-                controls::auto_apply(ui, auto);
-            }
-            self.toolbar(ui);
-            original = Some(self.draft.clone());
-            self.canvas
-                .choose(ui, &mut self.draft.layers[self.selected], zones);
-            if self.hide_properties {
-                save |= self.save_button(ui, p);
-            }
-        });
-        ui.horizontal_wrapped(|ui| {
-            self.canvas.tools(
-                ui,
-                self.draft.layers[self.selected].target.is_none() && zones.len() > 1,
-            );
-            if let Some(board) = self.quick_board(zones, maps) {
-                board.quick(
-                    ui,
-                    &mut self.draft.layers[self.selected],
-                    &mut self.canvas.picks,
-                );
-            }
-            ui.separator();
-            if ui
-                .selectable_label(!self.hide_layers, tr("EFFECT LAYERS"))
-                .clicked()
-            {
-                self.hide_layers = !self.hide_layers;
-            }
-            let properties = if studio_narrow(ui) {
-                tr("Properties")
-            } else {
-                tr("PROPERTIES")
-            };
-            if ui
-                .selectable_label(!self.hide_properties, properties)
-                .clicked()
-            {
-                self.hide_properties = !self.hide_properties;
-            }
-        });
-        let original = original.expect("the studio shell draws its first row");
-        (save, copy, request, original, applied)
+    #[cfg(test)]
+    pub(super) fn hide_side_panels_for_test(&mut self) {
+        self.hide_layers = true;
+        self.hide_properties = true;
     }
-
     #[cfg(test)]
     fn draw(&mut self, ui: &mut Ui, zones: &Zones, maps: &canvas::Maps, battery: Option<u8>) {
         let prefs = Preferences::default();
         let available = ui.available_height();
-        let (_, _, _, original, _) = self.shell(ui, &prefs, zones, maps, None);
-        let _ = self.draw_workspace(
+        let (_, original) = self.shell(ui, &prefs, None);
+        self.draw_workspace(
             ui,
-            &prefs,
+            &[],
             zones,
             maps,
             battery,
@@ -908,16 +823,25 @@ impl Editor {
     }
 
     fn workspace_min_width(&self) -> f32 {
-        let layers = if self.hide_layers { 0. } else { 250. + 6. };
-        let properties = if self.hide_properties { 0. } else { 254. + 6. };
-        layers + 300. + properties
+        let layers = if self.hide_layers {
+            0.
+        } else {
+            look::LEFT + look::GAP
+        };
+        let properties = if self.hide_properties {
+            0.
+        } else {
+            look::RIGHT + look::GAP
+        };
+        layers + 320. + properties
     }
 
+    /// True when the failed devices should be read again.
     #[allow(clippy::too_many_arguments)]
     fn draw_workspace(
         &mut self,
         ui: &mut Ui,
-        p: &Preferences,
+        devices: &[(Output, crate::ui::studio::DeviceState)],
         zones: &Zones,
         maps: &canvas::Maps,
         battery: Option<u8>,
@@ -925,7 +849,6 @@ impl Editor {
         available: f32,
         mut palette: Palette<'_>,
     ) -> bool {
-        let mut save = false;
         if self
             .draft
             .layers
@@ -938,103 +861,78 @@ impl Editor {
             }
         }
         let width = ui.available_width();
+        let height = workspace_height(available);
+        let (all, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
+        let mut middle = all;
         let side = if self.hide_properties {
             0.
         } else {
-            let reserve = if self.hide_layers { 340. } else { 600. };
             self.properties_width
-                .unwrap_or(254.)
-                .clamp(254., (width - reserve).clamp(254., 410.))
+                .unwrap_or(look::RIGHT)
+                .clamp(look::RIGHT, (width - 600.).clamp(look::RIGHT, 410.))
         };
-        let height = workspace_height(available);
-        let gap = 6.;
-        let left = if self.hide_layers {
-            0.
-        } else {
-            self.rack
-                .width
-                .clamp(250., (width - side - 438.).clamp(250., 450.))
-        };
-        let gaps = gap * (u8::from(!self.hide_layers) + u8::from(!self.hide_properties)) as f32;
-        let middle = (width - left - side - gaps).max(220.);
-        ui.scope(|ui| {
-            ui.spacing_mut().item_spacing.x = 0.;
-            ui.horizontal_top(|ui| {
-                if !self.hide_layers {
-                    panel(ui, "layers-panel", left, height, false, |ui| {
-                        self.layer_panel(ui, height);
-                    });
-                    let (r, handle) =
-                        ui.allocate_exact_size(vec2(gap, height), Sense::click_and_drag());
-                    let handle = handle.on_hover_and_drag_cursor(CursorIcon::ResizeHorizontal);
-                    grip_line(ui, r, &handle);
-                    if handle.dragged() {
-                        self.rack.width = left + ui.input(|i| i.pointer.delta().x);
-                    }
-                    if handle.double_clicked() {
-                        self.rack.width = 250.;
-                    }
-                }
-                panel(ui, "canvas-panel", middle, height, true, |ui| {
-                    // Allow scrolling if a translated control wraps, even when
-                    // the timeline and preview already use all the space.
-                    ui.set_max_height((height - 20.).max(1.));
-                    self.canvas(ui, zones, maps, battery);
-                    // Vertical divider: resize the preview without editing the timeline.
-                    let (r, handle) = ui.allocate_exact_size(
-                        vec2(ui.available_width(), 8.),
-                        Sense::click_and_drag(),
-                    );
-                    let handle = handle.on_hover_and_drag_cursor(CursorIcon::ResizeVertical);
-                    ui.painter().rect_filled(
-                        r.shrink2(vec2(0., 3.)),
-                        1,
-                        if handle.hovered() || handle.dragged() {
-                            GREEN
-                        } else {
-                            EDGE
-                        },
-                    );
-                    if handle.double_clicked() {
-                        self.canvas.preview_height = None;
-                    } else if handle.dragged()
-                        && let Some(drawn) = self.canvas.drawn_preview_height
-                    {
-                        self.canvas.preview_height =
-                            Some((drawn + ui.input(|i| i.pointer.delta().y)).clamp(80., 640.));
-                    }
-                    ui.add_space(5.);
-                    self.timeline_controls(ui);
-                    self.tracks(ui);
+        let mut picked = look::Picked::default();
+        if !self.hide_layers {
+            let most = (width - side - 438.).clamp(look::LEFT, 450.);
+            let left = self.rack.width.clamp(look::LEFT, most);
+            let line = all.left() + left;
+            middle.min.x = line + look::GAP;
+            let grip = Rect::from_x_y_ranges(line..=middle.left(), all.y_range());
+            let handle = ui
+                .interact(grip, ui.id().with("layers-grip"), Sense::click_and_drag())
+                .on_hover_and_drag_cursor(CursorIcon::ResizeHorizontal);
+            grip_line(ui, grip, &handle);
+            if handle.double_clicked() {
+                self.rack.width = 0.;
+            } else if handle.dragged() {
+                self.rack.width = left + ui.input(|i| i.pointer.delta().x);
+            }
+            let chosen = self.canvas.picked_device();
+            look::side(ui, all.with_max_x(line), "layers-panel", |ui| {
+                let height = ui.available_height() + 20.;
+                self.layer_panel(ui, height, |ui| {
+                    picked = look::device_list(ui, devices, chosen);
+                    ui.add_space(8.);
                 });
-                if !self.hide_properties {
-                    let (r, handle) =
-                        ui.allocate_exact_size(vec2(gap, height), Sense::click_and_drag());
-                    let handle = handle.on_hover_and_drag_cursor(CursorIcon::ResizeHorizontal);
-                    grip_line(ui, r, &handle);
-                    if handle.double_clicked() {
-                        self.properties_width = None;
-                    } else if handle.dragged() {
-                        self.properties_width =
-                            Some((side - ui.input(|i| i.pointer.delta().x)).clamp(254., 410.));
-                    }
-                    panel(ui, "properties-panel", side, height, false, |ui| {
-                        let footer = ui.spacing().interact_size.y + 34.;
-                        let scroll = (ui.available_height() - footer).max(80.);
-                        ScrollArea::vertical()
-                            .id_salt("panel-scroll")
-                            .max_height(scroll)
-                            .auto_shrink([false, false])
-                            .show(ui, |ui| {
-                                let scope = ui.id().with(("timeline", &self.loaded, self.origin));
-                                ui.push_id(scope, |ui| self.properties(ui, zones, &mut palette));
-                            });
-                        ui.separator();
-                        save |= self.save_button(ui, p);
-                    });
-                }
             });
-        });
+        }
+        if !self.hide_properties {
+            let line = all.right() - side;
+            middle.max.x = line - look::GAP;
+            let grip = Rect::from_x_y_ranges(middle.right()..=line, all.y_range());
+            let handle = ui
+                .interact(
+                    grip,
+                    ui.id().with("properties-grip"),
+                    Sense::click_and_drag(),
+                )
+                .on_hover_and_drag_cursor(CursorIcon::ResizeHorizontal);
+            grip_line(ui, grip, &handle);
+            if handle.double_clicked() {
+                self.properties_width = None;
+            } else if handle.dragged() {
+                self.properties_width =
+                    Some((side - ui.input(|i| i.pointer.delta().x)).clamp(look::RIGHT, 410.));
+            }
+        }
+        if let Some((target, modifiers)) = picked.device {
+            self.aim_device(target, modifiers, zones, maps);
+        }
+        self.center(&mut child(ui, middle, "canvas-panel"), zones, maps, battery);
+        if !self.hide_properties {
+            let r = all.with_min_x(all.right() - side);
+            look::side(ui, r, "properties-panel", |ui| {
+                ScrollArea::vertical()
+                    .id_salt("panel-scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        let scope = ui.id().with(("timeline", &self.loaded, self.origin));
+                        ui.push_id(scope, |ui| {
+                            self.properties(ui, zones, maps, &mut palette);
+                        });
+                    });
+            });
+        }
         // Keep disconnected zones separate from connected outputs and from
         // one another. Their IDs are scoped to the model in the saved layer.
         let mut offline = Zones::new();
@@ -1059,7 +957,51 @@ impl Editor {
         }
 
         self.record_edit(original, ui.input(|i| i.pointer.primary_down()));
-        save
+        picked.again
+    }
+    /// The canvas gets all the space unless the timeline is shown.
+    fn center(&mut self, ui: &mut Ui, zones: &Zones, maps: &canvas::Maps, battery: Option<u8>) {
+        let l = &self.draft.layers[self.selected];
+        ui.horizontal_wrapped(|ui| self.canvas.tools(ui, l.target, zones));
+        self.canvas.fill = !self.show_timeline;
+        if !self.show_timeline {
+            self.canvas(ui, zones, maps, battery);
+            return;
+        }
+        let height = ui.available_height();
+        // Allow scrolling if a translated control wraps, even when the
+        // timeline and preview already use all the space.
+        ScrollArea::vertical()
+            .id_salt("center-scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.set_max_height(height.max(1.));
+                self.canvas(ui, zones, maps, battery);
+                // Drag the line to resize the preview without editing the timeline.
+                let (r, handle) =
+                    ui.allocate_exact_size(vec2(ui.available_width(), 8.), Sense::click_and_drag());
+                let handle = handle.on_hover_and_drag_cursor(CursorIcon::ResizeVertical);
+                ui.painter().rect_filled(
+                    r.shrink2(vec2(0., 3.)),
+                    1,
+                    if handle.hovered() || handle.dragged() {
+                        GREEN
+                    } else {
+                        EDGE
+                    },
+                );
+                if handle.double_clicked() {
+                    self.canvas.preview_height = None;
+                } else if handle.dragged()
+                    && let Some(drawn) = self.canvas.drawn_preview_height
+                {
+                    self.canvas.preview_height =
+                        Some((drawn + ui.input(|i| i.pointer.delta().y)).clamp(80., 640.));
+                }
+                ui.add_space(5.);
+                self.timeline_controls(ui);
+                self.tracks(ui);
+            });
     }
 
     fn record_edit(&mut self, original: Timeline, dragging: bool) {
@@ -1122,8 +1064,8 @@ mod tests {
     #[test]
     fn gamer_room_workspace_height_tracks_available_viewport() {
         assert_eq!(workspace_height(200.), 344.);
-        assert_eq!(workspace_height(600.), 564.);
-        assert_eq!(workspace_height(900.), 720.);
+        assert_eq!(workspace_height(600.), 600.);
+        assert_eq!(workspace_height(1400.), 1000.);
     }
 
     #[test]
@@ -1367,7 +1309,10 @@ mod tests {
             |ui| {
                 ui.set_width(300.);
                 if let Some(kind) = target {
-                    let mut e = Editor::default();
+                    let mut e = Editor {
+                        more: true,
+                        ..Default::default()
+                    };
                     let length = e.draft.length;
                     e.draft.layers[0] = Layer::new(kind, length);
                     let mut swatches = Vec::new();
@@ -1375,6 +1320,7 @@ mod tests {
                     e.properties(
                         ui,
                         &Zones::new(),
+                        &canvas::Maps::new(),
                         &mut Palette {
                             swatches: &mut swatches,
                             studio: &mut studio,

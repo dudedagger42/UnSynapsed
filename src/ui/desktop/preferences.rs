@@ -172,6 +172,9 @@ struct Preferences {
     /// Height of the Studio effects list. None fits every effect.
     #[serde(skip_serializing_if = "Option::is_none")]
     studio_effects_height: Option<u16>,
+    /// Show the timeline under the Studio canvas.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    studio_timeline: bool,
 }
 // Early development builds saved only a scene name. That is not a device
 // authorization. Keep unrelated desktop settings readable without arming it.
@@ -240,6 +243,7 @@ impl Default for Preferences {
             color_swatches: Default::default(),
             studio_auto_apply: false,
             studio_effects_height: None,
+            studio_timeline: false,
         }
     }
 }
@@ -3847,84 +3851,89 @@ mod tests {
     }
 
     #[test]
-    fn studio_shell_draws_two_control_rows_above_three_ordered_columns() {
+    fn the_studio_opens_with_one_top_row_the_canvas_and_two_side_panels() {
         let ctx = Context::default();
+        let dir = tempfile::tempdir().unwrap();
         let mut app = App::workspace(&ctx);
+        app.test_desktop(&dir);
         app.open_studio(crate::studio::Output::Dock);
+        studio_room_frame(&mut app, &ctx, vec2(1280., 800.), vec![]);
         let frame = studio_room_frame(&mut app, &ctx, vec2(1280., 800.), vec![]);
-        let one = |label: &str| {
-            let mut found = text_rects(&frame, label);
+        let one = |frame: &FullOutput, label: &str| {
+            let mut found = text_rects(frame, label);
             assert_eq!(found.len(), 1, "{label} should render exactly once");
             found.pop().unwrap()
         };
-        // The shell also has a layer toggle. The column heading is drawn last.
-        let layers = text_rects(&frame, "EFFECT LAYERS")
-            .pop()
-            .expect("the layer column heading renders");
-        assert_eq!(text_rects(&frame, "ADD EFFECT").len(), 1);
-        // The shell page no longer carries the extra lighting cards.
-        let full_ctx = Context::default();
-        let mut full_app = App::workspace(&full_ctx);
-        let full = crate::ui::offscreen_frame(&full_ctx, RawInput::default(), |ui| {
-            full_app.gamer_room(ui)
-        });
-        assert!(text_rects(&full, "LIGHTING SCENES").is_empty());
-        assert!(text_rects(&full, "WI-FI LIGHTS").is_empty());
-        // Three column headings, left to right: layer list, timeline, properties.
-        let timeline = one("TIMELINE");
-        let right = one(&crate::i18n::uppercase(tr(
-            crate::studio::Kind::Gradient.label()
-        )));
-        assert!(
-            layers.left() < timeline.left() && timeline.left() < right.left(),
-            "{layers:?} {timeline:?} {right:?}"
-        );
-        // Row A carries the selector, name field, undo/redo, preview and device
-        // selector, all above the columns; row B carries the tools and zoom.
-        let chrome = one("New timeline");
-        let device = one("Device");
-        assert!(text_rects(&frame, "Undo").len() == 1);
-        assert!(text_rects(&frame, "Redo").len() == 1);
-        assert!(text_rects(&frame, "Play preview").len() == 1);
-        assert!(text_rects(&frame, "Design offline").len() == 1);
-        let selector = one("Selector");
-        assert!(text_rects(&frame, "Pen").len() == 1);
-        assert!(text_rects(&frame, "Paint Bucket").len() == 1);
-        assert!(text_rects(&frame, "Clear Selection").len() == 1);
-        assert_eq!(text_rects(&frame, tr("Fit all")).len(), 1);
-        assert!(text_rects(&frame, "?").len() == 1);
-        for row in [chrome, device] {
-            assert!(row.bottom() < layers.top(), "{row:?} is in the top band");
+        let canvas = |frame: &FullOutput| {
+            frame
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    Shape::Rect(rect) if rect.fill == Color32::from_gray(45) => Some(rect.rect),
+                    _ => None,
+                })
+                .expect("the canvas background renders")
+        };
+        let stage = canvas(&frame);
+        // Everything for the whole page sits above the panels.
+        let apply = one(&frame, "Apply");
+        for label in ["Save", "Undo", "Redo", "Brightness", "Auto apply"] {
+            let row = one(&frame, label);
+            assert!((row.center().y - apply.center().y).abs() < 6., "{label}");
+            assert!(row.right() < apply.left(), "{label}");
+            assert!(row.bottom() < stage.top(), "{label}");
         }
-        assert!(
-            selector.bottom() < layers.top(),
-            "row B sits above the columns: {selector:?} {layers:?}"
-        );
-        // The canvas background sits in the middle column, below both rows.
-        let canvas = frame
-            .shapes
-            .iter()
-            .find_map(|shape| match &shape.shape {
-                Shape::Rect(rect) if rect.fill == Color32::from_gray(45) => Some(rect.rect),
-                _ => None,
-            })
-            .expect("the canvas background renders");
-        assert!(canvas.left() > layers.right() && canvas.right() < right.left());
-        assert!(canvas.top() > selector.bottom());
-        // Save moved out of the top band to the bottom of the right column.
-        let save = one(tr("Save"));
-        assert!(
-            save.top() > canvas.top(),
-            "Save no longer renders in the top band: {save:?} vs canvas {canvas:?}"
-        );
-        assert!(
-            save.left() > canvas.right() && save.left() <= right.left() + 12.,
-            "Save belongs to the right column: {save:?} vs canvas {canvas:?} column {right:?}"
-        );
+        // Devices, layers and effects on the left, the effect on the right.
+        let mut above = 0.;
+        for label in ["DEVICES", "EFFECT LAYERS", "ADD EFFECT"] {
+            let title = one(&frame, label);
+            assert!(title.right() < stage.left(), "{label}");
+            assert!(title.top() > above, "{label}");
+            above = title.top();
+        }
+        for label in ["LIGHTS", "Everything", "Reset effect", "More options"] {
+            let title = text_rects(&frame, label).pop().expect(label);
+            assert!(title.left() > stage.right(), "{label}");
+        }
+        assert!(text_rects(&frame, "Selector")[0].bottom() < stage.top());
+        // The timeline waits in the menu, and its switch is remembered.
+        for label in ["TIMELINE", "Play preview", "Pause preview", "Rewind"] {
+            assert!(text_rects(&frame, label).is_empty(), "{label}");
+        }
+        let click = |app: &mut App, at: Pos2| {
+            let button = |pressed| Event::PointerButton {
+                pos: at,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            let size = vec2(1280., 800.);
+            studio_room_frame(app, &ctx, size, vec![Event::PointerMoved(at), button(true)]);
+            studio_room_frame(app, &ctx, size, vec![button(false)]);
+            studio_room_frame(app, &ctx, size, vec![])
+        };
+        let draft = app.studio_dirty();
+        let menu = click(&mut app, one(&frame, "☰").center());
+        for label in [
+            "New lighting",
+            "Save as copy",
+            "EFFECT LAYERS",
+            "PROPERTIES",
+        ] {
+            assert!(!text_rects(&menu, label).is_empty(), "{label}");
+        }
+        let shown = click(&mut app, one(&menu, "Timeline").center());
+        let strip = one(&shown, "TIMELINE");
+        assert!(strip.top() > canvas(&shown).bottom());
+        assert!(canvas(&shown).height() < stage.height());
+        assert_eq!(app.studio_dirty(), draft);
+        // The shell page no longer carries the extra lighting cards.
+        assert!(text_rects(&frame, "LIGHTING SCENES").is_empty());
+        assert!(text_rects(&frame, "WI-FI LIGHTS").is_empty());
     }
 
     #[test]
-    fn a_full_studio_toolbar_never_pushes_the_device_picker_or_save_offscreen() {
+    fn a_full_studio_top_row_never_pushes_apply_or_save_offscreen() {
         use crate::catalog::{scenes::Panel, units::Unit};
         let previous = Language::current();
         let mut missing = Vec::new();
@@ -3960,11 +3969,7 @@ mod tests {
                         },
                     );
                 }
-                for label in [
-                    crate::ui::studio::output_name(target),
-                    tr("Quick selections"),
-                    tr("Save"),
-                ] {
+                for label in [tr("Apply"), tr("Auto apply"), tr("Undo"), tr("Save")] {
                     if !frame.shapes.iter().any(|s| {
                         matches!(&s.shape, Shape::Text(t)
                         if t.galley.text() == label && !t.galley.elided
@@ -3981,54 +3986,23 @@ mod tests {
     }
 
     #[test]
-    fn studio_properties_can_be_hidden_without_losing_save_at_minimum_width() {
+    fn studio_side_panels_can_be_hidden_without_losing_save() {
         let ctx = Context::default();
         let mut app = App::workspace(&ctx);
-        // Above the threshold the right column renders inline.
-        let wide = studio_room_frame(&mut app, &ctx, vec2(1001., 800.), vec![]);
-        assert_eq!(text_rects(&wide, "Reset effect").len(), 1);
-        assert!(text_rects(&wide, "Properties").is_empty());
-
-        // Closing Properties should move Save to the toolbar, and opening
-        // it again should restore the footer without duplicating the button.
         let size = vec2(920., 630.);
         let open = studio_room_frame(&mut app, &ctx, size, vec![]);
-        assert_eq!(text_rects(&open, "Reset effect").len(), 1);
-        assert_eq!(text_rects(&open, "Opacity").len(), 1);
-        let toggle = text_rects(&open, "Properties");
-        assert_eq!(toggle.len(), 1);
-        let at = toggle[0].center();
-        let button = |pressed| Event::PointerButton {
-            pos: at,
-            button: PointerButton::Primary,
-            pressed,
-            modifiers: Modifiers::NONE,
-        };
-        studio_room_frame(
-            &mut app,
-            &ctx,
-            size,
-            vec![Event::PointerMoved(at), button(true)],
-        );
-        studio_room_frame(&mut app, &ctx, size, vec![button(false)]);
+        for label in ["Reset effect", "EFFECT LAYERS", "Save", "Apply"] {
+            assert_eq!(text_rects(&open, label).len(), 1, "{label}");
+        }
+        app.desk.prefs.studio.hide_side_panels_for_test();
         let closed = studio_room_frame(&mut app, &ctx, size, vec![]);
-        assert!(text_rects(&closed, "Reset effect").is_empty());
-        let save = text_rects(&closed, tr("Save"));
-        assert_eq!(save.len(), 1);
-        assert!(save[0].bottom() < size.y);
-        let toggle = text_rects(&closed, "Properties");
-        assert_eq!(toggle.len(), 1);
-        let at = toggle[0].center();
-        studio_room_frame(
-            &mut app,
-            &ctx,
-            size,
-            vec![Event::PointerMoved(at), button(true)],
-        );
-        studio_room_frame(&mut app, &ctx, size, vec![button(false)]);
-        let reopened = studio_room_frame(&mut app, &ctx, size, vec![]);
-        assert_eq!(text_rects(&reopened, "Reset effect").len(), 1);
-        assert_eq!(text_rects(&reopened, "Opacity").len(), 1);
-        assert_eq!(text_rects(&reopened, tr("Save")).len(), 1);
+        for label in ["Reset effect", "EFFECT LAYERS"] {
+            assert!(text_rects(&closed, label).is_empty(), "{label}");
+        }
+        for label in ["Save", "Apply"] {
+            let found = text_rects(&closed, label);
+            assert_eq!(found.len(), 1, "{label}");
+            assert!(found[0].bottom() < size.y);
+        }
     }
 }

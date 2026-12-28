@@ -531,6 +531,7 @@ fn selecting_changes_no_effect_until_a_button_or_a_new_effect_uses_it() {
     let (w, a) = (label(&f, "W"), label(&f, "A"));
     let before = e.draft.clone();
     for name in ["All", "Invert"] {
+        press(&ctx, &mut e, "Select group");
         press(&ctx, &mut e, name);
         assert_eq!(e.draft, before, "{name}");
     }
@@ -609,6 +610,55 @@ fn effects_can_be_dragged_to_the_selection_the_device_or_a_layer() {
     // Letting go beside every target adds nothing.
     drag(&mut e, "Starlight", pos2(1025., 1195.));
     assert_eq!(e.draft.layers.len(), 4);
+    e.draft.validate().unwrap();
+}
+#[test]
+fn a_change_on_one_device_keeps_the_effect_on_the_others() {
+    let (keys, mouse) = (Output::Product(619), Output::Product(0x0c00));
+    let zones = Zones::from([
+        (keys, vec![(5, "Backlight")]),
+        (mouse, vec![(0, "All zones")]),
+    ]);
+    let maps = Maps::from([(
+        keys,
+        StudioMap {
+            id: Some(1),
+            frames: Ok(()),
+            ports: None,
+        },
+    )]);
+    let mut e = Editor::default();
+    let plain = Modifiers::NONE;
+    let before = e.draft.clone();
+    e.aim_device(keys, plain, &zones, &maps);
+    assert_eq!(e.canvas.picked_device(), Some(keys));
+    e.aim(
+        keys,
+        Some(layout::find(619, 1).unwrap().visible().next().unwrap().id),
+        Op::Set,
+        &zones,
+        &maps,
+    );
+    assert_eq!(e.draft, before, "selecting is not an edit");
+    let count = layout::find(619, 1).unwrap().all().len();
+    e.turn_off_here(&zones, &maps);
+    assert_eq!(e.draft.layers.len(), 2);
+    assert_eq!(e.draft.layers[0].target, Some(keys));
+    let cells = &e.draft.layers[0].pixels.as_ref().unwrap().cells;
+    assert_eq!(cells.len(), count - 1);
+    assert_eq!(e.draft.layers[1].target, Some(mouse));
+    // Adding another device leaves this one alone.
+    e.draft.layers.truncate(1);
+    let here = e.draft.layers[0].clone();
+    e.aim_device(mouse, plain, &zones, &maps);
+    e.add_here(&zones, &maps);
+    assert_eq!(e.draft.layers[0], here);
+    assert_eq!(e.draft.layers[1].target, Some(mouse));
+    // Turning it off on the whole device leaves only the other one.
+    e.draft = before;
+    e.turn_off_here(&zones, &maps);
+    let targets: Vec<_> = e.draft.layers.iter().map(|l| l.target).collect();
+    assert_eq!(targets, [Some(keys)]);
     e.draft.validate().unwrap();
 }
 #[test]
@@ -786,8 +836,10 @@ fn quick_selections_follow_the_single_device_visible_on_the_canvas() {
     editor.canvas.tool = Tool::Move;
     assert!(editor.quick_board(&zones, &maps).is_none());
     editor.canvas.tool = Tool::Select;
+    editor.canvas.focus_target(Output::Product(619));
     editor.draft.layers[0].target = None;
-    assert!(editor.quick_board(&zones, &maps).is_none());
+    let board = editor.quick_board(&zones, &maps).unwrap();
+    assert_eq!(board.target, Output::Product(619));
 }
 
 #[test]

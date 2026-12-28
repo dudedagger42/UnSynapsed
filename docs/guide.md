@@ -743,7 +743,7 @@ Manage **Startup lighting** under **Settings > Lighting**. Add and open **Wi-Fi 
 
 ### Import Studio lighting
 
-1. In **Chroma Studio > Studio**, open **•••** next to the timeline name, choose **Import**, then select the original `.ChromaEffects` file. Leave Synapse 3 packs zipped. To review several packs together, drop them on the app or the import window. Each file has its own heading. A batch starts with nothing selected and shares the 16 MiB file and XML limits, with up to 32 files and 256 timelines in all. Studio reads advanced lighting profiles from XML files at the top level of each pack. It also accepts Synapse 4 JSON exports and local `.unsynapsed-lighting` backups.
+1. In **Chroma Studio > Studio**, open **☰** next to the timeline name, choose **Import**, then select the original `.ChromaEffects` file. Leave Synapse 3 packs zipped. To review several packs together, drop them on the app or the import window. Each file has its own heading. A batch starts with nothing selected and shares the 16 MiB file and XML limits, with up to 32 files and 256 timelines in all. Studio reads advanced lighting profiles from XML files at the top level of each pack. It also accepts Synapse 4 JSON exports and local `.unsynapsed-lighting` backups.
 2. Choose **Review**. Expand the layer count to see groups, effects, devices, opacity and LED counts or zone IDs. Check the warnings for skipped lights and effects. If a scene exceeds 32 layers, Studio separates it by device and splits larger groups into numbered timelines. Each timeline plays separately.
 3. Synapse 3 timelines start unchecked. Pick the ones you want or choose **Select all**, then **Import selected**. Studio skips identical copies and gives different timelines with the same name unique names. Import saves your choices locally without starting playback or changing the hardware.
 
@@ -753,7 +753,7 @@ Timelines with only offline previews stay in Studio. If an edit would remove the
 
 Before switching back to 0.4.0, export a lighting backup in the current version. Version 0.4.0 preserves scenes with offline LED selections in desktop settings, but can only show the supported layers of linked scenes. Its exports omit the hidden content. When you reopen this version, unchanged scenes return in full. If you edited the supported layers or reused a name in 0.4.0, your changes stay in place and the complete original returns as a numbered copy without links.
 
-Use **Play preview** to check timing, direction and transparent colors before playing a scene on supported hardware. On disconnected devices with whole-zone lighting, Studio shows a swatch for each matching zone. A device drawing appears when the zone layouts share the same geometry. Audio Meter previews use simulated levels. Live Audio Meter playback requires Windows.
+The canvas previews the effects. Use it to check timing, direction and transparent colors before playing a scene on supported hardware. On disconnected devices with whole-zone lighting, Studio shows a swatch for each matching zone. A device drawing appears when the zone layouts share the same geometry. Audio Meter previews use simulated levels. Live Audio Meter playback requires Windows.
 
 Some animations triggered by a key press in Synapse run on the timeline clock instead. Studio loops after at most 300 seconds. Wheel keeps the direction of the first region across the layer. Use **Set center** on a device’s LED canvas to adjust the center. Synapse 3 Tidal layers and selections without a matching device layout are skipped and shown in the review. Studio never extends a missing selection to all lights.
 
@@ -761,21 +761,23 @@ Keep the file under 16 MiB. For Synapse 3, each XML profile can be up to 4 MiB, 
 
 ### Edit a Studio effect
 
-In **Chroma Studio > Studio**, select a timeline or start a new one. Use **•••** beside the timeline selector to rename, copy, remove, import or export. Each layer has its own **•••** menu.
+In **Chroma Studio > Studio**, open **☰** to choose saved lighting or start new lighting. The same menu renames, copies, removes, imports and exports it. Each layer has its own **•••** menu.
+
+The left side lists your devices, the layers and the effects. The right side shows the selected effect. **More options** holds its name, opacity, blending, zones and start and end time.
 
 - Choose an effect on the left to add a layer. **More effects** includes Gradient, Tidal and Battery Level. **Ambient Awareness** opens the Ambient editor.
-- **Effect layers** and **Properties** show or hide the side panels. Drag a divider to resize a panel. Drag the divider above the timeline to adjust preview height. Double-click a divider to reset it. These changes leave the timeline intact.
+- Turn on **Timeline** in the **☰** menu to see the layers over time, with **Play preview**, **Rewind** and **Duration**. **Effect layers** and **Properties** in that menu show or hide the side panels. Drag a divider to resize a panel. Drag the divider above the timeline to adjust preview height. Double-click a divider to reset it. These changes leave the timeline intact.
 - Use **Selector** (S), **Pen** (P), **Paint Bucket** (B), **Move** (M) or **Clear Selection** (C). Hover over **?** for shortcuts. Press Esc to leave Move mode.
 - Drag the line above the effects to make the list taller or shorter. Double-click it to reset the size.
 - Click an effect to add it, or drag it to a place in the layer list, to a device or to the selected lights.
-- **Selector** only selects lights. The effect changes when you choose **Only here**, **Add here** or **Clear selection** above the canvas. **Everything** plays it on every light again. A new or pasted effect lands on the selected lights. Delete or Backspace turns the effect off there and Esc drops the selection. With **All devices**, click a device to select its lights.
+- **Selector** only selects lights. The effect changes when you choose **Only here**, **Add here** or **Clear selection** under **Lights**. **Everything** plays it on every light again. **Select group** selects keys such as WASD, all lights or the others. A layer covers one device, so the app adds a layer if the effect has to play on another one too. A new or pasted effect lands on the selected lights. Delete or Backspace turns the effect off there and Esc drops the selection. With **All devices**, click a light or a device to select it. Double-click a device to see only that one.
 - Use the **Clear Selection** tool to remove the effect from individual lights. Right-click the canvas and choose **Clear Selection** to remove it from the selected lights, or from the whole device if nothing is selected. At least one enabled layer needs a selection to play the scene.
 - Right-click the canvas to copy or paste an effect, move a device, restore the effect’s defaults or refresh lighting controls.
 - In **Properties**, select a color stop or choose **Color 1** or **Color 2** on a two-color effect. Enter a six-digit hex color such as `#20D060` and choose **Set** or press Enter. **Shade** darkens or lightens that color. Set it to 50 to return to the original shade.
 - **+** saves the active color as a swatch. Click a swatch to use it or right-click to remove it. You can save up to eight swatches in your preferences.
 - To pick a color from your screen, expand **Ambient preview** in **Properties** and choose **Preview**. Once the image appears, turn on **Eyedropper** and click a pixel. The picker changes the active color. The preview closes when you leave the panel, scroll the image out of view or choose **Stop preview**.
 
-**Save** or Ctrl+S (Command+S on macOS) saves the timeline locally. **Play preview** animates the canvas. **Apply** at the top plays the current edit on every compatible connected device without saving it. Turn on **Auto apply** beside it to send each edit as soon as you finish it. It leaves a game’s lighting alone, and a device you stopped stays off until you press **Apply**. Scroll to **Devices** to play live on one device or in sync. **Save and play on all** saves your edits and starts the timeline on all compatible devices shown. Live playback leaves the stored lighting intact. Ambient always needs a separate start.
+**Save** or Ctrl+S (Command+S on macOS) saves the timeline locally. **Apply** at the top plays the current edit on every compatible connected device without saving it. Turn on **Auto apply** beside it to send each edit as soon as you finish it. It leaves a game’s lighting alone, and a device you stopped stays off until you press **Apply**. **Stop** beside it gives every device its own lighting back. Scroll to **Devices** to play live on one device or in sync. **Save and play on all** saves your edits and starts the timeline on all compatible devices shown. Live playback leaves the stored lighting intact. Ambient always needs a separate start.
 
 <a id="ambient-in-gamer-room"></a>
 
