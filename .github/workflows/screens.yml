@@ -1,0 +1,26 @@
+name: Screens
+on:
+  push:
+    branches: [ci/screens]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  screens:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: screens
+      - shell: pwsh
+        run: ./screens/run.ps1
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: screens
+          path: shots/
+          retention-days: 3
