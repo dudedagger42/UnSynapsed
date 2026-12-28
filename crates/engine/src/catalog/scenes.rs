@@ -1646,6 +1646,20 @@ impl Bank {
     pub fn take_lost(&mut self) -> std::collections::BTreeSet<Output> {
         std::mem::take(&mut self.3)
     }
+    /// This scene ends everywhere because another of its devices failed.
+    pub fn lose(&mut self, token: u64) {
+        let own = self.0.iter().filter(|(_, p)| p.token == token);
+        self.3.extend(own.map(|(&t, _)| t));
+        if self.1.as_ref().is_some_and(|l| l.token == token) {
+            self.3.insert(cooler::TARGET);
+        }
+    }
+    fn failed_start(&mut self, token: u64, target: Output, e: &anyhow::Error) {
+        self.lose(token);
+        if !crate::live_effects::displaced(e) {
+            self.3.insert(target);
+        }
+    }
     // Only verified USB ARGB quick animations with unscaled hardware levels
     // can accept an in-place edit. Other scenes retain normal handoff rules.
     pub fn argb_live_levels(&self, edits: &[super::Change]) -> bool {
@@ -2007,6 +2021,7 @@ impl Bank {
                 // Revocation transfers ownership without restoring the
                 // old colors. The worker relinquishes all remaining players.
                 require_management()?;
+                self.failed_start(group.token, t, &e);
                 let own = player.restore();
                 let others = self.stop(Some(group.token), None, None);
                 if own.is_err() || others.is_err() {
@@ -2029,6 +2044,7 @@ impl Bank {
         if let Some(mut scene) = lights {
             require_management()?;
             if let Err(err) = scene.activate(self.1.as_deref_mut()) {
+                self.failed_start(group.token, cooler::TARGET, &err);
                 let before = self.1.take().map(|mut v| v.stop()).transpose();
                 let failed = scene.stop();
                 let rest = self.stop(Some(group.token), None, None);

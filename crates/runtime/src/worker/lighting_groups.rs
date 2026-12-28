@@ -509,6 +509,7 @@ impl Session {
                 .and_then(|l| self.live.preview_in(l, r, self.power.0, batch));
             if let Err(e) = result {
                 self.panels.interrupt_ambient(group.token, None);
+                self.panels.lose(group.token);
                 if let Err(failure) = self.panels.stop(Some(group.token), None, None) {
                     return Err(e).context(format!("Could not restore all lights. {failure:#}"));
                 }
@@ -549,13 +550,22 @@ impl Session {
             }),
         }
     }
+    /// A sleeping mouse doesn't answer, and neither do the lights of its dock.
+    /// These are the reads that every start on this link begins with.
+    fn dedicated_answers(&mut self, group: &Group) -> bool {
+        self.observed_slot == Some(group.slot)
+            && self.link.as_mut().is_some_and(|l| {
+                l.pid == group.pid && l.verify().is_ok() && l.slot().is_ok_and(|n| n == group.slot)
+            })
+    }
     /// Lighting that wasn't asked for with a press never takes lights from a
-    /// game or a rule. None when nothing is left to do.
+    /// game or a rule. It also skips a sleeping mouse, which would end the
+    /// scene on all other devices. None when nothing is left to do.
     pub(super) fn leave_held(&mut self, job: Job, send: &impl Fn(Reply)) -> Option<Job> {
         match job {
             Job::AutoScene(mut group, mut arrivals) => {
                 let playing = self.scene_tokens();
-                let held: BTreeSet<_> = group
+                let mut held: BTreeSet<_> = group
                     .targets
                     .keys()
                     .copied()
@@ -563,10 +573,16 @@ impl Session {
                         self.in_game(*out) || self.ruled(*out, &group, playing.contains_key(out))
                     })
                     .collect();
+                let covered: Vec<_> = held.iter().copied().filter(|&t| self.covered(t)).collect();
+                self.held_lights.extend(covered);
+                let own: Vec<_> = [Output::Mouse, Output::Dock]
+                    .into_iter()
+                    .filter(|out| group.targets.contains_key(out) && !held.contains(out))
+                    .collect();
+                if !own.is_empty() && !self.dedicated_answers(&group) {
+                    held.extend(own);
+                }
                 if !held.is_empty() {
-                    let covered: Vec<_> =
-                        held.iter().copied().filter(|&t| self.covered(t)).collect();
-                    self.held_lights.extend(covered);
                     group.targets.retain(|out, _| !held.contains(out));
                     group.replacing.retain(|out, _| !held.contains(out));
                     let left: BTreeSet<_> = group.targets.keys().copied().collect();
@@ -1192,6 +1208,108 @@ mod tests {
         ));
         session.before_lighting_change(&Job::Scene(group.clone(), arrivals))?;
         assert!(!session.games.owns(Output::Mouse) && !session.games.owns(Output::Dock));
+        Ok(())
+    }
+
+    #[test]
+    fn a_sleeping_mouse_never_takes_the_other_lights_down() -> Result<()> {
+        use crate::{
+            link::Transport,
+            simulation::{Backlight, with_control_links},
+        };
+        use std::{cell::Cell, rc::Rc};
+        struct Sleepy(Box<dyn Transport>, Rc<Cell<bool>>);
+        impl Transport for Sleepy {
+            fn send(&mut self, d: &[u8; 90]) -> Result<()> {
+                anyhow::ensure!(!self.1.get(), "No response");
+                self.0.send(d)
+            }
+            fn recv(&mut self) -> Result<[u8; 90]> {
+                self.0.recv()
+            }
+        }
+        let pid = Backlight::PID;
+        let keys = Backlight::default();
+        let out = Output::Product(pid);
+        let before = keys.rgb();
+        let panel = with_control_links(vec![keys.link()], || {
+            scenes::Panel::probe(pid, &Default::default())
+        })?;
+        let (mut session, base) = ambient_pair()?;
+        session.usb.push(pid);
+        session.arrivals.insert(pid, Unit::new(pid, b"keyboard", 1));
+        let asleep = Rc::new(Cell::new(false));
+        let mut link = session.link.take().unwrap();
+        link.io = Box::new(Sleepy(link.io, asleep.clone()));
+        session.link = Some(link);
+
+        // One edit in the Studio, as the worker's loop takes it.
+        let edit = |session: &mut Session, token: u64| {
+            let light = crate::studio::Program::Preset(Light {
+                effect: 1,
+                level: 40,
+                rgb: [token as u8; 3],
+                ..Default::default()
+            });
+            let group = Group {
+                token,
+                targets: [Output::Mouse, Output::Dock, out]
+                    .map(|t| (t, light.clone()))
+                    .into(),
+                replacing: session.scene_tokens(),
+                panels: [(pid, panel.clone())].into(),
+                start: Instant::now(),
+                ..base.clone()
+            };
+            let arrivals = session.arrivals.clone();
+            let job = session.leave_held(Job::AutoScene(group, arrivals), &|_| ());
+            job.expect("the keyboard is awake")
+        };
+        let play = |session: &mut Session, job: Job| -> Result<()> {
+            session.before_lighting_change(&job)?;
+            let reply = with_control_links(vec![keys.link()], || session.dispatch(job))?;
+            let Reply::Scene(result) = reply else {
+                panic!("the answer to a scene");
+            };
+            result.map_err(anyhow::Error::msg)
+        };
+        let all = |token| BTreeMap::from([Output::Mouse, Output::Dock, out].map(|t| (t, token)));
+        let first = edit(&mut session, 1);
+        play(&mut session, first)?;
+        assert_eq!((session.scene_tokens(), keys.rgb()), (all(1), [1; 3]));
+
+        // Asleep, the mouse and its dock lose their lighting. Every further
+        // edit still reaches the keyboard.
+        asleep.set(true);
+        let link = session.link.as_mut().unwrap();
+        assert!(session.live.tick(link, None, &session.lighting).is_err());
+        assert_eq!(session.scene_tokens(), [(out, 1)].into());
+        assert_eq!(session.lost_scenes(), [Output::Mouse, Output::Dock].into());
+        for token in [2, 3] {
+            let next = edit(&mut session, token);
+            play(&mut session, next)?;
+            assert_eq!(session.scene_tokens(), [(out, token)].into());
+            assert_eq!(keys.rgb(), [token as u8; 3]);
+            assert!(session.lost_scenes().is_empty());
+        }
+
+        // Awake again, it gets the next edit.
+        asleep.set(false);
+        let next = edit(&mut session, 4);
+        play(&mut session, next)?;
+        assert_eq!((session.scene_tokens(), keys.rgb()), (all(4), [4; 3]));
+
+        // It falls asleep right after the check. The keyboard's scene ends
+        // with the failed start, but nobody stopped it.
+        let next = edit(&mut session, 5);
+        asleep.set(true);
+        assert!(play(&mut session, next).is_err());
+        assert!(!session.scene_tokens().contains_key(&out));
+        assert_eq!(session.lost_scenes(), [out].into());
+        assert_eq!(keys.rgb(), before);
+        let next = edit(&mut session, 6);
+        play(&mut session, next)?;
+        assert_eq!((session.scene_tokens()[&out], keys.rgb()), (6, [6; 3]));
         Ok(())
     }
 
