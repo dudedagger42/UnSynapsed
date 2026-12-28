@@ -1,5 +1,6 @@
 //! Profile and window transitions all share one unsaved-changes check.
 use super::*;
+use std::collections::BTreeSet;
 
 pub(in super::super) enum Intent {
     New(Option<Output>),
@@ -85,7 +86,139 @@ impl Preferences {
         Ok(name)
     }
 }
+/// The switch beside Apply.
+pub(super) fn auto_apply(ui: &mut Ui, on: &mut bool) {
+    let text =
+        ui.painter()
+            .layout_no_wrap(tr("Auto apply").to_owned(), FontId::proportional(14.), INK);
+    let size = vec2(
+        40. + text.size().x,
+        ui.spacing().interact_size.y.max(text.size().y).max(18.),
+    );
+    let (r, label) = ui.allocate_exact_size(size, Sense::click());
+    if label.clicked() {
+        *on = !*on;
+    }
+    toggle(ui, pos2(r.left(), r.center().y - 9.), "auto-apply", on);
+    ui.painter().galley(
+        pos2(r.left() + 40., r.center().y - text.size().y / 2.),
+        text,
+        INK,
+    );
+    label.on_hover_text(tr(
+        "Edits reach your devices right away. When off, they wait for Apply.",
+    ));
+}
+
+/// How long an edit rests before Auto apply sends it.
+const SETTLE: Duration = Duration::from_millis(200);
+
+/// What Auto apply has seen. Only an edit in the open Studio counts.
+#[derive(Default)]
+pub(super) struct Follow {
+    /// The lighting as it was opened or last sent.
+    rested: Option<Timeline>,
+    edit: Option<(Timeline, Instant)>,
+    lit: BTreeSet<Output>,
+    /// Devices the user stopped. Only Apply lights them again.
+    stopped: BTreeSet<Output>,
+    seen: u64,
+}
+impl Follow {
+    /// Opening other lighting is not an edit.
+    pub(super) fn reopened(&mut self) -> Self {
+        Self {
+            rested: None,
+            edit: None,
+            ..std::mem::take(self)
+        }
+    }
+    fn forget(&mut self) {
+        self.rested = None;
+        self.edit = None;
+    }
+    /// The Studio is drawn. An edit doesn't outlive a visit to another page.
+    fn drawn(&mut self, frame: u64) {
+        if frame > self.seen + 1 {
+            self.forget();
+        }
+        self.seen = frame;
+    }
+    fn playing(&mut self, now: &BTreeMap<Output, bool>, connected: impl Fn(Output) -> bool) {
+        let ended = self.lit.iter().filter(|t| !now.contains_key(t));
+        self.stopped
+            .extend(ended.copied().filter(|&t| connected(t)));
+        self.stopped.retain(|t| !now.contains_key(t));
+        self.lit = now
+            .iter()
+            .filter(|(_, game)| !**game)
+            .map(|(&t, _)| t)
+            .collect();
+    }
+    /// An edit has settled and the devices don't have it yet.
+    fn due(&mut self, draft: &Timeline, held: bool, now: Instant) -> bool {
+        let rested = self.rested.get_or_insert_with(|| draft.clone());
+        if !edited(rested, draft, !self.lit.is_empty()) {
+            self.edit = None;
+            return false;
+        }
+        match &self.edit {
+            Some((last, at)) if last == draft => !held && now.duration_since(*at) >= SETTLE,
+            _ => {
+                self.edit = Some((draft.clone(), now));
+                false
+            }
+        }
+    }
+    fn sent(&mut self, draft: &Timeline) {
+        self.rested = Some(draft.clone());
+        self.edit = None;
+    }
+}
+/// The lighting itself changed. Ambient has its own Start, and arranging
+/// devices starts nothing by itself.
+fn edited(old: &Timeline, new: &Timeline, lit: bool) -> bool {
+    (old.length, old.level, &old.layers) != (new.length, new.level, &new.layers)
+        || lit && old.positions != new.positions
+}
+
+/// Test builds of December 2026 kept the open lighting here between starts.
+const TAB_MEMORY: &str = "tab_memory";
+#[derive(Deserialize)]
+struct Draft {
+    name: String,
+    #[serde(default)]
+    loaded: Option<String>,
+    #[serde(default)]
+    origin: Option<Output>,
+    #[serde(default)]
+    selected: usize,
+    timeline: Timeline,
+}
+
 impl Editor {
+    /// Open unsaved lighting that a test build left in the settings. This never
+    /// plays it, and the settings keep it until it's saved or discarded.
+    pub(in super::super) fn recover(&mut self, p: &Preferences) -> bool {
+        if self.loaded.is_some() || self.changed(p) {
+            return false;
+        }
+        let Some(d) = p
+            .extensions
+            .get(TAB_MEMORY)
+            .and_then(|memory| memory.get("studio"))
+            .and_then(|d| Draft::deserialize(d).ok())
+            .filter(|d| d.timeline.validate().is_ok())
+        else {
+            return false;
+        };
+        self.load(&d.name, d.timeline);
+        self.loaded = d.loaded.filter(|name| p.timelines.contains_key(name));
+        self.origin = d.origin;
+        self.selected = d.selected.min(self.draft.layers.len() - 1);
+        self.recovered = true;
+        true
+    }
     fn changed(&self, p: &Preferences) -> bool {
         if let Some(old) = self.loaded.as_deref() {
             return old != self.name.trim() || p.timelines.get(old) != Some(&self.draft);
@@ -116,70 +249,88 @@ impl Editor {
     }
     /// Row A of the Studio shell: the Chroma Effect selector, its misc menu
     /// and the timeline name field.
-    pub(super) fn header(&mut self, ui: &mut Ui, p: &Preferences) -> (bool, bool, Option<Intent>) {
-        let mut action = None;
-        let mut save = false;
-        let mut copy = false;
-        overline(ui, tr("STUDIO"));
-        let width = (text_width(ui, tr("New timeline"), 14.) + 44.).max(175.);
-        ComboBox::from_id_salt("scene-list")
-            .width(width)
-            .truncate()
-            .selected_text(self.loaded.as_deref().unwrap_or(tr("New timeline")))
-            .show_ui(ui, |ui| {
-                if ui
-                    .selectable_label(self.loaded.is_none(), tr("New timeline"))
-                    .clicked()
-                {
-                    action = Some(Intent::New(None));
-                }
+    /// Saved lighting, its name and Save. Rarely used controls are in the menu.
+    pub(super) fn title_bar(
+        &mut self,
+        ui: &mut Ui,
+        p: &Preferences,
+        auto: Option<&mut bool>,
+        asks: &mut look::Asks,
+    ) {
+        ui.menu_button("☰", |ui| {
+            ui.set_min_width(210.);
+            if let Some(auto) = auto {
+                auto_apply(ui, auto);
+                ui.separator();
+            }
+            if ui.button(tr("New lighting")).clicked() {
+                asks.request = Some(Intent::New(None));
+                ui.close();
+            }
+            if !p.timelines.is_empty() {
+                ui.separator();
+            }
+            ScrollArea::vertical().max_height(320.).show(ui, |ui| {
                 for name in p.timelines.keys() {
-                    if ui
-                        .selectable_label(self.loaded.as_ref() == Some(name), name)
-                        .clicked()
-                        && self.loaded.as_ref() != Some(name)
-                    {
-                        action = Some(Intent::Load(name.clone()));
+                    let on = self.loaded.as_ref() == Some(name);
+                    if ui.selectable_label(on, name).clicked() {
+                        if !on {
+                            asks.request = Some(Intent::Load(name.clone()));
+                        }
+                        ui.close();
                     }
                 }
             });
-        ui.menu_button("•••", |ui| {
-            if ui.button(tr("New timeline")).clicked() {
-                action = Some(Intent::New(None));
-                ui.close();
-            }
+            ui.separator();
             if ui.button(tr("Rename")).clicked() {
                 self.focus_name = true;
                 ui.close();
             }
-            copy = ui
+            if ui
                 .add_enabled(
                     self.loaded.is_some() && self.draft.validate().is_ok(),
                     Button::new(tr("Save as copy")),
                 )
-                .clicked();
+                .clicked()
+            {
+                asks.copy = true;
+                ui.close();
+            }
+            self.transfer_buttons(ui, p);
             if let Some(name) = &self.loaded
                 && ui.button(tr("Remove")).clicked()
             {
-                action = Some(Intent::Delete(name.clone()));
+                asks.request = Some(Intent::Delete(name.clone()));
                 ui.close();
             }
             ui.separator();
-            self.transfer_buttons(ui, p);
-        });
-        let width = (text_width(ui, tr("Timeline name"), 14.) + 16.).max(175.);
+            ui.checkbox(&mut self.show_timeline, tr("Timeline"));
+            let mut layers = !self.hide_layers;
+            if ui.checkbox(&mut layers, tr("EFFECT LAYERS")).changed() {
+                self.hide_layers = !layers;
+            }
+            let mut properties = !self.hide_properties;
+            if ui.checkbox(&mut properties, tr("PROPERTIES")).changed() {
+                self.hide_properties = !properties;
+            }
+        })
+        .response
+        .on_hover_text(tr("Saved lighting"));
+        let can_save = self.changed(p) && self.validate(p).is_ok();
+        let save = text_width(ui, tr("Save"), 14.) + 40.;
+        let width = (ui.available_width() - save).clamp(40., 190.);
         let field = title_field(ui, &mut self.name, "Timeline name", width);
         if std::mem::take(&mut self.focus_name) {
             field.request_focus();
         }
-        let can_save = self.changed(p) && self.validate(p).is_ok();
-        save |= can_save && field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-        (save, copy, action)
-    }
-    /// The primary Save button sits at the bottom of the right column.
-    pub(super) fn save_button(&mut self, ui: &mut Ui, p: &Preferences) -> bool {
-        let can_save = self.changed(p) && self.validate(p).is_ok();
-        primary(ui, tr("Save"), can_save)
+        asks.save |= can_save && field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+        let mut button = ui.add_enabled(can_save, Button::new(tr("Save")));
+        if self.changed(p)
+            && let Err(error) = self.validate(p)
+        {
+            button = button.on_disabled_hover_text(notice(error.to_string()));
+        }
+        asks.save |= button.clicked();
     }
 }
 impl App {
@@ -212,14 +363,30 @@ impl App {
             .draft
             .layers
             .iter()
-            .position(|l| l.target == Some(target))
-            .or_else(|| editor.draft.layers.iter().position(|l| l.target.is_none()))
+            .position(|l| l.targets().any(|t| t == target))
+            .or_else(|| {
+                let mut layers = editor.draft.layers.iter();
+                layers.position(|l| l.on(target).is_some())
+            })
         {
             editor.selected = index;
             editor.canvas.focus_target(target);
         } else {
             self.studio_request(Intent::New(Some(target)));
         }
+    }
+    /// Lighting that was opened from the last session is saved or discarded.
+    fn forget_recovered(&mut self) {
+        if !std::mem::take(&mut self.desk.prefs.studio.recovered) {
+            return;
+        }
+        let mut next = self.desk.prefs.data.clone();
+        if let Some(memory) = next.extensions.get_mut(TAB_MEMORY)
+            && let Some(memory) = memory.as_object_mut()
+        {
+            memory.remove("studio");
+        }
+        self.store_preferences(next);
     }
     fn store_timeline(&mut self) -> bool {
         let mut next = self.desk.prefs.data.clone();
@@ -291,6 +458,7 @@ impl App {
                 }
             }
             Intent::Exit => {
+                self.forget_recovered();
                 self.desk.prefs.studio.leave = true;
             }
         }
@@ -378,55 +546,116 @@ impl App {
         &self.desk.prefs.studio.draft
     }
 
+    fn play_draft(&mut self, targets: Vec<Output>) {
+        let state = &mut self.desk.prefs.studio;
+        let program = crate::ui::studio::saved_playback(&state.draft);
+        let title = match state.name.trim() {
+            "" => tr("Timeline").to_owned(),
+            name => name.to_owned(),
+        };
+        state.follow.sent(&state.draft);
+        let targets = targets.into_iter().map(|t| (t, program.clone()));
+        self.start_scene(title, targets.collect(), false);
+    }
+    /// With Auto apply on, an edit reaches the devices once it settles.
+    fn follow_edits(&mut self, ui: &Ui) {
+        let lit = self.lit_outputs();
+        let mut follow = std::mem::take(&mut self.desk.prefs.studio.follow);
+        follow.drawn(ui.ctx().cumulative_frame_nr());
+        if let Some(lit) = &lit {
+            follow.playing(lit, |t| self.output_connected(t));
+        }
+        let state = &mut self.desk.prefs.studio;
+        state.follow = follow;
+        if !self.desk.prefs.data.studio_auto_apply {
+            state.follow.forget();
+            return;
+        }
+        if state.draft.validate().is_err() {
+            return;
+        }
+        let held = ui.input(|i| i.pointer.any_down());
+        let due = state.follow.due(&state.draft, held, Instant::now());
+        if state.follow.edit.is_none() {
+            return;
+        }
+        if !due || self.studio_modal_open() || !self.scene_ready() {
+            ui.ctx().request_repaint_after(Duration::from_millis(60));
+            return;
+        }
+        let state = &self.desk.prefs.studio;
+        let program = crate::ui::studio::saved_playback(&state.draft);
+        let mut targets = self.auto_apply_outputs(&program);
+        targets.retain(|t| !state.follow.stopped.contains(t));
+        // Without a device to light, a later connection must not start this.
+        self.play_draft(targets);
+    }
     pub(in super::super) fn studio_editor(&mut self, ui: &mut Ui) {
+        let all = ui.available_rect_before_wrap();
+        ui.painter().rect_filled(all, 8, look::DESK);
+        let mut page = child(ui, all.shrink2(vec2(12., 10.)), "studio-page");
+        look::soften(&mut page);
+        self.studio_page(&mut page);
+        ui.advance_cursor_after_rect(all);
+    }
+    fn studio_page(&mut self, ui: &mut Ui) {
         let zones = self.studio_zones();
         let maps = zones
             .keys()
             .filter_map(|&t| self.studio_map(t).map(|layout| (t, layout)))
             .collect();
-        let mut request = None;
-        let mut save = false;
-        let mut copy = false;
-        let mut applied = false;
+        let devices = self.studio_devices();
+        // Layout choices are saved when the pointer lets go.
+        if !ui.input(|i| i.pointer.primary_down() || i.pointer.primary_released()) {
+            let prefs = &mut self.desk.prefs;
+            prefs.studio.rack.effects = prefs.data.studio_effects_height;
+            prefs.studio.show_timeline = prefs.data.studio_timeline;
+        }
+        let mut auto = self.desk.prefs.data.studio_auto_apply;
         let apply = {
             let state = &self.desk.prefs.studio;
             let program = (state.draft.validate().is_ok() && !self.studio_modal_open())
                 .then(|| crate::ui::studio::saved_playback(&state.draft));
             self.studio_apply(&state.name, program.as_ref())
         };
-        let original = {
-            let prefs = &mut self.desk.prefs;
-            compact_card(ui, |ui| {
-                let (enter, duplicated, action, original, clicked) =
-                    prefs
-                        .studio
-                        .shell(ui, &prefs.data, &zones, &maps, Some(&apply));
-                applied = clicked;
-                save = enter;
-                copy = duplicated;
-                request = action;
-                original
-            })
+        let power = look::Power {
+            apply: &apply,
+            auto: &mut auto,
+            live: self.scenes_running(),
+            can_stop: self.scene_ready(),
         };
+        let prefs = &mut self.desk.prefs;
+        let (asks, original) = prefs.studio.shell(ui, &prefs.data, Some(power));
+        let look::Asks {
+            mut save,
+            copy,
+            request,
+            applied,
+            stop,
+        } = asks;
         if applied {
             // The current draft plays as it is. Saving stays a separate choice.
-            let state = &self.desk.prefs.studio;
-            let program = crate::ui::studio::saved_playback(&state.draft);
-            let title = match state.name.trim() {
-                "" => tr("Timeline").to_owned(),
-                name => name.to_owned(),
-            };
-            let targets = apply.targets.iter().map(|&t| (t, program.clone()));
-            self.start_scene(title, targets.collect(), false);
+            self.desk.prefs.studio.follow.stopped.clear();
+            self.play_draft(apply.targets);
         }
-        // Keep the stop controls reachable while editing or scrolling.
-        ScrollArea::vertical()
-            .id_salt("studio-running-and-diagnostics")
-            .max_height(144.)
-            .show(ui, |ui| {
-                self.scene_stop_controls(ui);
-                self.studio.panel_status(ui);
-            });
+        if stop {
+            self.stop_all_scenes();
+        }
+        if auto != self.desk.prefs.data.studio_auto_apply {
+            let mut next = self.desk.prefs.data.clone();
+            next.studio_auto_apply = auto;
+            self.store_preferences(next);
+        }
+        {
+            let prefs = &self.desk.prefs;
+            let state = &prefs.studio;
+            if state.changed(&prefs.data)
+                && !state.name.trim().is_empty()
+                && let Err(error) = state.validate(&prefs.data)
+            {
+                ui.colored_label(Color32::LIGHT_RED, notice(error.to_string()));
+            }
+        }
         ScrollArea::both()
             .id_salt("studio-workspace")
             .auto_shrink([false, false])
@@ -435,42 +664,34 @@ impl App {
                 // card padding. A fixed 1000-point workspace hid Properties
                 // at the app's minimum window width.
                 let min_width = self.desk.prefs.studio.workspace_min_width();
-                ui.set_width(viewport.width().max(min_width + 32.));
+                ui.set_width(viewport.width().max(min_width));
                 let prefs = &mut self.desk.prefs;
                 let state = &mut prefs.studio;
                 let mut swatches = prefs.data.color_swatches.clone();
-                compact_card(ui, |ui| {
-                    ui.set_min_width(min_width);
-                    save |= state.draw_workspace(
-                        ui,
-                        &prefs.data,
-                        &zones,
-                        &maps,
-                        self.snap.battery,
-                        original,
-                        viewport.height(),
-                        Palette {
-                            swatches: &mut swatches,
-                            studio: &mut self.studio,
-                        },
-                    );
-                    save |= state.canvas.save && state.changed(&prefs.data);
-                    if state.changed(&prefs.data)
-                        && let Err(error) = state.validate(&prefs.data)
-                    {
-                        if state.name.trim().is_empty() {
-                            caption(ui, notice(error.to_string()));
-                        } else {
-                            ui.colored_label(Color32::LIGHT_RED, notice(error.to_string()));
-                        }
-                    }
-                });
+                let again = state.draw_workspace(
+                    ui,
+                    &devices,
+                    &zones,
+                    &maps,
+                    self.snap.battery,
+                    original,
+                    viewport.height(),
+                    Palette {
+                        swatches: &mut swatches,
+                        studio: &mut self.studio,
+                    },
+                );
+                save |= state.canvas.save && state.changed(&prefs.data);
                 if let Some(model) = state.canvas.retry_lighting.take()
                     && let Some(pid) = self.hardware.profile_connection(model)
                 {
                     self.studio.refresh_panel(pid);
                 }
                 let open_ambient = state.rack.open_ambient;
+                if again {
+                    self.retry_panels();
+                }
+                let prefs = &self.desk.prefs;
                 if swatches != prefs.data.color_swatches {
                     let mut next = prefs.data.clone();
                     next.color_swatches = swatches;
@@ -495,6 +716,8 @@ impl App {
                 if saved && let Some(action) = request {
                     self.studio_request(action);
                 }
+                // Scroll down for one device at a time.
+                self.scene_stop_controls(ui);
                 let state = &self.desk.prefs.studio;
                 if state.draft.validate().is_ok() {
                     let name = if state.name.is_empty() {
@@ -515,6 +738,21 @@ impl App {
                 }
                 crate::ui::focus::reveal(ui);
             });
+        let state = &self.desk.prefs.studio;
+        let (effects, timeline) = (state.rack.effects, state.show_timeline);
+        let data = &self.desk.prefs.data;
+        if (effects, timeline) != (data.studio_effects_height, data.studio_timeline)
+            && !ui.input(|i| i.pointer.primary_down())
+        {
+            let mut next = data.clone();
+            next.studio_effects_height = effects;
+            next.studio_timeline = timeline;
+            self.store_preferences(next);
+        }
+        if !self.studio_dirty() {
+            self.forget_recovered();
+        }
+        self.follow_edits(ui);
     }
 
     pub(in super::super) fn room_ambient(&mut self, ui: &mut Ui) {
@@ -549,7 +787,8 @@ mod tests {
                     },
                     |ui| app.gamer_room(ui),
                 );
-                for name in ["Brightness", "Opacity", "Visible"] {
+                // Visible and Opacity are under More options.
+                for name in ["Brightness", "Reset effect", "Everything"] {
                     let visible = frame.shapes.iter().any(|s| {
                         let Shape::Text(text) = &s.shape else {
                             return false;
@@ -581,6 +820,64 @@ mod tests {
             },
             content: Startup::fingerprint(target, &Program::Layers(Timeline::default())).unwrap(),
         }
+    }
+
+    #[test]
+    fn lighting_from_a_test_build_keeps_every_device_and_the_unsaved_draft() {
+        let timeline = |kind: &str| {
+            serde_json::json!({"length":4000,"level":35,"layers":[{
+                "name":kind,"kind":kind,"visible":true,"opacity":100,"blend":"Normal",
+                "mask":[15],"target":"Dock",
+                "parts":{
+                    "Dock":{"Zones":[15]},
+                    "Product-026B":{"Lights":{"layout":1,"cells":[
+                        crate::studio::layout::find(619, 1).unwrap().visible().next().unwrap().id
+                    ]}}
+                },
+                "angle":0,"start":0,"end":4000,"reverse":false,
+                "stops":{"0":[1,2,3],"1000":[1,2,3]}}]})
+        };
+        let draft = serde_json::json!({
+            "name":"Night","loaded":null,"origin":null,"selected":0,
+            "timeline":timeline("Wave")
+        });
+        let file = serde_json::json!({
+            "schema_version":1,"welcome_complete":true,
+            "tab_memory":{"last":"studio","spots":{},"studio":draft},
+            "timelines":{"Desk":timeline("Static")}
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("desktop.json");
+        std::fs::write(&path, file.to_string()).unwrap();
+        let read = || -> serde_json::Value {
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap()
+        };
+        let ctx = Context::default();
+        let mut app = App::workspace(&ctx);
+        app.test_desktop(&dir);
+        let editor = &app.desk.prefs.studio;
+        assert_eq!((editor.name.as_str(), &editor.loaded), ("Night", &None));
+        assert_eq!(editor.draft.layers[0].parts.len(), 2);
+        let night = editor.draft.clone();
+        assert!(app.studio_dirty() && !app.studio.test_pending());
+
+        // Another setting is written. Nothing is lost, also after a crash.
+        let mut next = app.desk.prefs.data.clone();
+        next.hide_notices = true;
+        assert!(app.store_preferences(next));
+        assert_eq!(read()["timelines"], file["timelines"]);
+        assert_eq!(read()["tab_memory"], file["tab_memory"]);
+
+        // Once it's saved, the next start doesn't bring the old copy back.
+        assert!(app.store_timeline());
+        app.studio_switch(Intent::Exit);
+        assert_eq!(app.timelines()["Night"], night);
+        assert_eq!(read()["tab_memory"]["last"], "studio");
+        assert!(read()["tab_memory"].get("studio").is_none());
+        let mut again = App::workspace(&ctx);
+        again.test_desktop(&dir);
+        assert!(!again.studio_dirty() && again.desk.prefs.studio.name.is_empty());
+        assert_eq!(again.timelines()["Night"], night);
     }
 
     #[test]
@@ -986,6 +1283,140 @@ mod tests {
         }
         assert!(!app.confirming_studio_exit());
         assert!(!app.closing && app.studio_dirty());
+    }
+
+    #[test]
+    fn only_a_settled_edit_is_due_and_a_stopped_device_stays_dark() {
+        let start = Instant::now();
+        let later = start + SETTLE;
+        let dock = BTreeMap::from([(Output::Dock, false)]);
+        let mut old = Timeline::default();
+        old.layers.push(Layer::new(Kind::Static, old.length));
+        type Change = fn(&mut Timeline);
+        let changes: [Change; 5] = [
+            |t| t.layers.swap(0, 1),
+            |t| t.layers[0].change(Kind::Fire),
+            |t| t.level = 20,
+            |t| t.layers.truncate(1),
+            |t| t.layers[0].target = Some(Output::Dock),
+        ];
+        for change in changes {
+            let mut f = Follow::default();
+            assert!(!f.due(&old, false, start), "opening is not an edit");
+            assert!(!f.due(&old, false, later));
+            let mut new = old.clone();
+            change(&mut new);
+            assert!(!f.due(&new, false, start), "wait until it settles");
+            assert!(!f.due(&new, true, later), "still dragging");
+            assert!(f.due(&new, false, later));
+            // Undone again before it was sent.
+            assert!(!f.due(&old, false, later) && f.edit.is_none());
+            f.sent(&new);
+            assert!(!f.due(&new, false, later + SETTLE));
+            // Other lighting was opened, or the Studio was left and reopened.
+            f = f.reopened();
+            assert!(!f.due(&old, false, later) && f.edit.is_none());
+            f.drawn(5);
+            assert!(!f.due(&new, false, later) && f.edit.is_none());
+        }
+        let mut f = Follow::default();
+        let mut moved = old.clone();
+        moved.positions.insert(Output::Dock, [200, 0]);
+        assert!(!f.due(&old, false, start));
+        assert!(!f.due(&moved, false, start) && f.edit.is_none());
+        f.playing(&dock, |_| true);
+        assert!(!f.due(&moved, false, start) && f.edit.is_some());
+        // A game that takes over or an unplugged device is not a stop.
+        f.playing(&BTreeMap::from([(Output::Dock, true)]), |_| true);
+        assert!(f.stopped.is_empty());
+        f.playing(&dock, |_| true);
+        f.playing(&BTreeMap::new(), |_| false);
+        assert!(f.stopped.is_empty());
+        f.playing(&dock, |_| true);
+        f.playing(&BTreeMap::new(), |_| true);
+        assert_eq!(f.stopped, [Output::Dock].into());
+        assert_eq!(f.reopened().stopped, [Output::Dock].into());
+    }
+
+    #[test]
+    fn auto_apply_is_off_at_first_remembered_and_never_relights_a_stopped_device() {
+        use crate::catalog::{scenes::Panel, units::Unit};
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = Context::default();
+        let mut app = App::workspace(&ctx);
+        app.test_desktop(&dir);
+        let pid = 0x28d;
+        let target = Output::Product(pid);
+        let unit = Unit::new(pid, b"keyboard", 1);
+        app.hardware.connected = vec![pid];
+        app.hardware.arrivals.insert(pid, unit);
+        app.studio
+            .test_panel(pid, unit, Panel::static_sample(pid, 5));
+        app.open_studio(target);
+        let frame = |app: &mut App, events| {
+            crate::ui::offscreen_frame(
+                &ctx,
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280., 740.))),
+                    events,
+                    ..Default::default()
+                },
+                |ui| app.gamer_room(ui),
+            )
+        };
+        let settle = |app: &mut App| {
+            frame(app, vec![]);
+            std::thread::sleep(SETTLE + Duration::from_millis(30));
+            frame(app, vec![]);
+        };
+        let finish = |app: &mut App| {
+            assert!(app.studio.test_pending());
+            app.pending = None;
+            app.scene_result(Ok(()));
+        };
+        settle(&mut app);
+        app.desk.prefs.studio.draft.level = 60;
+        settle(&mut app);
+        assert!(!app.studio.test_pending(), "off by default");
+        // The switch itself is not an edit.
+        let shown = frame(&mut app, vec![]);
+        let at = shown
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                Shape::Text(t) if t.galley.text() == tr("Auto apply") => {
+                    Some(t.visual_bounding_rect().center())
+                }
+                _ => None,
+            })
+            .expect("Missing Auto apply");
+        let event = |pressed| Event::PointerButton {
+            pos: at,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        frame(&mut app, vec![Event::PointerMoved(at), event(true)]);
+        frame(&mut app, vec![event(false)]);
+        assert!(app.desk.prefs.data.studio_auto_apply);
+        let bytes = serde_json::to_vec(&app.desk.prefs.data).unwrap();
+        assert!(Preferences::decode(Some(&bytes)).unwrap().studio_auto_apply);
+        settle(&mut app);
+        assert!(!app.studio.test_pending());
+        app.desk.prefs.studio.draft.level = 70;
+        settle(&mut app);
+        finish(&mut app);
+        assert!(app.playing_on(target));
+        assert!(app.timelines().is_empty());
+        settle(&mut app);
+        assert!(!app.studio.test_pending(), "sent once");
+        app.stop_playing_on(target);
+        finish(&mut app);
+        assert!(!app.playing_on(target));
+        settle(&mut app);
+        app.desk.prefs.studio.draft.level = 80;
+        settle(&mut app);
+        assert!(!app.studio.test_pending());
     }
 
     #[test]

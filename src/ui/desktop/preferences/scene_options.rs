@@ -6,7 +6,7 @@ use crate::studio::{
     Timeline,
     ambient::{Extents, Preset},
 };
-use crate::ui::studio::{offline_layer, offline_only};
+use crate::ui::studio::{offline_only, offline_output};
 use anyhow::{Result, ensure};
 use ring::digest::{SHA256, digest};
 use serde::{Deserialize, Serialize};
@@ -31,9 +31,10 @@ struct Preview {
 }
 
 fn needs_preview(t: &Timeline) -> bool {
-    t.layers
-        .iter()
-        .any(|l| l.pixels.is_some() && offline_layer(l))
+    t.layers.iter().any(|l| {
+        l.targets()
+            .any(|t| offline_output(t) && l.on(t).is_some_and(|l| l.pixels.is_some()))
+    })
 }
 
 // Preserve enabled and hidden layers for every supported output exactly.
@@ -41,7 +42,18 @@ fn needs_preview(t: &Timeline) -> bool {
 // Never turn a pixel selection into a whole-device layer.
 fn legacy_view(t: &Timeline) -> Timeline {
     let mut view = t.clone();
-    view.layers.retain(|l| !offline_layer(l));
+    view.layers.retain_mut(|l| {
+        if l.parts.is_empty() {
+            return l.target.is_none_or(|t| !offline_output(t));
+        }
+        let mut parts = l.parts.clone();
+        parts.retain(|t, _| !offline_output(*t));
+        let keep = !parts.is_empty();
+        if keep && parts.len() < l.parts.len() {
+            l.cover(parts);
+        }
+        keep
+    });
     view.extents.clear();
     view.ambient = None;
     view
@@ -257,6 +269,27 @@ mod tests {
         assert!(Preferences::read(&path).is_err());
         assert!(prefs.save(&path, &prefs).is_err());
         assert_eq!(std::fs::read(&path)?, bytes);
+        Ok(())
+    }
+
+    #[test]
+    fn an_effect_on_connected_and_offline_devices_keeps_both() -> Result<()> {
+        let mut t = preview(0x0221, 12);
+        let offline = t.layers[0].pixels.clone().unwrap();
+        t.layers[0].cover(BTreeMap::from([
+            (Output::Mouse, layout::Part::Zones([4].into())),
+            (Output::Product(0x0221), layout::Part::Lights(offline)),
+        ]));
+        let mut prefs = Preferences::default();
+        prefs.timelines.insert("Both".into(), t);
+        let mut game = crate::games::Game::new_link();
+        game.scenes.insert(Output::Mouse, "Both".into());
+        prefs.games.insert("game.exe".into(), game);
+        let old = legacy(&prefs)?;
+        let l = &old.timelines["Both"].layers[0];
+        assert_eq!((l.target, l.parts.len()), (Some(Output::Mouse), 0));
+        let bytes = serde_json::to_vec(&prefs.portable_preferences()?)?;
+        assert!(Preferences::decode(Some(&bytes))? == prefs);
         Ok(())
     }
 

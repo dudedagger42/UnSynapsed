@@ -2,7 +2,7 @@
 use super::*;
 #[cfg(test)]
 use crate::catalog::scenes::FrameIssue;
-use crate::studio::layout::{self, Cell, GROUPS, Layout, Selection};
+use crate::studio::layout::{self, Cell, GROUPS, Layout, Part, Selection};
 use crate::ui::studio::{StudioMap, frame_issue};
 use std::collections::BTreeSet;
 
@@ -136,8 +136,30 @@ struct StrokeState {
     initial: Set,
     op: Op,
 }
+/// The selected lights. Selecting never changes an effect.
+#[derive(Clone)]
+pub(super) struct Picks {
+    target: Output,
+    layout: u8,
+    cells: Set,
+    /// A layer that covers exactly these lights.
+    cover: Layer,
+}
+impl Picks {
+    pub(super) fn apply(&self, l: &mut Layer) {
+        l.copy_selection(&self.cover);
+    }
+    pub(super) fn cover(&self) -> &Layer {
+        &self.cover
+    }
+}
 #[derive(Default)]
 pub(super) struct Canvas {
+    pub(super) picks: Option<Picks>,
+    /// Delete or Backspace was pressed for the selection.
+    clear: bool,
+    /// An effect was dropped here, for the lights of this layer.
+    dropped: Option<(Kind, Layer)>,
     // Preview only the canvas pointer. No keyboard input in the editor.
     pulse: Option<(Output, u16, Instant, Rgb)>,
     hover_key: Option<(Output, u16)>,
@@ -161,6 +183,10 @@ pub(super) struct Canvas {
     pub(super) preview_height: Option<f32>,
     pub(super) drawn_preview_height: Option<f32>,
     offline_keys: Option<Output>,
+    /// The canvas has all the height, without a timeline below.
+    pub(super) fill: bool,
+    /// A click among all devices: one light, or the whole device.
+    tapped: Option<(Output, Option<u16>, Op)>,
     notice: String,
 }
 
@@ -174,8 +200,8 @@ fn model(t: Output) -> u16 {
 fn saved_layout(t: &Timeline, target: Output) -> Option<u8> {
     t.layers
         .iter()
-        .filter(|l| l.target == Some(target))
-        .find_map(|l| l.pixels.as_ref().map(|p| p.layout))
+        .filter(|l| l.targets().any(|t| t == target))
+        .find_map(|l| l.on(target)?.pixels.as_ref().map(|p| p.layout))
 }
 
 // A zone-only timeline has no saved regional layout ID. Offer a drawing
@@ -281,6 +307,7 @@ fn bucket(c: &Cell, map: &Layout) -> Set {
 impl Canvas {
     fn input(&mut self, ui: &mut Ui, t: &mut Timeline, active: &mut usize) {
         self.save = false;
+        self.clear = false;
         if !ui.is_enabled()
             || ui.ctx().memory(|m| m.focused().is_some())
             || ui.input(|i| i.pointer.any_down())
@@ -311,7 +338,12 @@ impl Canvas {
         if key(ctrl, Key::D) && t.layers.len() < 32 {
             t.layers.insert(*active, t.layers[*active].clone());
         }
-        if (key(Modifiers::NONE, Key::Delete) || key(Modifiers::NONE, Key::Backspace))
+        if self.picks.is_some() && self.tool != Tool::Move {
+            self.clear = key(Modifiers::NONE, Key::Delete) || key(Modifiers::NONE, Key::Backspace);
+            if !self.center && key(Modifiers::NONE, Key::Escape) {
+                self.picks = None;
+            }
+        } else if (key(Modifiers::NONE, Key::Delete) || key(Modifiers::NONE, Key::Backspace))
             && t.layers.len() > 1
         {
             t.layers.remove(*active);
@@ -364,8 +396,10 @@ impl Canvas {
             .cloned()
             .map(|mut l| {
                 l.folder.clone_from(&dst_folder);
-                if let Some(id) = target
-                    && destination.target != Some(id)
+                if let Some(picks) = &self.picks {
+                    picks.apply(&mut l);
+                } else if let Some(id) = target
+                    && !destination.targets().any(|t| t == id)
                 {
                     l.target = Some(id);
                     l.select_all();
@@ -404,7 +438,12 @@ impl Canvas {
             }
             CanvasAction::Clear => {
                 let layer = &mut t.layers[active];
-                if layer.target.is_none_or(|t| t == target) {
+                if !layer.parts.is_empty() {
+                    let mut parts = layer.parts.clone();
+                    if parts.remove(&target).is_some() {
+                        layer.cover(parts);
+                    }
+                } else if layer.target.is_none_or(|t| t == target) {
                     layer.target = Some(target);
                     layer.clear_selection();
                 }
@@ -423,16 +462,27 @@ impl Canvas {
     pub(super) fn focus_target(&mut self, target: Output) {
         self.current = Some(target);
         self.single_preview = true;
+        self.picks.take_if(|p| p.target != target);
         self.reset_view();
+    }
+    pub(super) fn picked_device(&self) -> Option<Output> {
+        self.picks.as_ref().map(|p| p.target)
+    }
+    /// Show every device again.
+    fn show_all(&mut self) {
+        self.single_preview = false;
     }
 
     pub(super) fn choose(&mut self, ui: &mut Ui, l: &mut Layer, zones: &Zones) -> Option<Output> {
-        let old = l.target;
+        // One effect can also play on several devices.
+        let old = l.parts.is_empty().then_some(l.target);
+        let mut next = old;
         {
             // A combo can expand after egui wraps only its label. Reserve
             // the whole selector so it cannot widen the workspace.
-            let width = 230.;
-            let row = text_width(ui, tr("Device"), 14.) + width + ui.spacing().item_spacing.x + 6.;
+            let label = text_width(ui, tr("Device"), 14.) + ui.spacing().item_spacing.x + 6.;
+            let width = (ui.available_width() - label).clamp(80., 230.);
+            let row = label + width;
             ui.allocate_ui_with_layout(
                 vec2(row, ui.spacing().interact_size.y),
                 eframe::egui::Layout::left_to_right(Align::Center),
@@ -441,35 +491,19 @@ impl Canvas {
                     ComboBox::from_id_salt("layer-output")
                         .width(width)
                         .truncate()
-                        .selected_text(l.target.map_or(tr("All devices"), output_name))
+                        .selected_text(match old {
+                            Some(t) => t.map_or(tr("All devices"), output_name).to_owned(),
+                            None => trf!("Devices: {0}", l.parts.len()),
+                        })
                         .show_ui(ui, |ui| {
                             if ui
-                                .selectable_value(&mut l.target, None, tr("All devices"))
+                                .selectable_value(&mut next, Some(None), tr("All devices"))
                                 .clicked()
                             {
-                                self.single_preview = false;
-                            }
-                            if l.target.is_none() && zones.len() > 1 {
-                                ui.menu_button(tr("Show on canvas"), |ui| {
-                                    for &t in zones.keys() {
-                                        if layout::variants(model(t)).next().is_some()
-                                            && ui
-                                                .selectable_value(
-                                                    &mut self.current,
-                                                    Some(t),
-                                                    output_name(t),
-                                                )
-                                                .clicked()
-                                        {
-                                            self.single_preview = true;
-                                            self.reset_view();
-                                            ui.close();
-                                        }
-                                    }
-                                });
+                                self.show_all();
                             }
                             for &t in zones.keys() {
-                                ui.selectable_value(&mut l.target, Some(t), output_name(t));
+                                ui.selectable_value(&mut next, Some(Some(t)), output_name(t));
                             }
                         });
                 },
@@ -499,7 +533,7 @@ impl Canvas {
                     }
                     for t in models {
                         if ui
-                            .selectable_value(&mut l.target, Some(t), output_name(t))
+                            .selectable_value(&mut next, Some(Some(t)), output_name(t))
                             .clicked()
                         {
                             self.search.clear();
@@ -508,14 +542,16 @@ impl Canvas {
                     }
                 });
             });
-            if old != l.target {
-                self.single_preview = false;
+            if let Some(target) = next.filter(|_| next != old) {
+                self.show_all();
+                l.target = target;
                 l.mask.clear();
                 l.pixels = None;
+                l.parts.clear();
             }
         }
-        if l.target.is_none() && self.current.is_some_and(|t| !zones.contains_key(&t)) {
-            self.single_preview = false;
+        if l.targets().next().is_none() && self.current.is_some_and(|t| !zones.contains_key(&t)) {
+            self.show_all();
         }
         self.locate(l, zones)
     }
@@ -523,8 +559,25 @@ impl Canvas {
     /// Resolve which device the canvas shows without drawing anything, so the
     /// page shell can offer the same quick selections above the columns.
     fn locate(&mut self, l: &Layer, zones: &Zones) -> Option<Output> {
-        let target = l
-            .target
+        // Selecting lights and choosing a layer are independent. The other
+        // tools draw on the layer, so they show its own device.
+        if self.drawing.is_some()
+            && self.tool != Tool::Select
+            && self.current.is_some_and(|t| zones.contains_key(&t))
+        {
+            // Erasing the last light on a device can't end the stroke.
+            return self.current;
+        }
+        let viewed = self.current.filter(|v| {
+            self.single_preview
+                && self.tool == Tool::Select
+                && !self.center
+                && zones.len() > 1
+                && zones.contains_key(v)
+        });
+        let target = viewed
+            .or_else(|| self.current.filter(|t| l.parts.contains_key(t)))
+            .or_else(|| l.targets().next())
             .or_else(|| self.current.filter(|v| zones.contains_key(v)))
             .or_else(|| {
                 zones
@@ -534,6 +587,9 @@ impl Canvas {
             });
         if self.current != target {
             self.current = target;
+            if !self.overview_visible(zones.len() > 1) {
+                self.picks.take_if(|p| Some(p.target) != target);
+            }
             self.reset_view();
         }
         target
@@ -543,7 +599,8 @@ impl Canvas {
         all_devices && self.tool == Tool::Select && !self.single_preview
     }
 
-    pub(super) fn tools(&mut self, ui: &mut Ui, all_devices: bool) {
+    pub(super) fn tools(&mut self, ui: &mut Ui, layer: &[Output], zones: &Zones) {
+        let all_devices = zones.len() > 1;
         for (tool, name, tip) in [
             (
                 Tool::Select,
@@ -580,7 +637,29 @@ impl Canvas {
                 self.hand = false;
             }
         }
-        ui.separator();
+        if all_devices && self.tool == Tool::Select {
+            let current = self.current.filter(|_| self.single_preview);
+            let mut view = current;
+            ComboBox::from_id_salt("canvas-view")
+                .width(140.)
+                .truncate()
+                .selected_text(view.map_or(tr("All devices"), output_name))
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut view, None, tr("All devices"));
+                    let extra = layer.iter().copied().filter(|t| !zones.contains_key(t));
+                    for t in zones.keys().copied().chain(extra) {
+                        ui.selectable_value(&mut view, Some(t), output_name(t));
+                    }
+                })
+                .response
+                .on_hover_text(tr("Show on canvas"));
+            if view != current {
+                match view {
+                    Some(target) => self.focus_target(target),
+                    None => self.show_all(),
+                }
+            }
+        }
         if self.tool != Tool::Move && !self.overview_visible(all_devices) {
             let zoom = if self.zoom > 0. {
                 self.zoom
@@ -617,7 +696,6 @@ impl Canvas {
                     "Space + drag to pan · Ctrl + wheel to zoom",
                 )));
         }
-        ui.separator();
         small(ui, "?").on_hover_ui(shortcuts_panel);
         if !self.notice.is_empty() && ui.small_button(notice(&self.notice)).clicked() {
             self.notice.clear();
@@ -631,8 +709,24 @@ pub(super) struct Board<'a> {
     pub(super) pixels: bool,
     pub(super) zones: Vec<(u8, &'static str)>,
 }
+/// The share of a layer for one device. None for a layer that lights nothing,
+/// and for a whole device whose zones are not known.
+fn part(l: &Layer, zones: &[(u8, &str)]) -> Option<Part> {
+    if l.selection_cleared() {
+        None
+    } else if let Some(s) = &l.pixels {
+        Some(Part::Lights(s.clone()))
+    } else if !l.mask.is_empty() {
+        Some(Part::Zones(l.mask.clone()))
+    } else {
+        (!zones.is_empty()).then(|| Part::Zones(zones.iter().map(|z| z.0).collect()))
+    }
+}
 impl Board<'_> {
     fn initial(&self, l: &Layer) -> Set {
+        let Some(l) = l.on(self.target) else {
+            return Set::new();
+        };
         if self.pixels {
             l.pixels.as_ref().map_or_else(Set::new, |p| p.cells.clone())
         } else {
@@ -644,6 +738,9 @@ impl Board<'_> {
         }
     }
     fn selection(&self, l: &Layer) -> Set {
+        let Some(l) = l.on(self.target) else {
+            return Set::new();
+        };
         if l.selection_cleared() {
             Set::new()
         } else if l.mask.is_empty() && l.pixels.is_none() {
@@ -655,10 +752,35 @@ impl Board<'_> {
                 .map(|c| c.id)
                 .collect()
         } else {
-            self.initial(l)
+            self.initial(&l)
         }
     }
+    /// Light exactly these on this device. The effect stays as it is on others.
     fn set(&self, l: &mut Layer, cells: Set) {
+        let mut parts = std::mem::take(&mut l.parts);
+        if parts.is_empty()
+            && let Some(other) = l.target.filter(|t| *t != self.target)
+            && let Some(rest) = part(l, &[])
+        {
+            parts.insert(other, rest);
+        }
+        self.set_alone(l, cells);
+        parts.remove(&self.target);
+        if parts.is_empty() {
+            return;
+        }
+        if !l.selection_cleared() {
+            let here = part(l, &self.zones).unwrap_or_else(|| {
+                Part::Lights(Selection {
+                    layout: self.id,
+                    cells: self.layout.all(),
+                })
+            });
+            parts.insert(self.target, here);
+        }
+        l.cover(parts);
+    }
+    fn set_alone(&self, l: &mut Layer, cells: Set) {
         l.target = Some(self.target);
         if cells.is_empty() || (!self.pixels && self.zones.is_empty()) {
             l.clear_selection();
@@ -686,42 +808,83 @@ impl Board<'_> {
             }
         }
     }
-    pub(super) fn quick(&self, ui: &mut Ui, l: &mut Layer) {
-        let bits = self.layout.visible().fold(0, |bits, c| bits | c.groups);
+    /// The selected lights on this device.
+    fn picked(&self, picks: &Option<Picks>) -> Set {
+        picks
+            .as_ref()
+            .filter(|p| p.target == self.target && p.layout == self.id)
+            .map_or_else(Set::new, |p| p.cells.clone())
+    }
+    /// Select these lights. A device without single lights selects whole zones.
+    fn pick(&self, mut cells: Set) -> Option<Picks> {
+        let all = self.layout.all();
         if !self.pixels {
-            return;
+            let zones = self
+                .layout
+                .visible()
+                .filter(|c| cells.contains(&c.id))
+                .map(|c| zone(c, &self.zones))
+                .collect::<BTreeSet<_>>();
+            cells = self
+                .layout
+                .visible()
+                .filter(|c| zones.contains(&zone(c, &self.zones)))
+                .map(|c| c.id)
+                .collect();
         }
-        {
+        if cells.is_empty() {
+            return None;
+        }
+        let mut cover = Layer::new(Kind::Static, 1);
+        if cells == all && !self.layout.preview_only() {
+            // A whole device keeps its own version of the effect.
+            cover = whole_device(Some(self.target));
+        } else {
+            self.set(&mut cover, cells.clone());
+        }
+        Some(Picks {
+            target: self.target,
+            layout: self.id,
+            cells,
+            cover,
+        })
+    }
+    /// Turn the effect off on the selected lights.
+    fn remove(&self, l: &mut Layer, hits: &Set) {
+        let covered = self.selection(l);
+        if !covered.is_disjoint(hits) {
+            self.set(l, covered.difference(hits).copied().collect());
+        }
+    }
+    /// Select a named group of lights, all of them or the others.
+    fn groups(&self, ui: &mut Ui, picks: &mut Option<Picks>) {
+        let bits = self.layout.visible().fold(0, |bits, c| bits | c.groups);
+        let hits = self.picked(picks);
+        ui.menu_button(tr("Select group"), |ui| {
             let all = self.layout.all();
-            let n = self.selection(l).len();
-            ui.label(trf!("{0} / {1} lights", n, all.len()));
-            if small(ui, tr("All")).clicked() {
-                self.set(l, all.clone())
+            ui.weak(trf!("{0} / {1} lights", hits.len(), all.len()));
+            if ui.button(tr("All")).clicked() {
+                *picks = self.pick(all.clone());
+                ui.close();
             }
-            if small(ui, tr("Invert")).clicked() {
-                self.set(l, all.difference(&self.selection(l)).copied().collect())
+            if ui.button(tr("Invert")).clicked() {
+                *picks = self.pick(all.difference(&hits).copied().collect());
+                ui.close();
             }
-            if bits != 0 {
-                ui.menu_button(tr("Quick selections"), |ui| {
-                    for (i, &label) in GROUPS.iter().enumerate() {
-                        if bits & (1 << i) != 0 && ui.button(tr(label)).clicked() {
-                            let hits = self
-                                .layout
-                                .visible()
-                                .filter(|c| c.groups & (1 << i) != 0)
-                                .map(|c| c.id)
-                                .collect();
-                            self.set(
-                                l,
-                                Op::from(ui.input(|i| i.modifiers), false)
-                                    .apply(&self.initial(l), &hits),
-                            );
-                            ui.close();
-                        }
-                    }
-                });
+            for (i, &label) in GROUPS.iter().enumerate() {
+                if bits & (1 << i) != 0 && ui.button(tr(label)).clicked() {
+                    let group = self
+                        .layout
+                        .visible()
+                        .filter(|c| c.groups & (1 << i) != 0)
+                        .map(|c| c.id)
+                        .collect();
+                    let op = Op::from(ui.input(|i| i.modifiers), false);
+                    *picks = self.pick(op.apply(&hits, &group));
+                    ui.close();
+                }
             }
-        }
+        });
     }
     fn color(
         &self,
@@ -842,6 +1005,11 @@ fn snapshot<'a>(
         items,
     })
 }
+fn whole_device(target: Option<Output>) -> Layer {
+    let mut l = Layer::new(Kind::Static, 1);
+    l.target = target;
+    l
+}
 fn chip(cell: &Cell, r: Rect, scale: f32) -> Rect {
     let [x, y, w, h] = cell.bounds.map(f32::from);
     Rect::from_center_size(
@@ -862,6 +1030,9 @@ impl Canvas {
         // Reserve room for the divider, timeline ruler and at least one clip
         // inside the actual center panel, not the entire window.
         // Leave room for the transport controls, ruler and first track.
+        if self.fill {
+            return ui.available_height().max(80.);
+        }
         let reserve = if ui.available_width() >= 625. {
             144.
         } else {
@@ -877,7 +1048,7 @@ impl Canvas {
         let ids = zones
             .keys()
             .copied()
-            .chain(t.layers.iter().filter_map(|l| l.target))
+            .chain(t.layers.iter().flat_map(Layer::targets))
             .collect::<BTreeSet<_>>();
         // A previous preview focus is not a physical or offline draft target.
         // Disconnected devices must not skew the default Ambient arrangement.
@@ -972,8 +1143,9 @@ impl Canvas {
         let n = origins.len();
         let h = self.display_height(ui);
         self.drawn_preview_height = Some(h);
-        let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::hover());
+        let (r, room) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::hover());
         ui.painter().rect_filled(r, 5, Color32::from_gray(11));
+        let mut landing = None;
         let cols = n.min(4);
         let rows = n.div_ceil(cols);
         let half = vec2(
@@ -985,8 +1157,12 @@ impl Canvas {
         for (&id, &xy) in &origins {
             let at = area.center() + vec2(xy[0] as f32, xy[1] as f32) * unit;
             let rect = Rect::from_center_size(at, half * 2.);
-            let handle = ui.interact(rect, ui.id().with(("overview", id)), Sense::hover());
-            let on = handle.hovered();
+            let handle = ui.interact(rect, ui.id().with(("overview", id)), Sense::click());
+            let effect = handle.dnd_hover_payload::<Kind>();
+            if effect.is_some() {
+                landing = Some(id);
+            }
+            let on = handle.hovered() || effect.is_some();
             ui.painter()
                 .rect_filled(rect, 4, Color32::from_gray(if on { 42 } else { 30 }));
             ui.painter().rect_stroke(
@@ -997,6 +1173,8 @@ impl Canvas {
             );
             let painter = ui.painter_at(rect);
             let selected = t.selected(id);
+            let mut light = None;
+            let picks = self.picks.clone().filter(|p| p.target == id);
             let offline = (!zones.contains_key(&id))
                 .then(|| offline_zones(id))
                 .flatten();
@@ -1034,6 +1212,14 @@ impl Canvas {
                         pixels: layout.individual_lights(),
                         zones: items.to_vec(),
                     };
+                    light = handle.hover_pos().and_then(|at| {
+                        layout
+                            .visible()
+                            .map(|c| (c, chip(c, b, k)))
+                            .filter(|(c, r)| art.hit(c.id, *r, at, view))
+                            .min_by(|a, b| a.1.area().total_cmp(&b.1.area()))
+                            .map(|(c, _)| c.id)
+                    });
                     let per_cell = selected.matrix_layout().is_some()
                         || layout.preview_only()
                         || selected.reactive();
@@ -1052,8 +1238,18 @@ impl Canvas {
                                 .entry(zone(c, &board.zones))
                                 .or_insert_with(evaluate)
                         };
-                        if !art.draw(&painter, c.id, view, color, Stroke::NONE) {
-                            painter.rect_filled(chip(c, b, k), 1, color);
+                        let picked = picks.as_ref().is_some_and(|p| p.cells.contains(&c.id));
+                        let border = if light == Some(c.id) {
+                            Stroke::new(1.5, Color32::WHITE)
+                        } else if picked {
+                            Stroke::new(1., GREEN)
+                        } else {
+                            Stroke::NONE
+                        };
+                        if !art.draw(&painter, c.id, view, color, border) {
+                            let r = chip(c, b, k);
+                            painter.rect_filled(r, 1, color);
+                            painter.rect_stroke(r, 1, border, StrokeKind::Inside);
                         }
                     }
                 }
@@ -1068,7 +1264,27 @@ impl Canvas {
                     INK,
                 );
             }
+            if picks.is_some() {
+                ui.painter()
+                    .rect_stroke(rect, 4, Stroke::new(1., GREEN), StrokeKind::Inside);
+            }
+            if handle.double_clicked() {
+                self.focus_target(id);
+            } else if handle.clicked() {
+                let op = Op::from(ui.input(|i| i.modifiers), false);
+                self.tapped = Some((id, light, op));
+            }
             handle.on_hover_text(output_name(id));
+        }
+        // An effect lands on the device under the pointer, or on all of them.
+        if room.dnd_hover_payload::<Kind>().is_some() {
+            if landing.is_none() {
+                ui.painter()
+                    .rect_stroke(r, 5, Stroke::new(2., GREEN), StrokeKind::Inside);
+            }
+            if let Some(kind) = room.dnd_release_payload::<Kind>() {
+                self.dropped = Some((*kind, whole_device(landing)));
+            }
         }
     }
 
@@ -1209,6 +1425,9 @@ impl Canvas {
         let start = response.drag_started_by(PointerButton::Primary)
             || response.clicked_by(PointerButton::Primary);
         let layer = &mut t.layers[active];
+        // Select changes only what is selected. The other tools change the
+        // effect.
+        let select = self.tool == Tool::Select;
         if enabled
             && start
             && let Some(origin) = ui.input(|i| i.pointer.press_origin()).or(pointer)
@@ -1218,7 +1437,9 @@ impl Canvas {
             } else {
                 Op::from(ui.input(|i| i.modifiers), self.tool == Tool::Pen)
             };
-            let initial = if op == Op::Remove {
+            let initial = if select {
+                b.picked(&self.picks)
+            } else if op == Op::Remove {
                 b.selection(layer)
             } else {
                 b.initial(layer)
@@ -1266,16 +1487,47 @@ impl Canvas {
                 Tool::Move => {}
             }
             stroke.last = pt;
-            if !stroke.hits.is_empty() {
+            if select {
+                self.picks = b.pick(stroke.op.apply(&stroke.initial, &stroke.hits));
+            } else if !stroke.hits.is_empty() {
                 b.set(layer, stroke.op.apply(&stroke.initial, &stroke.hits));
             }
         }
         if !ui.input(|i| i.pointer.primary_down()) {
             self.drawing = None;
         }
-        let selected = b.selection(layer);
-        let explicit =
-            layer.selection_cleared() || layer.pixels.is_some() || !layer.mask.is_empty();
+        // The other tools show what the effect covers instead.
+        let (selected, explicit) = if select {
+            (b.picked(&self.picks), true)
+        } else {
+            (
+                b.selection(layer),
+                layer.selection_cleared()
+                    || layer.pixels.is_some()
+                    || !layer.mask.is_empty()
+                    || !layer.parts.is_empty(),
+            )
+        };
+        // An effect from the list lands on the selected lights, or on the whole
+        // device.
+        let mut onto_picks = false;
+        if response.dnd_hover_payload::<Kind>().is_some() {
+            onto_picks = pointer
+                .and_then(hit_at)
+                .is_some_and(|c| b.picked(&self.picks).contains(&c.id));
+            if !onto_picks {
+                p.rect_stroke(frame, 2, Stroke::new(2., GREEN), StrokeKind::Inside);
+            }
+            if let Some(kind) = response.dnd_release_payload::<Kind>() {
+                let cover = match &self.picks {
+                    Some(picks) if onto_picks => picks.cover().clone(),
+                    _ => b
+                        .pick(b.layout.all())
+                        .map_or_else(|| whole_device(Some(b.target)), |all| all.cover),
+                };
+                self.dropped = Some((*kind, cover));
+            }
+        }
         let scene = t.selected(b.target);
         let next = hot
             .filter(|_| enabled && scene.reactive())
@@ -1315,6 +1567,8 @@ impl Canvas {
             let active = hover.contains(&c.id);
             let border = if active {
                 Stroke::new(2., Color32::WHITE)
+            } else if onto_picks && selected.contains(&c.id) {
+                Stroke::new(2.5, GREEN)
             } else if explicit && selected.contains(&c.id) {
                 Stroke::new(1., GREEN)
             } else {
@@ -1426,10 +1680,36 @@ impl Canvas {
                 1 + c.id % 256
             ));
         }
-        if let Some(action) = menu_action {
+        if menu_action == Some(CanvasAction::Clear) && self.picks.is_some() {
+            self.clear = true;
+        } else if let Some(action) = menu_action {
             self.apply_action(action, t, active, b.target);
         }
     }
+}
+/// The effect lights nothing. Test builds of December 2026 named a zone that no
+/// device has instead of clearing the selection.
+fn dark(l: &Layer) -> bool {
+    l.selection_cleared() || l.parts.is_empty() && l.mask == [u8::MAX].into()
+}
+/// The effect on every device but this one, as one layer for each.
+fn elsewhere(l: &Layer, target: Output, zones: &Zones) -> Vec<Layer> {
+    if dark(l) {
+        return Vec::new();
+    }
+    let mut targets: Vec<_> = l.targets().collect();
+    if targets.is_empty() {
+        targets.extend(zones.keys());
+    }
+    targets
+        .into_iter()
+        .filter(|t| *t != target)
+        .filter_map(|t| {
+            let mut l = l.on(t)?.into_owned();
+            l.target = Some(t);
+            Some(l)
+        })
+        .collect()
 }
 impl Editor {
     /// The board the page shell's quick selections act on; `None` when the
@@ -1440,18 +1720,236 @@ impl Editor {
         maps: &'a Maps,
     ) -> Option<Board<'a>> {
         let layer = &self.draft.layers[self.selected];
-        let target = self.canvas.locate(layer, zones)?;
-        if self.canvas.tool == Tool::Move
-            || self
-                .canvas
-                .overview_visible(layer.target.is_none() && zones.len() > 1)
-        {
+        let located = self.canvas.locate(layer, zones);
+        let target = self.canvas.picked_device().or(located)?;
+        if self.canvas.tool == Tool::Move {
             return None;
         }
+        self.board_at(target, zones, maps)
+    }
+    fn board_at<'a>(&self, target: Output, zones: &'a Zones, maps: &'a Maps) -> Option<Board<'a>> {
         let snap = snapshot(&self.canvas, &self.draft, zones, maps, target)?;
         snap.board(snap.id, self.canvas.offline_keys)
     }
+    /// Select every light of a device.
+    pub(super) fn aim_device(
+        &mut self,
+        target: Output,
+        modifiers: Modifiers,
+        zones: &Zones,
+        maps: &Maps,
+    ) {
+        if self.canvas.single_preview && zones.contains_key(&target) {
+            self.canvas.focus_target(target);
+        }
+        self.aim(target, None, Op::from(modifiers, false), zones, maps);
+    }
+    fn aim(&mut self, target: Output, light: Option<u16>, op: Op, zones: &Zones, maps: &Maps) {
+        let picks = &self.canvas.picks;
+        let next = match self.board_at(target, zones, maps) {
+            Some(b) => {
+                let all = b.layout.all();
+                let hits = match light.filter(|c| all.contains(c)) {
+                    Some(c) => Set::from([c]),
+                    None => all,
+                };
+                b.pick(op.apply(&b.picked(picks), &hits))
+            }
+            // Without a drawing, the whole device is the only choice.
+            None => {
+                let on = picks.as_ref().is_some_and(|p| p.target == target);
+                (op != Op::Remove && !(on && op == Op::Toggle)).then(|| Picks {
+                    target,
+                    layout: 0,
+                    cells: Set::new(),
+                    cover: whole_device(Some(target)),
+                })
+            }
+        };
+        self.canvas.tool = Tool::Select;
+        self.canvas.picks = next;
+    }
+    /// Turn the effect off on the selected lights. It keeps playing everywhere
+    /// else.
+    fn turn_off_here(&mut self, zones: &Zones, maps: &Maps) {
+        let Some(picks) = self.canvas.picks.clone() else {
+            return;
+        };
+        let at = self.selected;
+        let old = &self.draft.layers[at];
+        let Some(here) = old.on(picks.target).filter(|l| !l.selection_cleared()) else {
+            return;
+        };
+        let mut here = here.into_owned();
+        match self.board_at(picks.target, zones, maps) {
+            Some(b) => {
+                if b.selection(&here).is_disjoint(&picks.cells) {
+                    return;
+                }
+                b.remove(&mut here, &picks.cells);
+            }
+            None => {
+                here.target = Some(picks.target);
+                here.clear_selection();
+            }
+        }
+        let mut covers = elsewhere(old, picks.target, zones);
+        if !here.selection_cleared() || covers.is_empty() {
+            covers.insert(0, here);
+        }
+        self.spread(at, covers, zones);
+    }
+    /// Play the effect on the selected lights too.
+    fn add_here(&mut self, zones: &Zones, maps: &Maps) {
+        let Some(picks) = self.canvas.picks.clone() else {
+            return;
+        };
+        let at = self.selected;
+        let old = &self.draft.layers[at];
+        let mut covers = elsewhere(old, picks.target, zones);
+        let lit = old.on(picks.target).filter(|l| !l.selection_cleared());
+        let here = match (lit, self.board_at(picks.target, zones, maps)) {
+            (Some(l), Some(b)) => {
+                let mut l = l.into_owned();
+                let cells = b.selection(&l).union(&picks.cells).copied().collect();
+                b.set(&mut l, cells);
+                l
+            }
+            _ => {
+                let mut l = old.clone();
+                picks.apply(&mut l);
+                l
+            }
+        };
+        covers.insert(0, here);
+        self.spread(at, covers, zones);
+    }
+    /// Play one layer on exactly these devices, each with its own lights. Every
+    /// cover names one device.
+    fn spread(&mut self, at: usize, mut covers: Vec<Layer>, zones: &Zones) {
+        let parts: Option<BTreeMap<_, _>> = covers
+            .iter()
+            .map(|l| {
+                let target = l.target?;
+                let offline = offline_zones(target).unwrap_or_default();
+                let zones = zones.get(&target).unwrap_or(&offline);
+                Some((target, part(l, zones)?))
+            })
+            .collect();
+        if covers.len() == 1 {
+            self.draft.layers[at] = covers.remove(0);
+        } else if let Some(parts) = parts {
+            self.draft.layers[at].cover(parts);
+        } else if self.draft.layers.len() + covers.len() <= 33 {
+            // The zones of a device that isn't here may be unknown. Keep it
+            // whole on a layer of its own.
+            self.draft.layers.splice(at..=at, covers);
+        }
+    }
+    /// Where the effect plays. These buttons are the only way a selection
+    /// reaches it.
+    pub(super) fn coverage(&mut self, ui: &mut Ui, zones: &Zones, maps: &Maps) {
+        self.canvas
+            .choose(ui, &mut self.draft.layers[self.selected], zones);
+        let l = &self.draft.layers[self.selected];
+        let several = !l.parts.is_empty();
+        let own = l
+            .target
+            .filter(|_| !several)
+            .and_then(|t| self.board_at(t, zones, maps));
+        let plain = !several && !l.selection_cleared() && l.mask.is_empty() && l.pixels.is_none();
+        let whole = plain && (l.target.is_none() || zones.len() < 2);
+        let place = l.target.map_or(tr("Everything"), output_name);
+        let text = match &l.pixels {
+            _ if dark(l) => tr("Nothing").to_owned(),
+            _ if several => l.targets().map(output_name).collect::<Vec<_>>().join(" + "),
+            Some(p) if p.cells.len() == 1 => trf!("1 light on {0}", place),
+            Some(p) => trf!("{0} lights on {1}", p.cells.len(), place),
+            None => place.to_owned(),
+        };
+        ui.add(Label::new(RichText::new(text).size(14.).color(INK)).truncate());
+        let picks = self.canvas.picks.clone();
+        let board = picks
+            .as_ref()
+            .and_then(|p| self.board_at(p.target, zones, maps));
+        let (any, every) = match (&picks, &board) {
+            (Some(p), Some(b)) => {
+                let covered = b.selection(l);
+                (!covered.is_disjoint(&p.cells), p.cells.is_subset(&covered))
+            }
+            (Some(p), None) => {
+                let on = l.on(p.target).is_some_and(|l| !l.selection_cleared());
+                (on, on)
+            }
+            _ => (false, false),
+        };
+        // Preview-only drawings name every light instead of a whole device.
+        let drawn = own.filter(|b| b.layout.preview_only());
+        let full = drawn
+            .as_ref()
+            .is_some_and(|b| b.selection(l) == b.layout.all());
+        let groups = self.quick_board(zones, maps);
+        ui.horizontal_wrapped(|ui| {
+            let mut button = |on: bool, label: &str, tip: &str| {
+                ui.add_enabled(on, Button::new(label))
+                    .on_hover_text(tip)
+                    .clicked()
+            };
+            if button(
+                !whole && !full,
+                tr("Everything"),
+                tr("Play this effect on every light"),
+            ) {
+                let l = &mut self.draft.layers[self.selected];
+                if let Some(b) = &drawn {
+                    b.set(l, b.layout.all());
+                } else {
+                    if several || zones.len() > 1 {
+                        l.target = None;
+                    }
+                    l.select_all();
+                }
+            }
+            if button(
+                picks.is_some(),
+                tr("Only here"),
+                tr("Play this effect on the selected lights only"),
+            ) && let Some(picks) = &picks
+            {
+                picks.apply(&mut self.draft.layers[self.selected]);
+            }
+            if button(
+                picks.is_some() && !every,
+                tr("Add here"),
+                tr("Play this effect on the selected lights too"),
+            ) {
+                self.add_here(zones, maps);
+            }
+            if button(
+                any,
+                tr("Clear selection"),
+                tr("Turn this effect off on the selected lights. Delete or Backspace"),
+            ) {
+                self.turn_off_here(zones, maps);
+            }
+            if let Some(b) = groups.filter(|b| b.pixels) {
+                b.groups(ui, &mut self.canvas.picks);
+            }
+        });
+    }
     pub(super) fn canvas(&mut self, ui: &mut Ui, zones: &Zones, maps: &Maps, battery: Option<u8>) {
+        self.stage(ui, zones, maps, battery);
+        if let Some((target, light, op)) = self.canvas.tapped.take() {
+            self.aim(target, light, op, zones, maps);
+        }
+        if std::mem::take(&mut self.canvas.clear) {
+            self.turn_off_here(zones, maps);
+        }
+        if let Some((kind, cover)) = self.canvas.dropped.take() {
+            self.place(kind, 0, None, Some(&cover));
+        }
+    }
+    fn stage(&mut self, ui: &mut Ui, zones: &Zones, maps: &Maps, battery: Option<u8>) {
         let c = &mut self.canvas;
         c.input(ui, &mut self.draft, &mut self.selected);
         let target = c.locate(&self.draft.layers[self.selected], zones);
@@ -1463,8 +1961,7 @@ impl Editor {
             );
             return;
         }
-        let overview = c
-            .overview_visible(self.draft.layers[self.selected].target.is_none() && zones.len() > 1);
+        let overview = c.overview_visible(zones.len() > 1);
         if c.tool == Tool::Move {
             c.arrange(ui, &mut self.draft, zones, maps);
             return;

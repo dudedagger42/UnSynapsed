@@ -129,7 +129,12 @@ pub(super) fn saved_playback(t: &crate::studio::Timeline) -> Program {
 }
 
 pub(super) fn offline_layer(layer: &crate::studio::Layer) -> bool {
-    matches!(layer.target, Some(Output::Product(model)) if crate::studio::layout::design::preview_only(model))
+    let mut targets = layer.targets().peekable();
+    targets.peek().is_some() && targets.all(offline_output)
+}
+
+pub(super) fn offline_output(target: Output) -> bool {
+    matches!(target, Output::Product(model) if crate::studio::layout::design::preview_only(model))
 }
 
 pub(super) fn offline_only(t: &crate::studio::Timeline) -> bool {
@@ -179,6 +184,8 @@ pub(super) struct State {
     probing: Option<(u16, Unit)>,
     token: u64,
     current: BTreeMap<u64, Run>,
+    /// Scenes that Stop still has to end.
+    stopping: BTreeSet<u64>,
     paused: BTreeMap<Output, Run>,
     pending: Option<Pending>,
     requested: BTreeMap<Output, Link>,
@@ -780,10 +787,12 @@ impl App {
                     self.studio.startup.insert(target, Some(route));
                 }
                 self.msg = "Stopped live lighting.".into();
+                self.stop_next_scene();
             }
             _ => {}
         }
         if let Err(e) = result {
+            self.studio.stopping.clear();
             self.info(e);
         }
     }
@@ -1092,6 +1101,76 @@ impl App {
             .collect()
     }
 
+    /// Auto apply lights the same devices as Apply, but leaves a game's scene
+    /// alone.
+    pub(super) fn auto_apply_outputs(&self, program: &Program) -> Vec<Output> {
+        let mut targets = self.playable_outputs(program);
+        targets.retain(|&t| self.studio.running(t).is_none_or(|(_, run)| !run.game));
+        targets
+    }
+    /// Every lit output, and whether a game lit it. Unknown while a start or
+    /// stop is on its way.
+    pub(super) fn lit_outputs(&self) -> Option<BTreeMap<Output, bool>> {
+        self.studio.pending.is_none().then(|| {
+            self.studio
+                .current
+                .values()
+                .flat_map(|run| run.targets.keys().map(|&t| (t, run.game)))
+                .collect()
+        })
+    }
+    pub(super) fn scenes_running(&self) -> bool {
+        !self.studio.current.is_empty()
+    }
+    /// Stop one scene after the other. Each stop waits for the previous one.
+    pub(super) fn stop_all_scenes(&mut self) {
+        self.studio.stopping = self.studio.current.keys().copied().collect();
+        self.stop_next_scene();
+    }
+    fn stop_next_scene(&mut self) {
+        while let Some(id) = self.studio.stopping.pop_first() {
+            if self.studio.current.contains_key(&id) {
+                self.stop_scene(id, None);
+                return;
+            }
+        }
+    }
+    /// The devices for the Studio's list, in the order of the page.
+    pub(super) fn studio_devices(&self) -> Vec<(Output, DeviceState)> {
+        let mut list = BTreeMap::new();
+        for t in self.scene_outputs() {
+            let live = self.studio.running(t).is_some();
+            let ready = self.can_play_target(t);
+            if live {
+                list.insert(t, DeviceState::Live);
+            } else if ready {
+                list.insert(t, DeviceState::Ready);
+            } else if matches!(t, Output::Product(_)) {
+                list.insert(t, DeviceState::Off);
+            }
+        }
+        for (pid, (_, panel)) in &self.studio.panels {
+            if let (Some(p), Err(why)) = (PRODUCTS.get(pid), panel) {
+                list.entry(Output::Product(p.model))
+                    .or_insert_with(|| DeviceState::Blocked(why.clone()));
+            }
+        }
+        if let Some((pid, _)) = self.studio.probing
+            && let Some(p) = PRODUCTS.get(&pid)
+        {
+            list.entry(Output::Product(p.model))
+                .or_insert(DeviceState::Checking);
+        }
+        list.into_iter().collect()
+    }
+    /// Read the devices again that couldn't be read.
+    pub(super) fn retry_panels(&mut self) {
+        self.studio.panels.retain(|_, (_, panel)| panel.is_ok());
+    }
+    pub(super) fn output_connected(&self, target: Output) -> bool {
+        self.scene_route(target).is_some()
+    }
+
     /// The Studio's Apply button. A press is bound to the devices that were
     /// shown, so a device replaced in between never gets the lighting.
     pub(super) fn studio_apply(&self, name: &str, program: Option<&Program>) -> ApplyButton {
@@ -1306,6 +1385,15 @@ impl App {
     }
 }
 
+/// How a device can take part in the Studio right now.
+pub(super) enum DeviceState {
+    Live,
+    Ready,
+    /// Lighting is turned off in Settings.
+    Off,
+    Checking,
+    Blocked(String),
+}
 pub(super) struct ApplyButton {
     scope: Id,
     ready: bool,
@@ -1315,13 +1403,19 @@ pub(super) struct ApplyButton {
 impl ApplyButton {
     pub(super) fn show(&self, ui: &mut Ui) -> bool {
         ui.push_id(self.scope, |ui| {
-            let button = ui.scope(|ui| primary(ui, tr("Apply"), self.ready));
-            if let Some(reason) = self.blocked {
-                button.response.on_hover_text(tr(reason));
-            }
-            button.inner
+            // The largest control on the page, because people look for it.
+            let label = RichText::new(tr("Apply")).size(14.5).strong().color(BLACK);
+            let button = Button::new(label)
+                .fill(GREEN)
+                .corner_radius(8)
+                .min_size(vec2(110., 34.));
+            ui.add_enabled(self.ready, button).clicked()
         })
         .inner
+    }
+    /// Why nothing can be lit.
+    pub(super) fn blocked(&self) -> Option<&'static str> {
+        self.blocked
     }
 }
 

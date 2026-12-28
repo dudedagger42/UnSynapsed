@@ -162,6 +162,11 @@ pub struct Layer {
     pub target: Option<Output>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pixels: Option<layout::Selection>,
+    /// One effect on several devices, resolved to a single one before
+    /// anything is drawn or sent. Target, mask and pixels repeat the first
+    /// part, so a version that ignores this field never lights everything.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub parts: BTreeMap<Output, layout::Part>,
     #[serde(default)]
     pub angle: u16,
     #[serde(default, skip_serializing_if = "Motion::plain")]
@@ -186,6 +191,7 @@ impl Layer {
             folder: None,
             target: None,
             pixels: None,
+            parts: BTreeMap::new(),
             angle: 0,
             motion: if kind == Kind::Reactive {
                 Motion {
@@ -229,15 +235,58 @@ impl Layer {
             .as_mut()
             .unwrap_or(&mut self.visible)
     }
+    fn only(&mut self, target: Output, part: layout::Part) {
+        self.target = Some(target);
+        (self.pixels, self.mask) = match part {
+            layout::Part::Lights(s) => (Some(s), BTreeSet::new()),
+            layout::Part::Zones(z) => (None, z),
+        };
+    }
+    /// Play on exactly these lights. Without any, the layer stays dark.
+    pub fn cover(&mut self, parts: BTreeMap<Output, layout::Part>) {
+        self.select_all();
+        let Some((&target, part)) = parts.first_key_value() else {
+            self.clear_selection();
+            return;
+        };
+        self.only(target, part.clone());
+        if parts.len() > 1 {
+            self.parts = parts;
+        }
+    }
+    /// The devices this layer names. A layer without any plays on all of them.
+    pub fn targets(&self) -> impl Iterator<Item = Output> + '_ {
+        self.target
+            .filter(|_| self.parts.is_empty())
+            .into_iter()
+            .chain(self.parts.keys().copied())
+    }
+    /// The layer as this device plays it.
+    pub fn on(&self, target: Output) -> Option<std::borrow::Cow<'_, Self>> {
+        use std::borrow::Cow;
+        if self.parts.is_empty() {
+            return self
+                .target
+                .is_none_or(|t| t == target)
+                .then_some(Cow::Borrowed(self));
+        }
+        let part = self.parts.get(&target)?.clone();
+        let mut l = self.clone();
+        l.parts.clear();
+        l.only(target, part);
+        Some(Cow::Owned(l))
+    }
     pub fn clear_selection(&mut self) {
         self.mask.clear();
         self.pixels = None;
+        self.parts.clear();
         self.cleared_visibility.get_or_insert(self.visible);
         self.visible = false;
     }
     pub fn select_all(&mut self) {
         self.mask.clear();
         self.pixels = None;
+        self.parts.clear();
         if let Some(visible) = self.cleared_visibility.take() {
             self.visible = visible;
         }
@@ -250,6 +299,7 @@ impl Layer {
             self.select_all();
             self.mask.clone_from(&from.mask);
             self.pixels.clone_from(&from.pixels);
+            self.parts.clone_from(&from.parts);
         }
     }
     pub fn enabled(&self) -> bool {
@@ -443,7 +493,16 @@ impl Timeline {
         Ok(())
     }
     fn select_output(&mut self, target: Output) {
-        self.layers.retain(|l| l.target.is_none_or(|t| t == target));
+        self.layers.retain_mut(|l| {
+            if l.parts.is_empty() {
+                return l.target.is_none_or(|t| t == target);
+            }
+            let Some(part) = std::mem::take(&mut l.parts).remove(&target) else {
+                return false;
+            };
+            l.only(target, part);
+            true
+        });
         self.positions.retain(|&t, _| t == target);
         self.extents.retain(|&t, _| t == target);
     }
@@ -451,7 +510,7 @@ impl Timeline {
         if self
             .layers
             .iter()
-            .all(|l| l.target.is_none_or(|t| t == target))
+            .all(|l| l.parts.is_empty() && l.target.is_none_or(|t| t == target))
             && self.positions.keys().all(|&t| t == target)
             && self.extents.keys().all(|&t| t == target)
         {
@@ -851,6 +910,77 @@ pub struct Request {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// Written by a test build of 24 December 2026, before this field was here.
+    const SEVERAL: &str = r#"{"length":4000,"level":35,"layers":[{
+        "name":"Wave","kind":"Wave","visible":true,"opacity":80,"blend":"Normal",
+        "mask":[4],"target":"Mouse",
+        "parts":{"Mouse":{"Zones":[4]},"Product-026B":{"Lights":{"layout":1,"cells":[CELLS]}}},
+        "angle":90,"start":0,"end":4000,"reverse":false,
+        "stops":{"0":[1,2,3],"500":[4,5,6],"1000":[1,2,3]}}]}"#;
+
+    #[test]
+    fn one_layer_keeps_its_lights_on_several_devices() {
+        let keys = Output::Product(619);
+        let map = layout::find(619, 1).unwrap();
+        let cells: BTreeSet<_> = map.visible().take(2).map(|c| c.id).collect();
+        let ids: Vec<_> = cells.iter().map(u16::to_string).collect();
+        let file = SEVERAL.replace("CELLS", &ids.join(","));
+        let t: Timeline = serde_json::from_str(&file).unwrap();
+        t.validate().unwrap();
+        let written: serde_json::Value = serde_json::to_value(&t).unwrap();
+        let read: serde_json::Value = serde_json::from_str(&file).unwrap();
+        assert_eq!(written, read, "nothing is lost or added");
+        assert_eq!(t.layers[0].targets().count(), 2);
+
+        // Each device plays only its own part of the same effect.
+        let keyboard = t.selected(keys);
+        keyboard.validate().unwrap();
+        let l = &keyboard.layers[0];
+        assert!(l.parts.is_empty() && l.mask.is_empty());
+        assert_eq!((l.kind, l.opacity, l.angle), (Kind::Wave, 80, 90));
+        assert_eq!(l.pixels.as_ref().unwrap().cells, cells);
+        assert_eq!(*t.layers[0].on(keys).unwrap(), *l);
+        let mouse = t.selected(Output::Mouse);
+        assert!(mouse.uses(4) && !mouse.uses(1) && mouse.matrix_layout().is_none());
+        assert!(t.selected(Output::Dock).layers.is_empty());
+        assert!(t.layers[0].on(Output::Dock).is_none());
+
+        // The first part also stands alone, for versions without this field.
+        let mut plain = t.clone();
+        plain.layers[0].parts.clear();
+        plain.validate().unwrap();
+        assert_eq!(plain, mouse.into_owned());
+
+        // Another target or an empty part is a mistake, not a wider effect.
+        let mut wrong = t.clone();
+        wrong.layers[0].target = Some(keys);
+        assert!(wrong.validate().is_err());
+        let mut wrong = t.clone();
+        wrong.layers[0]
+            .parts
+            .insert(Output::Dock, layout::Part::Zones([].into()));
+        assert!(wrong.validate().is_err());
+
+        let mut copy = Layer::new(Kind::Static, 4000);
+        copy.copy_selection(&t.layers[0]);
+        assert_eq!(copy.parts, t.layers[0].parts);
+        let mut parts = copy.parts.clone();
+        parts.remove(&Output::Mouse);
+        copy.cover(parts);
+        assert!(copy.parts.is_empty() && copy.target == Some(keys) && copy.pixels.is_some());
+        copy.cover(BTreeMap::new());
+        assert!(copy.selection_cleared());
+    }
+    #[test]
+    fn a_layer_on_one_device_is_written_as_before() {
+        let mut t = Timeline::default();
+        t.layers[0].target = Some(Output::Mouse);
+        t.layers[0].mask.insert(4);
+        let value = serde_json::to_value(&t).unwrap();
+        assert!(value["layers"][0].get("parts").is_none());
+        let back: Timeline = serde_json::from_value(value).unwrap();
+        assert_eq!(back, t);
+    }
     #[test]
     fn startup_checks_the_routed_timeline_without_enabling_samplers() {
         let safe = |t: &Timeline| Program::Layers(t.clone()).startup_safe(Output::Mouse);

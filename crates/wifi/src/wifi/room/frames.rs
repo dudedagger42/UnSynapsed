@@ -10,7 +10,7 @@ pub(super) struct Canvas {
 pub fn compatible(t: &Timeline) -> bool {
     t.layers.iter().all(|l| {
         !l.enabled()
-            || (l.target.is_none()
+            || (l.targets().next().is_none()
                 && l.mask.is_empty()
                 && l.pixels.is_none()
                 && l.kind != crate::studio::Kind::Battery
