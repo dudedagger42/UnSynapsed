@@ -308,7 +308,7 @@ impl App {
                     enabled,
                     Raised(
                         Button::new(RichText::new(label).color(if enabled { BG } else { INK }))
-                            .fill(if enabled { GREEN } else { TILE })
+                            .fill(if enabled { accent() } else { TILE })
                             .min_size(vec2(ui.available_width(), 32.))
                             .wrap(),
                         false,

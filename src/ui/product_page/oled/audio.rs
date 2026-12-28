@@ -111,12 +111,12 @@ impl Panel {
                         .max(92.)
                         + 18.;
                     let (rect, r) = ui.allocate_exact_size(vec2(w, 62.), Sense::click());
-                    let color = if active || r.hovered() { GREEN } else { INK };
+                    let color = if active || r.hovered() { accent() } else { INK };
                     ui.painter().rect(
                         rect,
                         4,
                         Color32::BLACK,
-                        Stroke::new(1., if active { GREEN } else { EDGE }),
+                        Stroke::new(1., if active { accent() } else { EDGE }),
                         StrokeKind::Inside,
                     );
                     let plot = Rect::from_min_max(
@@ -250,7 +250,7 @@ impl Editor {
         ui.separator();
         let mut cancel = false;
         let top = ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new(tr("Edit Audio Meter")).color(GREEN));
+            ui.label(RichText::new(tr("Edit Audio Meter")).color(accent()));
             cancel = command(ui, tr("Close editor")).clicked();
             if command(ui, tr("Reset to default")).clicked() {
                 self.audio = Panel {

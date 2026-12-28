@@ -87,6 +87,8 @@ pub(super) struct Navigation {
     pub reset_lighting: std::collections::BTreeSet<(u16, Unit)>,
     pub lighting_retry: Option<LightingPreference>,
     pub language_request: Option<Language>,
+    /// A new accent color to save. The inner `None` is the default.
+    pub accent_request: Option<Option<[u8; 3]>>,
     pub game_lighting: bool,
     pub window: WindowOptions,
     pub window_request: Option<WindowOptions>,
@@ -917,6 +919,12 @@ impl eframe::App for Window {
                 configure_fonts(root.ctx());
             } else if self.active.is_some() {
                 self.foreground(|app| app.info("Could not save your language preference."));
+            }
+            root.ctx().request_repaint();
+        }
+        if let Some(rgb) = self.foreground(|a| a.devices.accent_request.take()) {
+            if !self.primary.run(|| self.main.save_accent(rgb)) && self.active.is_some() {
+                self.foreground(|app| app.info("Could not save the accent color."));
             }
             root.ctx().request_repaint();
         }

@@ -94,7 +94,7 @@ fn shortcut_row(ui: &mut Ui, title: &str, on: &mut bool, mandatory: bool) -> boo
         ui.painter().rect_stroke(
             bounds,
             2,
-            Stroke::new(1., GREEN),
+            Stroke::new(1., accent()),
             eframe::egui::StrokeKind::Inside,
         );
         ui.painter().add(eframe::egui::Shape::line(
@@ -103,7 +103,7 @@ fn shortcut_row(ui: &mut Ui, title: &str, on: &mut bool, mandatory: bool) -> boo
                 center + vec2(-2., 4.),
                 center + vec2(6., -5.),
             ],
-            Stroke::new(2., GREEN),
+            Stroke::new(2., accent()),
         ));
         return false;
     }
@@ -162,14 +162,14 @@ fn activation_cards(ui: &mut Ui, fullscreen: &mut bool) {
     for (i, (title, detail)) in labels.into_iter().enumerate() {
         let r = cards[i];
         let selected = *fullscreen == (i == 1);
-        let color = if selected { GREEN } else { SOFT };
+        let color = if selected { accent() } else { SOFT };
         ui.painter().rect_filled(r, 5, ROW_FILL);
         border(
             ui,
             r,
             5,
             if selected {
-                GREEN
+                accent()
             } else if responses[i].hovered() {
                 SOFT
             } else {
@@ -192,14 +192,14 @@ fn activation_cards(ui: &mut Ui, fullscreen: &mut bool) {
         }
         if selected {
             let c = r.right_top() + vec2(-20., 20.);
-            ui.painter().circle_stroke(c, 8., Stroke::new(1., GREEN));
-            line(ui, c + vec2(-4., 0.), c + vec2(-1., 3.), GREEN);
-            line(ui, c + vec2(-1., 3.), c + vec2(4., -3.), GREEN);
+            ui.painter().circle_stroke(c, 8., Stroke::new(1., accent()));
+            line(ui, c + vec2(-4., 0.), c + vec2(-1., 3.), accent());
+            line(ui, c + vec2(-1., 3.), c + vec2(4., -3.), accent());
         }
         ui.painter().galley(
             r.min + vec2(12., 37.),
             title,
-            if selected { GREEN } else { INK },
+            if selected { accent() } else { INK },
         );
         ui.painter()
             .galley(r.min + vec2(12., detail_y), detail, SOFT);

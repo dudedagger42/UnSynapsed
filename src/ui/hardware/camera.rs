@@ -255,10 +255,10 @@ pub(super) fn framing(ui: &mut Ui, v: &mut Framing, views: Views) {
             paint.rect_stroke(
                 Rect::from_center_size(center, size * ratio),
                 2.,
-                Stroke::new(1.5, GREEN),
+                Stroke::new(1.5, accent()),
                 StrokeKind::Inside,
             );
-            paint.circle_filled(center, 2.7, GREEN);
+            paint.circle_filled(center, 2.7, accent());
             ui.vertical(|ui| {
                 caption(ui, trf!("Pan  {0}", notice(x.label())));
                 caption(ui, trf!("Tilt  {0}", notice(y.label())));

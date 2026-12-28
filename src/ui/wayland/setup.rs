@@ -219,7 +219,7 @@ fn report(ui: &mut Ui, check: &DesktopCheck, selected: bool) {
             ] {
                 ui.label(name);
                 if let Some(n) = version {
-                    ui.colored_label(GREEN, format!("v{n}"));
+                    ui.colored_label(accent(), format!("v{n}"));
                 } else {
                     ui.colored_label(SOFT, tr("Unavailable"));
                 }

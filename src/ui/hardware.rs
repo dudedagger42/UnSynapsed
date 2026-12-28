@@ -780,13 +780,13 @@ impl Browser {
                         ui.painter().rect_filled(r, 3, BG);
                     }
                     if selected {
-                        border(ui, r, 3, GREEN);
+                        border(ui, r, 3, accent());
                     }
                     let o = r.left_center();
                     ui.painter().circle_filled(
                         o + vec2(16., 0.),
                         3.5,
-                        if offline { EDGE } else { GREEN },
+                        if offline { EDGE } else { accent() },
                     );
                     let pictured = PRODUCTS.get(&pid).is_some_and(|p| {
                         photos.draw(
@@ -839,7 +839,7 @@ impl Browser {
                             format!("{pid:04X}")
                         },
                         13.,
-                        if selected { GREEN } else { SOFT },
+                        if selected { accent() } else { SOFT },
                     );
                     if response.on_hover_cursor(CursorIcon::PointingHand).clicked() {
                         self.select(pid)
@@ -959,8 +959,7 @@ impl App {
         }
     }
     pub(super) fn hardware_page(&mut self, ui: &mut Ui) {
-        // Keep Wi-Fi setup visible below the independently scrolling catalog.
-        let height = (ui.ctx().content_rect().height() - 478.).max(240.);
+        let height = (ui.ctx().content_rect().height() - 342.).max(240.);
         ui.add_space(20.);
         ui.horizontal_top(|ui| {
             ui.add_space(22.);
@@ -968,7 +967,6 @@ impl App {
             ui.vertical(|ui| {
                 ui.set_width(width);
                 card(ui, |ui| self.hardware.list(ui, height, &mut self.photos));
-                self.wifi_lights(ui);
             });
             ui.add_space(4.);
             ui.vertical(|ui| {
@@ -1291,7 +1289,7 @@ impl App {
             caption(ui, tr("Read the device to check its current settings."));
             return;
         }
-        // Devices & Modules lists controls without the product page's
+        // Devices lists controls without the product page's
         // group filter. Do not expose a second editor for the same motion rule.
         let local_dim = self.prefer_local_dimming(p);
         let wheel_card = filter == Some(("Customize", "Scroll Wheel"));
@@ -2016,7 +2014,7 @@ impl App {
                 let commit = ready && can_save && (committed || metadata || choice == Choice::Save);
                 let live_only = c.live_only_for(pid);
                 // Keep the same profile for these controls on the device
-                // page and in Devices & Modules.
+                // page and in Devices.
                 if !c.read_only() && !live_only && commit {
                     sensor_edit = committed && matches!(*c, Control::Dpi { .. } | Control::Stages { .. });
                     save = Some((key, *edit, options.clone()));
@@ -2576,7 +2574,7 @@ pub(in crate::ui) fn idle_power_heading(ui: &mut Ui, title: &str) {
         ui.label(
             RichText::new(crate::i18n::uppercase(title))
                 .size(15.)
-                .color(GREEN),
+                .color(accent()),
         );
         let (rect, _) = ui.allocate_exact_size(vec2(32., 26.), Sense::hover());
         if let Some(id) = ui.data(|d| d.get_temp::<Id>(card_scope())) {
@@ -3318,14 +3316,14 @@ fn trigger_range(ui: &mut Ui, start: &mut u8, end: &mut u8) {
     }
     let painter = ui.painter();
     let track = Rect::from_min_size(pos2(rect.left(), y - 3.), vec2(rect.width(), 6.));
-    painter.rect_filled(track, 3, SELECTED);
+    painter.rect_filled(track, 3, accent_fill());
     painter.rect_filled(
         track.with_min_x(pos(*start)).with_max_x(pos(*end)),
         3,
-        GREEN,
+        accent(),
     );
     for n in [*start, *end] {
-        painter.circle_filled(pos2(pos(n), y), 8., GREEN);
+        painter.circle_filled(pos2(pos(n), y), 8., accent());
     }
 }
 
@@ -3537,7 +3535,7 @@ fn tracking_diagram(ui: &mut Ui, family: crate::catalog::calibration::Family, se
         ui.painter()
             .layout(s, FontId::proportional(12.), ink, label_width.max(1.))
     };
-    let lift_label = label(lift_label, GREEN);
+    let lift_label = label(lift_label, accent());
     let landing = landing.map(|(fraction, text)| (fraction, label(text, INK)));
     let legend = lift_label
         .size()
@@ -3576,11 +3574,11 @@ fn tracking_diagram(ui: &mut Ui, family: crate::catalog::calibration::Family, se
     };
     painter.line_segment(
         [pos2(center, base), pos2(center, lift_y)],
-        Stroke::new(1.5, GREEN),
+        Stroke::new(1.5, accent()),
     );
-    dashed(lift_y, GREEN);
-    painter.circle_filled(pos2(center, lift_y), 4.5, GREEN);
-    painter.galley(pos2(left + 4., r.top() + 6.), lift_label, GREEN);
+    dashed(lift_y, accent());
+    painter.circle_filled(pos2(center, lift_y), 4.5, accent());
+    painter.galley(pos2(left + 4., r.top() + 6.), lift_label, accent());
     if let Some((fraction, label)) = landing {
         let land_y = y(fraction);
         dashed(land_y, INK);

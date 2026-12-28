@@ -253,7 +253,7 @@ impl App {
             return;
         }
         let parent = match page {
-            Screen::WifiLights => Screen::Devices,
+            Screen::WifiLights => Screen::Modules,
             Screen::StartupLighting => Screen::LightingSettings,
             _ => page,
         };
@@ -427,6 +427,18 @@ impl App {
         self.finish_jump(forward);
         true
     }
+    /// F5 refreshes on every page. An open menu, dialog, text field, key
+    /// capture or a macro recording that uses F5 keeps the key for itself.
+    fn refresh_key(&self, ui: &Ui) -> bool {
+        ui.is_enabled()
+            && !self.macro_wants_f5(ui.ctx())
+            && self.onboard.is_none()
+            && self.confirmation.is_none()
+            && !keyboard::listening(ui.ctx())
+            && !Popup::is_any_open(ui.ctx())
+            && ui.memory(|m| m.focused().is_none() && m.top_modal_layer().is_none())
+            && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F5))
+    }
     pub(super) fn header(&mut self, ui: &mut Ui) {
         if self.onboard.is_none() {
             self.desktop_input(ui);
@@ -495,43 +507,18 @@ impl App {
                 }
             }
         }
-        for i in 0..2 {
-            let c = o + vec2(18. + i as f32 * 40., 60.);
-            let res = hit(
-                ui,
-                Rect::from_center_size(c, Vec2::splat(30.)),
-                ("history", i),
-            );
-            let available = if i == 0 {
-                !self.desk.back.is_empty()
-            } else {
-                !self.desk.forward.is_empty()
-            };
-            let col = if !available {
-                EDGE
-            } else if res.hovered() {
-                GREEN
-            } else {
-                INK
-            };
-            let dx = if i == 0 { 2.5 } else { -2.5 };
-            for dy in [-5., 5.] {
-                ui.painter()
-                    .line_segment([c + vec2(dx, dy), c - vec2(dx, 0.)], Stroke::new(2., col));
-            }
-            if res.clicked() {
-                self.jump(i == 1);
-            }
+        let home = self.page == Screen::Dashboard;
+        let mut refresh = self.refresh_key(ui);
+        if home {
+            self.artwork.symbol(ui, "refresh", o + vec2(18., 60.), 19.);
+            refresh |= hit(ui, rect(o, 3., 45., 30., 30.), "refresh")
+                .on_hover_text(format!(
+                    "{} · F5",
+                    tr("Refresh devices and live settings. Keeps unsaved edits.")
+                ))
+                .clicked();
         }
-        self.artwork.symbol(ui, "refresh", o + vec2(98., 60.), 19.);
-        if hit(ui, rect(o, 83., 45., 30., 30.), "refresh")
-            .on_hover_text(match self.page {
-                Screen::Macro => tr("Refresh the macro library"),
-                Screen::Games | Screen::LinkedDevices => tr("Scan for installed games"),
-                _ => tr("Refresh devices and live settings. Keeps unsaved edits."),
-            })
-            .clicked()
-        {
+        if refresh {
             match self.page {
                 Screen::Macro => self.refresh_macros(),
                 Screen::Games | Screen::LinkedDevices => self.scan_games(ui.ctx()),
@@ -549,7 +536,7 @@ impl App {
             .and_then(|pid| crate::catalog::PRODUCTS.get(&pid));
         let title = match self.page.group() {
             Workspace::Product => active.map_or_else(
-                || tr("DEVICES & MODULES").into(),
+                || tr("DEVICES").into(),
                 |p| {
                     #[cfg(target_os = "linux")]
                     if p.pid == crate::catalog::display::FAST
@@ -598,7 +585,7 @@ impl App {
         ui.painter().galley(title_rect.min, galley, SOFT);
         // Keep temporary system-wide changes visible on every page. Measure
         // against the actual title so long model names never cover Stop.
-        let mut start = o + vec2(135., 60.);
+        let mut start = o + vec2(if home { 55. } else { 22. }, 60.);
         let count = usize::from(self.surround.is_some())
             + usize::from(self.freyja.active())
             + usize::from(self.mixer.session.is_some())
@@ -681,10 +668,10 @@ impl App {
                 Rect::from_center_size(c, Vec2::splat(29.)),
                 ("utility", i),
             )
-            .on_hover_text(tr(["Devices & Modules", "Settings", "Local profiles"][i]))
+            .on_hover_text(tr(["Dashboard", "Settings", "Local profiles"][i]))
             .clicked()
             {
-                self.go([Screen::Devices, Screen::Settings, Screen::Profiles][i]);
+                self.go([Screen::Dashboard, Screen::Settings, Screen::Profiles][i]);
             }
         }
         let group = self.page.group();
@@ -698,7 +685,8 @@ impl App {
             }
             Workspace::Dashboard => tabs.extend([
                 (Screen::Dashboard, "DASHBOARD", 90.),
-                (Screen::Devices, "DEVICES & MODULES", 136.),
+                (Screen::Devices, "DEVICES", 74.),
+                (Screen::Modules, "MODULES", 78.),
                 (Screen::Shortcuts, "APP SHORTCUTS", 120.),
             ]),
             Workspace::Studio => return,
@@ -880,6 +868,21 @@ impl App {
     }
 
     pub(super) fn overview(&mut self, ui: &mut Ui) {
+        self.cards(ui, 0);
+    }
+    /// The modules, then the saved Wi-Fi lights.
+    pub(super) fn modules(&mut self, ui: &mut Ui) {
+        self.cards(ui, 1);
+        ui.horizontal_top(|ui| {
+            ui.add_space(20.);
+            ui.vertical(|ui| {
+                ui.set_width(ui.available_width() - 20.);
+                self.wifi_lights(ui);
+            });
+        });
+    }
+    /// One section of cards, 0 for the devices and 1 for the modules.
+    fn cards(&mut self, ui: &mut Ui, shown: usize) {
         let w = ui.available_width();
         let tile = (w - 120.) / 4.;
         let o = ui.cursor().min;
@@ -899,7 +902,12 @@ impl App {
                 .map(|(i, light)| Tile::Product(light.pid, Some(i))),
         );
         let modules: [Tile; MODULES.len()] = std::array::from_fn(Tile::Module);
-        for (section, label) in [tr("DEVICES"), tr("MODULES")].into_iter().enumerate() {
+        for (section, label) in [tr("DEVICES"), tr("MODULES")]
+            .into_iter()
+            .enumerate()
+            .skip(shown)
+            .take(1)
+        {
             let b = rect(o, 30., y, 160., 27.);
             let at = b.left_center() + vec2(5., 0.);
             let open = !self.desk.collapsed[section];
@@ -927,7 +935,7 @@ impl App {
                 let hint = if self.scan.is_some() {
                     tr("Scanning for devices…")
                 } else {
-                    tr("No devices detected. Browse the catalog in Devices & Modules.")
+                    tr("No devices detected. Browse the catalog in Devices.")
                 };
                 label_at(ui, o, 50., y + 13., hint);
                 y += 44.;
@@ -944,7 +952,7 @@ impl App {
                 let response = hit(ui, r, ("dashboard", item));
                 ui.painter().rect_filled(r, 5, PANEL);
                 if response.hovered() {
-                    border(ui, r, 5, GREEN);
+                    border(ui, r, 5, accent());
                 }
                 let peer = match item {
                     Tile::Unit(unit, pid) => self.devices.card(unit, pid),
@@ -1032,7 +1040,7 @@ impl App {
                             Align2::CENTER_CENTER,
                             format!("{pid:04X}"),
                             20.,
-                            GREEN,
+                            accent(),
                         );
                     }
                     if response.clicked() {
@@ -1110,7 +1118,7 @@ impl App {
                     .data(|d| d.get_temp::<f64>(copied))
                     .is_some_and(|end| end > now)
                 {
-                    ui.colored_label(GREEN, tr("Copied"));
+                    ui.colored_label(accent(), tr("Copied"));
                 }
             });
             ui.collapsing(tr("Review command"), |ui| {
@@ -1270,7 +1278,7 @@ impl App {
                     ),
                 );
             }
-            if command(ui, tr("Devices & Modules")).clicked() {
+            if command(ui, tr("Devices")).clicked() {
                 self.go(Screen::Devices);
             }
         });
@@ -1340,7 +1348,7 @@ impl App {
                         })
                         .count()
                     + self.devices.primary.len();
-                ui.colored_label(GREEN, format!("{} · {count}", tr("Connected")));
+                ui.colored_label(accent(), format!("{} · {count}", tr("Connected")));
             } else if self.hardware.inventory_failed() {
                 caption(ui, tr("Unknown"));
             } else {
@@ -1386,7 +1394,7 @@ impl App {
                 });
             });
             if let Some(e) = &self.load_error {
-                ui.colored_label(GREEN, notice(e));
+                ui.colored_label(accent(), notice(e));
             }
             self.device_report_button(ui, None);
         });
@@ -1433,10 +1441,10 @@ impl App {
             );
             ui.separator();
             ui.horizontal(|ui| {
-                ui.label(RichText::new("♡").color(GREEN).strong());
+                ui.label(RichText::new("♡").color(accent()).strong());
                 ui.label(
                     RichText::new(tr("Thanks to our contributors"))
-                        .color(GREEN)
+                        .color(accent())
                         .strong(),
                 );
             });
@@ -1454,7 +1462,7 @@ impl App {
                 ] {
                     let url = format!("https://github.com/{name}");
                     if ui
-                        .link(RichText::new(format!("@{name}")).color(GREEN))
+                        .link(RichText::new(format!("@{name}")).color(accent()))
                         .on_hover_text(&url)
                         .clicked()
                     {
@@ -1489,7 +1497,7 @@ fn stop_session(ui: &mut Ui, center: Pos2, wide: bool, label: &str, hint: &str) 
             Align2::LEFT_CENTER,
             label,
             13.,
-            GREEN,
+            accent(),
         );
         area = area.union(label);
     }
@@ -1497,7 +1505,7 @@ fn stop_session(ui: &mut Ui, center: Pos2, wide: bool, label: &str, hint: &str) 
     let color = if button.hovered() {
         Color32::WHITE
     } else {
-        GREEN
+        accent()
     };
     ui.painter()
         .circle_stroke(center, 10., Stroke::new(1.5, color));
@@ -1522,7 +1530,7 @@ fn card_content(
     job.wrap.max_rows = 2;
     let name = ui.painter().layout_job(job);
     let size = if artwork.is_some() { 12. } else { 13. };
-    let row = input_line(ui, status, size, width, GREEN);
+    let row = input_line(ui, status, size, width, accent());
     if name.elided {
         response
             .clone()
@@ -1533,7 +1541,7 @@ fn card_content(
     let profile = r.center_bottom() - vec2(0., 27.) - row.size() * 0.5;
     let at = pos2(r.center().x, profile.y - 5. - name.size().y);
     ui.painter().galley(at, name, INK);
-    ui.painter().galley(profile, row, GREEN);
+    ui.painter().galley(profile, row, accent());
 
     // Narrow mouse artwork can sit beside the battery. Wide photos need
     // the full width below both the percentage and the icon.
@@ -1554,7 +1562,7 @@ fn card_content(
 pub(super) fn tab(ui: &mut Ui, b: Rect, t: &str, current: bool) -> bool {
     let resp = hit(ui, b, ("section", t));
     if current {
-        ui.painter().rect_filled(b, 16, GREEN);
+        ui.painter().rect_filled(b, 16, accent());
     }
     text(
         ui,
@@ -1657,6 +1665,8 @@ mod tests {
                 app.header(&mut child(ui, r.with_max_y(r.top() + 126.), "header"));
                 if app.page == Screen::Dashboard {
                     app.overview(&mut child(ui, r.with_min_y(r.top() + 126.), "body"));
+                } else if app.page == Screen::Modules {
+                    app.modules(&mut child(ui, r.with_min_y(r.top() + 126.), "body"));
                 }
             },
         )
@@ -1901,6 +1911,54 @@ mod tests {
     }
 
     #[test]
+    fn only_the_dashboard_shows_refresh_and_f5_works_everywhere() {
+        let ctx = Context::default();
+        let mut app = paired_app(&ctx, &[(Target::Mouse, "One")]);
+        let mut left = |page, own_f5: bool, events| {
+            app.page = page;
+            app.editor.record.shortcut =
+                own_f5.then_some(crate::hotkeys::Chord { usage: 62, mods: 0 });
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280., 126.))),
+                events,
+                ..Default::default()
+            };
+            let mut before = false;
+            let out = crate::ui::offscreen_frame(&ctx, input, |ui| {
+                before = app.refresh_key(ui);
+                app.header(ui);
+            });
+            // Nothing is drawn where the arrows and the button were.
+            let area = Rect::from_min_max(pos2(0., 44.), pos2(130., 78.));
+            let shown = out.shapes.iter().any(|s| {
+                let r = s.shape.visual_bounding_rect();
+                r.is_positive() && area.contains_rect(r)
+            });
+            (shown, before)
+        };
+        let f5 = |pressed| Event::Key {
+            key: Key::F5,
+            physical_key: Some(Key::F5),
+            pressed,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        for (page, shown) in [
+            (Screen::Dashboard, true),
+            (Screen::Macro, false),
+            (Screen::GamerRoom, false),
+            (Screen::Settings, false),
+        ] {
+            left(page, false, vec![]);
+            assert_eq!(left(page, false, vec![]), (shown, false), "{shown}");
+            assert!(left(page, false, vec![f5(true)]).1);
+            left(page, false, vec![f5(false)]);
+        }
+        // A recording shortcut on F5 still starts the recording.
+        assert!(!left(Screen::Macro, true, vec![f5(true)]).1);
+    }
+
+    #[test]
     fn dock_card_distinguishes_receiver_connection_from_dedicated_session() {
         let ctx = Context::default();
         let mut app = paired_app(&ctx, &[]);
@@ -1926,10 +1984,21 @@ mod tests {
         for &language in Language::ALL {
             language.activate();
             configure_fonts(&ctx);
+            app.page = Screen::Modules;
+            let modules = labels(&ctx, &mut app);
+            app.page = Screen::Dashboard;
             let visible = labels(&ctx, &mut app);
             for source in ["DEVICES", "MODULES"].into_iter().chain(MODULES) {
                 let label = tr(source);
-                assert!(visible.iter().any(|s| s == label), "{language:?}: {source}");
+                assert!(modules.iter().any(|s| s == label), "{language:?}: {source}");
+                // The dashboard has the devices alone. Only the last two
+                // modules also have a window tab with the same name.
+                if MODULES[..2].contains(&source) {
+                    assert!(
+                        !visible.iter().any(|s| s == label),
+                        "{language:?}: {source}"
+                    );
+                }
                 if language == Language::Japanese {
                     assert_ne!(label, source);
                 }
@@ -2288,7 +2357,8 @@ mod tests {
             );
         }
         for (label, page) in [
-            ("DEVICES & MODULES", Screen::Devices),
+            ("DEVICES", Screen::Devices),
+            ("MODULES", Screen::Modules),
             ("APP SHORTCUTS", Screen::Shortcuts),
             ("DASHBOARD", Screen::Dashboard),
             ("STUDIO", Screen::GamerRoom),

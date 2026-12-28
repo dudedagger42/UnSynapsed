@@ -189,7 +189,7 @@ fn preview_meter(ui: &mut Ui, p: &Product, meter: f32, opened: bool) {
     use crate::catalog::valkyrie::SIDE;
     ui.add(
         eframe::egui::ProgressBar::new(meter)
-            .fill(GREEN)
+            .fill(accent())
             .desired_height(6.),
     );
     if !opened {

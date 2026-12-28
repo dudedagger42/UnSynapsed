@@ -370,7 +370,7 @@ impl App {
                 && self.hardware.lighting_arrival(p.pid).is_some();
             let mut change = None;
             if let Some(running) = &current {
-                ui.colored_label(GREEN, trf!("Running · {0}", running.profile));
+                ui.colored_label(accent(), trf!("Running · {0}", running.profile));
                 if ui
                     .add_enabled(free, Button::new(tr("Stop rules")))
                     .clicked()

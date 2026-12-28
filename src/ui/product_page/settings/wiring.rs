@@ -94,7 +94,7 @@ fn rename_icon(ui: &mut Ui) -> Response {
     let color = if response.hovered() {
         Color32::WHITE
     } else {
-        GREEN
+        accent()
     };
     let c = r.center();
     let p = ui.painter();

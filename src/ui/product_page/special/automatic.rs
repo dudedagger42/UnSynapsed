@@ -15,7 +15,10 @@ fn automatic_rows(
 ) {
     for (i, rule) in rules.iter().enumerate() {
         if !inactive.iter().any(|(mask, _)| mask & (1 << i) != 0) {
-            ui.colored_label(if playing { GREEN } else { SOFT }, playback_label(p, rule));
+            ui.colored_label(
+                if playing { accent() } else { SOFT },
+                playback_label(p, rule),
+            );
         }
     }
     for &(mask, reason) in inactive {

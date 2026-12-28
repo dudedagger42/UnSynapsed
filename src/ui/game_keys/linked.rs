@@ -814,7 +814,7 @@ impl App {
                                     if self.local_links_paused() {
                                         ui.colored_label(SOFT, tr("Automatic · Paused"));
                                     } else {
-                                        ui.colored_label(GREEN, tr("Automatic · Waiting for focus"));
+                                        ui.colored_label(accent(), tr("Automatic · Waiting for focus"));
                                     }
                                 } else {
                                     ui.label(tr("Mappings changed. Review before enabling again."));

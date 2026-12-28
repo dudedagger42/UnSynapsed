@@ -38,7 +38,7 @@ fn option(
         let bounds = Rect::from_center_size(center, vec2(w, if switch { 18. } else { 20. }));
         if switch {
             ui.painter()
-                .rect_filled(bounds, 9, if *value { GREEN } else { EDGE });
+                .rect_filled(bounds, 9, if *value { accent() } else { EDGE });
             ui.painter()
                 .circle_filled(center + vec2(if *value { 7. } else { -7. }, 0.), 7., PANEL);
             if response.hovered() {
@@ -50,7 +50,7 @@ fn option(
                 bounds,
                 2,
                 if response.hovered() || *value {
-                    GREEN
+                    accent()
                 } else {
                     Color32::from_gray(112)
                 },
@@ -62,7 +62,7 @@ fn option(
                         center + vec2(-2., 4.),
                         center + vec2(6., -5.),
                     ],
-                    Stroke::new(2., GREEN),
+                    Stroke::new(2., accent()),
                 ));
             }
         }
@@ -252,13 +252,14 @@ fn number_badge(ui: &mut Ui, badge: Rect, id: &str, n: i32, active: bool) -> Opt
     let frame = ui.ctx().cumulative_frame_nr();
     let pending = ui.data_mut(|d| d.remove_temp::<(u64, i32, String)>(badge_id));
     ui.painter()
-        .rect_filled(badge, 3, if active { GREEN } else { SELECTED });
+        .rect_filled(badge, 3, if active { accent() } else { accent_fill() });
     if let Some((_, _, mut draft)) =
         pending.filter(|(last, start, _)| active && *start == n && *last + 1 >= frame)
     {
         let mut field = child(ui, badge, badge_id);
         field.spacing_mut().interact_size = badge.size();
-        field.visuals_mut().selection.bg_fill = Color32::from_rgb(142, 255, 123);
+        field.visuals_mut().selection.bg_fill =
+            accent_shade(Color32::from_rgb(142, 255, 123), 0.45, 140.);
         field.visuals_mut().selection.stroke = Stroke::new(1., BLACK);
         let response = field.add_sized(
             badge.size(),

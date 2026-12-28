@@ -80,7 +80,7 @@ fn gauge(ui: &mut Ui, current: Option<Reading>) {
             let color = if rpm
                 .is_some_and(|value| t <= f32::from(value) / f32::from(vent::limits(PAD).1))
             {
-                GREEN
+                accent()
             } else {
                 LINE
             };
@@ -292,7 +292,7 @@ pub(super) fn overview(
 
 fn choice(ui: &mut Ui, label: &str, selected: bool, width: f32, enabled: bool) -> bool {
     let (bg, fg, border) = if selected {
-        (SELECTED, Color32::WHITE, GREEN)
+        (accent_fill(), Color32::WHITE, accent())
     } else {
         (TILE, INK, LINE)
     };

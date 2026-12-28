@@ -252,7 +252,7 @@ impl Welcome {
                         if !app.photos.draw(ui, p.model, image) {
                             app.artwork.device_symbol(ui, p.family, image.center(), 44.);
                         }
-                        ui.label(RichText::new(name).strong().color(GREEN));
+                        ui.label(RichText::new(name).strong().color(accent()));
                     });
                     for &(title, badge) in &entry.rows {
                         ui.separator();
@@ -296,12 +296,15 @@ impl Welcome {
                     ui.set_width(width);
                     let (bar, _) = ui.allocate_exact_size(vec2(width, 3.), Sense::hover());
                     let current = self.step as usize;
-                    ui.painter()
-                        .rect_filled(bar, 1., if index <= current { GREEN } else { EDGE });
+                    ui.painter().rect_filled(
+                        bar,
+                        1.,
+                        if index <= current { accent() } else { EDGE },
+                    );
                     ui.label(
                         RichText::new(tr(label))
                             .size(12.)
-                            .color(if self.step == step { GREEN } else { INK }),
+                            .color(if self.step == step { accent() } else { INK }),
                     );
                 });
             }
@@ -673,7 +676,7 @@ impl Welcome {
     fn choose_source(&mut self, ui: &mut Ui) {
         if let Some(path) = &self.detected {
             ui.horizontal_wrapped(|ui| {
-                ui.colored_label(GREEN, tr("Synapse 4 database found"))
+                ui.colored_label(accent(), tr("Synapse 4 database found"))
                     .on_hover_text(path.display().to_string());
                 ui.separator();
                 if ui

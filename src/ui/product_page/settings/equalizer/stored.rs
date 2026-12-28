@@ -35,7 +35,7 @@ fn list(ui: &mut Ui, pid: u16, b: Board, enabled: bool) -> Option<Edit> {
             ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
         }
         let ink = if id == b.active {
-            GREEN
+            accent()
         } else if enabled {
             INK
         } else {
@@ -90,7 +90,7 @@ fn list(ui: &mut Ui, pid: u16, b: Board, enabled: bool) -> Option<Edit> {
             if !may_toggle {
                 EDGE
             } else if toggle.hovered() {
-                GREEN
+                accent()
             } else {
                 INK
             },
@@ -118,7 +118,7 @@ fn list(ui: &mut Ui, pid: u16, b: Board, enabled: bool) -> Option<Edit> {
                 rect.top() + 1.
             };
             ui.painter()
-                .hline(rect.x_range(), y, Stroke::new(2., GREEN));
+                .hline(rect.x_range(), y, Stroke::new(2., accent()));
             if row.dnd_release_payload::<Drag>().is_some() {
                 let before = ids
                     .iter()
@@ -137,7 +137,7 @@ fn list(ui: &mut Ui, pid: u16, b: Board, enabled: bool) -> Option<Edit> {
     let drag = end
         .dnd_hover_payload::<Drag>()
         .filter(|d| d.pid == pid && d.board == b && (enabled || b.can_remove(d.id)));
-    let color = if drag.is_some() { GREEN } else { SOFT };
+    let color = if drag.is_some() { accent() } else { SOFT };
     border(ui, space.shrink(1.), 3, color);
     text(
         ui,

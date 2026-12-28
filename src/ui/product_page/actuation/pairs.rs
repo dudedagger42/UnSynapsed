@@ -61,7 +61,7 @@ pub(in crate::ui) fn card_header_disclosed(
         ui.label(
             RichText::new(crate::i18n::uppercase(tr(title)))
                 .size(15.)
-                .color(GREEN),
+                .color(accent()),
         );
         let response = ui
             .add_enabled_ui(editable, |ui| {
@@ -213,7 +213,7 @@ impl Capture {
         let available = ui.available_width().max(1.);
         let button_width = (text_width(ui, add, 14.) + 24.).max(108.).min(available);
         let allowed = ui.is_enabled() && !self.active() && rule.rows.len() < limit;
-        let color = if allowed { GREEN } else { SOFT };
+        let color = if allowed { accent() } else { SOFT };
         ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new(title).size(14.).color(INK));
             let gap = ui.available_width() - button_width;
@@ -253,7 +253,7 @@ impl Capture {
                     .fill(Color32::from_gray(41))
                     .corner_radius(5)
                     .stroke(if recording {
-                        Stroke::new(1., GREEN)
+                        Stroke::new(1., accent())
                     } else {
                         Stroke::NONE
                     })
@@ -272,7 +272,7 @@ impl Capture {
                                 })
                                 .size(12.)
                                 .color(if recording {
-                                    GREEN
+                                    accent()
                                 } else {
                                     SOFT
                                 }),
@@ -311,7 +311,7 @@ impl Capture {
                                 key_rect,
                                 5,
                                 if active {
-                                    GREEN
+                                    accent()
                                 } else if response.hovered() {
                                     SOFT
                                 } else {
@@ -336,7 +336,7 @@ impl Capture {
                                 Align::Center,
                                 &name,
                                 if active { 14. } else { 18. },
-                                if active { GREEN } else { INK },
+                                if active { accent() } else { INK },
                             );
                             if !self.active()
                                 && ui.is_enabled()

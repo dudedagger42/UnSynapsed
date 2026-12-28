@@ -792,7 +792,7 @@ impl App {
                                     catalog.filter(|set| set.entries.contains_key(name))
                                 {
                                     ui.colored_label(
-                                        if name == &set.selected { GREEN } else { INK },
+                                        if name == &set.selected { accent() } else { INK },
                                         name,
                                     );
                                     if connection.is_some() {
@@ -985,7 +985,7 @@ impl App {
                 self.profile_file_buttons(ui, None);
             });
             if let Some(e) = &self.load_error {
-                ui.colored_label(GREEN, notice(e));
+                ui.colored_label(accent(), notice(e));
                 if command(ui, tr("Review recovery")).clicked() {
                     self.review_recovery();
                 }
@@ -1102,7 +1102,7 @@ impl App {
                             ui.push_id(i, |ui| {
                                 ui.horizontal_wrapped(|ui| {
                                     ui.label(RichText::new(&p.name).color(if selected == p.name {
-                                        GREEN
+                                        accent()
                                     } else {
                                         INK
                                     }));

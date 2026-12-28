@@ -234,7 +234,7 @@ impl App {
             if let Some(id) = playing.and_then(|s| s.keymap())
                 && let Some(name) = names.get(&id)
             {
-                ui.colored_label(GREEN, trf!("Active · {0} · {1}", id, name));
+                ui.colored_label(accent(), trf!("Active · {0} · {1}", id, name));
             } else {
                 caption(ui, trf!("{0}/8 · Local playback", names.len().max(1)));
             }

@@ -62,7 +62,7 @@ fn tile(
     if ui.is_rect_visible(r) {
         let paint = ui.painter();
         let c = if response.hovered() || response.has_focus() {
-            GREEN
+            accent()
         } else {
             INK
         };
@@ -77,7 +77,7 @@ fn tile(
                     a.left_bottom(),
                     a.left_top(),
                 ],
-                Stroke::new(1.5, if c == GREEN { GREEN } else { EDGE }),
+                Stroke::new(1.5, if c == accent() { accent() } else { EDGE }),
                 6.,
                 4.,
             ));
@@ -87,7 +87,7 @@ fn tile(
                 Align2::CENTER_CENTER,
                 "+",
                 47.,
-                if c == GREEN { GREEN } else { EDGE },
+                if c == accent() { accent() } else { EDGE },
             );
         } else {
             paint.rect_filled(r, 5., PANEL);
@@ -109,7 +109,7 @@ fn tile(
             }
             if active {
                 let pos = r.min + vec2(20., 20.);
-                paint.circle_filled(pos, 10., GREEN);
+                paint.circle_filled(pos, 10., accent());
                 paint.add(Shape::line(
                     vec![
                         pos + vec2(-6., 0.),
@@ -119,8 +119,8 @@ fn tile(
                     Stroke::new(2.5, PANEL),
                 ));
             }
-            if c == GREEN || active && compact {
-                border(ui, r, 5, GREEN)
+            if c == accent() || active && compact {
+                border(ui, r, 5, accent())
             }
         }
         let mut job = eframe::egui::text::LayoutJob::simple(
@@ -161,7 +161,7 @@ fn banner(ui: &mut Ui, direct: bool) -> bool {
         Align2::CENTER_CENTER,
         tr("MOUSE MAT SURFACE CALIBRATION"),
         if w < 495. { 16. } else { 23. },
-        GREEN,
+        accent(),
     );
     let mut hint = child(
         ui,
@@ -190,7 +190,7 @@ fn banner(ui: &mut Ui, direct: bool) -> bool {
         Align2::CENTER_CENTER,
         "×",
         18.,
-        if close.hovered() { GREEN } else { SOFT },
+        if close.hovered() { accent() } else { SOFT },
     );
     close.clicked()
 }
@@ -307,7 +307,7 @@ impl Editor {
                         Align2::CENTER_CENTER,
                         "×",
                         21.,
-                        if remove.hovered() { GREEN } else { INK },
+                        if remove.hovered() { accent() } else { INK },
                     );
                     if remove.clicked() {
                         self.remove = Some(i)

@@ -1438,8 +1438,7 @@ impl App {
                             } else if self.hardware.connected.is_empty()
                                 && self.hardware.units.is_empty()
                             {
-                                "No devices detected. Browse Devices & Modules to work offline."
-                                    .into()
+                                "No devices detected. Browse Devices to work offline.".into()
                             } else {
                                 "Device list refreshed.".into()
                             };
@@ -2161,7 +2160,7 @@ impl App {
             };
             let save = Button::new(RichText::new(tr(label)).color(if valid { BLACK } else { SOFT }))
                 .min_size(vec2(99., 26.))
-                .fill(if valid { GREEN } else { TILE });
+                .fill(if valid { accent() } else { TILE });
             self.desk
                 .changes
                 .note(&self.action, self.local_macro.as_deref(), self.shortcuts.proposed(), valid);
@@ -2489,7 +2488,7 @@ impl App {
                             tr("Recording").to_owned()
                         })
                         .size(32.)
-                        .color(GREEN),
+                        .color(accent()),
                     );
                     ui.heading(trf!("{0} steps", self.seq.steps.len()));
                     ui.label(tr(
@@ -2512,6 +2511,8 @@ impl App {
         let ctx = root.ctx().clone();
         let r = root.max_rect();
         root.painter().rect_filled(r, 0, BG);
+        refresh_accent(&ctx);
+        window::resize_edges(&ctx, r);
         // The Studio has no row of sub-tabs and uses that space itself.
         let top = r.top() + if self.page.in_studio() { 84. } else { 126. };
         let mut header = child(root, r.with_max_y(top), "header");
@@ -2553,6 +2554,7 @@ impl App {
                 |ui| match self.page {
                     Screen::Dashboard => self.overview(ui),
                     Screen::Devices => self.hardware_page(ui),
+                    Screen::Modules => self.modules(ui),
                     Screen::Product => self.product_page(ui),
                     Screen::Customize => self.buttons(ui),
                     Screen::Performance => self.sensor(ui),
@@ -2634,15 +2636,6 @@ impl App {
             ctx.request_repaint_after(Duration::from_millis(250));
         }
         self.save_notice(&ctx);
-        if !ctx.input(|i| i.viewport().maximized.unwrap_or(false)) {
-            let b = Rect::from_min_size(r.max - Vec2::splat(15.), Vec2::splat(15.));
-            let handle = root
-                .interact(b, Id::new("resize"), Sense::drag())
-                .on_hover_cursor(CursorIcon::ResizeNwSe);
-            if handle.drag_started() {
-                ctx.send_viewport_cmd(ViewportCommand::BeginResize(ResizeDirection::SouthEast));
-            }
-        }
         if let Some(upload) = &self.hardware.oled_progress {
             Modal::new(Id::new("oled-progress")).show(root.ctx(), |ui| {
                 ui.set_width(300.);

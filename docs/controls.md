@@ -1,6 +1,6 @@
 # Daily controls and sessions
 
-Use [Devices & Modules](guide.md#device-support) to choose a specific connection. A receiver can expose different controls from a cable. Read the device first if the page offers **Read controls**. Close other controllers if a read fails or a setting changes back.
+Use [Devices](guide.md#device-support) to choose a specific connection. A receiver can expose different controls from a cable. Read the device first if the page offers **Read controls**. Close other controllers if a read fails or a setting changes back.
 
 | What you want | How to do it |
 | --- | --- |
@@ -113,7 +113,7 @@ shows the configured rate. To measure reports reaching Windows, see
   on this computer. A saved rule resumes only after checking the device and
   profile. Session-only rules need to be enabled again.
 - **To stop.** Turn off the switch or use **Stop switching** under
-  **Devices & Modules**. Do this while the original profile is active so the
+  **Devices**. Do this while the original profile is active so the
   desktop rate can be restored. A disconnection, slot change or error can
   leave the last rate on the device.
 

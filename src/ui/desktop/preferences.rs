@@ -16,7 +16,7 @@ use std::{collections::BTreeMap, io, path::Path};
 // The first nine entries also define the default keyboard shortcuts.
 const DESTINATIONS: &[(Screen, &str)] = &[
     (Screen::Dashboard, "Dashboard"),
-    (Screen::Devices, "Devices & Modules"),
+    (Screen::Devices, "Devices"),
     (Screen::Macro, "Macro"),
     (Screen::Games, "Linked Games"),
     (Screen::Settings, "Settings"),
@@ -32,6 +32,7 @@ const DESTINATIONS: &[(Screen, &str)] = &[
     (Screen::LightingSettings, "Device lighting"),
     (Screen::Integrations, "Local API"),
     (Screen::AboutSettings, "About"),
+    (Screen::Modules, "Modules"),
     (Screen::WifiLights, "Wi-Fi lights"),
     (Screen::LightingScenes, "Lighting scenes"),
     (Screen::SyncLighting, "Sync lighting"),
@@ -68,6 +69,17 @@ fn shortcut_model(id: usize) -> Option<u16> {
     }
 }
 
+type Rgb = [u8; 3];
+const ACCENTS: [(&str, Rgb); 8] = [
+    ("Green", [68, 214, 44]),
+    ("Teal", [0, 200, 190]),
+    ("Blue", [64, 156, 255]),
+    ("Purple", [172, 120, 255]),
+    ("Pink", [255, 105, 180]),
+    ("Orange", [255, 145, 40]),
+    ("Red", [255, 95, 95]),
+    ("White", [240, 240, 240]),
+];
 const KEYS: [Key; 9] = [
     Key::Num1,
     Key::Num2,
@@ -117,6 +129,8 @@ struct Preferences {
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     desktop_composition: bool,
     hide_notices: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    accent: Option<Rgb>,
     desktop_notices: notifications::Options,
     #[cfg(any(test, target_os = "macos"))]
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -219,6 +233,7 @@ impl Default for Preferences {
             #[cfg(windows)]
             desktop_composition: false,
             hide_notices: false,
+            accent: None,
             desktop_notices: Default::default(),
             #[cfg(any(test, target_os = "macos"))]
             menu_temperatures: false,
@@ -427,6 +442,8 @@ pub(super) struct State {
     quick_light: Light,
     quick_name: String,
     data: Preferences,
+    /// The accent color changed and is saved once the pointer is released.
+    accent_edited: bool,
     // A configuration failure must never fall back to an environment token.
     api_suspended: Option<ApiSuspension>,
     #[cfg(test)]
@@ -716,6 +733,7 @@ impl App {
         match startup.0 {
             Ok(data) => {
                 if self.devices.current.is_none() {
+                    set_accent(data.accent);
                     self.set_lighting_management(data.manage_lighting);
                     self.set_device_lighting(&data.lighting_excluded);
                     self.desk.tabs.closed.clone_from(&data.closed_tabs);
@@ -817,6 +835,16 @@ impl App {
         let mut next = self.desk.prefs.data.clone();
         next.lighting_excluded = disabled;
         self.persist_preferences(next)
+    }
+
+    pub(in crate::ui) fn save_accent(&mut self, rgb: Option<Rgb>) -> bool {
+        let mut next = self.desk.prefs.data.clone();
+        next.accent = rgb;
+        let saved = self.store_preferences(next);
+        if !saved {
+            set_accent(self.desk.prefs.data.accent);
+        }
+        saved
     }
 
     pub(in crate::ui) fn save_lighting_management(&mut self, enabled: bool) -> bool {
@@ -1324,6 +1352,10 @@ impl App {
                     self.shortcuts.revoke_launches();
                 }
                 self.desk.hide_notices = data.hide_notices;
+                // A restored backup can bring its own color.
+                if previous.accent != data.accent {
+                    set_accent(data.accent);
+                }
                 self.desk.prefs.data = data;
                 self.msg = "Preferences saved locally.".into();
                 true
@@ -1675,6 +1707,7 @@ impl App {
                 ),
             );
         });
+        card(left, |ui| self.accent_settings(ui));
         card(left, |ui| {
             heading(ui, tr("Notifications"));
             let mut show = !self.desk.hide_notices;
@@ -1719,6 +1752,49 @@ impl App {
         });
         #[cfg(windows)]
         self.display_settings(left);
+    }
+
+    fn accent_settings(&mut self, ui: &mut Ui) {
+        heading(ui, tr("Accent color"));
+        let before = chosen_accent();
+        let default = [GREEN.r(), GREEN.g(), GREEN.b()];
+        let mut rgb = before.unwrap_or(default);
+        ui.horizontal_wrapped(|ui| {
+            if ui.color_edit_button_srgb(&mut rgb).changed() {
+                set_accent(Some(rgb));
+            }
+            for (name, preset) in ACCENTS {
+                let (r, swatch) = ui.allocate_exact_size(Vec2::splat(24.), Sense::click());
+                let [red, green, blue] = preset;
+                ui.painter()
+                    .circle_filled(r.center(), 9., Color32::from_rgb(red, green, blue));
+                if rgb == preset || swatch.hovered() || swatch.has_focus() {
+                    ui.painter()
+                        .circle_stroke(r.center(), 11., Stroke::new(1., INK));
+                }
+                swatch.widget_info(|| {
+                    WidgetInfo::selected(WidgetType::RadioButton, true, rgb == preset, tr(name))
+                });
+                if swatch
+                    .on_hover_cursor(CursorIcon::PointingHand)
+                    .on_hover_text(tr(name))
+                    .clicked()
+                {
+                    set_accent((preset != default).then_some(preset));
+                }
+            }
+            if command(ui, tr("Default")).clicked() {
+                set_accent(None);
+            }
+        });
+        if chosen_accent() != before {
+            self.desk.prefs.accent_edited = true;
+            ui.ctx().request_repaint();
+        }
+        if self.desk.prefs.accent_edited && !ui.input(|i| i.pointer.any_down()) {
+            self.desk.prefs.accent_edited = false;
+            self.devices.accent_request = Some(chosen_accent());
+        }
     }
 
     fn update_settings(&mut self, ui: &mut Ui) {
@@ -1775,7 +1851,7 @@ impl App {
         card(left, |ui| {
             heading(ui, tr("Device controls"));
             ui.vertical(|ui| {
-                if ui.add(Raised(Button::new(tr("Devices & Modules")).min_size(vec2(ui.available_width(), 28.)), false))
+                if ui.add(Raised(Button::new(tr("Devices")).min_size(vec2(ui.available_width(), 28.)), false))
                     .on_hover_text(tr("For supported devices, open the device page and choose … > Import Razer profiles."))
                     .clicked()
                 {
@@ -3456,8 +3532,8 @@ mod tests {
             (
                 32,
                 Screen::WifiLights,
-                Screen::Devices,
-                App::hardware_page as fn(&mut App, &mut Ui),
+                Screen::Modules,
+                App::modules as fn(&mut App, &mut Ui),
                 "WI-FI LIGHTS",
             ),
             (
@@ -3812,6 +3888,28 @@ mod tests {
         assert!(next.save(&file, &next).is_err());
         assert_eq!(fs::read_to_string(&file).unwrap(), future);
     }
+    #[test]
+    fn the_accent_color_is_restored_at_the_next_start() -> Result<()> {
+        assert!(Preferences::decode(Some(b"{}"))?.accent.is_none());
+        let dir = tempfile::tempdir()?;
+        let ctx = Context::default();
+        let mut app = App::workspace(&ctx);
+        app.test_desktop(&dir);
+        assert_eq!(accent(), GREEN);
+        for (_, rgb) in ACCENTS {
+            assert!(app.save_accent(Some(rgb)));
+            set_accent(None);
+            let mut next = App::workspace(&ctx);
+            next.test_desktop(&dir);
+            // The presets are bright enough to be shown as they are.
+            assert_eq!(accent(), Color32::from_rgb(rgb[0], rgb[1], rgb[2]));
+        }
+        assert!(app.save_accent(None));
+        app.start_desktop();
+        assert_eq!(accent(), GREEN);
+        Ok(())
+    }
+
     #[test]
     fn desktop_settings_survive_restart_and_reject_stale_or_invalid_updates() {
         let temp = tempfile::tempdir().unwrap();
