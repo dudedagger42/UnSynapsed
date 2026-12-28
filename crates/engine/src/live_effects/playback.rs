@@ -58,6 +58,9 @@ impl LiveEffects {
             {
                 // The underlying paused animation no longer owns this target.
                 self.scenes.remove(&target);
+                if displaced(&e) {
+                    self.lost.remove(&target);
+                }
                 result = Err(e);
             }
         }

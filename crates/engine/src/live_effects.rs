@@ -293,7 +293,10 @@ impl Scene {
         self.check_slot(l, slot, true)?;
         let mut result = Ok(());
         for (id, z) in &mut self.zones {
-            if let Err(e) = z.put(l, *id, z.original, z.raw_level) {
+            if let Err(e) = z.put(l, *id, z.original, z.raw_level)
+                // Another app's color on one light says who has them now.
+                && !result.as_ref().is_err_and(displaced)
+            {
                 result = Err(e)
             }
         }
@@ -650,7 +653,8 @@ impl LiveEffects {
                     Ok(count) => changed += count,
                     Err(e) => {
                         if let Some(&(token, _)) = self.previews.get(&target) {
-                            // Nobody touched the other light of this scene.
+                            // The other light of this scene may be untouched.
+                            // `stop_targets` finds out while it restores it.
                             self.lose(token);
                             if displaced(&e) {
                                 self.lost.remove(&target);
@@ -722,31 +726,40 @@ mod tests {
         assert!(live.tokens().is_empty());
         assert_eq!(live.take_lost(), [Target::Mouse, Target::Dock].into());
 
-        // Another app takes the dock. Only that one isn't ours any more.
+        // Another app takes the dock, and then both. What it took isn't ours
+        // any more, also when only the other light's frame noticed it.
         dark.set(false);
-        let request = Request {
-            pid: l.pid,
-            slot: l.slot()?,
-            token: 4,
-            start: Instant::now(),
-            replacing: BTreeMap::new(),
-            targets: [(Target::Mouse, paint(9)), (Target::Dock, paint(9))].into(),
-        };
-        live.preview(&mut l, request, None)?;
-        let theirs = effect_data(
-            0,
-            DOCK_ZONE,
-            Light {
-                effect: 1,
-                rgb: [1, 2, 3],
-                ..Light::for_zone(DOCK_ZONE)
-            },
-        );
-        cmd::EFFECT.write_on(&mut l, tx(DOCK_ZONE), theirs.len() as u8, &theirs)?;
-        live.previews.get_mut(&Target::Dock).unwrap().1.program = Some(paint(80));
-        assert!(live.tick(&mut l, None, &Default::default()).is_err());
-        assert!(live.tokens().is_empty());
-        assert_eq!(live.take_lost(), [Target::Mouse].into());
+        let mouse = route(l.pid).model.zones[0].0;
+        for (token, taken, lost) in [
+            (4, vec![DOCK_ZONE], BTreeSet::from([Target::Mouse])),
+            (5, vec![DOCK_ZONE, mouse], BTreeSet::new()),
+        ] {
+            let request = Request {
+                pid: l.pid,
+                slot: l.slot()?,
+                token,
+                start: Instant::now(),
+                replacing: BTreeMap::new(),
+                targets: [(Target::Mouse, paint(9)), (Target::Dock, paint(9))].into(),
+            };
+            live.preview(&mut l, request, None)?;
+            for &id in &taken {
+                let theirs = Light {
+                    effect: 1,
+                    rgb: [1, 2, 3],
+                    ..Light::for_zone(id)
+                };
+                let data = effect_data(0, id, theirs);
+                cmd::EFFECT.write_on(&mut l, tx(id), data.len() as u8, &data)?;
+            }
+            live.previews.get_mut(&Target::Dock).unwrap().1.program = Some(paint(80));
+            assert!(live.tick(&mut l, None, &Default::default()).is_err());
+            assert!(live.tokens().is_empty());
+            assert_eq!(live.take_lost(), lost);
+            for id in taken {
+                assert_eq!(l.read_light_raw(id, 0)?.0.rgb, [1, 2, 3]);
+            }
+        }
         Ok(())
     }
     #[test]

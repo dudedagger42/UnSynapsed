@@ -2198,6 +2198,9 @@ impl Bank {
                 );
             }
             if let Err(e) = p.restore() {
+                if crate::live_effects::displaced(&e) {
+                    self.3.remove(&t);
+                }
                 error = Some(e.context(format!("Stopped lighting for {}", t.name())));
             }
         }
