@@ -203,8 +203,8 @@ fn grip_line(ui: &Ui, r: Rect, handle: &Response) {
         .vline(r.center().x, r.y_range(), Stroke::new(2., ink));
 }
 
-/// The COLOR section of the right column (title, stops editor and the
-/// Ambient eyedropper).
+/// The COLOR section of the right column (title, rainbow or own colors, stops
+/// editor and the Ambient eyedropper).
 fn color_section(
     ui: &mut Ui,
     l: &mut Layer,
@@ -214,12 +214,20 @@ fn color_section(
     ambient: Option<crate::studio::ambient::Preset>,
     palette: &mut Palette<'_>,
 ) {
+    if l.kind != Kind::Battery {
+        look::section(ui, &crate::i18n::uppercase(tr("Color")));
+    }
+    if l.kind.has_gradient() {
+        ui.horizontal(|ui| {
+            for (own, name) in [(false, tr("Rainbow")), (true, tr("My colors"))] {
+                ui.selectable_value(&mut l.motion.palette, own, name);
+            }
+        });
+    }
     if panel::color(l.kind, l.motion.palette) == panel::ColorMode::None {
         *colors = colors::Stops::default();
         return;
     }
-    look::section(ui, &crate::i18n::uppercase(tr("Color")));
-    ui.add_space(4.);
     colors.show(
         ui,
         l,
@@ -275,11 +283,7 @@ fn swatch(rgb: Rgb) -> Color32 {
 // The engine treats a layer with the effect's built-in name as unnamed
 // and follows effect changes. Never change a stored name just to render it.
 fn effect_label(kind: Kind) -> &'static str {
-    if kind == Kind::Spectrum {
-        tr("Spectrum Cycling")
-    } else {
-        tr(kind.label())
-    }
+    tr(kind.label())
 }
 
 fn layer_label(layer: &Layer) -> &str {
@@ -293,6 +297,21 @@ fn layer_label(layer: &Layer) -> &str {
 use crate::ui::studio::blend_label;
 
 impl Editor {
+    /// Start with something alive instead of one flat color.
+    fn blank() -> Timeline {
+        let mut t = Timeline {
+            level: 80,
+            ..Default::default()
+        };
+        t.layers[0].change(Kind::Wave);
+        t
+    }
+    pub(super) fn fresh() -> Self {
+        Self {
+            draft: Self::blank(),
+            ..Default::default()
+        }
+    }
     fn load(&mut self, name: &str, t: Timeline) {
         let preview_height = self.canvas.preview_height;
         *self = Self {
@@ -634,10 +653,21 @@ impl Editor {
         palette: &mut Palette<'_>,
     ) {
         let l = &mut self.draft.layers[self.selected];
-        ui.spacing_mut().slider_width = 109.;
+        ui.spacing_mut().slider_width = 150.;
         ui.spacing_mut().combo_width = 80.;
-        ui.label(RichText::new(effect_label(l.kind)).size(19.).color(GREEN));
-        ui.horizontal_wrapped(|ui| {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(effect_label(l.kind)).size(19.).color(GREEN));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui
+                    .small_button(tr("Reset"))
+                    .on_hover_text(tr("Restore this effect's defaults"))
+                    .clicked()
+                {
+                    l.reset();
+                }
+            });
+        });
+        ui.horizontal(|ui| {
             ComboBox::from_id_salt("kind")
                 .width((text_width(ui, effect_label(l.kind), 14.) + 44.).clamp(84., 224.))
                 .selected_text(effect_label(l.kind))
@@ -653,9 +683,6 @@ impl Editor {
                         }
                     }
                 });
-            if small(ui, tr("Reset effect")).clicked() {
-                l.reset();
-            }
         });
         ui.add_space(4.);
         look::section(ui, tr("LIGHTS"));
@@ -672,24 +699,7 @@ impl Editor {
             self.draft.ambient,
             palette,
         );
-        look::section(ui, tr("PROPERTIES"));
-        ui.horizontal_wrapped(|ui| {
-            let spec = panel::spec(l.kind);
-            match spec.reverse {
-                panel::ReverseRule::Hidden => {}
-                panel::ReverseRule::Reverse => {
-                    ui.checkbox(&mut l.reverse, tr("Reverse"));
-                }
-                panel::ReverseRule::Counterclockwise => {
-                    ui.checkbox(&mut l.reverse, tr("Counterclockwise"));
-                }
-            }
-            if spec.angle {
-                ui.label(tr("Angle"));
-                ui.add(DragValue::new(&mut l.angle).range(0..=359).suffix("°"));
-            }
-        });
-        effect::properties(ui, l, &mut self.canvas.center);
+        effect::motion(ui, l, &mut self.canvas.center);
         ui.add_space(4.);
         CollapsingHeader::new(RichText::new(tr("More options")).size(13.).color(SOFT))
             .id_salt("more")
@@ -723,6 +733,7 @@ impl Editor {
             Slider::new(&mut l.opacity, 0..=100).suffix("%"),
             tr("Opacity"),
         );
+        self.canvas.choose(ui, l, zones);
         ui.horizontal_wrapped(|ui| {
             // Zone numbers mean something else on every device.
             if !l.parts.is_empty() {
@@ -978,7 +989,10 @@ impl Editor {
     /// The canvas gets all the space unless the timeline is shown.
     fn center(&mut self, ui: &mut Ui, zones: &Zones, maps: &canvas::Maps, battery: Option<u8>) {
         let targets: Vec<_> = self.draft.layers[self.selected].targets().collect();
-        ui.horizontal_wrapped(|ui| self.canvas.tools(ui, &targets, zones));
+        self.canvas.tools(ui, &targets, zones);
+        if let Some(target) = self.canvas.added.take() {
+            self.design_for(target, zones);
+        }
         self.canvas.fill = !self.show_timeline;
         if !self.show_timeline {
             self.canvas(ui, zones, maps, battery);
@@ -1068,10 +1082,10 @@ mod tests {
     }
 
     #[test]
-    fn spectrum_keeps_the_existing_stored_name_and_respects_custom_names() {
+    fn a_layer_shows_its_effect_until_it_has_its_own_name_and_respects_custom_names() {
         let mut layer = Layer::new(Kind::Spectrum, 4000);
         assert_eq!(layer.name, "Spectrum");
-        assert_eq!(layer_label(&layer), tr("Spectrum Cycling"));
+        assert_eq!(layer_label(&layer), tr("Spectrum"));
         layer.name = "Spectrum Cycling".into();
         layer.change(Kind::Wave);
         assert_eq!(layer.name, "Spectrum Cycling");
@@ -1223,10 +1237,9 @@ mod tests {
         assert_eq!(s.history.len(), 1);
     }
     const COMMON: &[&str] = &[
-        "PROPERTIES",
         "PLAYBACK",
         "Visible",
-        "Reset effect",
+        "Reset",
         "Opacity",
         "Zones",
         "All zones",
@@ -1251,17 +1264,22 @@ mod tests {
         "Swatches",
         "Eyedropper",
     ];
-    const PLAYBACK_ROWS: &[&str] = &["Duration", "Fit clip", "Playback", "Loop"];
+    const RAINBOW: &[&str] = &["COLOR", "Rainbow", "My colors"];
+    const PLAYBACK_ROWS: &[&str] = &["MOTION", "Fit clip", "Playback", "Loop"];
+    /// Effects with a speed also take an exact duration.
+    const SPEED: &[&str] = &["Speed", "Duration"];
     const TRACKED: &[&str] = &[
         "COLOR",
-        "PROPERTIES",
+        "MOTION",
         "PLAYBACK",
         "Visible",
-        "Reset effect",
+        "Reset",
         "Opacity",
         "Reverse",
         "Counterclockwise",
-        "Angle",
+        "Direction",
+        "Rainbow",
+        "My colors",
         "Zones",
         "All zones",
         "Start time",
@@ -1275,18 +1293,19 @@ mod tests {
         "Remove",
         "Add color",
         "Add color at playhead",
-        "Fade duration",
+        "Fade",
         "Fast",
         "Medium",
         "Slow",
         "Random color",
         "Speed",
         "Width",
-        "Split",
+        "Start from the middle",
         "Pause",
-        "Gain",
+        "Sensitivity",
+        "One cycle takes",
         "Density",
-        "Custom gradient",
+        "More than two colors",
         "Duration",
         "Fit clip",
         "Playback",
@@ -1380,28 +1399,43 @@ mod tests {
         let expected: [(Option<Kind>, &[&[&str]]); 14] = [
             (
                 Some(Gradient),
-                &[COMMON, COLOR_GRADIENT, &["Reverse"], PLAYBACK_ROWS],
+                &[
+                    COMMON,
+                    COLOR_GRADIENT,
+                    &["Reverse", "One cycle takes"],
+                    PLAYBACK_ROWS,
+                ],
             ),
             (Some(Static), &[COMMON, COLOR_SOLID]),
             (
                 Some(Breathing),
-                &[COMMON, COLOR_GRADIENT, &["Reverse"], PLAYBACK_ROWS],
+                &[
+                    COMMON,
+                    COLOR_GRADIENT,
+                    &["Reverse", "One cycle takes"],
+                    PLAYBACK_ROWS,
+                ],
             ),
             (
                 Some(Spectrum),
-                &[COMMON, &["Custom gradient", "Reverse"], PLAYBACK_ROWS],
+                &[
+                    COMMON,
+                    RAINBOW,
+                    &["Reverse", "One cycle takes"],
+                    PLAYBACK_ROWS,
+                ],
             ),
             (
                 Some(Wave),
                 &[
                     COMMON,
+                    RAINBOW,
+                    SPEED,
                     &[
-                        "Custom gradient",
                         "Reverse",
-                        "Angle",
-                        "Speed",
+                        "Direction",
                         "Width",
-                        "Split",
+                        "Start from the middle",
                         "Pause",
                     ],
                     PLAYBACK_ROWS,
@@ -1409,18 +1443,14 @@ mod tests {
             ),
             (
                 Some(Wheel),
-                &[
-                    COMMON,
-                    &["Custom gradient", "Counterclockwise", "Speed"],
-                    PLAYBACK_ROWS,
-                ],
+                &[COMMON, RAINBOW, SPEED, &["Counterclockwise"], PLAYBACK_ROWS],
             ),
             (
                 Some(Reactive),
                 &[
                     COMMON,
                     COLOR_SOLID,
-                    &["Fade duration", "Fast", "Medium", "Slow", "Random color"],
+                    &["MOTION", "Fade", "Fast", "Medium", "Slow", "Random color"],
                 ],
             ),
             (
@@ -1428,7 +1458,8 @@ mod tests {
                 &[
                     COMMON,
                     COLOR_GRADIENT,
-                    &["Reverse", "Speed", "Width"],
+                    SPEED,
+                    &["Reverse", "Width"],
                     PLAYBACK_ROWS,
                 ],
             ),
@@ -1437,27 +1468,47 @@ mod tests {
                 &[
                     COMMON,
                     COLOR_GRADIENT,
-                    &["Reverse", "Density"],
+                    &["Reverse", "Density", "One cycle takes"],
                     PLAYBACK_ROWS,
                 ],
             ),
             (
                 Some(Fire),
-                &[COMMON, COLOR_PAIR, &["Reverse", "Angle"], PLAYBACK_ROWS],
+                &[
+                    COMMON,
+                    COLOR_PAIR,
+                    &[
+                        "Reverse",
+                        "Direction",
+                        "One cycle takes",
+                        "More than two colors",
+                    ],
+                    PLAYBACK_ROWS,
+                ],
             ),
             (
                 Some(Tidal),
                 &[
                     COMMON,
                     COLOR_PAIR,
-                    &["Reverse", "Angle", "Speed", "Split"],
+                    SPEED,
+                    &[
+                        "Reverse",
+                        "Direction",
+                        "Start from the middle",
+                        "More than two colors",
+                    ],
                     PLAYBACK_ROWS,
                 ],
             ),
             (Some(Battery), &[COMMON]),
             (
                 Some(Audio),
-                &[COMMON, COLOR_PAIR, &["Gain", "Custom gradient"]],
+                &[
+                    COMMON,
+                    COLOR_PAIR,
+                    &["MOTION", "Sensitivity", "More than two colors"],
+                ],
             ),
             (None, &[AMBIENT]),
         ];

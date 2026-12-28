@@ -203,7 +203,7 @@ impl Canvas {
         let height = self.display_height(ui);
         let (canvas, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
         let painter = ui.painter_at(canvas);
-        painter.rect_filled(canvas, 5, Color32::from_gray(11));
+        painter.rect_filled(canvas, 8, FLOOR);
         let area = canvas.shrink2(vec2((width * 0.06).min(24.), 26.));
         let available = Rect::from_center_size(
             area.center(),

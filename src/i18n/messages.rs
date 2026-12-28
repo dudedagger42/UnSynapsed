@@ -1715,8 +1715,9 @@ mod tests {
     fn studio_canvas_extras_are_translated_in_every_language() {
         let previous = Language::current();
         let keys = [
-            "Selector",
-            "Paint Bucket",
+            "Arrange",
+            "Add device",
+            "Start from the middle",
             "Clear Selection",
             "Canvas shortcuts",
             "C · Remove the applied effect from selected lights",
@@ -1728,20 +1729,17 @@ mod tests {
             "Paste — Ctrl+V · Paste all layers — Ctrl+Shift+V",
             "Duplicate layer — Ctrl+D · Delete layer — Delete",
             "Save — Ctrl+S or Enter · Rename layer — Ctrl+E",
-            "Selector S · Pen P · Paint Bucket B · Move M · Clear Selection C",
-            "Exit Move — Esc · Fit all — Ctrl+Shift+F · Actual size — Ctrl+F",
+            "Select S · Paint P · Fill B · Arrange M · Clear Selection C",
+            "Fit — Ctrl+Shift+F · Actual size — Ctrl+F",
             "Device names — Ctrl+L · Pan — Space + drag · Zoom — Ctrl + wheel",
             "Select lights — drag or Ctrl-click · Shift-drag adds · Alt-drag removes",
-            "Select all or invert — All and Invert above the canvas",
             "Move device — drag the handle",
         ];
         for &language in Language::ALL {
             language.activate();
             for key in keys {
                 assert!(!tr(key).is_empty(), "{language:?} {key}");
-                if language != Language::English
-                    && !(language == Language::Spanish && key == "Selector")
-                {
+                if language != Language::English {
                     assert_ne!(tr(key), key, "{language:?} {key}");
                 }
             }

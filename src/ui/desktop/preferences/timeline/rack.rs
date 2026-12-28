@@ -2,6 +2,7 @@
 use super::*;
 use crate::studio::Folder;
 use std::collections::BTreeSet;
+use std::f32::consts::FRAC_PI_2;
 
 #[derive(Default)]
 pub(super) struct Rack {
@@ -33,40 +34,135 @@ fn choices() -> impl Iterator<Item = Kind> {
         .into_iter()
         .filter(|&k| k != Kind::Audio || crate::meter::AVAILABLE)
 }
-/// Synapse's ADD EFFECT tile order. `None` is the live Ambient tile: it opens
-/// the Ambient editor and is never a persisted `Kind`.
-const TILES: [Option<Kind>; 11] = [
-    None,
-    Some(Kind::Audio),
-    Some(Kind::Breathing),
-    Some(Kind::Fire),
-    Some(Kind::Reactive),
-    Some(Kind::Ripple),
-    Some(Kind::Spectrum),
-    Some(Kind::Starlight),
-    Some(Kind::Static),
-    Some(Kind::Wave),
-    Some(Kind::Wheel),
+/// Every effect, then the live Ambient tile. That one opens the Ambient editor
+/// and is never a persisted `Kind`.
+fn tiles() -> impl Iterator<Item = Option<Kind>> {
+    choices().map(Some).chain([None])
+}
+const TILE: f32 = 31.;
+const TILE_GAP: Vec2 = vec2(7., 7.);
+/// Fits every effect, their title and the margin.
+fn palette_height() -> f32 {
+    tiles().count().div_ceil(2) as f32 * (TILE + TILE_GAP.y) + 32.
+}
+/// A filled shape, as offsets from the middle of an icon. The first point sees
+/// every edge, so a fan of triangles fills shapes that aren't convex.
+type Fan = [(f32, f32)];
+const FLAME: [(f32, f32); 17] = [
+    (0., 2.5),
+    (0.8, -7.2),
+    (1.6, -4.4),
+    (2.9, -1.9),
+    (4.4, -3.2),
+    (5.4, 0.),
+    (5.7, 2.6),
+    (4.4, 5.4),
+    (2.2, 6.8),
+    (0., 7.1),
+    (-2.4, 6.7),
+    (-4.6, 5.1),
+    (-5.5, 2.4),
+    (-4.9, -0.4),
+    (-3.2, -2.4),
+    (-1.2, -4.6),
+    (0., -6.2),
 ];
-/// Effects outside Synapse's eleven, kept behind the More effects disclosure.
-const MORE: [Kind; 3] = [Kind::Gradient, Kind::Tidal, Kind::Battery];
+const FLAME_CORE: [(f32, f32); 9] = [
+    (0., 4.),
+    (0.3, -1.2),
+    (1.9, 1.4),
+    (2.8, 3.6),
+    (2., 5.6),
+    (0., 6.4),
+    (-2., 5.6),
+    (-2.8, 3.6),
+    (-1.7, 1.2),
+];
+fn star() -> [(f32, f32); 11] {
+    std::array::from_fn(|i| {
+        let radius = match i {
+            0 => 0.,
+            _ if i % 2 == 1 => 7.,
+            _ => 3.1,
+        };
+        let v = Vec2::angled(std::f32::consts::PI * (i as f32 - 1.) / 5. - FRAC_PI_2) * radius;
+        (v.x, v.y)
+    })
+}
+fn solid(p: &Painter, center: Pos2, shape: &Fan, color: Color32) {
+    let points: Vec<_> = shape.iter().map(|&(x, y)| center + vec2(x, y)).collect();
+    let mut mesh = Mesh::default();
+    for &point in &points {
+        mesh.colored_vertex(point, color);
+    }
+    let edges = points.len() as u32 - 1;
+    for i in 0..edges {
+        mesh.add_triangle(0, i + 1, (i + 1) % edges + 1);
+    }
+    p.add(Shape::mesh(mesh));
+    // Meshes have hard edges. A thin line smooths them.
+    let outline = points[1..].to_vec();
+    p.add(Shape::closed_line(outline, Stroke::new(0.7, color)));
+}
+/// A rainbow ring around the curve of a yin-yang.
+fn color_wheel(p: &Painter, center: Pos2, ink: Color32) {
+    const STEPS: u32 = 24;
+    const INNER: f32 = 4.6;
+    let mut ring = Mesh::default();
+    for i in 0..=STEPS {
+        let part = i as f32 / STEPS as f32;
+        let hue = Color32::from(ecolor::Hsva::new(part, 0.9, 1., 1.));
+        let way = Vec2::angled(std::f32::consts::TAU * part - FRAC_PI_2);
+        // The outer rows fade out, which smooths both edges.
+        for (radius, color) in [
+            (INNER - 0.3, Color32::TRANSPARENT),
+            (INNER + 0.3, hue),
+            (6.7, hue),
+            (7.3, Color32::TRANSPARENT),
+        ] {
+            ring.colored_vertex(center + way * radius, color);
+        }
+        if i > 0 {
+            for row in 0..3 {
+                let b = i * 4 + row;
+                let a = b - 4;
+                ring.add_triangle(a, a + 1, b);
+                ring.add_triangle(b, a + 1, b + 1);
+            }
+        }
+    }
+    p.add(Shape::mesh(ring));
+    let half = INNER / 2.;
+    let curve = (0..=16)
+        .map(|i| {
+            // Down the right side of the upper half, then the left of the lower.
+            let (y, turn) = if i <= 8 { (-half, 1.) } else { (half, -1.) };
+            let step = if i <= 8 { i } else { i - 8 };
+            let angle = turn * std::f32::consts::PI * step as f32 / 8. - FRAC_PI_2;
+            center + vec2(0., y) + Vec2::angled(angle) * half
+        })
+        .collect();
+    p.add(Shape::line(curve, Stroke::new(1.2, ink)));
+}
 fn badge(p: &Painter, center: Pos2, kind: Kind) {
     let col = match kind {
-        Kind::Fire => [255, 97, 35],
+        Kind::Fire => [255, 112, 28],
         Kind::Tidal => [60, 173, 241],
         Kind::Audio => [253, 196, 61],
         Kind::Static => [74, 220, 53],
         Kind::Breathing => [159, 110, 255],
         Kind::Battery => [75, 204, 118],
-        Kind::Starlight => [255, 227, 107],
+        Kind::Starlight => [255, 209, 59],
         Kind::Wave => [35, 214, 206],
         Kind::Reactive => [123, 241, 112],
         Kind::Ripple => [107, 150, 238],
         Kind::Gradient => [237, 76, 158],
         Kind::Spectrum => [219, 115, 216],
-        Kind::Wheel => [254, 143, 91],
+        Kind::Wheel => [232, 232, 232],
     };
-    p.circle_filled(center, 7., swatch(col).gamma_multiply(0.25));
+    if !matches!(kind, Kind::Fire | Kind::Starlight | Kind::Wheel) {
+        p.circle_filled(center, 7., swatch(col).gamma_multiply(0.25));
+    }
     let stroke = Stroke::new(1.4, swatch(col));
     match kind {
         Kind::Static => {
@@ -114,7 +210,13 @@ fn badge(p: &Painter, center: Pos2, kind: Kind) {
                 ));
             }
         }
-        Kind::Wheel | Kind::Starlight | Kind::Fire | Kind::Spectrum => {
+        Kind::Fire => {
+            solid(p, center, &FLAME, swatch(col));
+            solid(p, center, &FLAME_CORE, Color32::from_rgb(255, 214, 64));
+        }
+        Kind::Starlight => solid(p, center, &star(), swatch(col)),
+        Kind::Wheel => color_wheel(p, center, swatch(col)),
+        Kind::Spectrum => {
             for i in 0..6 {
                 let a = std::f32::consts::TAU * i as f32 / 6.;
                 p.line_segment([center, center + Vec2::angled(a) * 6.], stroke);
@@ -152,7 +254,7 @@ fn eye(ui: &Ui, rect: Rect, visible: bool) {
     }
 }
 /// The options menu of one layer row. Opened both by right-clicking the row
-/// and by its per-row misc button.
+/// and by the three dots at its end.
 fn row_menu(
     ui: &mut Ui,
     item: Entry,
@@ -218,14 +320,15 @@ fn row(
     } else {
         layer_label(layer)
     };
-    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 36.), Sense::hover());
+    let (r, whole) = ui.allocate_exact_size(vec2(ui.available_width(), 30.), Sense::hover());
     let eye_rect = Rect::from_min_size(r.min, vec2(30., r.height()));
-    let menu_rect = Rect::from_min_size(pos2(r.right() - 28., r.top()), vec2(28., r.height()));
     let mut area = r;
     area.min.x = eye_rect.right();
-    area.max.x = menu_rect.left();
     let body = ui.interact(area, ui.id().with("layer"), Sense::click_and_drag());
     let visible = ui.interact(eye_rect, ui.id().with("visible"), Sense::click());
+    let mut more = area;
+    more.min.x = area.right() - 22.;
+    let more = ui.interact(more, ui.id().with("more"), Sense::click());
     let active = selected == i && !item.folder;
     let color = if active {
         GREEN
@@ -237,13 +340,13 @@ fn row(
     let p = ui.painter();
     p.rect_filled(
         r,
-        0,
+        6,
         if active {
-            Color32::from_rgb(31, 72, 27)
-        } else if body.hovered() || visible.hovered() || ui.rect_contains_pointer(menu_rect) {
-            Color32::from_gray(51)
+            Color32::from_gray(46)
+        } else if body.hovered() || visible.hovered() || more.hovered() {
+            Color32::from_gray(38)
         } else {
-            BG
+            Color32::TRANSPARENT
         },
     );
     let on = if item.folder {
@@ -279,8 +382,14 @@ fn row(
         }
         badge(p, start, layer.kind);
     }
-    let galley = input_line(ui, name, 14., area.right() - start.x - 16., color);
+    let galley = input_line(ui, name, 14., area.right() - start.x - 33., color);
     p.galley(start + vec2(15., -galley.size().y / 2.), galley, color);
+    if body.hovered() || more.hovered() || active {
+        let color = if more.hovered() { INK } else { SOFT };
+        for n in -1..=1 {
+            p.circle_filled(area.right_center() + vec2(-10., n as f32 * 4.), 1.1, color);
+        }
+    }
     if body.double_clicked() && !item.folder {
         action = Some(Action::Rename);
     }
@@ -288,8 +397,8 @@ fn row(
         rack.closed.insert(name.to_owned());
     }
     body.dnd_set_drag_payload(item);
-    let entry = body.dnd_hover_payload::<Entry>().filter(|e| **e != item);
-    let effect = body.dnd_hover_payload::<Kind>();
+    let entry = whole.dnd_hover_payload::<Entry>().filter(|e| **e != item);
+    let effect = whole.dnd_hover_payload::<Kind>();
     if entry.is_some() || effect.is_some() {
         let below = ui.input(|i| i.pointer.hover_pos().is_some_and(|p| p.y > r.center().y));
         let y = if below { r.bottom() - 1. } else { r.top() + 1. };
@@ -299,44 +408,28 @@ fn row(
             ui.scroll_to_rect(r.expand(16.), None);
         }
         if let Some(entry) = entry
-            && body.dnd_release_payload::<Entry>().is_some()
+            && whole.dnd_release_payload::<Entry>().is_some()
         {
             action = Some(Action::Drop(*entry, below));
         }
         if let Some(kind) = effect
-            && body.dnd_release_payload::<Kind>().is_some()
+            && whole.dnd_release_payload::<Kind>().is_some()
         {
             action = Some(Action::Add(*kind, below));
         }
     }
-    let select = !item.folder && (body.clicked() || body.secondary_clicked());
-    body.context_menu(|ui| {
+    let select = !item.folder && (body.clicked() || body.secondary_clicked() || more.clicked());
+    let mut menu = |ui: &mut Ui| {
         row_menu(ui, item, t, layer, count, &mut action);
         if action.is_some() {
             ui.close();
         }
-    });
-    let mut picked = None;
-    ui.scope_builder(
-        UiBuilder::new()
-            .max_rect(menu_rect)
-            .layout(Layout::centered_and_justified(Direction::LeftToRight)),
-        |ui| {
-            // Default button padding would expand this 28 px menu, widening
-            // the following tile grid past the panel clip.
-            let padding = ui.spacing().button_padding;
-            ui.spacing_mut().button_padding.x = 2.;
-            ui.menu_button("•••", |ui| {
-                ui.spacing_mut().button_padding = padding;
-                row_menu(ui, item, t, layer, count, &mut picked);
-            })
-            .response
-            .on_hover_text(tr("Options"));
-        },
-    );
-    if picked.is_some() {
-        action = picked;
-    }
+    };
+    body.context_menu(&mut menu);
+    more.context_menu(&mut menu);
+    eframe::egui::Popup::menu(&more)
+        .id(more.id.with("menu"))
+        .show(&mut menu);
     body.on_hover_text(trf!(
         "{0} · Drag to reorder or right-click for options",
         name
@@ -509,9 +602,8 @@ impl Editor {
             let line = all.bottom() - height;
             Rect::from_x_y_ranges(all.x_range(), line - GRIP..=line)
         };
-        let rows = TILES.len().div_ceil(2) as f32;
-        let every = rows * (31. + ui.spacing().item_spacing.y) + 64.;
-        let mut grip = place(fit(self.rack.effects.map_or(every, f32::from)));
+        let chosen = self.rack.effects.map(f32::from);
+        let mut grip = place(fit(chosen.unwrap_or_else(palette_height)));
         let hit = ui
             .interact(grip, ui.id().with("effects-grip"), Sense::click_and_drag())
             .on_hover_and_drag_cursor(CursorIcon::ResizeVertical);
@@ -527,7 +619,7 @@ impl Editor {
         let ink = if hit.hovered() || hit.dragged() {
             GREEN
         } else {
-            Color32::from_gray(72)
+            Color32::from_gray(58)
         };
         let p = ui.painter();
         p.hline(all.x_range(), grip.center().y, Stroke::new(1., ink));
@@ -555,11 +647,49 @@ impl Editor {
         ui.advance_cursor_after_rect(all);
     }
     fn layers(&mut self, ui: &mut Ui) {
-        look::section(ui, tr("EFFECT LAYERS"));
-        self.rename_group(ui);
+        let n = self.draft.layers.len();
+        let active = Entry {
+            index: self.selected,
+            folder: false,
+        };
         let mut action = None;
+        ui.horizontal(|ui| {
+            look::section(ui, tr("LAYERS"));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().button_padding = vec2(7., 2.);
+                if ui
+                    .add_enabled(n > 1, Button::new(tr("Delete")).small())
+                    .clicked()
+                {
+                    action = Some((active, Action::Delete));
+                }
+                if ui
+                    .add_enabled(n < 32, Button::new(tr("Copy")).small())
+                    .on_hover_text(canvas::shortcut_label(tr(
+                        "Duplicate this layer · Ctrl + D",
+                    )))
+                    .clicked()
+                {
+                    action = Some((active, Action::Duplicate));
+                }
+                let can_group = self.draft.layers[self.selected].folder.is_none();
+                if ui
+                    .add_enabled(can_group, Button::new(tr("Group")).small())
+                    .on_hover_text(tr("Put this layer in a folder"))
+                    .clicked()
+                {
+                    let name = self.draft.free_name(tr("Folder"));
+                    self.draft.layers[self.selected].folder = Some(Folder {
+                        name: name.clone(),
+                        visible: true,
+                    });
+                    self.rack.rename = Some((name.clone(), name));
+                }
+            });
+        });
+        self.rename_group(ui);
         ui.scope(|ui| {
-            ui.spacing_mut().item_spacing.y = 1.;
+            ui.spacing_mut().item_spacing.y = 2.;
             let mut prior = None;
             for (i, l) in self.draft.layers.iter().enumerate() {
                 let new = l.folder.is_some() && l.folder.as_ref() != prior;
@@ -585,72 +715,38 @@ impl Editor {
                 }
             }
         });
+        // Below the last layer.
+        let mut last = None;
+        let rest = ui.available_rect_before_wrap().intersect(ui.clip_rect());
+        if rest.height() > 4. {
+            let below = ui.interact(rest, ui.id().with("end"), Sense::hover());
+            if below.dnd_hover_payload::<Kind>().is_some() {
+                line(ui, rest.left_top(), rest.right_top(), GREEN);
+                last = below.dnd_release_payload::<Kind>();
+            }
+        }
         if let Some((item, a)) = action {
             self.act(item, a);
+        } else if let Some(kind) = last {
+            self.place_on_selection(*kind, self.draft.layers.len(), None);
         }
-        ui.horizontal_wrapped(|ui| {
-            let n = self.draft.layers.len();
-            let active = Entry {
-                index: self.selected,
-                folder: false,
-            };
-            let can_group = self.draft.layers[self.selected].folder.is_none();
-            if ui
-                .add_enabled(can_group, Button::new(tr("Add Group")))
-                .on_hover_text(tr("Group the selected layer"))
-                .clicked()
-            {
-                let name = self.draft.free_name(tr("Folder"));
-                self.draft.layers[self.selected].folder = Some(Folder {
-                    name: name.clone(),
-                    visible: true,
-                });
-                self.rack.rename = Some((name.clone(), name));
-            }
-            if ui.add_enabled(n < 32, Button::new(tr("Copy"))).clicked() {
-                self.act(active, Action::Duplicate);
-            }
-            if ui.add_enabled(n > 1, Button::new(tr("Trash"))).clicked() {
-                self.act(active, Action::Delete);
-            }
-        });
     }
     fn effects(&mut self, ui: &mut Ui) {
         look::section(ui, tr("ADD EFFECT"));
+        ui.spacing_mut().item_spacing = TILE_GAP;
         ui.horizontal_wrapped(|ui| {
-            for kind in TILES {
-                if kind.is_none_or(|kind| choices().any(|k| k == kind)) {
-                    self.effect_tile(ui, kind);
-                }
+            for kind in tiles() {
+                self.effect_tile(ui, kind);
             }
         });
-        CollapsingHeader::new(tr("More effects"))
-            .default_open(false)
-            .show(ui, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    for kind in MORE {
-                        self.effect_tile(ui, Some(kind));
-                    }
-                });
-            });
     }
     fn effect_tile(&mut self, ui: &mut Ui, kind: Option<Kind>) {
         // Ambient opens a separate editor and does not consume a layer.
         let enabled = kind.is_none() || self.draft.layers.len() < 32;
         let label = kind.map_or(tr("Ambient Awareness"), effect_label);
-        let text_start = 22.;
-        let width = ((ui.max_rect().width() - ui.spacing().item_spacing.x) * 0.5)
-            .floor()
-            .max(36.);
-        let galley = ui.painter().layout(
-            label.into(),
-            FontId::proportional(12.),
-            if enabled { INK } else { SOFT },
-            (width - text_start - 2.).max(1.),
-        );
-        let size = vec2(width, (galley.size().y + 3.).max(31.));
+        let width = ((ui.max_rect().width() - TILE_GAP.x) * 0.5).floor() - 1.;
         let (r, response) = ui.allocate_exact_size(
-            size,
+            vec2(width.max(36.), TILE),
             if enabled && kind.is_some() {
                 Sense::click_and_drag()
             } else if enabled {
@@ -682,10 +778,13 @@ impl Editor {
             ui.painter()
                 .line_segment([center + vec2(-4., 6.), center + vec2(4., 6.)], stroke);
         }
-        ui.painter().galley(
-            r.left_center() + vec2(text_start, -galley.size().y * 0.5),
-            galley,
-            INK,
+        fit_label(
+            ui,
+            r.with_min_x(r.left() + 22.),
+            Align::LEFT,
+            label,
+            13.,
+            if enabled { INK } else { SOFT },
         );
         if !enabled {
             return;
@@ -762,52 +861,9 @@ mod tests {
         assert!(e.canvas.rename);
         e.draft.validate().unwrap();
     }
-    const GUIDE_TILES: [&str; 11] = [
-        "Ambient Awareness",
-        "Audio Meter",
-        "Breathing",
-        "Fire",
-        "Reactive",
-        "Ripple",
-        "Spectrum Cycling",
-        "Starlight",
-        "Static",
-        "Wave",
-        "Wheel",
-    ];
-    const EXTRA_TILES: [&str; 3] = ["Gradient", "Tidal", "Battery Level"];
-    fn all_texts(frame: &FullOutput) -> Vec<String> {
-        frame
-            .shapes
-            .iter()
-            .filter_map(|shape| match &shape.shape {
-                Shape::Text(text) => Some(text.galley.text().to_owned()),
-                _ => None,
-            })
-            .collect()
-    }
-    /// Tile labels drawn between the ADD EFFECT heading and the More effects
-    /// disclosure, in render order.
-    fn visible_tiles(frame: &FullOutput, names: &[&str]) -> Vec<String> {
-        let texts = all_texts(frame);
-        let start = texts
-            .iter()
-            .position(|t| t == "ADD EFFECT")
-            .expect("ADD EFFECT heading");
-        let end = texts[start..]
-            .iter()
-            .position(|t| t == "More effects")
-            .map_or(texts.len(), |n| start + n);
-        texts[start..end]
-            .iter()
-            .filter(|t| names.contains(&t.as_str()))
-            .cloned()
-            .collect()
-    }
     #[test]
     fn localized_effect_tiles_fit_the_narrow_studio_panel() {
         let saved = Language::current();
-        let expected = GUIDE_TILES.len() - usize::from(!crate::meter::AVAILABLE);
         for &language in Language::ALL {
             language.activate();
             let ctx = Context::default();
@@ -828,10 +884,15 @@ mod tests {
                         });
                     },
                 );
+                let title = row_rects(&frame, tr("ADD EFFECT"))[0].bottom();
+                let names: Vec<_> = tiles()
+                    .map(|k| k.map_or(tr("Ambient Awareness"), effect_label))
+                    .collect();
                 let mut found = 0;
                 for s in &frame.shapes {
                     if let Shape::Text(t) = &s.shape
-                        && GUIDE_TILES.iter().any(|k| t.galley.text() == tr(k))
+                        && t.pos.y > title
+                        && names.contains(&t.galley.text())
                     {
                         found += 1;
                         let bounds = t.visual_bounding_rect();
@@ -843,69 +904,58 @@ mod tests {
                         );
                     }
                 }
-                assert_eq!(found, expected, "{language:?} at {width}");
+                assert_eq!(found, names.len(), "{language:?} at {width}");
             }
         }
         saved.activate();
     }
     #[test]
-    fn add_effect_tiles_follow_the_guide_order_and_hide_the_extras() {
+    fn every_effect_is_listed_in_two_columns_and_a_full_list_adds_nothing() {
         let ctx = Context::default();
         let mut e = Editor::default();
-        let width = 320.;
         let draw = |e: &mut Editor, events: Vec<Event>| {
             crate::ui::offscreen_frame(
                 &ctx,
                 RawInput {
-                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 900.))),
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(212., 700.))),
                     events,
                     ..Default::default()
                 },
-                |ui| {
-                    ui.set_width(width);
-                    e.layer_panel(ui, 900., |_| {});
-                },
+                |ui| e.layer_panel(ui, 700., |_| {}),
             )
         };
-        let pointer = |pos, pressed| Event::PointerButton {
-            pos,
-            button: PointerButton::Primary,
-            pressed,
-            modifiers: Modifiers::NONE,
-        };
         let frame = draw(&mut e, vec![]);
-        let expected: Vec<&str> = GUIDE_TILES
-            .into_iter()
-            .filter(|name| *name != "Audio Meter" || crate::meter::AVAILABLE)
+        let spot = |name: &str| row_rects(&frame, name).pop().expect(name);
+        let all: Vec<_> = tiles()
+            .map(|k| spot(k.map_or("Ambient Awareness", Kind::label)))
             .collect();
-        assert_eq!(visible_tiles(&frame, &GUIDE_TILES), expected);
-        // Gradient, Tidal and Battery Level stay out of the grid until asked.
-        assert!(visible_tiles(&frame, &EXTRA_TILES).is_empty());
-        assert_eq!(row_rects(&frame, "More effects").len(), 1);
-        // Opening More effects reveals the three extra tiles.
-        let at = row_rects(&frame, "More effects")[0].center();
-        draw(&mut e, vec![Event::PointerMoved(at), pointer(at, true)]);
-        draw(&mut e, vec![pointer(at, false)]);
-        let open = draw(&mut e, vec![]);
-        let texts = all_texts(&open);
-        let more = texts
-            .iter()
-            .position(|t| t == "More effects")
-            .expect("More effects");
-        let extras: Vec<String> = texts[more..]
-            .iter()
-            .filter(|t| EXTRA_TILES.contains(&t.as_str()))
-            .cloned()
-            .collect();
-        assert_eq!(extras, EXTRA_TILES);
-        // The 32-layer ceiling still disables every tile.
+        for pair in all.chunks(2) {
+            assert!(
+                pair.iter().all(|r| {
+                    (r.center().y - pair[0].center().y).abs() < 3. && r.bottom() < 700.
+                })
+            );
+            assert!(pair.len() == 1 || pair[0].right() < pair[1].left());
+        }
+        // The 32-layer ceiling disables every effect.
         e.draft.layers = (0..32)
             .map(|_| Layer::new(Kind::Static, e.draft.length))
             .collect();
-        let full = draw(&mut e, vec![]);
-        let at = row_rects(&full, "Wheel")[0].center();
-        draw(&mut e, vec![Event::PointerMoved(at), pointer(at, true)]);
-        draw(&mut e, vec![pointer(at, false)]);
+        let at = spot("Wheel").center();
+        for pressed in [true, false] {
+            draw(
+                &mut e,
+                vec![
+                    Event::PointerMoved(at),
+                    Event::PointerButton {
+                        pos: at,
+                        button: PointerButton::Primary,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    },
+                ],
+            );
+        }
         assert_eq!(e.draft.layers.len(), 32);
     }
     #[test]
@@ -958,62 +1008,86 @@ mod tests {
         assert_eq!(e.rack.effects, height);
     }
     #[test]
-    fn each_layer_row_has_a_misc_button_right_of_the_name_inside_the_panel() {
-        let ctx = Context::default();
-        let mut e = Editor::default();
-        e.draft.layers.push(Layer::new(Kind::Wave, e.draft.length));
-        e.draft
-            .layers
-            .push(Layer::new(Kind::Static, e.draft.length));
-        let width = 300.;
-        let draw = |e: &mut Editor, events: Vec<Event>| {
-            crate::ui::offscreen_frame(
-                &ctx,
-                RawInput {
-                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 620.))),
+    fn filled_icons_are_whole_and_fit_their_place() {
+        for shape in [&FLAME[..], &FLAME_CORE[..], &star()[..]] {
+            let hub = Pos2::from(shape[0]);
+            let edge = &shape[1..];
+            let mut turn = 0.;
+            for (i, &a) in edge.iter().enumerate() {
+                let a = Pos2::from(a) - hub;
+                let b = Pos2::from(edge[(i + 1) % edge.len()]) - hub;
+                let angle = (a.x * b.y - a.y * b.x).atan2(a.dot(b));
+                assert!(angle > 0., "the fan folds at {i}");
+                turn += angle;
+                assert!((hub + a).to_vec2().length() < 7.5);
+            }
+            assert!((turn - std::f32::consts::TAU).abs() < 0.01);
+        }
+    }
+    #[test]
+    fn the_three_dots_open_the_same_menu_as_a_right_click() {
+        for (button, dots) in [
+            (PointerButton::Primary, true),
+            (PointerButton::Secondary, true),
+            (PointerButton::Secondary, false),
+        ] {
+            let ctx = Context::default();
+            let mut e = Editor::default();
+            let mut frame = |events| {
+                let input = RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(212., 700.))),
                     events,
                     ..Default::default()
-                },
-                |ui| {
-                    ui.set_width(width);
-                    e.layer_panel(ui, 620., |_| {});
-                },
-            )
-        };
-        let frame = draw(&mut e, vec![]);
-        let buttons = row_rects(&frame, "•••");
-        assert_eq!(buttons.len(), 3);
-        for (i, name) in ["Gradient", "Wave", "Static"].into_iter().enumerate() {
-            let text = row_rects(&frame, name);
-            assert!(
-                text.iter().any(|r| {
-                    (r.center().y - buttons[i].center().y).abs() < 4.
-                        && r.right() <= buttons[i].left()
-                }),
-                "{name} sits left of its row button: {text:?} {buttons:?}"
-            );
-            assert!(buttons[i].right() <= width - 1., "{name}: {buttons:?}");
+                };
+                let shown =
+                    crate::ui::offscreen_frame(&ctx, input, |ui| e.layer_panel(ui, 700., |_| {}));
+                let mut circles = vec![];
+                let mut words = vec![];
+                for s in &shown.shapes {
+                    match &s.shape {
+                        Shape::Circle(c) if c.radius == 1.1 => circles.push(c.center),
+                        Shape::Text(t) => words.push((
+                            t.galley.text().to_owned(),
+                            t.visual_bounding_rect().center(),
+                        )),
+                        _ => {}
+                    }
+                }
+                (circles, words, e.draft.layers.len())
+            };
+            let press = |pos, button| {
+                [true, false].map(|pressed| {
+                    vec![
+                        Event::PointerMoved(pos),
+                        Event::PointerButton {
+                            pos,
+                            button,
+                            pressed,
+                            modifiers: Modifiers::NONE,
+                        },
+                    ]
+                })
+            };
+            frame(vec![]);
+            let (circles, words, _) = frame(vec![]);
+            assert_eq!(circles.len(), 3);
+            assert!(!words.iter().any(|w| w.0 == "Duplicate"));
+            let away = if dots { 0. } else { 60. };
+            for events in press(circles[1] - vec2(away, 0.), button) {
+                frame(events);
+            }
+            frame(vec![]);
+            let (_, words, _) = frame(vec![]);
+            for name in ["Rename", "Change effect", "Delete"] {
+                assert!(words.iter().any(|w| w.0 == name), "{name}");
+            }
+            let copy = words.iter().find(|w| w.0 == "Duplicate").unwrap().1;
+            for events in press(copy, PointerButton::Primary) {
+                frame(events);
+            }
+            let (_, words, layers) = frame(vec![]);
+            assert_eq!(layers, 2);
+            assert!(!words.iter().any(|w| w.0 == "Duplicate"), "the menu closes");
         }
-        // The row button opens the same options menu as a right click.
-        e.draft.layers.push(Layer::new(Kind::Fire, e.draft.length));
-        let frame = draw(&mut e, vec![]);
-        let at = row_rects(&frame, "•••")[0].center();
-        let pointer = |pos, pressed| Event::PointerButton {
-            pos,
-            button: PointerButton::Primary,
-            pressed,
-            modifiers: Modifiers::NONE,
-        };
-        draw(&mut e, vec![Event::PointerMoved(at), pointer(at, true)]);
-        draw(&mut e, vec![pointer(at, false)]);
-        let menu = draw(&mut e, vec![]);
-        for item in ["Rename", "Change effect", "Duplicate", "Delete"] {
-            assert!(!row_rects(&menu, item).is_empty(), "{item}");
-        }
-        let at = row_rects(&menu, "Duplicate")[0].center();
-        draw(&mut e, vec![Event::PointerMoved(at), pointer(at, true)]);
-        draw(&mut e, vec![pointer(at, false)]);
-        assert_eq!(e.draft.layers.len(), 5);
-        e.draft.validate().unwrap();
     }
 }
