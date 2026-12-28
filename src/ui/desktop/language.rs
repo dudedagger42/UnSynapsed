@@ -285,7 +285,7 @@ mod tests {
         configure(&ctx);
         let mut app = App::workspace(&ctx);
         let right = pos2(1135., 60.);
-        let mut frame = |app: &mut App, events| {
+        let frame = |app: &mut App, events| {
             let mut left = 0.;
             offscreen_frame(
                 &ctx,
