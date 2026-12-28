@@ -772,7 +772,7 @@ In **Chroma Studio > Studio**, select a timeline or start a new one. Use **•�
 - **+** saves the active color as a swatch. Click a swatch to use it or right-click to remove it. You can save up to eight swatches in your preferences.
 - To pick a color from your screen, expand **Ambient preview** in **Properties** and choose **Preview**. Once the image appears, turn on **Eyedropper** and click a pixel. The picker changes the active color. The preview closes when you leave the panel, scroll the image out of view or choose **Stop preview**.
 
-**Save** or Ctrl+S (Command+S on macOS) saves the timeline locally. **Play preview** animates the canvas. **Apply** at the top plays the current edit on every compatible connected device without saving it. Scroll to **Devices** to play live on one device or in sync. **Save and play on all** saves your edits and starts the timeline on all compatible devices shown. Live playback leaves the stored lighting intact. Ambient always needs a separate start.
+**Save** or Ctrl+S (Command+S on macOS) saves the timeline locally. **Play preview** animates the canvas. **Apply** at the top plays the current edit on every compatible connected device without saving it. Turn on **Auto apply** beside it to send each edit as soon as you finish it. It leaves a game’s lighting alone, and a device you stopped stays off until you press **Apply**. Scroll to **Devices** to play live on one device or in sync. **Save and play on all** saves your edits and starts the timeline on all compatible devices shown. Live playback leaves the stored lighting intact. Ambient always needs a separate start.
 
 <a id="ambient-in-gamer-room"></a>
 

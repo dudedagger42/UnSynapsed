@@ -101,6 +101,7 @@ pub(super) struct Editor {
     properties_width: Option<f32>,
     /// The misc menu asked for the timeline name field to take focus.
     focus_name: bool,
+    follow: controls::Follow,
 }
 
 // Keep Visibility and Opacity above the palette in a narrow window.
@@ -291,6 +292,7 @@ impl Editor {
                 ..Default::default()
             },
             draft: t,
+            follow: self.follow.reopened(),
             ..Default::default()
         };
         self.canvas.preview_height = preview_height;
@@ -797,7 +799,7 @@ impl Editor {
         p: &Preferences,
         zones: &Zones,
         maps: &canvas::Maps,
-        apply: Option<&crate::ui::studio::ApplyButton>,
+        apply: Option<(&crate::ui::studio::ApplyButton, &mut bool)>,
     ) -> (bool, bool, Option<controls::Intent>, Timeline, bool) {
         // A tab/device change can interrupt a gesture while the Studio is
         // hidden. Commit that edit once, but never reorder on a later click.
@@ -826,7 +828,10 @@ impl Editor {
             save |= enter;
             copy = duplicated;
             request = action;
-            applied = apply.is_some_and(|button| button.show(ui));
+            if let Some((button, auto)) = apply {
+                applied = button.show(ui);
+                controls::auto_apply(ui, auto);
+            }
             self.toolbar(ui);
             original = Some(self.draft.clone());
             self.canvas

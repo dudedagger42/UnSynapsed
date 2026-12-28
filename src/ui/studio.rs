@@ -1092,6 +1092,28 @@ impl App {
             .collect()
     }
 
+    /// Auto apply lights the same devices as Apply, but leaves a game's scene
+    /// alone.
+    pub(super) fn auto_apply_outputs(&self, program: &Program) -> Vec<Output> {
+        let mut targets = self.playable_outputs(program);
+        targets.retain(|&t| self.studio.running(t).is_none_or(|(_, run)| !run.game));
+        targets
+    }
+    /// Every lit output, and whether a game lit it. Unknown while a start or
+    /// stop is on its way.
+    pub(super) fn lit_outputs(&self) -> Option<BTreeMap<Output, bool>> {
+        self.studio.pending.is_none().then(|| {
+            self.studio
+                .current
+                .values()
+                .flat_map(|run| run.targets.keys().map(|&t| (t, run.game)))
+                .collect()
+        })
+    }
+    pub(super) fn output_connected(&self, target: Output) -> bool {
+        self.scene_route(target).is_some()
+    }
+
     /// The Studio's Apply button. A press is bound to the devices that were
     /// shown, so a device replaced in between never gets the lighting.
     pub(super) fn studio_apply(&self, name: &str, program: Option<&Program>) -> ApplyButton {
