@@ -808,6 +808,7 @@ mod tests {
             let mut colors = [0; 45];
             colors[led * 3] = 255;
             assert_eq!(sent(&s), mat_reports(&colors));
+            p = next;
         }
         s.borrow_mut().row_status = 3;
         assert!(mat_player(&s, red, None)?.frame().is_err());
