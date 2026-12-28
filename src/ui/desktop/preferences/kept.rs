@@ -1,7 +1,7 @@
 //! Saved items this version can't use. They stay out of every list a device,
 //! game or shortcut reads from, and go back into the file exactly as they were.
 //! A version that understands them again picks them up on its own.
-use super::scene_options::{EXTENSION, PREVIEWS};
+use super::scene_options::{EXTENSION, PARTS, PREVIEWS, SHARED_PREVIEWS, scene_identity};
 use super::*;
 use crate::studio::{Output, Timeline, layout};
 use crate::ui::studio::output_name;
@@ -13,6 +13,7 @@ const MAPS: &[&str] = &[
     "scenes",
     "timelines",
     PREVIEWS,
+    SHARED_PREVIEWS,
     PARTS,
     EXTENSION,
     "startup_lighting",
@@ -31,9 +32,6 @@ const LISTS: &[&str] = &["global", "speaker_pairs", "mouse_settings"];
 // These only make sense as a whole. Shortcuts name a mixer preset.
 const WHOLE: &[&str] = &["mixer", "calibrations"];
 
-/// Lights on several devices, which newer versions also store by scene name.
-const PARTS: &str = "studio_parts_v1";
-
 /// Where a kept item goes once something newer is saved in its place. No
 /// version reads this key, and every version writes it back.
 const REPLACED: &str = "set_aside_v1";
@@ -47,6 +45,8 @@ pub(super) struct Kept {
     maps: BTreeMap<String, BTreeMap<String, Value>>,
     lists: BTreeMap<String, Vec<Value>>,
     whole: BTreeMap<String, Value>,
+    /// The playable scenes that kept options belong to, as they were read.
+    scenes: BTreeMap<String, [u8; 32]>,
 }
 
 impl Kept {
@@ -55,11 +55,13 @@ impl Kept {
     }
 
     pub(super) fn names_scene(&self, name: &str) -> bool {
-        ["scenes", "timelines", PREVIEWS].iter().any(|section| {
-            self.maps
-                .get(*section)
-                .is_some_and(|m| m.contains_key(name))
-        })
+        ["scenes", "timelines", PREVIEWS, SHARED_PREVIEWS]
+            .iter()
+            .any(|section| {
+                self.maps
+                    .get(*section)
+                    .is_some_and(|m| m.contains_key(name))
+            })
     }
 
     /// Does a waiting game, shortcut or approval start a scene of this name?
@@ -93,7 +95,24 @@ impl Kept {
     /// Studio scenes by name, as they were saved.
     fn studio(&self) -> impl Iterator<Item = (&String, &Value)> {
         let section = move |name: &str| self.maps.get(name).into_iter().flatten();
-        section("timelines").chain(section(PREVIEWS).map(|(name, v)| (name, &v["timeline"])))
+        section("timelines").chain(
+            section(PREVIEWS)
+                .chain(section(SHARED_PREVIEWS))
+                .map(|(name, v)| (name, &v["timeline"])),
+        )
+    }
+
+    /// Kept options only fit the scene they were saved with. Was it edited,
+    /// renamed or replaced since? Loading them beside another one drops them.
+    fn outdated(&self, file: &Map<String, Value>, name: &str) -> bool {
+        let now = file.get("timelines").and_then(|all| all.get(name));
+        match self.scenes.get(name) {
+            Some(read) => now.and_then(scene_identity) != Some(*read),
+            None => now.is_some_and(|now| {
+                let waiting = self.maps.get("timelines").and_then(|m| m.get(name));
+                waiting != Some(now) && self.studio().any(|(waiting, _)| waiting == name)
+            }),
+        }
     }
 
     /// List the scenes that wait for another version, each with the reason.
@@ -112,6 +131,12 @@ impl Kept {
         let Some(file) = file.as_object_mut() else {
             return;
         };
+        let outdated: BTreeSet<_> = [PARTS, EXTENSION]
+            .into_iter()
+            .filter_map(|section| self.maps.get(section))
+            .flat_map(|items| items.keys())
+            .filter(|name| self.outdated(file, name))
+            .collect();
         let mut replaced = Vec::new();
         for (section, item) in &self.whole {
             match file.get(section) {
@@ -127,8 +152,12 @@ impl Kept {
                 .entry(section.clone())
                 .or_insert_with(|| Value::Object(Map::new()));
             if let Some(slot) = slot.as_object_mut() {
+                let options = matches!(section.as_str(), PARTS | EXTENSION);
                 for (key, item) in items {
                     match slot.get(key) {
+                        None if options && outdated.contains(key) => {
+                            replaced.push((section, key.as_str(), item));
+                        }
                         None => {
                             slot.insert(key.clone(), item.clone());
                         }
@@ -397,6 +426,16 @@ fn sift(bytes: &[u8], aside: &BTreeSet<String>) -> Option<(Vec<u8>, Kept)> {
     if kept.is_empty() {
         return None;
     }
+    let options = [PARTS, EXTENSION]
+        .into_iter()
+        .filter_map(|section| kept.maps.get(section))
+        .flat_map(|items| items.keys());
+    kept.scenes = options
+        .filter_map(|name| {
+            let scene = file.get("timelines")?.get(name)?;
+            Some((name.clone(), scene_identity(scene)?))
+        })
+        .collect();
     Some((serde_json::to_vec(&file).ok()?, kept))
 }
 
@@ -410,7 +449,7 @@ fn usable(file: &Map<String, Value>, section: &str, items: Value) -> bool {
                     .flat_map(selections)
                     .any(|(target, saved)| renumbered(target, &saved))
         }
-        PREVIEWS => loses_parts(&item["timeline"]),
+        PREVIEWS | SHARED_PREVIEWS => loses_parts(&item["timeline"]),
         _ => false,
     };
     if items.as_object().is_some_and(|m| m.values().any(misread)) {

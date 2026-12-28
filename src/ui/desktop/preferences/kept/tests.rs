@@ -134,6 +134,18 @@ fn effects_on_several_devices_never_lose_a_device() -> Result<()> {
     assert_eq!(prefs.file()?["timelines"], file["timelines"]);
     assert_eq!(prefs.file()?[PARTS]["Keys"], file[PARTS]["Keys"]);
     assert!(decode(&prefs.file()?)? == prefs);
+    // Another scene under this name doesn't take over what belongs to it.
+    let mut next = prefs.clone();
+    next.timelines.insert("Keys".into(), Timeline::default());
+    let next = next.settled()?;
+    assert_eq!(next.timelines["Keys"], Timeline::default());
+    let written = next.file()?;
+    for section in ["timelines", PARTS] {
+        let entry = json!({"section": section, "key": "Keys", "value": file[section]["Keys"]});
+        let replaced = written[REPLACED].as_array().unwrap();
+        assert!(replaced.contains(&entry), "{section}");
+    }
+    assert!(decode(&written)? == next);
     Ok(())
 }
 

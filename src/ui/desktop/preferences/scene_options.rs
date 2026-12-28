@@ -15,6 +15,9 @@ use std::{borrow::Cow, collections::BTreeMap};
 
 pub(super) const EXTENSION: &str = "studio_ambient_v1";
 pub(super) const PREVIEWS: &str = "studio_preview_v1";
+/// Previews of effects on several devices. 0.6.0 would cut each of them down to
+/// its first device, and rejects the file if that one isn't a preview.
+pub(super) const SHARED_PREVIEWS: &str = "studio_preview_v2";
 pub(super) const PARTS: &str = "studio_parts_v1";
 
 #[derive(Serialize, Deserialize)]
@@ -49,6 +52,14 @@ fn without_parts(t: &Timeline) -> Timeline {
         l.parts.clear();
     }
     plain
+}
+
+/// A saved scene without anything the extensions store beside it.
+pub(super) fn scene_identity(scene: &serde_json::Value) -> Option<[u8; 32]> {
+    let mut t = without_parts(&Timeline::deserialize(scene).ok()?);
+    t.extents.clear();
+    t.ambient = None;
+    identity(&t).ok()
 }
 
 fn needs_preview(t: &Timeline) -> bool {
@@ -123,6 +134,7 @@ impl Preferences {
         let mut disk = self.clone();
         let mut options = BTreeMap::new();
         let mut previews = BTreeMap::new();
+        let mut shared = BTreeMap::new();
         let mut parts = BTreeMap::new();
         for (name, mut t) in std::mem::take(&mut disk.timelines) {
             if needs_preview(&t) {
@@ -134,7 +146,12 @@ impl Preferences {
                     view.validate()?;
                     disk.timelines.insert(name.clone(), view);
                 }
-                previews.insert(
+                let section = if has_parts(&t) {
+                    &mut shared
+                } else {
+                    &mut previews
+                };
+                section.insert(
                     name,
                     Preview {
                         timeline: t,
@@ -185,6 +202,10 @@ impl Preferences {
             disk.extensions
                 .insert(PREVIEWS.into(), serde_json::to_value(previews)?);
         }
+        if !shared.is_empty() {
+            disk.extensions
+                .insert(SHARED_PREVIEWS.into(), serde_json::to_value(shared)?);
+        }
         Ok(Cow::Owned(disk))
     }
 
@@ -210,16 +231,20 @@ impl Preferences {
             for (name, settings) in options {
                 if let Some(t) = self.timelines.get_mut(&name) {
                     ensure!(!t.has_ambient_settings(), "Duplicate lighting name");
-                    if identity(&without_parts(t))? == settings.scene {
+                    // A test build of December 2026 included the parts.
+                    if [identity(&without_parts(t))?, identity(t)?].contains(&settings.scene) {
                         t.extents = settings.extents;
                         t.ambient = settings.preset;
                     }
                 }
             }
         }
-        if let Some(data) = self.extensions.remove(PREVIEWS) {
+        let mut copies = Vec::new();
+        for section in [PREVIEWS, SHARED_PREVIEWS] {
+            let Some(data) = self.extensions.remove(section) else {
+                continue;
+            };
             let previews: BTreeMap<String, Preview> = serde_json::from_value(data)?;
-            let mut copies = Vec::new();
             for (name, preview) in previews {
                 let t = preview.timeline;
                 ensure!(
@@ -241,16 +266,16 @@ impl Preferences {
                     copies.push((name, t));
                 }
             }
-            // A legacy edit, rename or replacement wins. Keep the complete
-            // scene under a free name without inheriting any stale triggers.
-            for (name, t) in copies {
-                let stem = name.chars().take(39).collect::<String>();
-                for n in 2.. {
-                    let copy = format!("{stem} ({n})");
-                    if !self.scene_name_taken(&copy) {
-                        self.timelines.insert(copy, t);
-                        break;
-                    }
+        }
+        // A legacy edit, rename or replacement wins. Keep the complete
+        // scene under a free name without inheriting any stale triggers.
+        for (name, t) in copies {
+            let stem = name.chars().take(39).collect::<String>();
+            for n in 2.. {
+                let copy = format!("{stem} ({n})");
+                if !self.scene_name_taken(&copy) {
+                    self.timelines.insert(copy, t);
+                    break;
                 }
             }
         }
@@ -367,6 +392,72 @@ mod tests {
         assert_eq!((l.target, l.parts.len()), (Some(Output::Mouse), 0));
         let bytes = serde_json::to_vec(&prefs.portable_preferences()?)?;
         assert!(Preferences::decode(Some(&bytes))? == prefs);
+        Ok(())
+    }
+
+    /// 0.6.0 doesn't know `parts`. It rejects the whole file for a preview
+    /// whose layers don't pass its own check, and keeps unknown settings.
+    fn through_0_6_0(mut file: serde_json::Value) -> serde_json::Value {
+        fn strip(scene: &mut serde_json::Value) {
+            for l in scene["layers"].as_array_mut().unwrap() {
+                l.as_object_mut().unwrap().remove("parts");
+            }
+        }
+        if let Some(scenes) = file.get_mut("timelines") {
+            scenes.as_object_mut().unwrap().values_mut().for_each(strip);
+        }
+        if let Some(previews) = file.get_mut(PREVIEWS) {
+            for preview in previews.as_object_mut().unwrap().values_mut() {
+                strip(&mut preview["timeline"]);
+                let t = Timeline::deserialize(&preview["timeline"]).unwrap();
+                assert!(
+                    t.layers
+                        .iter()
+                        .any(|l| l.pixels.is_some() && l.target.is_some_and(offline_output)),
+                    "0.6.0 rejects the whole file"
+                );
+            }
+        }
+        file
+    }
+
+    #[test]
+    fn previews_on_several_devices_survive_a_save_in_0_6_0() -> Result<()> {
+        let offline = preview(0x0221, 12);
+        let hidden = (
+            Output::Product(0x0221),
+            Part::Lights(offline.layers[0].pixels.clone().unwrap()),
+        );
+        let mouse = (Output::Mouse, Part::Zones([4].into()));
+        let dock = (Output::Dock, Part::Zones([15].into()));
+        let keys = (
+            Output::Product(0x0226),
+            Part::Lights(layout::Selection {
+                layout: 3,
+                cells: layout::find(0x0226, 3).unwrap().all(),
+            }),
+        );
+        for others in [vec![mouse.clone()], vec![keys], vec![mouse, dock]] {
+            for linked in [false, true] {
+                let mut t = offline.clone();
+                t.layers[0].cover(others.iter().cloned().chain([hidden.clone()]).collect());
+                let mut prefs = Preferences::default();
+                prefs.timelines.insert("Both".into(), t);
+                prefs.timelines.insert("Alone".into(), offline.clone());
+                if linked {
+                    let mut game = crate::games::Game::new_link();
+                    game.scenes.insert(others[0].0, "Both".into());
+                    prefs.games.insert("game.exe".into(), game);
+                }
+                let written = serde_json::to_value(prefs.portable_preferences()?)?;
+                assert!(written[PREVIEWS].get("Alone").is_some());
+                assert!(written[PREVIEWS].get("Both").is_none());
+                for file in [written.clone(), through_0_6_0(written)] {
+                    let read = Preferences::decode(Some(&serde_json::to_vec(&file)?))?;
+                    assert!(read == prefs, "{others:?}, linked: {linked}");
+                }
+            }
+        }
         Ok(())
     }
 
@@ -523,6 +614,15 @@ mod tests {
         assert!(layer.remove("parts").is_some());
         assert_eq!(read(&old)?.timelines["Desk"], t);
 
+        // An early test build kept the parts in the scene and in its checksum.
+        let mut early = written.clone();
+        early.as_object_mut().unwrap().remove(PARTS);
+        let mut bare = t.clone();
+        bare.extents.clear();
+        assert_ne!(identity(&bare)?, identity(&without_parts(&bare))?);
+        early[EXTENSION]["Desk"]["scene"] = serde_json::to_value(identity(&bare)?)?;
+        assert_eq!(read(&early)?.timelines["Desk"], t);
+
         // What was edited there stays as it was edited.
         old["timelines"]["Desk"]["level"] = 80.into();
         let edited = read(&old)?;
@@ -584,6 +684,24 @@ mod tests {
         let read = Preferences::decode(Some(&serde_json::to_vec(&invalid)?))?;
         assert!(!read.timelines["Sun"].has_ambient_settings());
         assert_eq!(read.file()?[EXTENSION], invalid[EXTENSION]);
+
+        // Other changes leave them where they are. Once the scene itself is
+        // edited they no longer fit it, but stay in the file.
+        let mut next = read.clone();
+        next.start_in_tray = true;
+        let mut next = next.settled()?;
+        assert_eq!(next.file()?[EXTENSION], invalid[EXTENSION]);
+        next.timelines.get_mut("Sun").unwrap().level = 70;
+        let next = next.settled()?;
+        assert_eq!(next.timelines["Sun"].level, 70);
+        let file = next.file()?;
+        assert_eq!(
+            file["set_aside_v1"],
+            serde_json::json!([
+                {"section": EXTENSION, "key": "Sun", "value": invalid[EXTENSION]["Sun"]}
+            ])
+        );
+        assert!(Preferences::decode(Some(&serde_json::to_vec(&file)?))? == next);
         Ok(())
     }
 }
