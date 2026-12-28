@@ -104,7 +104,7 @@ impl Area {
         // Never interpret a device key/zone selection as a Hue channel.
         t.layers.iter().all(|l| {
             !l.enabled()
-                || (l.target.is_none()
+                || (l.targets().next().is_none()
                     && l.mask.is_empty()
                     && l.pixels.is_none()
                     && l.kind != Kind::Battery

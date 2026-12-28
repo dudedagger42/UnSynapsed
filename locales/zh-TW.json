@@ -2438,6 +2438,7 @@
   "Devices": "裝置",
   "Devices & Modules": "裝置與模組",
   "Devices sharing a receiver use the same lighting preference.": "共用同一接收器的裝置使用相同的燈光設定。",
+  "Devices: {0}": "裝置：{0}",
   "Diagnostic refused a DSP edit": "診斷已拒絕 DSP 編輯",
   "Diagnostic refused a write": "診斷已拒絕寫入",
   "Dial": "旋鈕",

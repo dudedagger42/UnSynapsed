@@ -2438,6 +2438,7 @@
   "Devices": "デバイス",
   "Devices & Modules": "デバイスとモジュール",
   "Devices sharing a receiver use the same lighting preference.": "同じレシーバーを共有するデバイスには同じライティング設定が適用されます。",
+  "Devices: {0}": "デバイス：{0}",
   "Diagnostic refused a DSP edit": "診断が DSP の編集を拒否しました",
   "Diagnostic refused a write": "診断が書き込みを拒否しました",
   "Dial": "ダイヤル",

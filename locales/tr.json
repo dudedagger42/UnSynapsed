@@ -2438,6 +2438,7 @@
   "Devices": "Cihazlar",
   "Devices & Modules": "Cihazlar ve modüller",
   "Devices sharing a receiver use the same lighting preference.": "Aynı alıcıyı paylaşan cihazlar aynı aydınlatma tercihini kullanır.",
+  "Devices: {0}": "Cihazlar: {0}",
   "Diagnostic refused a DSP edit": "Tanılama, DSP değişikliğini reddetti",
   "Diagnostic refused a write": "Tanılama, yazma işlemini reddetti",
   "Dial": "Kadran",

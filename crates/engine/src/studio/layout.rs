@@ -15,6 +15,13 @@ pub struct Selection {
     pub cells: BTreeSet<u16>,
 }
 
+/// The share of one layer that belongs to a single device.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Part {
+    Lights(Selection),
+    Zones(BTreeSet<u8>),
+}
+
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub struct Cell {
     pub id: u16,
@@ -235,17 +242,7 @@ pub fn models() -> impl Iterator<Item = u16> {
 
 pub fn validate(layers: &[Layer]) -> Result<()> {
     let mut by_model = BTreeMap::new();
-    for layer in layers {
-        let Some(selection) = &layer.pixels else {
-            continue;
-        };
-        let Some(Output::Product(model)) = layer.target else {
-            anyhow::bail!("Choose a device for the LED selection.")
-        };
-        ensure!(
-            layer.mask.is_empty(),
-            "Select either zones or individual lights."
-        );
+    let mut check = |model: u16, selection: &Selection| -> Result<()> {
         ensure!(
             by_model
                 .insert(model, selection.layout)
@@ -258,6 +255,39 @@ pub fn validate(layers: &[Layer]) -> Result<()> {
                 && selection.cells.is_subset(&layout.all())),
             "Select one or more lights on the device map."
         );
+        Ok(())
+    };
+    for layer in layers {
+        if let Some((&first, part)) = layer.parts.first_key_value() {
+            let mut plain = layer.clone();
+            plain.only(first, part.clone());
+            ensure!(
+                plain == *layer
+                    || layer.target.is_none() && layer.mask.is_empty() && layer.pixels.is_none(),
+                "Choose either one device or lights on several devices."
+            );
+            for (target, part) in &layer.parts {
+                match (target, part) {
+                    (&Output::Product(model), Part::Lights(s)) => check(model, s)?,
+                    (_, Part::Zones(z)) => {
+                        ensure!(!z.is_empty(), "Select one or more lighting zones.")
+                    }
+                    _ => anyhow::bail!("Choose a device for the LED selection."),
+                }
+            }
+            continue;
+        }
+        let Some(selection) = &layer.pixels else {
+            continue;
+        };
+        let Some(Output::Product(model)) = layer.target else {
+            anyhow::bail!("Choose a device for the LED selection.")
+        };
+        ensure!(
+            layer.mask.is_empty(),
+            "Select either zones or individual lights."
+        );
+        check(model, selection)?;
     }
     Ok(())
 }

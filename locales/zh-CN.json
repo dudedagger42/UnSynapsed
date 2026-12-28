@@ -2438,6 +2438,7 @@
   "Devices": "设备",
   "Devices & Modules": "设备和模块",
   "Devices sharing a receiver use the same lighting preference.": "共享同一接收器的设备使用相同的灯光设置。",
+  "Devices: {0}": "设备：{0}",
   "Diagnostic refused a DSP edit": "诊断已拒绝 DSP 编辑",
   "Diagnostic refused a write": "诊断已拒绝写入",
   "Dial": "旋钮",

@@ -75,7 +75,7 @@ pub(super) fn supported(model: u16, item: &Item) -> bool {
 pub(super) fn unsupported_output(t: &Timeline) -> Option<u16> {
     t.layers
         .iter()
-        .filter_map(|l| l.target)
+        .flat_map(|l| l.targets())
         .chain(t.positions.keys().copied())
         .chain(t.extents.keys().copied())
         .find_map(|output| match output {

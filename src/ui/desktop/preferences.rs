@@ -732,6 +732,10 @@ impl App {
                         data.startup_lighting.keys().map(|&t| (t, None)).collect();
                 }
                 self.studio.timelines_changed();
+                if self.desk.prefs.studio.recover(&data) {
+                    let ambient = self.ambient_draft().ambient;
+                    self.studio.load_ambient(ambient);
+                }
                 self.desk.prefs.data = data;
                 true
             }

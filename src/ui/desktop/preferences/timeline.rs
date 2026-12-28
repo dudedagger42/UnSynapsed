@@ -107,6 +107,8 @@ pub(super) struct Editor {
     show_timeline: bool,
     /// More options starts open.
     more: bool,
+    /// The settings still hold unsaved lighting that was opened at the start.
+    recovered: bool,
 }
 
 // Egui can wrap just the slider track, leaving the value and caption
@@ -305,6 +307,7 @@ impl Editor {
             draft: t,
             follow: self.follow.reopened(),
             show_timeline: self.show_timeline,
+            recovered: self.recovered,
             ..Default::default()
         };
         self.canvas.preview_height = preview_height;
@@ -718,6 +721,10 @@ impl Editor {
             tr("Opacity"),
         );
         ui.horizontal_wrapped(|ui| {
+            // Zone numbers mean something else on every device.
+            if !l.parts.is_empty() {
+                return;
+            }
             if let Some(Output::Product(model)) = l.target
                 && crate::studio::layout::design::preview_only(model)
             {
@@ -935,7 +942,7 @@ impl Editor {
         // Keep disconnected zones separate from connected outputs and from
         // one another. Their IDs are scoped to the model in the saved layer.
         let mut offline = Zones::new();
-        for target in self.draft.layers.iter().filter_map(|l| l.target) {
+        for target in self.draft.layers.iter().flat_map(Layer::targets) {
             if !zones.contains_key(&target)
                 && !offline.contains_key(&target)
                 && let Some(items) = canvas::offline_zones(target)
@@ -946,7 +953,11 @@ impl Editor {
         let peak = preview_level(self.position, self.draft.length);
         if zones.is_empty()
             && offline.is_empty()
-            && self.draft.layers.iter().all(|l| l.target.is_none())
+            && self
+                .draft
+                .layers
+                .iter()
+                .all(|l| l.targets().next().is_none())
             && let Ok(rgb) = self.draft.sample(self.position, 0, 0, battery, peak)
         {
             preview_chip(ui, rgb, self.draft.level, tr("Preview"));
@@ -960,8 +971,8 @@ impl Editor {
     }
     /// The canvas gets all the space unless the timeline is shown.
     fn center(&mut self, ui: &mut Ui, zones: &Zones, maps: &canvas::Maps, battery: Option<u8>) {
-        let l = &self.draft.layers[self.selected];
-        ui.horizontal_wrapped(|ui| self.canvas.tools(ui, l.target, zones));
+        let targets: Vec<_> = self.draft.layers[self.selected].targets().collect();
+        ui.horizontal_wrapped(|ui| self.canvas.tools(ui, &targets, zones));
         self.canvas.fill = !self.show_timeline;
         if !self.show_timeline {
             self.canvas(ui, zones, maps, battery);

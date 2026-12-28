@@ -2438,6 +2438,7 @@
   "Devices": "Пристрої",
   "Devices & Modules": "Пристрої та модулі",
   "Devices sharing a receiver use the same lighting preference.": "Пристрої зі спільним приймачем використовують одне налаштування підсвічування.",
+  "Devices: {0}": "Пристрої: {0}",
   "Diagnostic refused a DSP edit": "Діагностика відхилила зміну DSP",
   "Diagnostic refused a write": "Діагностика відхилила запис",
   "Dial": "Регулятор",

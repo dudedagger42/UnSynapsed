@@ -182,7 +182,43 @@ fn edited(old: &Timeline, new: &Timeline, lit: bool) -> bool {
         || lit && old.positions != new.positions
 }
 
+/// Test builds of December 2026 kept the open lighting here between starts.
+const TAB_MEMORY: &str = "tab_memory";
+#[derive(Deserialize)]
+struct Draft {
+    name: String,
+    #[serde(default)]
+    loaded: Option<String>,
+    #[serde(default)]
+    origin: Option<Output>,
+    #[serde(default)]
+    selected: usize,
+    timeline: Timeline,
+}
+
 impl Editor {
+    /// Open unsaved lighting that a test build left in the settings. This never
+    /// plays it, and the settings keep it until it's saved or discarded.
+    pub(in super::super) fn recover(&mut self, p: &Preferences) -> bool {
+        if self.loaded.is_some() || self.changed(p) {
+            return false;
+        }
+        let Some(d) = p
+            .extensions
+            .get(TAB_MEMORY)
+            .and_then(|memory| memory.get("studio"))
+            .and_then(|d| Draft::deserialize(d).ok())
+            .filter(|d| d.timeline.validate().is_ok())
+        else {
+            return false;
+        };
+        self.load(&d.name, d.timeline);
+        self.loaded = d.loaded.filter(|name| p.timelines.contains_key(name));
+        self.origin = d.origin;
+        self.selected = d.selected.min(self.draft.layers.len() - 1);
+        self.recovered = true;
+        true
+    }
     fn changed(&self, p: &Preferences) -> bool {
         if let Some(old) = self.loaded.as_deref() {
             return old != self.name.trim() || p.timelines.get(old) != Some(&self.draft);
@@ -327,14 +363,30 @@ impl App {
             .draft
             .layers
             .iter()
-            .position(|l| l.target == Some(target))
-            .or_else(|| editor.draft.layers.iter().position(|l| l.target.is_none()))
+            .position(|l| l.targets().any(|t| t == target))
+            .or_else(|| {
+                let mut layers = editor.draft.layers.iter();
+                layers.position(|l| l.on(target).is_some())
+            })
         {
             editor.selected = index;
             editor.canvas.focus_target(target);
         } else {
             self.studio_request(Intent::New(Some(target)));
         }
+    }
+    /// Lighting that was opened from the last session is saved or discarded.
+    fn forget_recovered(&mut self) {
+        if !std::mem::take(&mut self.desk.prefs.studio.recovered) {
+            return;
+        }
+        let mut next = self.desk.prefs.data.clone();
+        if let Some(memory) = next.extensions.get_mut(TAB_MEMORY)
+            && let Some(memory) = memory.as_object_mut()
+        {
+            memory.remove("studio");
+        }
+        self.store_preferences(next);
     }
     fn store_timeline(&mut self) -> bool {
         let mut next = self.desk.prefs.data.clone();
@@ -406,6 +458,7 @@ impl App {
                 }
             }
             Intent::Exit => {
+                self.forget_recovered();
                 self.desk.prefs.studio.leave = true;
             }
         }
@@ -696,6 +749,9 @@ impl App {
             next.studio_timeline = timeline;
             self.store_preferences(next);
         }
+        if !self.studio_dirty() {
+            self.forget_recovered();
+        }
         self.follow_edits(ui);
     }
 
@@ -764,6 +820,64 @@ mod tests {
             },
             content: Startup::fingerprint(target, &Program::Layers(Timeline::default())).unwrap(),
         }
+    }
+
+    #[test]
+    fn lighting_from_a_test_build_keeps_every_device_and_the_unsaved_draft() {
+        let timeline = |kind: &str| {
+            serde_json::json!({"length":4000,"level":35,"layers":[{
+                "name":kind,"kind":kind,"visible":true,"opacity":100,"blend":"Normal",
+                "mask":[15],"target":"Dock",
+                "parts":{
+                    "Dock":{"Zones":[15]},
+                    "Product-026B":{"Lights":{"layout":1,"cells":[
+                        crate::studio::layout::find(619, 1).unwrap().visible().next().unwrap().id
+                    ]}}
+                },
+                "angle":0,"start":0,"end":4000,"reverse":false,
+                "stops":{"0":[1,2,3],"1000":[1,2,3]}}]})
+        };
+        let draft = serde_json::json!({
+            "name":"Night","loaded":null,"origin":null,"selected":0,
+            "timeline":timeline("Wave")
+        });
+        let file = serde_json::json!({
+            "schema_version":1,"welcome_complete":true,
+            "tab_memory":{"last":"studio","spots":{},"studio":draft},
+            "timelines":{"Desk":timeline("Static")}
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("desktop.json");
+        std::fs::write(&path, file.to_string()).unwrap();
+        let read = || -> serde_json::Value {
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap()
+        };
+        let ctx = Context::default();
+        let mut app = App::workspace(&ctx);
+        app.test_desktop(&dir);
+        let editor = &app.desk.prefs.studio;
+        assert_eq!((editor.name.as_str(), &editor.loaded), ("Night", &None));
+        assert_eq!(editor.draft.layers[0].parts.len(), 2);
+        let night = editor.draft.clone();
+        assert!(app.studio_dirty() && !app.studio.test_pending());
+
+        // Another setting is written. Nothing is lost, also after a crash.
+        let mut next = app.desk.prefs.data.clone();
+        next.hide_notices = true;
+        assert!(app.store_preferences(next));
+        assert_eq!(read()["timelines"], file["timelines"]);
+        assert_eq!(read()["tab_memory"], file["tab_memory"]);
+
+        // Once it's saved, the next start doesn't bring the old copy back.
+        assert!(app.store_timeline());
+        app.studio_switch(Intent::Exit);
+        assert_eq!(app.timelines()["Night"], night);
+        assert_eq!(read()["tab_memory"]["last"], "studio");
+        assert!(read()["tab_memory"].get("studio").is_none());
+        let mut again = App::workspace(&ctx);
+        again.test_desktop(&dir);
+        assert!(!again.studio_dirty() && again.desk.prefs.studio.name.is_empty());
+        assert_eq!(again.timelines()["Night"], night);
     }
 
     #[test]

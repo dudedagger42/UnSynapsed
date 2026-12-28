@@ -2438,6 +2438,7 @@
   "Devices": "Устройства",
   "Devices & Modules": "Устройства и модули",
   "Devices sharing a receiver use the same lighting preference.": "Устройства с общим приёмником используют одну настройку подсветки.",
+  "Devices: {0}": "Устройства: {0}",
   "Diagnostic refused a DSP edit": "Диагностика отклонила изменение DSP",
   "Diagnostic refused a write": "Диагностика отклонила запись",
   "Dial": "Регулятор",

@@ -37,16 +37,21 @@ impl Backup {
         }
         // Older readers ignore unknown timeline fields. Only require the new
         // format when importing as v1 would silently lose part of the scene.
-        let extended = timelines.values().any(Timeline::has_ambient_settings);
-        Ok(Self {
-            version: if extended { 2 } else { 1 },
-            timelines,
-        })
+        // 0.6.0 keeps only the first device of a layer that covers several.
+        let several = |t: &Timeline| t.layers.iter().any(|l| !l.parts.is_empty());
+        let version = if timelines.values().any(several) {
+            3
+        } else if timelines.values().any(Timeline::has_ambient_settings) {
+            2
+        } else {
+            1
+        };
+        Ok(Self { version, timelines })
     }
 
     pub fn into_timelines(self) -> Result<BTreeMap<String, Timeline>> {
         ensure!(
-            matches!(self.version, 1 | 2),
+            matches!(self.version, 1..=3),
             "Unsupported lighting backup version."
         );
         ensure!(
@@ -110,10 +115,12 @@ impl Entry {
                 // Native backups can target an offline-only model even when
                 // "All zones" was saved without a set of individual pixels.
                 for layer in &t.layers {
-                    if let Some(out @ Output::Product(id)) = layer.target
-                        && layout::design::preview_only(id)
-                    {
-                        self.notes.insert(format!("{}{PREVIEW}", out.name()));
+                    for out in layer.targets() {
+                        if let Output::Product(id) = out
+                            && layout::design::preview_only(id)
+                        {
+                            self.notes.insert(format!("{}{PREVIEW}", out.name()));
+                        }
                     }
                     if layer.enabled() && layer.kind == Kind::Audio && !crate::meter::AVAILABLE {
                         self.notes
@@ -291,7 +298,22 @@ mod tests {
         assert_eq!(entries[0].data.as_ref(), Some(&t));
         assert!(entries[0].selected);
         let mut remaining = LIMIT;
-        assert!(parse(br#"{"version":3,"timelines":{}}"#, true, &mut remaining).is_err());
+        assert!(parse(br#"{"version":4,"timelines":{}}"#, true, &mut remaining).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn an_effect_on_several_devices_is_exported_whole() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let mut t = Timeline::default();
+        t.layers[0].cover(BTreeMap::from([
+            (Output::Mouse, layout::Part::Zones([4].into())),
+            (Output::Dock, layout::Part::Zones([15].into())),
+        ]));
+        let path = export(d.path(), BTreeMap::from([("Both".into(), t.clone())]))?;
+        let saved: Backup = serde_json::from_slice(&fs::read(&path)?)?;
+        assert_eq!(saved.version, 3);
+        assert_eq!(open(&path)?[0].data.as_ref(), Some(&t));
         Ok(())
     }
 

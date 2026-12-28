@@ -129,7 +129,12 @@ pub(super) fn saved_playback(t: &crate::studio::Timeline) -> Program {
 }
 
 pub(super) fn offline_layer(layer: &crate::studio::Layer) -> bool {
-    matches!(layer.target, Some(Output::Product(model)) if crate::studio::layout::design::preview_only(model))
+    let mut targets = layer.targets().peekable();
+    targets.peek().is_some() && targets.all(offline_output)
+}
+
+pub(super) fn offline_output(target: Output) -> bool {
+    matches!(target, Output::Product(model) if crate::studio::layout::design::preview_only(model))
 }
 
 pub(super) fn offline_only(t: &crate::studio::Timeline) -> bool {

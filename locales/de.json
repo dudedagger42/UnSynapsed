@@ -2438,6 +2438,7 @@
   "Devices": "Geräte",
   "Devices & Modules": "Geräte und Module",
   "Devices sharing a receiver use the same lighting preference.": "Geräte am selben Empfänger verwenden dieselbe Beleuchtungseinstellung.",
+  "Devices: {0}": "Geräte: {0}",
   "Diagnostic refused a DSP edit": "Diagnose hat eine DSP-Änderung abgelehnt",
   "Diagnostic refused a write": "Diagnose hat einen Schreibvorgang abgelehnt",
   "Dial": "Drehregler",

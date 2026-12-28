@@ -1,6 +1,9 @@
 use super::*;
 use crate::{
-    studio::exchange::{self, Entry},
+    studio::{
+        exchange::{self, Entry},
+        layout::Part,
+    },
     ui::{
         file_browser::{Browser, Kind},
         imports::Pending,
@@ -87,9 +90,32 @@ fn review_layers(ui: &mut Ui, timeline: &Timeline) {
             } else {
                 caption(ui, format!("{name} · {}", tr("Disabled")));
             }
-            let device = layer.target.map_or(tr("All devices"), output_name);
+            let device = if layer.targets().next().is_none() {
+                tr("All devices").to_owned()
+            } else {
+                layer
+                    .targets()
+                    .map(output_name)
+                    .collect::<Vec<_>>()
+                    .join(" + ")
+            };
             let region = if layer.selection_cleared() {
                 tr("None").to_owned()
+            } else if !layer.parts.is_empty() {
+                let lights: usize = layer
+                    .parts
+                    .values()
+                    .map(|part| match part {
+                        Part::Lights(s) => s.cells.len(),
+                        Part::Zones(_) => 0,
+                    })
+                    .sum();
+                let zones = layer.parts.values().any(|p| matches!(p, Part::Zones(_)));
+                match (lights, zones) {
+                    (0, _) => tr("Lighting zones").to_owned(),
+                    (n, false) => trf!("{0} LEDs", n),
+                    (n, true) => format!("{} · {}", trf!("{0} LEDs", n), tr("Lighting zones")),
+                }
             } else if let Some(pixels) = &layer.pixels {
                 trf!("{0} LEDs", pixels.cells.len())
             } else if layer.mask.is_empty() {

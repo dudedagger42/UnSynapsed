@@ -642,18 +642,35 @@ fn a_change_on_one_device_keeps_the_effect_on_the_others() {
     assert_eq!(e.draft, before, "selecting is not an edit");
     let count = layout::find(619, 1).unwrap().all().len();
     e.turn_off_here(&zones, &maps);
-    assert_eq!(e.draft.layers.len(), 2);
-    assert_eq!(e.draft.layers[0].target, Some(keys));
-    let cells = &e.draft.layers[0].pixels.as_ref().unwrap().cells;
-    assert_eq!(cells.len(), count - 1);
-    assert_eq!(e.draft.layers[1].target, Some(mouse));
+    // It stays one effect.
+    assert_eq!(e.draft.layers.len(), 1);
+    e.draft.validate().unwrap();
+    let here = e.draft.layers[0].on(keys).unwrap().into_owned();
+    assert_eq!(here.pixels.as_ref().unwrap().cells.len(), count - 1);
+    let there = e.draft.layers[0].on(mouse).unwrap().into_owned();
+    assert!(there.contains(0) && there.pixels.is_none());
     // Adding another device leaves this one alone.
-    e.draft.layers.truncate(1);
-    let here = e.draft.layers[0].clone();
+    e.draft.layers[0] = here.clone();
     e.aim_device(mouse, plain, &zones, &maps);
     e.add_here(&zones, &maps);
-    assert_eq!(e.draft.layers[0], here);
-    assert_eq!(e.draft.layers[1].target, Some(mouse));
+    assert_eq!(e.draft.layers.len(), 1);
+    assert_eq!(*e.draft.layers[0].on(keys).unwrap(), here);
+    assert!(e.draft.layers[0].on(mouse).is_some());
+    e.draft.validate().unwrap();
+    // Painting on one device leaves the other one alone too.
+    let board = e.board_at(keys, &zones, &maps).unwrap();
+    let mut layer = e.draft.layers[0].clone();
+    let one = Set::from([*here.pixels.as_ref().unwrap().cells.first().unwrap()]);
+    let other = layer.parts[&mouse].clone();
+    board.set(&mut layer, one.clone());
+    assert_eq!(board.selection(&layer), one);
+    assert_eq!(layer.parts[&mouse], other);
+    for cells in [Set::new(), Set::new(), one.clone()] {
+        board.set(&mut layer, cells);
+        assert!(layer.on(mouse).is_some() && !layer.selection_cleared());
+    }
+    assert_eq!(layer.parts.len(), 2);
+    assert_eq!(board.selection(&layer), one);
     // Turning it off on the whole device leaves only the other one.
     e.draft = before;
     e.turn_off_here(&zones, &maps);

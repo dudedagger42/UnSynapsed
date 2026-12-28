@@ -2438,6 +2438,7 @@
   "Devices": "อุปกรณ์",
   "Devices & Modules": "อุปกรณ์และโมดูล",
   "Devices sharing a receiver use the same lighting preference.": "อุปกรณ์ที่ใช้ตัวรับสัญญาณร่วมกันจะใช้การตั้งค่าแสงเดียวกัน",
+  "Devices: {0}": "อุปกรณ์: {0}",
   "Diagnostic refused a DSP edit": "การวินิจฉัยปฏิเสธการแก้ไข DSP",
   "Diagnostic refused a write": "การวินิจฉัยปฏิเสธการเขียนข้อมูล",
   "Dial": "ปุ่มหมุน",
