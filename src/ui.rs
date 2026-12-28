@@ -1128,8 +1128,9 @@ impl App {
                     }
                 }
                 Reply::Scene(result) => self.scene_result(result),
-                Reply::SceneTokens(tokens) => self.scene_tokens(&tokens),
+                Reply::SceneTokens(tokens, lost) => self.scene_tokens(&tokens, &lost),
                 Reply::SceneOutputs(token, left) => self.studio.trim(token, &left),
+                Reply::SceneReleased(free) => self.studio.release(&free),
                 Reply::Slots(pid, result) => self.linked_slots_read(pid, result),
                 Reply::Switched(result) => self.switched(result),
                 Reply::ObservedDpi(change) => self.notify_dpi(change.pid, change.slot, change.dpi),

@@ -242,6 +242,15 @@ impl Session {
             .chain(self.panels.tokens())
             .collect()
     }
+    pub(super) fn lost_scenes(&mut self) -> BTreeSet<Output> {
+        let mut lost = self.panels.take_lost();
+        lost.extend(self.live.take_lost().into_iter().filter_map(|t| match t {
+            Target::Mouse => Some(Output::Mouse),
+            Target::Dock => Some(Output::Dock),
+            Target::V2 => None,
+        }));
+        lost
+    }
     // Games and brightness gestures can open a new transport after
     // discovery. Bind it to the attachment that authorized lighting.
     pub(super) fn catalog_lighting_scope(
@@ -515,6 +524,18 @@ impl Session {
                 .dedicated()
                 .is_some_and(|t| self.live.game_owner(t).is_some())
     }
+    /// A game or a dimming rule covers this output for now.
+    fn covered(&self, out: Output) -> bool {
+        self.in_game(out) || out.dedicated().is_some_and(|t| self.lighting.overriding(t))
+    }
+    /// The outputs `leave_held` skipped that are free again, each only once.
+    pub(super) fn released_lights(&mut self) -> BTreeSet<Output> {
+        let (held, free) = std::mem::take(&mut self.held_lights)
+            .into_iter()
+            .partition(|&out| self.covered(out));
+        self.held_lights = held;
+        free
+    }
     /// A brightness or power rule holds this output. A scene that already
     /// plays there shares it with a brightness rule, except while it's dimmed.
     fn ruled(&self, out: Output, group: &Group, playing: bool) -> bool {
@@ -530,7 +551,7 @@ impl Session {
     }
     /// Lighting that wasn't asked for with a press never takes lights from a
     /// game or a rule. None when nothing is left to do.
-    pub(super) fn leave_held(&self, job: Job, send: &impl Fn(Reply)) -> Option<Job> {
+    pub(super) fn leave_held(&mut self, job: Job, send: &impl Fn(Reply)) -> Option<Job> {
         match job {
             Job::AutoScene(mut group, mut arrivals) => {
                 let playing = self.scene_tokens();
@@ -543,6 +564,9 @@ impl Session {
                     })
                     .collect();
                 if !held.is_empty() {
+                    let covered: Vec<_> =
+                        held.iter().copied().filter(|&t| self.covered(t)).collect();
+                    self.held_lights.extend(covered);
                     group.targets.retain(|out, _| !held.contains(out));
                     group.replacing.retain(|out, _| !held.contains(out));
                     let left: BTreeSet<_> = group.targets.keys().copied().collect();
@@ -562,6 +586,7 @@ impl Session {
                 (!group.targets.is_empty()).then_some(Job::Scene(group, arrivals))
             }
             Job::AutoStop(token, out) if self.in_game(out) => {
+                self.held_lights.insert(out);
                 send(Reply::SceneOutputs(token, BTreeSet::new()));
                 None
             }
@@ -1149,6 +1174,13 @@ mod tests {
             session.leave_held(Job::AutoStop(17, Output::Dock), &send),
             Some(Job::StopScene(17, Some(Output::Dock)))
         ));
+
+        // The mouse is reported once, after the game.
+        assert!(session.released_lights().is_empty());
+        session.games.stop(Output::Mouse);
+        assert_eq!(session.released_lights(), [Output::Mouse].into());
+        assert!(session.released_lights().is_empty());
+        assert!(session.games.begin(Output::Mouse, DONGLE, 7));
 
         // With both in the game, nothing is left to do.
         assert!(session.games.begin(Output::Dock, DOCK, 7));

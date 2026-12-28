@@ -8,7 +8,7 @@ mod playback;
 use crate::{device::effect_data, link::Link, meter, model::*};
 use anyhow::{Context, Result, ensure};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     time::{Duration, Instant},
 };
 
@@ -19,6 +19,13 @@ pub const FRAME: Duration = Duration::from_millis(100);
 /// program asks for; effects without a rate of their own keep `FRAME`.
 pub fn next_frame(start: Instant, end: Instant, frame: Duration, quiet: Duration) -> Instant {
     (start + frame).max(end + quiet)
+}
+
+/// Did somebody else end this lighting? Every check for another controller, a
+/// switched profile or a replaced device says what changed. Any other error is
+/// a failed transfer, for example because the device fell asleep.
+pub(crate) fn displaced(e: &anyhow::Error) -> bool {
+    format!("{e:#}").contains("changed")
 }
 
 /// Wake on the earliest sample after USB is quiet. The two lighting
@@ -313,6 +320,8 @@ pub struct LiveEffects {
     games: BTreeMap<Target, (crate::chroma::Paint, Scene)>,
     scenes: BTreeMap<Target, Scene>,
     previews: BTreeMap<Target, (u64, Scene)>,
+    /// Previews that ended because the device didn't answer.
+    lost: BTreeSet<Target>,
     // Never used to authorize a stored setting. Only shared within one live session.
     checked: Option<(u16, Instant)>,
 }
@@ -606,6 +615,9 @@ impl LiveEffects {
                 self.invalidate();
                 // A disconnected transport may now point to a different device.
                 // Never replay the old lighting scene on a new connection.
+                if !displaced(&e) {
+                    self.lost.extend(self.previews.keys());
+                }
                 self.scenes.clear();
                 self.previews.clear();
                 self.games.clear();
@@ -638,6 +650,9 @@ impl LiveEffects {
                     Ok(count) => changed += count,
                     Err(e) => {
                         if let Some((token, _)) = self.previews.get(&target) {
+                            if !displaced(&e) {
+                                self.lost.insert(target);
+                            }
                             let _ = self.stop_preview(l, Some(*token));
                         } else {
                             let _ = self.stop(l, target);

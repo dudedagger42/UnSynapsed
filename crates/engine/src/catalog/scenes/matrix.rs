@@ -1163,6 +1163,7 @@ mod tests {
         state.borrow_mut().external = true;
         bank.0.get_mut(&out).unwrap().verified = Instant::now() - Duration::from_secs(2);
         assert!(bank.tick().is_err());
+        assert!(bank.take_lost().is_empty(), "another app took the lights");
         assert!(bank.game_owner(out).is_none());
         assert_eq!(state.borrow().writes.len(), writes);
         Ok(())

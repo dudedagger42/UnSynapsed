@@ -1638,8 +1638,14 @@ pub struct Bank(
     BTreeMap<Output, Player>,
     Option<Box<cooler::Cooler>>,
     BTreeMap<u16, dock::Reading>,
+    /// Scenes that ended because the device didn't answer.
+    std::collections::BTreeSet<Output>,
 );
 impl Bank {
+    /// The scenes that ended without anyone asking since the last call.
+    pub fn take_lost(&mut self) -> std::collections::BTreeSet<Output> {
+        std::mem::take(&mut self.3)
+    }
     // Only verified USB ARGB quick animations with unscaled hardware levels
     // can accept an in-place edit. Other scenes retain normal handoff rules.
     pub fn argb_live_levels(&self, edits: &[super::Change]) -> bool {
@@ -2074,6 +2080,9 @@ impl Bank {
         if let Some(l) = self.1.as_mut()
             && let Err(e) = l.frame()
         {
+            if !crate::live_effects::displaced(&e) {
+                self.3.insert(cooler::TARGET);
+            }
             error = Some(e.context("Stopped cooler lighting"));
             restore_failure = l.stop().err();
             self.1 = None;
@@ -2094,6 +2103,9 @@ impl Bank {
                         p.token,
                         p.start.elapsed().as_millis()
                     );
+                }
+                if !crate::live_effects::displaced(&e) {
+                    self.3.insert(*t);
                 }
                 error = Some(e.context(format!("Stopped lighting for {}", t.name())));
                 true

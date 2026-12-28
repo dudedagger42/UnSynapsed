@@ -26,6 +26,10 @@ impl LiveEffects {
     pub fn tokens(&self) -> BTreeMap<Target, u64> {
         self.previews.iter().map(|(&t, (id, _))| (t, *id)).collect()
     }
+    /// The previews that ended without anyone asking since the last call.
+    pub fn take_lost(&mut self) -> BTreeSet<Target> {
+        std::mem::take(&mut self.lost)
+    }
     pub fn stop_preview(&mut self, l: &mut Link, token: Option<u64>) -> Result<()> {
         self.stop_targets(l, token, None)
     }

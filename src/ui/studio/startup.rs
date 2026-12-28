@@ -235,6 +235,7 @@ impl App {
             return;
         }
         self.poll_panels(ctx);
+        self.resume_held();
         self.poll_startup_lighting(ctx);
     }
 
