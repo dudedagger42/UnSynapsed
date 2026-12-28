@@ -227,7 +227,7 @@ impl Editor {
         if let Some(old) = self.loaded.as_deref() {
             return old != self.name.trim() || p.timelines.get(old) != Some(&self.draft);
         }
-        let mut seed = Timeline::default();
+        let mut seed = Editor::blank();
         seed.layers[0].target = self.origin;
         !self.name.trim().is_empty() || self.draft != seed
     }
@@ -322,20 +322,25 @@ impl Editor {
                 }
             }
             let mut layers = !self.hide_layers;
-            if ui.checkbox(&mut layers, tr("EFFECT LAYERS")).changed() {
+            if ui.checkbox(&mut layers, tr("LAYERS")).changed() {
                 self.hide_layers = !layers;
             }
             let mut properties = !self.hide_properties;
             if ui.checkbox(&mut properties, tr("PROPERTIES")).changed() {
                 self.hide_properties = !properties;
             }
+            let mut names = !self.canvas.no_names;
+            if ui.checkbox(&mut names, tr("Device names")).changed() {
+                self.canvas.no_names = !names;
+            }
+            ui.menu_button(tr("Canvas shortcuts"), canvas::shortcuts_panel);
         })
         .response
         .on_hover_text(tr("Saved lighting"));
         let can_save = self.changed(p) && self.validate(p).is_ok();
         let save = text_width(ui, tr("Save"), 14.) + 40.;
         let width = (ui.available_width() - save).clamp(40., 190.);
-        let field = title_field(ui, &mut self.name, "Timeline name", width);
+        let field = title_field(ui, &mut self.name, "Untitled lighting", width);
         if std::mem::take(&mut self.focus_name) {
             field.request_focus();
         }
@@ -460,7 +465,7 @@ impl App {
             }
             Intent::New(target) => {
                 self.studio.load_ambient(None);
-                p.studio.load("", Timeline::default());
+                p.studio.load("", Editor::blank());
                 p.studio.origin = target;
                 p.studio.draft.layers[0].target = target;
             }
@@ -510,7 +515,7 @@ impl App {
                     // Let the user name a new draft or correct a conflicting
                     // rename without abandoning the requested switch or exit.
                     let width = ui.available_width().min(260.);
-                    let field = title_field(ui, &mut state.name, "Timeline name", width);
+                    let field = title_field(ui, &mut state.name, "Untitled lighting", width);
                     let entered = field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
                     if state.loaded.is_none() && !entered && ui.memory(|m| m.focused().is_none()) {
                         field.request_focus();
@@ -808,7 +813,7 @@ mod tests {
                     |ui| app.gamer_room(ui),
                 );
                 // Visible and Opacity are under More options.
-                for name in ["Brightness", "Reset effect", "Everything"] {
+                for name in ["Brightness", "Reset", "Everything"] {
                     let visible = frame.shapes.iter().any(|s| {
                         let Shape::Text(text) = &s.shape else {
                             return false;
@@ -1070,6 +1075,24 @@ mod tests {
         app.studio_switch(Intent::New(None));
         assert_eq!(app.ambient_draft(), &initial);
         assert!(!app.studio_dirty());
+    }
+
+    #[test]
+    fn new_lighting_starts_with_a_bright_wave_and_is_not_an_edit() {
+        let ctx = Context::default();
+        let mut app = App::workspace(&ctx);
+        let bright = |app: &App| {
+            let t = app.ambient_draft();
+            assert_eq!((t.level, t.layers.len()), (80, 1));
+            assert_eq!(t.layers[0].kind, crate::studio::Kind::Wave);
+            assert!(!app.studio_dirty());
+            t.validate().unwrap();
+        };
+        bright(&app);
+        app.desk.prefs.studio.draft.level = 20;
+        assert!(app.studio_dirty());
+        app.studio_switch(Intent::New(None));
+        bright(&app);
     }
 
     #[test]

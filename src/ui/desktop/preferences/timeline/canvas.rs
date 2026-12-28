@@ -12,23 +12,24 @@ type Set = BTreeSet<u16>;
 mod arrange;
 #[cfg(test)]
 mod tests;
-/// Canvas shortcut rows, listed on hover over the toolbar's shortcuts icon.
-const SHORTCUTS: [&str; 11] = [
+/// The canvas behind the devices.
+const FLOOR: Color32 = Color32::from_rgb(13, 14, 16);
+/// Canvas shortcut rows, listed in the lighting menu.
+const SHORTCUTS: [&str; 10] = [
     "Undo — Ctrl+Z · Redo — Ctrl+Shift+Z or Ctrl+Y",
     "Copy — Ctrl+C · Copy all layers — Ctrl+Shift+C",
     "Paste — Ctrl+V · Paste all layers — Ctrl+Shift+V",
     "Duplicate layer — Ctrl+D · Delete layer — Delete",
     "Save — Ctrl+S or Enter · Rename layer — Ctrl+E",
-    "Selector S · Pen P · Paint Bucket B · Move M · Clear Selection C",
-    "Exit Move — Esc · Fit all — Ctrl+Shift+F · Actual size — Ctrl+F",
+    "Select S · Paint P · Fill B · Arrange M · Clear Selection C",
+    "Fit — Ctrl+Shift+F · Actual size — Ctrl+F",
     "Device names — Ctrl+L · Pan — Space + drag · Zoom — Ctrl + wheel",
     "Select lights — drag or Ctrl-click · Shift-drag adds · Alt-drag removes",
-    "Select all or invert — All and Invert above the canvas",
     "Move device — drag the handle",
 ];
 // These shortcuts are handled by egui's COMMAND modifier. Keep the
 // physical Ctrl legends on the keyboard drawings unchanged.
-fn shortcut_label(text: &str) -> String {
+pub(super) fn shortcut_label(text: &str) -> String {
     if cfg!(target_os = "macos") {
         text.replace("Ctrl", "Cmd")
             .replace("Strg", "Cmd")
@@ -38,10 +39,8 @@ fn shortcut_label(text: &str) -> String {
     }
 }
 
-fn shortcuts_panel(ui: &mut Ui) {
+pub(super) fn shortcuts_panel(ui: &mut Ui) {
     ui.set_max_width(380.);
-    ui.label(RichText::new(tr("Canvas shortcuts")).strong());
-    ui.separator();
     for row in SHORTCUTS {
         ui.label(shortcut_label(tr(row)));
     }
@@ -77,7 +76,7 @@ fn canvas_menu(response: &Response, can_paste: bool) -> Option<CanvasAction> {
             action = Some(CanvasAction::Paste);
         }
         if ui
-            .button(tr("Move"))
+            .button(tr("Arrange"))
             .on_hover_text(tr(
                 "Make all devices repositionable. Press ESC to exit this mode.",
             ))
@@ -170,10 +169,11 @@ pub(super) struct Canvas {
     zoom: f32,
     pan: Vec2,
     fit: f32,
-    hand: bool,
     pub(super) center: bool,
     drawing: Option<StrokeState>,
-    no_names: bool,
+    pub(super) no_names: bool,
+    /// Add device in the toolbar chose this one.
+    pub(super) added: Option<Output>,
     single_preview: bool,
     placement: Option<Output>,
     pub(super) rename: bool,
@@ -321,7 +321,7 @@ impl Canvas {
             self.tool = Tool::Select;
         }
         if key(both, Key::F) {
-            self.reset_view();
+            self.fit_all();
         } else if key(ctrl, Key::F) {
             self.reset_view();
             self.zoom = 1.;
@@ -358,7 +358,6 @@ impl Canvas {
         ] {
             if key(Modifiers::NONE, k) {
                 self.tool = tool;
-                self.hand = false;
             }
         }
         if key(both, Key::C) {
@@ -431,7 +430,6 @@ impl Canvas {
             CanvasAction::Paste => self.paste(t, active, Some(b.target), false),
             CanvasAction::Move => {
                 self.tool = Tool::Move;
-                self.hand = false;
             }
             CanvasAction::Reset => {
                 t.layers[active].reset();
@@ -469,87 +467,87 @@ impl Canvas {
         self.single_preview = false;
     }
 
-    pub(super) fn choose(&mut self, ui: &mut Ui, l: &mut Layer, zones: &Zones) -> Option<Output> {
+    /// Fit the device, or all of them, to the canvas again.
+    fn fit_all(&mut self) {
+        self.reset_view();
+        self.show_all();
+    }
+
+    /// Limit the effect to one device. Lights has quicker buttons for that.
+    pub(super) fn choose(&mut self, ui: &mut Ui, l: &mut Layer, zones: &Zones) {
         // One effect can also play on several devices.
         let old = l.parts.is_empty().then_some(l.target);
         let mut next = old;
-        {
-            // A combo can expand after egui wraps only its label. Reserve
-            // the whole selector so it cannot widen the workspace.
-            let label = text_width(ui, tr("Device"), 14.) + ui.spacing().item_spacing.x + 6.;
-            let width = (ui.available_width() - label).clamp(80., 230.);
-            let row = label + width;
-            ui.allocate_ui_with_layout(
-                vec2(row, ui.spacing().interact_size.y),
-                eframe::egui::Layout::left_to_right(Align::Center),
-                |ui| {
-                    ui.label(tr("Device"));
-                    ComboBox::from_id_salt("layer-output")
-                        .width(width)
-                        .truncate()
-                        .selected_text(match old {
-                            Some(t) => t.map_or(tr("All devices"), output_name).to_owned(),
-                            None => trf!("Devices: {0}", l.parts.len()),
-                        })
-                        .show_ui(ui, |ui| {
-                            if ui
-                                .selectable_value(&mut next, Some(None), tr("All devices"))
-                                .clicked()
-                            {
-                                self.show_all();
-                            }
-                            for &t in zones.keys() {
-                                ui.selectable_value(&mut next, Some(Some(t)), output_name(t));
-                            }
-                        });
-                },
-            );
-            crate::ui::style::editable_menu(ui, tr("Design offline"), |ui| {
-                ui.add(
-                    TextEdit::singleline(&mut self.search)
-                        .hint_text(tr("Find a lighting layout"))
-                        .desired_width(250.),
-                );
-                let filter = self.search.trim().to_lowercase();
-                let mut models = layout::design::models()
-                    .map(Output::model)
-                    .filter(|t| {
-                        !zones.contains_key(t)
-                            && (output_name(*t).to_lowercase().contains(&filter)
-                                || t.name().to_lowercase().contains(&filter))
-                            && (matches!(t, Output::Mouse | Output::Dock)
-                                || layout::design::variants(model(*t))
-                                    .any(|(_, m)| m.individual_lights()))
-                    })
-                    .collect::<Vec<_>>();
-                models.sort_by_key(|t| output_name(*t));
-                ScrollArea::vertical().max_height(300.).show(ui, |ui| {
-                    if models.is_empty() {
-                        ui.weak(tr("No matching layouts"));
+        // A combo can expand after egui wraps only its label. Reserve the
+        // whole selector so it cannot widen the workspace.
+        let label = text_width(ui, tr("Device"), 14.) + ui.spacing().item_spacing.x + 6.;
+        let width = (ui.available_width() - label).clamp(80., 230.);
+        ui.horizontal(|ui| {
+            ui.label(tr("Device"));
+            ComboBox::from_id_salt("layer-output")
+                .width(width)
+                .truncate()
+                .selected_text(match old {
+                    Some(t) => t.map_or(tr("All devices"), output_name).to_owned(),
+                    None => trf!("Devices: {0}", l.parts.len()),
+                })
+                .show_ui(ui, |ui| {
+                    if ui
+                        .selectable_value(&mut next, Some(None), tr("All devices"))
+                        .clicked()
+                    {
+                        self.show_all();
                     }
-                    for t in models {
-                        if ui
-                            .selectable_value(&mut next, Some(Some(t)), output_name(t))
-                            .clicked()
-                        {
-                            self.search.clear();
-                            ui.close();
-                        }
+                    for &t in zones.keys() {
+                        ui.selectable_value(&mut next, Some(Some(t)), output_name(t));
                     }
                 });
-            });
-            if let Some(target) = next.filter(|_| next != old) {
-                self.show_all();
-                l.target = target;
-                l.mask.clear();
-                l.pixels = None;
-                l.parts.clear();
-            }
-        }
-        if l.targets().next().is_none() && self.current.is_some_and(|t| !zones.contains_key(&t)) {
+        });
+        if let Some(target) = next.filter(|_| next != old) {
             self.show_all();
+            l.target = target;
+            l.mask.clear();
+            l.pixels = None;
+            l.parts.clear();
         }
-        self.locate(l, zones)
+    }
+
+    /// Design for a device that isn't connected.
+    fn add_device(&mut self, ui: &mut Ui, layer: &[Output], zones: &Zones) {
+        crate::ui::style::editable_menu(ui, tr("Add device"), |ui| {
+            ui.set_width(270.);
+            ui.add(
+                TextEdit::singleline(&mut self.search)
+                    .hint_text(tr("Design for a device you don't have here"))
+                    .desired_width(250.),
+            );
+            let filter = self.search.trim().to_lowercase();
+            let mut models = layout::design::models()
+                .map(Output::model)
+                .filter(|t| {
+                    !zones.contains_key(t)
+                        && !layer.contains(t)
+                        && (output_name(*t).to_lowercase().contains(&filter)
+                            || t.name().to_lowercase().contains(&filter))
+                        && (matches!(t, Output::Mouse | Output::Dock)
+                            || layout::design::variants(model(*t))
+                                .any(|(_, m)| m.individual_lights()))
+                })
+                .collect::<Vec<_>>();
+            models.sort_by_key(|t| output_name(*t));
+            ScrollArea::vertical().max_height(300.).show(ui, |ui| {
+                if models.is_empty() {
+                    ui.weak(tr("No matching devices"));
+                }
+                for t in models {
+                    if ui.selectable_label(false, output_name(t)).clicked() {
+                        self.added = Some(t);
+                        self.search.clear();
+                        ui.close();
+                    }
+                }
+            });
+        });
     }
 
     /// Resolve which device the canvas shows without drawing anything, so the
@@ -596,26 +594,25 @@ impl Canvas {
     }
 
     pub(super) fn tools(&mut self, ui: &mut Ui, layer: &[Output], zones: &Zones) {
-        let all_devices = zones.len() > 1;
-        for (tool, name, tip) in [
+        let tools = [
             (
                 Tool::Select,
-                tr("Selector"),
+                tr("Select"),
                 tr("S · Drag a box or Ctrl-click individual lights"),
             ),
             (
                 Tool::Pen,
-                tr("Pen"),
+                tr("Paint"),
                 tr("P · Draw onto lights. Alt-drag to erase"),
             ),
             (
                 Tool::Bucket,
-                tr("Paint Bucket"),
+                tr("Fill"),
                 tr("B · Fill the highlighted group"),
             ),
             (
                 Tool::Move,
-                tr("Move"),
+                tr("Arrange"),
                 tr("M · Arrange devices to direct traveling effects"),
             ),
             (
@@ -623,78 +620,120 @@ impl Canvas {
                 tr("Clear Selection"),
                 tr("C · Remove the applied effect from selected lights"),
             ),
-        ] {
-            if ui
-                .selectable_label(!self.hand && self.tool == tool, name)
-                .on_hover_text(shortcut_label(tip))
-                .clicked()
-            {
-                self.tool = tool;
-                self.hand = false;
-            }
-        }
-        if all_devices && self.tool == Tool::Select {
-            let current = self.current.filter(|_| self.single_preview);
-            let mut view = current;
-            ComboBox::from_id_salt("canvas-view")
-                .width(140.)
-                .truncate()
-                .selected_text(view.map_or(tr("All devices"), output_name))
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut view, None, tr("All devices"));
-                    let extra = layer.iter().copied().filter(|t| !zones.contains_key(t));
-                    for t in zones.keys().copied().chain(extra) {
-                        ui.selectable_value(&mut view, Some(t), output_name(t));
-                    }
-                })
-                .response
-                .on_hover_text(tr("Show on canvas"));
-            if view != current {
-                match view {
-                    Some(target) => self.focus_target(target),
-                    None => self.show_all(),
+        ];
+        // The last one has a key and a place in the right-click menu. It only
+        // shows here while it's on.
+        let clearing = self.tool == Tool::Clear;
+        let tools = tools
+            .into_iter()
+            .filter(move |t| t.0 != Tool::Clear || clearing);
+        let padding = ui.spacing().button_padding.x * 2. + ui.spacing().item_spacing.x;
+        let button = |ui: &Ui, name: &str| text_width(ui, name, 14.) + padding;
+        let left: f32 = tools.clone().map(|t| button(ui, t.1)).sum();
+        let right = [tr("Add device"), tr("Fit"), "−", "+"]
+            .map(|name| button(ui, name))
+            .iter()
+            .sum::<f32>()
+            + 52.;
+        let one_row = left + right + 8. < ui.available_width();
+        let row = |ui: &mut Ui| {
+            for (tool, name, tip) in tools {
+                if ui
+                    .selectable_label(self.tool == tool, name)
+                    .on_hover_text(shortcut_label(tip))
+                    .clicked()
+                {
+                    self.tool = tool;
                 }
             }
-        }
-        if self.tool != Tool::Move && !self.overview_visible(all_devices) {
-            let zoom = if self.zoom > 0. {
-                self.zoom
+            if !self.notice.is_empty() {
+                // It leaves the room the buttons need.
+                let room = ui.available_width() - if one_row { right } else { 0. };
+                let text = RichText::new(notice(&self.notice)).size(12.5).color(SOFT);
+                if room > 60. {
+                    let hint = Label::new(text).truncate().sense(Sense::click());
+                    let size = vec2(room.min(220.), ui.spacing().interact_size.y);
+                    if ui.add_sized(size, hint).clicked() {
+                        self.notice.clear();
+                    }
+                }
+            }
+            if one_row {
+                ui.with_layout(eframe::egui::Layout::right_to_left(Align::Center), |ui| {
+                    self.view_bar(ui, [4, 3, 2, 1, 0], layer, zones);
+                });
             } else {
-                self.fit.max(0.1)
-            };
-            let steps = [0.1, 0.25, 0.5, 1., 2., 3., 4.];
-            if small(ui, "−").clicked() {
-                self.zoom = steps
-                    .into_iter()
-                    .rev()
-                    .find(|&s| s < zoom - 0.001)
-                    .unwrap_or(0.1);
+                self.view_bar(ui, [0, 1, 2, 3, 4], layer, zones);
             }
-            if ui
-                .small_button(format!("{:.0}%", zoom * 100.))
-                .on_hover_text(shortcut_label(tr("Actual size · Ctrl + F")))
-                .clicked()
-            {
-                self.reset_view();
-                self.zoom = 1.;
-            }
-            if small(ui, "+").clicked() {
-                self.zoom = steps.into_iter().find(|&s| s > zoom + 0.001).unwrap_or(4.);
-            }
-            if small(ui, tr("Fit all"))
-                .on_hover_text(shortcut_label(tr("Fit to canvas · Ctrl + Shift + F")))
-                .clicked()
-            {
-                self.reset_view();
-            }
-            ui.toggle_value(&mut self.hand, tr("Pan"))
-                .on_hover_text(shortcut_label(tr(
-                    "Space + drag to pan · Ctrl + wheel to zoom",
-                )));
+        };
+        if one_row {
+            ui.horizontal(row);
+        } else {
+            ui.horizontal_wrapped(row);
         }
-        small(ui, "?").on_hover_ui(shortcuts_panel);
-        if !self.notice.is_empty() && ui.small_button(notice(&self.notice)).clicked() {
-            self.notice.clear();
+    }
+
+    /// Add device, the zoom and Fit, in this order.
+    fn view_bar(&mut self, ui: &mut Ui, order: [u8; 5], layer: &[Output], zones: &Zones) {
+        let all_devices = zones.len() > 1;
+        let overview = self.overview_visible(all_devices);
+        let zoomable = self.tool != Tool::Move;
+        let zoom = if overview || !zoomable {
+            1.
+        } else if self.zoom > 0. {
+            self.zoom
+        } else {
+            self.fit.max(0.1)
+        };
+        let steps = [0.1, 0.25, 0.5, 1., 2., 3., 4.];
+        for item in order {
+            match item {
+                0 => self.add_device(ui, layer, zones),
+                1 => {
+                    let less = ui.add_enabled(zoomable && !overview, Button::new("−"));
+                    if less.clicked() {
+                        // Out of one device, there are all of them.
+                        if all_devices && self.tool == Tool::Select && zoom <= self.fit + 0.001 {
+                            self.fit_all();
+                        } else {
+                            let mut steps = steps.into_iter().rev();
+                            self.zoom = steps.find(|&s| s < zoom - 0.001).unwrap_or(0.1);
+                        }
+                    }
+                }
+                2 => {
+                    let text = RichText::new(format!("{:.0}%", zoom * 100.))
+                        .size(13.)
+                        .color(SOFT);
+                    let actual = ui
+                        .add(Label::new(text).sense(Sense::click()))
+                        .on_hover_text(shortcut_label(tr("Actual size · Ctrl + F")));
+                    if actual.clicked() && zoomable && !overview {
+                        self.reset_view();
+                        self.zoom = 1.;
+                    }
+                }
+                3 => {
+                    if ui.add_enabled(zoomable, Button::new("+")).clicked() {
+                        match self.current.filter(|_| overview) {
+                            Some(target) => self.focus_target(target),
+                            None => {
+                                let mut steps = steps.into_iter();
+                                self.zoom = steps.find(|&s| s > zoom + 0.001).unwrap_or(4.);
+                            }
+                        }
+                    }
+                }
+                _ => {
+                    if ui
+                        .button(tr("Fit"))
+                        .on_hover_text(shortcut_label(tr("Fit to canvas · Ctrl + Shift + F")))
+                        .clicked()
+                    {
+                        self.fit_all();
+                    }
+                }
+            }
         }
     }
 }
@@ -1129,18 +1168,11 @@ impl Canvas {
         if origins.is_empty() {
             return;
         }
-        ui.horizontal_wrapped(|ui| {
-            let mut show = !self.no_names;
-            if ui.checkbox(&mut show, tr("Device names")).changed() {
-                self.no_names = !show;
-            }
-            ui.weak(tr("All devices"));
-        });
         let n = origins.len();
         let h = self.display_height(ui);
         self.drawn_preview_height = Some(h);
         let (r, room) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::hover());
-        ui.painter().rect_filled(r, 5, Color32::from_gray(11));
+        ui.painter().rect_filled(r, 8, FLOOR);
         let mut landing = None;
         let cols = n.min(4);
         let rows = n.div_ceil(cols);
@@ -1306,9 +1338,9 @@ impl Canvas {
         let (frame, response) = ui.allocate_exact_size(vec2(w, h), Sense::click_and_drag());
         let menu_action = canvas_menu(&response, !self.clipboard.is_empty());
         let p = ui.painter_at(frame);
-        p.rect_filled(frame, 2, Color32::from_gray(45));
-        let panning = self.hand
-            || ui.input(|i| i.key_down(Key::Space)) && ui.ctx().memory(|m| m.focused().is_none());
+        p.rect_filled(frame, 8, FLOOR);
+        let panning =
+            ui.input(|i| i.key_down(Key::Space)) && ui.ctx().memory(|m| m.focused().is_none());
         let base = b.layout.design_size.max(1) as f32 / 4096.;
         self.fit = (((w - 34.) / size.x).min((h - 30.) / size.y) / base).clamp(0.1, 4.);
         let mut zoom = if self.zoom > 0. { self.zoom } else { self.fit };
@@ -1875,8 +1907,7 @@ impl Editor {
     /// Where the effect plays. These buttons are the only way a selection
     /// reaches it.
     pub(super) fn coverage(&mut self, ui: &mut Ui, zones: &Zones, maps: &Maps) {
-        self.canvas
-            .choose(ui, &mut self.draft.layers[self.selected], zones);
+        self.canvas.locate(&self.draft.layers[self.selected], zones);
         let l = &self.draft.layers[self.selected];
         let several = !l.parts.is_empty();
         let own = l
@@ -1963,6 +1994,24 @@ impl Editor {
             }
         });
     }
+    /// Try the selected effect on a device that isn't connected. Connected
+    /// devices keep theirs.
+    pub(super) fn design_for(&mut self, target: Output, zones: &Zones) {
+        let l = &mut self.draft.layers[self.selected];
+        let free = zones.is_empty() && l.targets().next().is_none();
+        let mut copy = l.clone();
+        copy.select_all();
+        copy.target = Some(target);
+        if free {
+            *l = copy;
+        } else if self.draft.layers.len() < 32 {
+            self.draft.layers.insert(self.selected, copy);
+        } else {
+            return;
+        }
+        self.canvas.picks = None;
+        self.canvas.fit_all();
+    }
     pub(super) fn canvas(&mut self, ui: &mut Ui, zones: &Zones, maps: &Maps, battery: Option<u8>) {
         self.stage(ui, zones, maps, battery);
         if let Some((target, light, op)) = self.canvas.tapped.take() {
@@ -1981,10 +2030,18 @@ impl Editor {
         let target = c.locate(&self.draft.layers[self.selected], zones);
         c.drawn_preview_height = None;
         if target.is_none() && zones.is_empty() {
-            caption(
-                ui,
-                tr("Use Design offline to choose a lighting layout, or connect a device."),
+            let size = vec2(ui.available_width(), c.display_height(ui));
+            c.drawn_preview_height = Some(size.y);
+            let (frame, _) = ui.allocate_exact_size(size, Sense::hover());
+            let p = ui.painter_at(frame);
+            p.rect_filled(frame, 8, FLOOR);
+            let text = p.layout(
+                tr("Connect a device, or use Add device to design without one.").into(),
+                FontId::proportional(15.),
+                SOFT,
+                (frame.width() - 24.).max(1.),
             );
+            p.galley(frame.center() - text.size() * 0.5, text, SOFT);
             return;
         }
         let overview = c.overview_visible(zones.len() > 1);

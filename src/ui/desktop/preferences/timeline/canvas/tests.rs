@@ -913,20 +913,37 @@ fn quick_selections_follow_the_single_device_visible_on_the_canvas() {
 }
 
 #[test]
-fn canvas_tools_use_synapse_labels_and_clear_selection_removes_lights() {
+fn a_device_that_is_not_here_gets_its_own_copy_and_zoom_reaches_every_device() {
+    let (here, away) = (Output::Product(619), Output::Product(0x0226));
+    let mut e = Editor::default();
+    let first = e.draft.layers[0].clone();
+    // Without any device, the effect itself moves there.
+    e.design_for(away, &Zones::new());
+    assert_eq!(e.draft.layers.len(), 1);
+    assert_eq!(e.draft.layers[0].target, Some(away));
+    e.draft.validate().unwrap();
+    // A connected device keeps what it plays.
+    e.draft.layers = vec![first.clone()];
+    let zones = Zones::from([(here, vec![(5, "Backlight")]), (Output::Mouse, vec![])]);
+    e.design_for(away, &zones);
+    assert_eq!(e.draft.layers.len(), 2);
+    assert_eq!(e.draft.layers[0].target, Some(away));
+    assert_eq!(e.draft.layers[1], first);
+    // One device in view: Fit shows all of them again.
+    e.canvas.focus_target(here);
+    assert!(!e.canvas.overview_visible(true));
+    e.canvas.fit_all();
+    assert!(e.canvas.overview_visible(true));
+}
+
+#[test]
+fn canvas_tools_have_short_names_and_clear_selection_removes_lights() {
     let ctx = Context::default();
     let mut e = keyboard();
     let plain = Modifiers::NONE;
     run(&ctx, &mut e, vec![], plain);
     let frame = run(&ctx, &mut e, vec![], plain);
-    for name in [
-        "Selector",
-        "Pen",
-        "Paint Bucket",
-        "Move",
-        "Clear Selection",
-        "Fit all",
-    ] {
+    for name in ["Select", "Paint", "Fill", "Arrange", "Add device", "Fit"] {
         let _ = label(&frame, name);
     }
     let w = label(&frame, "W");
@@ -953,17 +970,16 @@ fn canvas_tools_use_synapse_labels_and_clear_selection_removes_lights() {
 }
 
 #[test]
-fn canvas_shortcuts_icon_shows_shortcuts_on_hover() {
+fn the_lighting_menu_lists_the_canvas_shortcuts() {
     let ctx = Context::default();
-    ctx.global_style_mut(|s| s.interaction.tooltip_delay = 0.);
     let mut e = keyboard();
     let plain = Modifiers::NONE;
     run(&ctx, &mut e, vec![], plain);
     let frame = run(&ctx, &mut e, vec![], plain);
-    let icon = label(&frame, "?");
-    run(&ctx, &mut e, vec![Event::PointerMoved(icon)], plain);
+    click(&ctx, &mut e, label(&frame, "☰"), plain);
+    press(&ctx, &mut e, "Canvas shortcuts");
+    run(&ctx, &mut e, vec![], plain);
     let frame = run(&ctx, &mut e, vec![], plain);
-    let _ = label(&frame, "Canvas shortcuts");
     for row in SHORTCUTS {
         let _ = label(&frame, &shortcut_label(row));
     }
@@ -981,14 +997,14 @@ fn right_click_canvas_opens_synapse_menu_and_move_mode_exits_on_escape() {
     for name in [
         "Copy Selected Effect",
         "Paste",
-        "Move",
+        "Arrange",
         "Reset to Default",
         "Clear Selection",
         "Refresh",
     ] {
         let _ = label(&frame, name);
     }
-    let item = label_last(&frame, "Move");
+    let item = label_last(&frame, "Arrange");
     click(&ctx, &mut e, item, plain);
     assert_eq!(e.canvas.tool, Tool::Move);
     run(&ctx, &mut e, vec![key(Key::Escape, plain)], plain);

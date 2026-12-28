@@ -472,7 +472,6 @@ enum RoomTab {
     Ambient,
 }
 
-#[derive(Default)]
 pub(super) struct State {
     backup: backup::Panel,
     room_tab: RoomTab,
@@ -492,6 +491,29 @@ pub(super) struct State {
     startup_name: Option<String>,
     studio: timeline::Editor,
     skipped: std::collections::BTreeSet<&'static str>,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            backup: Default::default(),
+            room_tab: Default::default(),
+            quick_light: Default::default(),
+            quick_name: Default::default(),
+            data: Default::default(),
+            accent_edited: false,
+            api_suspended: None,
+            #[cfg(test)]
+            test_file: None,
+            launch: None,
+            light: Default::default(),
+            name: Default::default(),
+            delete: false,
+            startup_name: None,
+            studio: timeline::Editor::fresh(),
+            skipped: Default::default(),
+        }
+    }
 }
 
 impl State {
@@ -4198,7 +4220,9 @@ mod tests {
                 .shapes
                 .iter()
                 .find_map(|shape| match &shape.shape {
-                    Shape::Rect(rect) if rect.fill == Color32::from_gray(45) => Some(rect.rect),
+                    Shape::Rect(rect) if rect.fill == Color32::from_rgb(13, 14, 16) => {
+                        Some(rect.rect)
+                    }
                     _ => None,
                 })
                 .expect("the canvas background renders")
@@ -4214,17 +4238,17 @@ mod tests {
         }
         // Devices, layers and effects on the left, the effect on the right.
         let mut above = 0.;
-        for label in ["DEVICES", "EFFECT LAYERS", "ADD EFFECT"] {
+        for label in ["DEVICES", "LAYERS", "ADD EFFECT"] {
             let title = one(&frame, label);
             assert!(title.right() < stage.left(), "{label}");
             assert!(title.top() > above, "{label}");
             above = title.top();
         }
-        for label in ["LIGHTS", "Everything", "Reset effect", "More options"] {
+        for label in ["LIGHTS", "Everything", "Reset", "COLOR", "MOTION"] {
             let title = text_rects(&frame, label).pop().expect(label);
             assert!(title.left() > stage.right(), "{label}");
         }
-        assert!(text_rects(&frame, "Selector")[0].bottom() < stage.top());
+        assert!(text_rects(&frame, "Select")[0].bottom() < stage.top());
         // The timeline waits in the menu, and its switch is remembered.
         for label in ["TIMELINE", "Play preview", "Pause preview", "Rewind"] {
             assert!(text_rects(&frame, label).is_empty(), "{label}");
@@ -4243,12 +4267,7 @@ mod tests {
         };
         let draft = app.studio_dirty();
         let menu = click(&mut app, one(&frame, "☰").center());
-        for label in [
-            "New lighting",
-            "Save as copy",
-            "EFFECT LAYERS",
-            "PROPERTIES",
-        ] {
+        for label in ["New lighting", "Save as copy", "LAYERS", "PROPERTIES"] {
             assert!(!text_rects(&menu, label).is_empty(), "{label}");
         }
         let shown = click(&mut app, one(&menu, "Timeline").center());
@@ -4320,12 +4339,12 @@ mod tests {
         let mut app = App::workspace(&ctx);
         let size = vec2(920., 630.);
         let open = studio_room_frame(&mut app, &ctx, size, vec![]);
-        for label in ["Reset effect", "EFFECT LAYERS", "Save", "Apply"] {
+        for label in ["Reset", "LAYERS", "Save", "Apply"] {
             assert_eq!(text_rects(&open, label).len(), 1, "{label}");
         }
         app.desk.prefs.studio.hide_side_panels_for_test();
         let closed = studio_room_frame(&mut app, &ctx, size, vec![]);
-        for label in ["Reset effect", "EFFECT LAYERS"] {
+        for label in ["Reset", "LAYERS"] {
             assert!(text_rects(&closed, label).is_empty(), "{label}");
         }
         for label in ["Save", "Apply"] {

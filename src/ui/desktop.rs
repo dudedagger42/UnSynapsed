@@ -2045,7 +2045,7 @@ mod tests {
                 );
             }
             for (draw, source) in [
-                (App::gamer_room as fn(&mut App, &mut Ui), "EFFECT LAYERS"),
+                (App::gamer_room as fn(&mut App, &mut Ui), "LAYERS"),
                 (App::wifi_lights, "Wi-Fi lights"),
                 (App::lighting_scenes, "Lighting scenes"),
                 (App::startup_lighting_page, "Startup lighting"),
@@ -2070,18 +2070,17 @@ mod tests {
             }
             if language == Language::Japanese {
                 for source in [
-                    "Add Group",
+                    "Add device",
                     "Higher values smooth color changes over a longer time.",
                     "Ambient Awareness",
                     "Blend",
                     "Edit region",
-                    "Fit all",
-                    "More effects",
+                    "Arrange",
                     "PLAYBACK",
                     "Presets",
                     "Properties",
                     "Region",
-                    "Trash",
+                    "Untitled lighting",
                     "WI-FI LIGHTS",
                     "LIGHTING SCENES",
                     "SYNC LIGHTING",
