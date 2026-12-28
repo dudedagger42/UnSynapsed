@@ -731,7 +731,8 @@ mod tests {
                     },
                     |ui| app.gamer_room(ui),
                 );
-                for name in ["Brightness", "Opacity", "Visible"] {
+                // Visible and Opacity are under More options.
+                for name in ["Brightness", "Reset effect", "Everything"] {
                     let visible = frame.shapes.iter().any(|s| {
                         let Shape::Text(text) = &s.shape else {
                             return false;

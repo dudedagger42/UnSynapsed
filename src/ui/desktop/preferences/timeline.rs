@@ -200,8 +200,7 @@ fn grip_line(ui: &Ui, r: Rect, handle: &Response) {
 }
 
 /// The COLOR section of the right column (title, stops editor and the
-/// Ambient eyedropper). Split out so narrow windows can draw it after the
-/// core properties, keeping Visible and Opacity above the fold.
+/// Ambient eyedropper).
 fn color_section(
     ui: &mut Ui,
     l: &mut Layer,

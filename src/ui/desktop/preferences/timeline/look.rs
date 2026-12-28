@@ -230,7 +230,7 @@ impl Editor {
             None => (top.right(), 0.),
         };
         let title = top.with_max_x((edge - GAP).max(top.left() + 40.));
-        let two_rows = title.width() < 640.;
+        let two_rows = title.width() < 720.;
         let auto = power.filter(|_| !Power::roomy(top)).map(|power| power.auto);
         let mut original = None;
         child(ui, title, "studio-top").horizontal_centered(|ui| {
