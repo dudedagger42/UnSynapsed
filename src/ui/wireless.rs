@@ -684,7 +684,7 @@ impl App {
                             paired_device_thumbnail(ui, &mut self.photos, &self.artwork, device.pid);
                         }
                         if d.highlight.is_some_and(|(_, pid)| pid == device.pid) {
-                            ui.label(RichText::new(label).strong().color(GREEN));
+                            ui.label(RichText::new(label).strong().color(accent()));
                         } else {
                             ui.label(label);
                         }

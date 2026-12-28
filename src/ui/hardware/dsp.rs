@@ -329,10 +329,10 @@ fn graph(ui: &mut Ui, c: &mut Curve, index: &mut usize) {
             pos2(x, y_at(sum as f32))
         })
         .collect();
-    painter.add(egui::Shape::line(coords, Stroke::new(1.6, GREEN)));
+    painter.add(egui::Shape::line(coords, Stroke::new(1.6, accent())));
     for (i, b) in c.bands.iter().enumerate() {
         let pos = point(*b);
-        let color = if b.on { GREEN } else { EDGE };
+        let color = if b.on { accent() } else { EDGE };
         if i == *index || hover == Some(i) {
             painter.circle_stroke(pos, 11., Stroke::new(1.2, INK));
         }

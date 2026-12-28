@@ -132,7 +132,7 @@ impl Editor {
                                 ui.allocate_exact_size(Vec2::splat(52.), Sense::click());
                             draw(ui, r.shrink(2.), &s.pixels, 100, 0.);
                             let stroke = if j == i {
-                                GREEN
+                                accent()
                             } else if resp.hovered() {
                                 Color32::WHITE
                             } else {

@@ -127,7 +127,7 @@ pub(super) fn modes(ui: &mut Ui, part: Part, v: &mut Setting) {
         );
     }
     let line = (0..count).map(|i| point(i, v.curve[i])).collect::<Vec<_>>();
-    draw.add(Shape::line(line.clone(), Stroke::new(2., GREEN)));
+    draw.add(Shape::line(line.clone(), Stroke::new(2., accent())));
     for (i, pt) in line.iter().enumerate() {
         draw.circle_filled(
             *pt,
@@ -135,7 +135,7 @@ pub(super) fn modes(ui: &mut Ui, part: Part, v: &mut Setting) {
             if highlight == Some(i) {
                 Color32::WHITE
             } else {
-                GREEN
+                accent()
             },
         );
         draw.text(

@@ -634,7 +634,7 @@ impl App {
                 let buttons = self.saved_shortcut_buttons(p, link.chord);
                 ui.horizontal_wrapped(|ui| {
                     ui.label(tr("Shortcut"));
-                    ui.label(RichText::new(link.chord.label()).color(GREEN));
+                    ui.label(RichText::new(link.chord.label()).color(accent()));
                     if !buttons.is_empty() {
                         caption(ui, trf!("Saved buttons · {0}", buttons.join(", ")));
                     }
@@ -654,7 +654,7 @@ impl App {
             } else if !assigned {
                 ui.add_space(8.);
                 let label = if has_shortcut { tr("No button assignments found.") } else { tr("Button assignment required") };
-                ui.label(RichText::new(label).strong().color(GREEN));
+                ui.label(RichText::new(label).strong().color(accent()));
                 caption(ui, trf!("Select a mouse button in {0}, choose {1} from the action list, and save the assignment.", tr("Customize"), tr("On-the-fly Sensitivity")));
             }
         });
@@ -820,7 +820,7 @@ impl App {
             ui.label(
                 RichText::new(crate::i18n::uppercase(tr("Sensitivity Clutch")))
                     .size(15.)
-                    .color(GREEN),
+                    .color(accent()),
             );
             crate::ui::style::FeatureDisclosure::UNOFFICIAL_SOFTWARE_BETA.show(ui);
             let (rect, _) = ui.allocate_exact_size(vec2(16., 16.), Sense::hover());
@@ -909,7 +909,7 @@ impl App {
             let buttons = self.saved_shortcut_buttons(p, chord);
             if buttons.is_empty() {
                 let label = if selected.is_some() { tr("No button assignments found.") } else { tr("Button assignment required") };
-                ui.label(RichText::new(label).strong().color(GREEN));
+                ui.label(RichText::new(label).strong().color(accent()));
                 if selected.is_some() {
                     caption(ui, trf!("Select a mouse button in {0}, choose {1} from the action list, and save the assignment.", tr("Customize"), tr("DPI clutch")));
                 } else {
@@ -1347,7 +1347,7 @@ impl App {
             return binding;
         }
         if let Some(l) = &self.shortcuts.inline.link {
-            ui.colored_label(GREEN, self.shortcut_title(&l.action));
+            ui.colored_label(accent(), self.shortcut_title(&l.action));
             #[cfg(target_os = "linux")]
             if crate::hotkeys::wayland::session()
                 && !self.shortcuts.inline.waiting_for_button
@@ -1578,11 +1578,11 @@ impl App {
             match layout(&seq.steps) {
                 Ok(Layout::Sequence) => {
                     *method = Playback::Once;
-                    ui.colored_label(GREEN, tr("One command per press"));
+                    ui.colored_label(accent(), tr("One command per press"));
                 }
                 Ok(Layout::Phased) => {
                     *method = Playback::Once;
-                    ui.colored_label(GREEN, tr("Press, hold and release"));
+                    ui.colored_label(accent(), tr("Press, hold and release"));
                     if !can_hold {
                         caption(ui, tr("Choose a control that can be held."));
                         return None;

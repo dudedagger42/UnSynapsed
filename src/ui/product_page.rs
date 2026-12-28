@@ -889,7 +889,7 @@ impl App {
                 .width(256.)
                 .selected_text(
                     RichText::new(crate::i18n::uppercase(tr(tabs[self.product.section])))
-                        .color(GREEN),
+                        .color(accent()),
                 )
                 .show_ui(&mut menu, |ui| {
                     for (i, &t) in visible.iter().enumerate() {
@@ -949,7 +949,7 @@ impl App {
             ("product-overview", p.pid),
         );
         let ink = if self.product.section == overview || info.hovered() {
-            GREEN
+            accent()
         } else {
             INK
         };
@@ -1942,7 +1942,7 @@ impl App {
             } else if !enabled {
                 EDGE
             } else if highlight || hover {
-                GREEN
+                accent()
             } else {
                 INK
             };
@@ -1954,7 +1954,7 @@ impl App {
                         if blocked {
                             Color32::from_rgb(85, 25, 25)
                         } else if highlight {
-                            SELECTED
+                            accent_fill()
                         } else {
                             PANEL
                         },
@@ -1966,7 +1966,7 @@ impl App {
                         if blocked {
                             Color32::LIGHT_RED
                         } else if hover {
-                            GREEN
+                            accent()
                         } else {
                             EDGE
                         },
@@ -1989,7 +1989,7 @@ impl App {
                     let ink = if !enabled {
                         Color32::from_gray(47)
                     } else if hover {
-                        GREEN
+                        accent()
                     } else {
                         EDGE
                     };
@@ -3113,7 +3113,7 @@ impl App {
                     return;
                 }
                 if let Some(rule) = saved {
-                    ui.colored_label(GREEN, rule.summary());
+                    ui.colored_label(accent(), rule.summary());
                     caption(ui, tr("Saving another assignment here will replace this local action."));
                 }
                 ui.separator();
@@ -3221,7 +3221,7 @@ impl App {
                         enabled,
                         Button::new(RichText::new(label).color(if enabled { BLACK } else { SOFT }))
                             .min_size(vec2(121., 26.))
-                            .fill(if enabled { GREEN } else { TILE }),
+                            .fill(if enabled { accent() } else { TILE }),
                     )
                 }).inner;
                 let save_button = if let Some(reason) = blocked {

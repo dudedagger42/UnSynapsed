@@ -696,7 +696,7 @@ impl App {
                 Align2::CENTER_CENTER,
                 tr("MOUSE MAT SURFACE CALIBRATION"),
                 25.,
-                GREEN,
+                accent(),
             );
             fit_label(
                 ui,
@@ -1232,7 +1232,7 @@ fn draw_mouse_status(ui: &mut Ui, rows: Vec<(&'static str, String, bool)>) {
     for (label, value, enabled) in rows {
         ui.horizontal_wrapped(|ui| {
             ui.label(tr(label));
-            ui.label(RichText::new(value).color(if enabled { GREEN } else { INK }));
+            ui.label(RichText::new(value).color(if enabled { accent() } else { INK }));
         });
     }
 }

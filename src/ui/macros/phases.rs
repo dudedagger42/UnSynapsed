@@ -191,14 +191,14 @@ impl Rows {
             Stroke::new(
                 1.,
                 if hit_radio.hovered() {
-                    GREEN
+                    accent()
                 } else {
                     Color32::from_gray(127)
                 },
             ),
         );
         if active == phase {
-            ui.painter().circle_filled(radio, 5., GREEN);
+            ui.painter().circle_filled(radio, 5., accent());
         }
         text(
             ui,

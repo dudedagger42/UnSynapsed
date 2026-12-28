@@ -152,7 +152,7 @@ fn values(ui: &mut Ui, sample: &Reading) {
                 for (i, &down) in buttons.iter().enumerate() {
                     let (r, _) = ui.allocate_exact_size(vec2(width, 25.), Sense::hover());
                     ui.painter()
-                        .rect_filled(r, 4, if down { GREEN } else { TILE });
+                        .rect_filled(r, 4, if down { accent() } else { TILE });
                     text(
                         ui,
                         r.center(),
@@ -178,7 +178,7 @@ fn values(ui: &mut Ui, sample: &Reading) {
             ui.painter().rect_filled(track, 3, TILE);
             let mut bar = track;
             bar.set_width(track.width() * axis);
-            ui.painter().rect_filled(bar, 3, GREEN);
+            ui.painter().rect_filled(bar, 3, accent());
             text(
                 ui,
                 row.right_center(),
@@ -211,7 +211,7 @@ fn values(ui: &mut Ui, sample: &Reading) {
                     let angle = (f32::from(hat) - 3.) * std::f32::consts::FRAC_PI_4;
                     let vector = Vec2::angled(angle) * 18.;
                     ui.painter()
-                        .arrow(center - vector / 2., vector, Stroke::new(2., GREEN));
+                        .arrow(center - vector / 2., vector, Stroke::new(2., accent()));
                 }
             }
         });

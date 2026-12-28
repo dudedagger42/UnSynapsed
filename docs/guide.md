@@ -882,7 +882,7 @@ When you quit the app, including from the tray, UnSynapsed waits up to 10 second
 
 For catalog devices that expose a verified native effect list, **Reset Lighting** in the device row is an explicit recovery action, including when management is paused. Close other RGB apps first. Reset stops software playback on that connection, selects supported native Static lighting and verifies the live readback. It does not change saved profiles, brightness, polling or other device settings.
 
-Use **Settings > General** for sign-in launch, tray startup, language and notices. Sign-in launch defaults to off and applies to the current account and executable. Turn it off before moving the executable. If a tray is unavailable, the window stays open.
+Use **Settings > General** for sign-in launch, tray startup, language, accent color and notices. Sign-in launch defaults to off and applies to the current account and executable. Turn it off before moving the executable. If a tray is unavailable, the window stays open.
 
 **Devices** includes connection diagnostics, device permissions and manual firmware checks. **Profiles** contains profile management, migration and portable backup. **Integrations** contains the optional read-only Local API. **About** includes the license, credits, app updates and changelog.
 

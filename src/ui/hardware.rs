@@ -780,13 +780,13 @@ impl Browser {
                         ui.painter().rect_filled(r, 3, BG);
                     }
                     if selected {
-                        border(ui, r, 3, GREEN);
+                        border(ui, r, 3, accent());
                     }
                     let o = r.left_center();
                     ui.painter().circle_filled(
                         o + vec2(16., 0.),
                         3.5,
-                        if offline { EDGE } else { GREEN },
+                        if offline { EDGE } else { accent() },
                     );
                     let pictured = PRODUCTS.get(&pid).is_some_and(|p| {
                         photos.draw(
@@ -839,7 +839,7 @@ impl Browser {
                             format!("{pid:04X}")
                         },
                         13.,
-                        if selected { GREEN } else { SOFT },
+                        if selected { accent() } else { SOFT },
                     );
                     if response.on_hover_cursor(CursorIcon::PointingHand).clicked() {
                         self.select(pid)
@@ -2576,7 +2576,7 @@ pub(in crate::ui) fn idle_power_heading(ui: &mut Ui, title: &str) {
         ui.label(
             RichText::new(crate::i18n::uppercase(title))
                 .size(15.)
-                .color(GREEN),
+                .color(accent()),
         );
         let (rect, _) = ui.allocate_exact_size(vec2(32., 26.), Sense::hover());
         if let Some(id) = ui.data(|d| d.get_temp::<Id>(card_scope())) {
@@ -3318,14 +3318,14 @@ fn trigger_range(ui: &mut Ui, start: &mut u8, end: &mut u8) {
     }
     let painter = ui.painter();
     let track = Rect::from_min_size(pos2(rect.left(), y - 3.), vec2(rect.width(), 6.));
-    painter.rect_filled(track, 3, SELECTED);
+    painter.rect_filled(track, 3, accent_fill());
     painter.rect_filled(
         track.with_min_x(pos(*start)).with_max_x(pos(*end)),
         3,
-        GREEN,
+        accent(),
     );
     for n in [*start, *end] {
-        painter.circle_filled(pos2(pos(n), y), 8., GREEN);
+        painter.circle_filled(pos2(pos(n), y), 8., accent());
     }
 }
 
@@ -3537,7 +3537,7 @@ fn tracking_diagram(ui: &mut Ui, family: crate::catalog::calibration::Family, se
         ui.painter()
             .layout(s, FontId::proportional(12.), ink, label_width.max(1.))
     };
-    let lift_label = label(lift_label, GREEN);
+    let lift_label = label(lift_label, accent());
     let landing = landing.map(|(fraction, text)| (fraction, label(text, INK)));
     let legend = lift_label
         .size()
@@ -3576,11 +3576,11 @@ fn tracking_diagram(ui: &mut Ui, family: crate::catalog::calibration::Family, se
     };
     painter.line_segment(
         [pos2(center, base), pos2(center, lift_y)],
-        Stroke::new(1.5, GREEN),
+        Stroke::new(1.5, accent()),
     );
-    dashed(lift_y, GREEN);
-    painter.circle_filled(pos2(center, lift_y), 4.5, GREEN);
-    painter.galley(pos2(left + 4., r.top() + 6.), lift_label, GREEN);
+    dashed(lift_y, accent());
+    painter.circle_filled(pos2(center, lift_y), 4.5, accent());
+    painter.galley(pos2(left + 4., r.top() + 6.), lift_label, accent());
     if let Some((fraction, label)) = landing {
         let land_y = y(fraction);
         dashed(land_y, INK);

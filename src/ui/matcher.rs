@@ -219,7 +219,7 @@ impl Comparison {
                 }
                 ui.label(
                     RichText::new(format!("{}  {s}", i + 1)).color(if index >= i {
-                        GREEN
+                        accent()
                     } else {
                         SOFT
                     }),
@@ -254,7 +254,7 @@ impl Comparison {
             ui.add(
                 ProgressBar::new(f32::from(progress.percent) / 100.)
                     .show_percentage()
-                    .fill(GREEN),
+                    .fill(accent()),
             );
             ui.horizontal_wrapped(|ui| {
                 for (s, moved) in [
@@ -263,7 +263,7 @@ impl Comparison {
                 ] {
                     let status = if moved { tr("Moving") } else { tr("Waiting") };
                     ui.colored_label(
-                        if moved { GREEN } else { SOFT },
+                        if moved { accent() } else { SOFT },
                         format!("{s}   ·   {status}"),
                     );
                 }
@@ -442,7 +442,11 @@ impl Survey {
             ui,
             track,
             4,
-            if self.origin.is_some() { GREEN } else { EDGE },
+            if self.origin.is_some() {
+                accent()
+            } else {
+                EDGE
+            },
         );
         let left = track.left_center() + vec2(20., 0.);
         let right = track.right_center() - vec2(20., 0.);
@@ -456,9 +460,9 @@ impl Survey {
             && let Some(end) = ui.input(|i| i.pointer.interact_pos())
         {
             ui.painter()
-                .line_segment([start, end], Stroke::new(3., GREEN));
-            ui.painter().circle_filled(start, 5., GREEN);
-            ui.painter().circle_filled(end, 5., GREEN);
+                .line_segment([start, end], Stroke::new(3., accent()));
+            ui.painter().circle_filled(start, 5., accent());
+            ui.painter().circle_filled(end, 5., accent());
         } else if self.mouse.is_none() {
             text(
                 ui,
@@ -466,7 +470,7 @@ impl Survey {
                 Align2::LEFT_CENTER,
                 trf!("Drag {0} mm  →", self.distance_mm),
                 14.,
-                GREEN,
+                accent(),
             );
         }
         let travel =
@@ -672,7 +676,7 @@ impl App {
                 .add_enabled(
                     idle,
                     Button::new(label)
-                        .fill(GREEN)
+                        .fill(accent())
                         .min_size(vec2(button_width, 28.)),
                 )
                 .clicked();

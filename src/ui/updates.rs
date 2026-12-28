@@ -374,7 +374,7 @@ fn structured_heading(ui: &mut Ui, title: &str, icon: &str) {
         let (r, _) = ui.allocate_exact_size(Vec2::splat(18.), eframe::egui::Sense::hover());
         let p = ui.painter();
         let c = r.center();
-        let stroke = eframe::egui::Stroke::new(1.5, GREEN);
+        let stroke = eframe::egui::Stroke::new(1.5, accent());
         let line = |a: (f32, f32), b: (f32, f32)| {
             p.line_segment([c + Vec2::new(a.0, a.1), c + Vec2::new(b.0, b.1)], stroke);
         };
@@ -405,7 +405,7 @@ fn structured_heading(ui: &mut Ui, title: &str, icon: &str) {
             }
             _ => {
                 p.circle_stroke(c, 6., stroke);
-                p.circle_filled(c, 2., GREEN);
+                p.circle_filled(c, 2., accent());
             }
         }
         ui.add(
@@ -618,7 +618,7 @@ fn summary_groups<'a>(sections: &'a [ReleaseSection<'_>]) -> Vec<SummaryGroup<'a
 const DEVICE_NOTE_FILL: Color32 = Color32::from_rgb(34, 43, 32);
 
 fn device_names(ui: &mut Ui, names: &[&str]) {
-    ui.add(Label::new(RichText::new(names.join(" · ")).color(GREEN)).wrap());
+    ui.add(Label::new(RichText::new(names.join(" · ")).color(accent())).wrap());
 }
 
 // Ordinary entries stay compact; only caution-worthy types get an extra label.
@@ -648,7 +648,7 @@ fn relevant_summary(ui: &mut Ui, sections: &[ReleaseSection<'_>], expanded: &mut
     let label = format!("{arrow}  {} ({count})", tr("Relevant to your devices"));
     if ui
         .add(
-            Button::new(RichText::new(label).color(GREEN))
+            Button::new(RichText::new(label).color(accent()))
                 .wrap()
                 .frame(false),
         )
@@ -659,7 +659,7 @@ fn relevant_summary(ui: &mut Ui, sections: &[ReleaseSection<'_>], expanded: &mut
     if *expanded {
         for group in summary_groups(sections) {
             Frame::new()
-                .fill(DEVICE_NOTE_FILL)
+                .fill(accent_shade(DEVICE_NOTE_FILL, 0.06, 30.))
                 .corner_radius(5)
                 .inner_margin(10)
                 .show(ui, |ui| {
@@ -698,7 +698,7 @@ fn full_section(ui: &mut Ui, section: &ReleaseSection<'_>) {
             .take_while(|entry| entry.devices == first.devices)
             .count();
         Frame::new()
-            .fill(DEVICE_NOTE_FILL)
+            .fill(accent_shade(DEVICE_NOTE_FILL, 0.06, 30.))
             .corner_radius(5)
             .inner_margin(8)
             .show(ui, |ui| {
@@ -733,7 +733,7 @@ fn contributor_heart(ui: &mut Ui) {
     ];
     ui.painter().add(Shape::line(
         points.into_iter().map(|(x, y)| c + vec2(x, y)).collect(),
-        Stroke::new(1.5, GREEN),
+        Stroke::new(1.5, accent()),
     ));
 }
 
@@ -745,7 +745,7 @@ fn structured_release(ui: &mut Ui, doc: &Document, devices: &[&Product], expande
         });
         ui.horizontal_wrapped(|ui| {
             for name in &doc.contributors {
-                ui.label(RichText::new(format!("@{name}")).color(GREEN));
+                ui.label(RichText::new(format!("@{name}")).color(accent()));
             }
         });
         ui.separator();
@@ -1000,7 +1000,7 @@ impl App {
             if downloading {
                 heading(ui, tr("Downloading update"));
                 let fraction = self.updates.received as f32 / offer.size as f32;
-                ui.add(ProgressBar::new(fraction).show_percentage().fill(GREEN));
+                ui.add(ProgressBar::new(fraction).show_percentage().fill(accent()));
                 caption(
                     ui,
                     tr("UnSynapsed will restart after verifying the download."),

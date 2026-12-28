@@ -37,7 +37,7 @@ fn draw(p: &Painter, r: Rect, path: &Path, progress: f64) {
         p.circle_stroke(*start, 3., Stroke::new(1., INK));
     }
     if points.len() > 1 {
-        p.add(Shape::line(points, Stroke::new(1.6, GREEN)));
+        p.add(Shape::line(points, Stroke::new(1.6, accent())));
     }
     if let Some(marker) = here {
         p.circle_filled(marker, 4.2, INK);

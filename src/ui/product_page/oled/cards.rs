@@ -139,7 +139,7 @@ impl Editor {
                 let height = w * HEIGHT as f32 / WIDTH as f32;
                 // The caption can wrap independently of the artwork. A second
                 // row must not spill onto the display or the adjacent tile.
-                let ink = if selected { GREEN } else { INK };
+                let ink = if selected { accent() } else { INK };
                 let title = ui.painter().layout(
                     crate::i18n::uppercase(&label(pid, n)),
                     FontId::proportional(13.),
@@ -156,7 +156,7 @@ impl Editor {
                     0,
                     Stroke::new(
                         if selected { 2. } else { 1. },
-                        if selected { GREEN } else { EDGE },
+                        if selected { accent() } else { EDGE },
                     ),
                     StrokeKind::Inside,
                 );
@@ -197,7 +197,7 @@ impl Editor {
                     });
                     if ui.rect_contains_pointer(art) || r.hovered() || r.has_focus() || focused {
                         let color = if r.hovered() || (!is_edit && selected) {
-                            GREEN
+                            accent()
                         } else {
                             INK
                         };
@@ -292,7 +292,7 @@ impl Editor {
                     {
                         any = true;
                         let stroke = if self.preset == Some(art.name) {
-                            GREEN
+                            accent()
                         } else {
                             EDGE
                         };

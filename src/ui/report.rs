@@ -371,7 +371,7 @@ impl State {
                     }
                     let close = command(ui, tr("Close")).clicked();
                     if preview.copied {
-                        ui.colored_label(GREEN, tr("Copied"));
+                        ui.colored_label(accent(), tr("Copied"));
                     }
                     close
                 }).inner

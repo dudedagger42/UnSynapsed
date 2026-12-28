@@ -175,7 +175,7 @@ impl App {
                     ui.horizontal_wrapped(|ui| {
                         let (icon, _) = ui.allocate_exact_size(Vec2::splat(26.), Sense::hover());
                         self.artwork.symbol(ui, "pair", icon.center(), 26.);
-                        ui.label(RichText::new(uppercase("HyperPolling Wireless")).size(15.).color(GREEN));
+                        ui.label(RichText::new(uppercase("HyperPolling Wireless")).size(15.).color(accent()));
                         let status = if refreshing {
                             tr("Checking the receiver…")
                         } else if self.hardware.inventory_failed() {

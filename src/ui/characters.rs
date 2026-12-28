@@ -138,7 +138,7 @@ fn draw(ui: &mut Ui, state: &mut Panel, width: f32) -> Option<char> {
                     for item in entries.iter().skip(i * columns).take(columns) {
                         let (b, r) = ui.allocate_exact_size(vec2(30., 30.), Sense::click());
                         if r.hovered() {
-                            ui.painter().rect_filled(b, 3, SELECTED);
+                            ui.painter().rect_filled(b, 3, accent_fill());
                         }
                         ui.painter().text(
                             b.center(),

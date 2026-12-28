@@ -245,7 +245,7 @@ impl App {
                 ui.horizontal_wrapped(|ui| {
                     caption(ui, format!("{connection} ·"));
                     if active {
-                        ui.colored_label(GREEN, status);
+                        ui.colored_label(accent(), status);
                     } else {
                         caption(ui, status);
                     }

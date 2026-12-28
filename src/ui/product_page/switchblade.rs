@@ -114,7 +114,7 @@ impl Editor {
             let mut ink = INK;
             if let Some((binding, assigned)) = bindings.map(|b| &b[i]) {
                 if *assigned {
-                    ink = GREEN;
+                    ink = accent();
                     tip = format!("{tip} · {binding}");
                 }
                 let galley =
@@ -149,7 +149,7 @@ impl Editor {
                 square,
                 6,
                 if button.hovered() || selected {
-                    GREEN
+                    accent()
                 } else {
                     EDGE
                 },
@@ -199,7 +199,7 @@ impl Editor {
                 rect,
                 6,
                 if button.hovered() || self.selected == Target::PANEL {
-                    GREEN
+                    accent()
                 } else {
                     EDGE
                 },

@@ -2161,7 +2161,7 @@ impl App {
             };
             let save = Button::new(RichText::new(tr(label)).color(if valid { BLACK } else { SOFT }))
                 .min_size(vec2(99., 26.))
-                .fill(if valid { GREEN } else { TILE });
+                .fill(if valid { accent() } else { TILE });
             self.desk
                 .changes
                 .note(&self.action, self.local_macro.as_deref(), self.shortcuts.proposed(), valid);
@@ -2489,7 +2489,7 @@ impl App {
                             tr("Recording").to_owned()
                         })
                         .size(32.)
-                        .color(GREEN),
+                        .color(accent()),
                     );
                     ui.heading(trf!("{0} steps", self.seq.steps.len()));
                     ui.label(tr(
@@ -2512,6 +2512,7 @@ impl App {
         let ctx = root.ctx().clone();
         let r = root.max_rect();
         root.painter().rect_filled(r, 0, BG);
+        refresh_accent(&ctx);
         window::resize_edges(&ctx, r);
         let mut header = child(root, r.with_max_y(r.top() + 126.), "header");
         if self.import_modal()
