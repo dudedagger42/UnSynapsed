@@ -3477,9 +3477,11 @@ mod tests {
         let loaded = Preferences::read(&file)?;
         assert_eq!(loaded.tab_order, order);
         assert_eq!(loaded.closed_tabs, app.desk.tabs.closed);
-        for key in ["tab_memory", "desk", "accent"] {
-            assert!(loaded.extensions.contains_key(key), "{key}");
-        }
+        // Whether this build knows a setting or not, it stays in the file.
+        let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&file)?)?;
+        assert_eq!(saved["accent"], serde_json::json!([68, 214, 44]));
+        assert_eq!(saved["desk"], serde_json::json!({"Mouse": [12, -4]}));
+        assert!(saved.get("tab_memory").is_some());
         Ok(())
     }
 
