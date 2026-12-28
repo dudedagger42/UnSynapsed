@@ -2514,7 +2514,7 @@ impl App {
         root.painter().rect_filled(r, 0, BG);
         refresh_accent(&ctx);
         window::resize_edges(&ctx, r);
-        // The Studio has no row of sub-tabs and uses that space itself.
+        // The Studio's views share the title line. It uses the space below.
         let top = r.top() + if self.page.in_studio() { 84. } else { 126. };
         let mut header = child(root, r.with_max_y(top), "header");
         if self.import_modal()
@@ -2543,7 +2543,6 @@ impl App {
         if self.page == Screen::Macro {
             body.add_enabled_ui(!self.editor.loading, |ui| self.macros(ui));
         } else if self.page.in_studio() {
-            body.add_space(12.);
             self.gamer_room(&mut body);
         } else {
             scroll_page(

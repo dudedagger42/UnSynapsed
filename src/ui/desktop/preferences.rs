@@ -2289,13 +2289,34 @@ impl App {
         self.room_tab() as u8
     }
 
+    /// The views in the header, each with whether it is the open one.
+    pub(in crate::ui) fn room_views(&self) -> [(String, bool); 3] {
+        let current = self.room_tab();
+        [
+            (RoomTab::Studio, tr("Studio")),
+            (RoomTab::Quick, tr("Quick Effects")),
+            (RoomTab::Ambient, tr("Ambient")),
+        ]
+        .map(|(view, name)| (crate::i18n::uppercase(name), view == current))
+    }
+
+    /// Choosing the open Quick Effects view also leaves a nested scene editor.
+    pub(in crate::ui) fn open_room_view(&mut self, index: usize) {
+        self.desk.prefs.room_tab = [RoomTab::Studio, RoomTab::Quick, RoomTab::Ambient][index];
+        self.go(Screen::GamerRoom);
+    }
+
     pub(in crate::ui) fn gamer_room(&mut self, ui: &mut Ui) {
-        let width = (ui.available_width().min(1880.) - 32.).max(1.);
-        let width = if self.room_tab() == RoomTab::Studio {
-            width
-        } else {
-            width.min(1160.)
-        };
+        if self.room_tab() == RoomTab::Studio {
+            // The workspace has its own small margin and rounded corners. Fill
+            // those in the same shade, so it reaches the window's edges.
+            let all = ui.available_rect_before_wrap();
+            ui.painter().rect_filled(all, 0, Color32::from_gray(19));
+            self.studio_editor(ui);
+            return;
+        }
+        ui.add_space(12.);
+        let width = (ui.available_width() - 32.).clamp(1., 1160.);
         ui.vertical_centered(|ui| {
             ui.allocate_ui_with_layout(
                 vec2(width, ui.available_height()),
@@ -2309,43 +2330,25 @@ impl App {
     }
 
     fn room_content(&mut self, ui: &mut Ui) {
-        ui.vertical_centered(|ui| {
-            let tabs = [RoomTab::Studio, RoomTab::Quick, RoomTab::Ambient];
-            let labels = [tr("Studio"), tr("Quick Effects"), tr("Ambient")];
-            let mut selected = self.room_tab() as usize;
-            let (bounds, _) =
-                ui.allocate_exact_size(vec2(ui.available_width().min(960.), 38.), Sense::hover());
-            // Clicking the selected Quick Effects pill also leaves a nested scene editor.
-            if let Some(index) =
-                segment_click(ui, bounds, "room-tabs", &labels, &mut selected, |_| true)
-            {
-                self.desk.prefs.room_tab = tabs[index];
-                self.go(Screen::GamerRoom);
-            }
-        });
-        if self.room_tab() == RoomTab::Studio {
-            self.studio_editor(ui);
-        } else {
-            ScrollArea::vertical()
-                .id_salt(("room-content", self.page, self.room_scroll_key()))
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    match self.page {
-                        Screen::LightingScenes => self.lighting_scenes(ui),
-                        Screen::SyncLighting => self.sync_lighting(ui),
-                        _ => {
-                            self.scene_stop_controls(ui);
-                            self.studio.panel_status(ui);
-                            if self.room_tab() == RoomTab::Ambient {
-                                self.room_ambient(ui);
-                            } else {
-                                self.room_quick_effect(ui);
-                            }
+        ScrollArea::vertical()
+            .id_salt(("room-content", self.page, self.room_scroll_key()))
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                match self.page {
+                    Screen::LightingScenes => self.lighting_scenes(ui),
+                    Screen::SyncLighting => self.sync_lighting(ui),
+                    _ => {
+                        self.scene_stop_controls(ui);
+                        self.studio.panel_status(ui);
+                        if self.room_tab() == RoomTab::Ambient {
+                            self.room_ambient(ui);
+                        } else {
+                            self.room_quick_effect(ui);
                         }
                     }
-                    crate::ui::focus::reveal(ui);
-                });
-        }
+                }
+                crate::ui::focus::reveal(ui);
+            });
     }
 
     pub(in crate::ui) fn wifi_lights(&mut self, ui: &mut Ui) {
@@ -3657,12 +3660,24 @@ mod tests {
         app.desk.prefs.light.level = 82;
         app.desk.prefs.name = "Different scene".into();
         let prefs = app.desk.prefs.data.clone();
-        let frame = |app: &mut App, events| studio_room_frame(app, &ctx, vec2(1040., 740.), events);
+        let frame = |app: &mut App, events| {
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1040., 800.))),
+                events,
+                ..Default::default()
+            };
+            crate::ui::offscreen_frame(&ctx, input, |ui| {
+                let r = ui.max_rect();
+                app.header(&mut child(ui, r.with_max_y(84.), "header"));
+                app.gamer_room(&mut child(ui, r.with_min_y(84.), "body"));
+            })
+        };
         let click = |app: &mut App, label| {
             let frame_before = frame(app, vec![]);
+            // The window tab above the views is called Studio as well.
             let pos = text_rects(&frame_before, label)
                 .into_iter()
-                .next()
+                .find(|r| r.top() > 42.)
                 .unwrap_or_else(|| panic!("missing {label}"))
                 .center();
             let button = |pressed| Event::PointerButton {
@@ -3675,7 +3690,7 @@ mod tests {
             frame(app, vec![button(false)]);
         };
         app.go(Screen::GamerRoom);
-        click(&mut app, "Quick Effects");
+        click(&mut app, "QUICK EFFECTS");
         let applied = frame(&mut app, vec![]);
         assert_eq!(text_rects(&applied, "APPLY EFFECTS").len(), 1);
         assert!(text_rects(&applied, "Sync lighting").is_empty());
@@ -3684,17 +3699,22 @@ mod tests {
         click(&mut app, "Sync lighting");
         assert_eq!(app.page, app.shortcut_page(34).unwrap());
         assert_eq!(app.room_tab(), RoomTab::Quick);
+        // The open view leads back from a scene editor, and so does its button.
+        click(&mut app, "QUICK EFFECTS");
+        assert_eq!(app.page, Screen::GamerRoom);
+        app.go(Screen::LightingScenes);
         click(&mut app, "Quick Effects");
         assert_eq!(app.page, Screen::GamerRoom);
         assert_eq!(app.room_tab(), RoomTab::Quick);
         click(&mut app, "Device lighting");
         assert_eq!(app.page, Screen::LightingSettings);
         app.go(Screen::SyncLighting);
-        click(&mut app, "Ambient");
+        click(&mut app, "AMBIENT");
         assert_eq!(app.page, Screen::GamerRoom);
         assert_eq!(app.room_tab(), RoomTab::Ambient);
         app.go(Screen::LightingScenes);
-        click(&mut app, "Studio");
+        click(&mut app, "STUDIO");
+        assert_eq!(app.page, Screen::GamerRoom);
         assert_eq!(app.room_tab(), RoomTab::Studio);
         assert_eq!(app.desk.prefs.name, "Different scene");
         assert_eq!(app.desk.prefs.light.level, 82);
@@ -4228,6 +4248,12 @@ mod tests {
                 .expect("the canvas background renders")
         };
         let stage = canvas(&frame);
+        // The workspace fills the page from edge to edge.
+        assert!(frame.shapes.iter().any(|s| {
+            matches!(&s.shape, Shape::Rect(r)
+                if r.rect == Rect::from_min_size(Pos2::ZERO, vec2(1280., 800.))
+                    && r.fill == Color32::from_gray(19))
+        }));
         // Everything for the whole page sits above the panels.
         let apply = one(&frame, "Apply");
         for label in ["Save", "Undo", "Redo", "Brightness", "Auto apply"] {
@@ -4312,7 +4338,7 @@ mod tests {
                         },
                         |root| {
                             fit_window(root);
-                            let bounds = root.max_rect().with_min_y(138.);
+                            let bounds = root.max_rect().with_min_y(84.);
                             app.gamer_room(&mut child(root, bounds, "room"));
                         },
                     );
