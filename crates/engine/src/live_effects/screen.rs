@@ -298,7 +298,8 @@ fn a_foreign_color_ends_the_group_without_overwriting_the_new_owner() -> Result<
             .is_err()
     );
     assert!(live.tokens().is_empty());
-    assert!(live.take_lost().is_empty(), "another app took the lights");
+    // Another app took the mouse. Nobody touched the dock.
+    assert_eq!(live.take_lost(), [Target::Dock].into());
     let mut expected = before;
     expected[1] = foreign;
     assert_eq!(levels(&mut l, 0), expected);
