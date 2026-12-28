@@ -13,7 +13,7 @@ pub(super) struct State {
     pub(super) regions: Vec<u8>,
     frames: bool,
     pub(super) custom_echo: Option<Vec<u8>>,
-    paired: bool,
+    pub(super) paired: bool,
     drop_row: Option<u8>,
     slot: u8,
     pub(super) identity: u8,
@@ -44,7 +44,7 @@ impl Transport for Device {
         let tx = match self.lights.pid {
             0x290 | 0x296 | 0x2d5 => 0x80,
             0xa4 => 0xff,
-            0xa7 => 0x1f,
+            0xa7 | 0xab => 0x1f,
             _ => 0,
         };
         match (b[6], b[7]) {
@@ -56,6 +56,9 @@ impl Transport for Device {
             (0, 0x86) | (15, _) => {
                 let lighting_tx = if self.lights.pid == 0x21e {
                     0x3f
+                } else if self.lights.pid == 0x226 && b[5..11] == [12, 15, 2, 0, 0, 8] {
+                    // The report that shows its rows has its own ID.
+                    0xff
                 } else {
                     0x1f | tx
                 };
@@ -82,7 +85,13 @@ impl Transport for Device {
     fn recv(&mut self) -> Result<[u8; 90]> {
         let mut b = self.request;
         let s = self.state.borrow();
-        let zone = if self.lights.pid == 0xa4 { 10 } else { 5 };
+        let zone = match (self.lights.pid, b[7]) {
+            (0xa4, _) => 10,
+            // Three zones, each asked for by number.
+            (0xab, 0x81) => b[8],
+            (0xab, _) => b[9],
+            _ => 5,
+        };
         let data = match (b[6], b[7]) {
             (0, 0x84) => s.mode.clone(),
             (5, 0x84) => vec![s.slot],
@@ -102,7 +111,7 @@ impl Transport for Device {
                     .iter()
                     .rev()
                     .find(|w| w[1] == 2)
-                    .is_some_and(|w| w == &[15, 2, 0, 0, 8, 0, 0, 0]) =>
+                    .is_some_and(|w| w.starts_with(&[15, 2, 0, 0, 8])) =>
             {
                 s.custom_echo.clone().unwrap_or_else(|| {
                     if self.lights.pid == 0x022b {
@@ -111,6 +120,9 @@ impl Transport for Device {
                         vec![0, zone, 8, 0, 0, 0]
                     }
                 })
+            }
+            (15, 0x82) if self.lights.pid == 0xab && !s.writes.iter().any(|v| v[1] == 2) => {
+                vec![0, zone, 1, 0, 0, 1, 0, 255, 0]
             }
             // BlackWidow V4 Pro startup reports, through the first edit of
             // each register. Subsequent reads go back to the mock device.
@@ -588,6 +600,28 @@ fn blackwidow_v4_tkl_accepts_its_wider_grid_by_cable_and_receiver() {
 }
 
 #[test]
+fn huntsman_elite_accepts_its_taller_grid() {
+    for (size, expected) in [
+        ([12, 23], true),
+        ([9, 23], true),
+        ([23, 9], true),
+        ([23, 12], false),
+        ([12, 22], false),
+        ([11, 23], false),
+    ] {
+        let (mut link, state) = device(0x0226, &[3]);
+        let zones = BTreeMap::from([(5, Region::new(0x1f, 5, 0x12b))]);
+        state.borrow_mut().regions = vec![5, 0, 3, size[0], size[1]];
+        assert_eq!(
+            matrix::probe(&mut link, &zones).unwrap().frames.is_ok(),
+            expected,
+            "{size:?}"
+        );
+        assert!(state.borrow().writes.is_empty());
+    }
+}
+
+#[test]
 fn direct_keyboard_lighting_requires_a_matching_single_backlight() -> Result<()> {
     let usb = if cfg!(windows) { 2 } else { 1 };
     for (pid, rows, cols, interface, editions) in [
@@ -667,24 +701,41 @@ pub(super) fn keyboard_player(
     address: u16,
 ) -> Result<(Player, Rc<RefCell<State>>)> {
     use crate::studio::{Layer, Timeline, layout};
-    let (mut link, state) = device(pid, if pid == 0x2ea { &[0, 0] } else { &[3] });
+    let (mut link, state) = device(
+        pid,
+        if matches!(pid, 0x2ea | 0xab) {
+            &[0, 0]
+        } else {
+            &[3]
+        },
+    );
     state.borrow_mut().regions = match pid {
         0x0298 => vec![5, 0x19, 3, 6, 22],
         0x022b => vec![5, 0x19, 3, 4, 6],
+        // A Basilisk V3 Pro reports three zones without a grid.
+        0x00ab => vec![1, 0, 3, 0, 0, 4, 0, 3, 0, 0, 10, 0, 3, 0, 0],
         _ => vec![5, 1, 3, nrows, cols],
     };
     let routes = radio::Routes::new();
     let panel = Panel::capture(&mut link, &routes)?.0;
-    let id = u8::from(pid != 0x022b);
+    let id = u8::from(!matches!(pid, 0x022b | 0x00ab));
     assert_eq!(panel.lighting_map(), Some((id, true)));
-    let key = layout::find(pid, id)
+    // A receiver shares the map and the Studio target of its mouse.
+    let output = if pid == 0x00ab { 0x00aa } else { pid };
+    let key = layout::find(output, id)
         .unwrap()
         .visible()
-        .find(|c| c.key == Some(4))
+        .find(|c| {
+            if pid == 0x00ab {
+                c.leds == [address]
+            } else {
+                c.key == Some(4)
+            }
+        })
         .unwrap();
     assert_eq!(key.leds, [address]);
     let mut layer = Layer::new(Kind::Static, 4000);
-    layer.target = Some(Output::Product(pid));
+    layer.target = Some(Output::Product(output));
     layer.pixels = Some(layout::Selection {
         layout: id,
         cells: [key.id].into(),

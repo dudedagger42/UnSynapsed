@@ -373,9 +373,9 @@ impl Link {
     }
     /// Select custom mode again after the rows of a changed frame. Like the
     /// rows, this is sent once and nobody waits for an acknowledgement.
-    pub(crate) fn show_lighting_rows(&mut self, tx: u8) -> Result<()> {
+    pub(crate) fn show_lighting_rows(&mut self, tx: u8, length: u8) -> Result<()> {
         crate::catalog::scenes::require_device_management(self.pid)?;
-        self.io.send(&packet(tx, 15, 2, 6, &[0, 0, 8])?)?;
+        self.io.send(&packet(tx, 15, 2, length, &[0, 0, 8])?)?;
         thread::sleep(Duration::from_millis(5));
         Ok(())
     }

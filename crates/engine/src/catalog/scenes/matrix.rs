@@ -206,10 +206,17 @@ fn verify(
             // A real BlackWidow V4 Tenkeyless has room for 22 columns, like
             // the full-size models. Its LED table ends at column 18.
             let captured = captured
-                || (direct_blackwidow_tkl(l)
-                    && id == 5
-                    && dimensions == [6, 22]
-                    && (layout.rows, layout.cols) == (6, 18));
+                || (id == 5
+                    && show_report(l, tx).is_some()
+                    && match l.pid {
+                        0x02d5 | 0x02d7 => {
+                            dimensions == [6, 22] && (layout.rows, layout.cols) == (6, 18)
+                        }
+                        // The Huntsman Elite has room for 12 rows. Its LED
+                        // table ends at the ninth.
+                        0x0226 => dimensions == [12, 23] && (layout.rows, layout.cols) == (9, 23),
+                        _ => false,
+                    });
             if (keyboard || !dimensions.contains(&0))
                 && !captured
                 && dimensions != [layout.cols, layout.rows]
@@ -356,11 +363,22 @@ pub(super) fn render_argb(t: &Timeline, layout: &Layout, ids: &[u8], ms: u32) ->
     Ok(image)
 }
 
-/// A BlackWidow V4 Tenkeyless on its cable or its own receiver. It kept the old
-/// picture until custom mode was selected again after the rows. Behind a
-/// shared mouse dock nobody has tested it.
-fn direct_blackwidow_tkl(l: &Link) -> bool {
-    matches!(l.pid, 0x02d5 | 0x02d7) && l.io.paired_receiver().is_none()
+/// These models kept the old picture until custom mode was selected again
+/// after the rows. Returns the transaction ID and length seen to work on a
+/// cable or the device's own receiver. Nobody has tested a shared mouse dock.
+fn show_report(l: &Link, tx: u8) -> Option<(u8, u8)> {
+    if l.io.paired_receiver().is_some() {
+        return None;
+    }
+    match l.pid {
+        // BlackWidow V4 Tenkeyless
+        0x02d5 | 0x02d7 => Some((tx, 6)),
+        // Huntsman Elite
+        0x0226 => Some((0xff, 12)),
+        // Basilisk V3 Pro receiver
+        0x00ab => Some((0x1f, 12)),
+        _ => None,
+    }
 }
 
 pub(super) struct Stream {
@@ -755,7 +773,7 @@ impl Stream {
             result?;
             changed = true;
         }
-        if changed && direct_blackwidow_tkl(l) {
+        if changed && let Some((tx, length)) = show_report(l, self.tx) {
             // Repeating the mode could take the lighting back from another
             // controller, so look right before every repeat.
             for (id, z) in zones.iter() {
@@ -764,7 +782,7 @@ impl Stream {
                     "Zone {id} changed in another controller"
                 );
             }
-            l.show_lighting_rows(self.tx)?;
+            l.show_lighting_rows(tx, length)?;
         }
         self.last = image;
         if refresh {
@@ -833,6 +851,71 @@ mod tests {
             [15, 2, 0, 5, 1, 0, 0, 1, 0, 255, 0]
         );
         assert_eq!(writes.last().unwrap(), &[15, 4, 0, 5, 127]);
+        Ok(())
+    }
+    #[test]
+    fn only_tested_connections_repeat_custom_mode_after_the_rows() {
+        for (pid, expected) in [
+            (0x02d7, Some((0x1f, 6))),
+            (0x0226, Some((0xff, 12))),
+            (0x00ab, Some((0x1f, 12))),
+            // The cable of the same mouse has not been tested.
+            (0x00aa, None),
+            (0x026c, None),
+        ] {
+            let (link, state) = super::super::mode_tests::device(pid, &[3]);
+            assert_eq!(show_report(&link, 0x1f), expected, "{pid:04X}");
+            state.borrow_mut().paired = true;
+            assert_eq!(show_report(&link, 0x1f), None, "{pid:04X} behind a dock");
+        }
+    }
+    #[test]
+    fn huntsman_elite_and_basilisk_v3_pro_show_each_changed_frame() -> Result<()> {
+        const START: [u8; 8] = [15, 2, 0, 0, 8, 0, 0, 0];
+        const SHOW: [u8; 14] = [15, 2, 0, 0, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        for (pid, size, address, rows, cols) in
+            [(0x0226, [12, 23], 0x62, 9, 23), (0x00ab, [0; 2], 0, 1, 13)]
+        {
+            let (mut player, state) =
+                super::super::mode_tests::keyboard_player(pid, size[0], size[1], address)?;
+            player.frame()?;
+            {
+                let writes = &state.borrow().writes;
+                assert_eq!(writes[0], START, "{pid:04X}");
+                assert_eq!(writes.last().unwrap(), &SHOW);
+                let sent: Vec<_> = writes.iter().filter(|w| w[1] == 3).collect();
+                assert_eq!(sent.len(), rows);
+                assert!(
+                    sent.iter()
+                        .all(|w| w[6] == cols - 1 && w.len() == 7 + usize::from(cols) * 3)
+                );
+            }
+            // An unchanged picture sends nothing, a changed row is shown.
+            let before = state.borrow().writes.len();
+            player.frame()?;
+            assert_eq!(state.borrow().writes.len(), before);
+            let edit = |player: &mut Player, rgb| {
+                let Program::Layers(t) = &mut player.program else {
+                    unreachable!()
+                };
+                t.layers[0].stops.insert(0, rgb);
+            };
+            edit(&mut player, [1, 2, 3]);
+            player.frame()?;
+            {
+                let writes = &state.borrow().writes[before..];
+                assert_eq!(writes.len(), 2);
+                assert_eq!(writes[0][1], 3);
+                assert_eq!(writes[1], SHOW);
+            }
+            // Another controller changed the lighting since the last check.
+            let zone = if pid == 0x00ab { 1 } else { 5 };
+            state.borrow_mut().custom_echo = Some(vec![0, zone, 1, 0, 0, 1, 10, 11, 12]);
+            let before = state.borrow().writes.len();
+            edit(&mut player, [4, 5, 6]);
+            assert!(player.frame().is_err());
+            assert!(state.borrow().writes[before..].iter().all(|w| w[1] == 3));
+        }
         Ok(())
     }
     use crate::{
