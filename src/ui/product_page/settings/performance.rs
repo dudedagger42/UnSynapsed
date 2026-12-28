@@ -567,7 +567,7 @@ impl App {
             if let Some(reason) = v.fan_warning() {
                 caption(ui, notice(reason));
                 if full
-                    && !battery
+                    && (!battery || cooling::can_start_max_fan(pid))
                     && let Some(next) = v.stop_max_fan()
                     && self.pending.is_none()
                     && !self.hardware.pending_read(pid)

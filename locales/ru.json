@@ -9384,6 +9384,7 @@
   "Turn off the cooling pad fan": "Выключить вентилятор охлаждающей подставки",
   "Turn on": "Включить",
   "Turn on Bluetooth in System Settings.": "Включите Bluetooth в Системных настройках.",
+  "Turn on Max fan on {0}? The fans run at full speed until you turn it off, even after you unplug the laptop or close UnSynapsed.": "Включить максимальные обороты вентиляторов на {0}? Вентиляторы работают на полной скорости, пока вы не отключите этот режим, даже если отсоединить питание или закрыть UnSynapsed.",
   "Turn on Max fan…": "Включить максимальные обороты вентиляторов…",
   "Turn on UnSynapsed override to stream a Studio effect.": "Включите «Приоритет UnSynapsed» для трансляции эффекта студии.",
   "Turn on color lighting before starting a Studio effect.": "Перед запуском эффекта в Студии включите цветную подсветку.",

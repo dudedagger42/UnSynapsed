@@ -2829,6 +2829,20 @@ impl App {
                         detail
                     )
                 }
+                Job::Change(c)
+                    if matches!(
+                        (c.previous, c.next),
+                        (
+                            crate::catalog::Value::PerformanceMode(was),
+                            crate::catalog::Value::PerformanceMode(now),
+                        ) if was.start_max_fan() == Some(now)
+                    ) =>
+                {
+                    trf!(
+                        "Turn on Max fan on {0}? The fans run at full speed until you turn it off, even after you unplug the laptop or close UnSynapsed.",
+                        crate::catalog::PRODUCTS[&c.pid].name
+                    )
+                }
                 Job::Change(c) if c.control == crate::catalog::Control::PerformanceMode => trf!(
                     "Change {0} from {1} to {2}? This affects cooling across all profiles. A fixed fan speed can increase temperatures under load. Use Auto for automatic cooling.",
                     crate::catalog::PRODUCTS[&c.pid].name,

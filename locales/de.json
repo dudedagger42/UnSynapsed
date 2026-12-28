@@ -9384,6 +9384,7 @@
   "Turn off the cooling pad fan": "Lüfter des Kühlpads ausschalten",
   "Turn on": "Einschalten",
   "Turn on Bluetooth in System Settings.": "Aktivieren Sie Bluetooth in den Systemeinstellungen.",
+  "Turn on Max fan on {0}? The fans run at full speed until you turn it off, even after you unplug the laptop or close UnSynapsed.": "Maximale Lüfterdrehzahl auf {0} aktivieren? Die Lüfter laufen mit voller Drehzahl, bis Sie die Funktion ausschalten, auch wenn Sie das Netzteil trennen oder UnSynapsed schließen.",
   "Turn on Max fan…": "Maximale Lüfterdrehzahl aktivieren…",
   "Turn on UnSynapsed override to stream a Studio effect.": "Aktivieren Sie „UnSynapsed hat Vorrang“, um einen Studio-Effekt zu streamen.",
   "Turn on color lighting before starting a Studio effect.": "Schalten Sie die Farbbeleuchtung ein, bevor Sie einen Studio-Effekt starten.",

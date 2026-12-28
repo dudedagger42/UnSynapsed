@@ -179,11 +179,15 @@ impl Setting {
         mode_name(self.pid, self.code)
     }
     pub fn stop_max_fan(self) -> Option<Self> {
-        (supports_max_fan(self.pid) && self.max_fan == Some(true) && self.max_fan_switchable())
-            .then_some(Self {
-                max_fan: Some(false),
-                ..self
-            })
+        // The Blade 16 that can turn it on also accepts off in any mode and
+        // on battery, so unplugging never leaves the fans stuck.
+        (supports_max_fan(self.pid)
+            && self.max_fan == Some(true)
+            && (can_start_max_fan(self.pid) || self.max_fan_switchable()))
+        .then_some(Self {
+            max_fan: Some(false),
+            ..self
+        })
     }
     pub fn start_max_fan(self) -> Option<Self> {
         (can_start_max_fan(self.pid) && self.max_fan == Some(false) && self.max_fan_switchable())
@@ -920,8 +924,10 @@ fn change_with(link: &mut Link, power: Power, old: Setting, new: Setting) -> Res
         // Read the whole shared byte on both sides of the final AC check.
         // Never replay this write or restore a stale copy of unrelated bits.
         let before = super::get_byte(link, 15).context("Could not read Max fan status")?;
-        ensure_power(link, power, old)?;
         let on = new.max_fan == Some(true);
+        if on || !can_start_max_fan(link.pid) {
+            ensure_power(link, power, old)?;
+        }
         let (after, changed, unconfirmed) = if on {
             (
                 before | MAX_FAN,
@@ -936,7 +942,7 @@ fn change_with(link: &mut Link, power: Power, old: Setting, new: Setting) -> Res
             )
         };
         ensure!(
-            before != after && super::get_byte(link, 15)? == before && !power()?,
+            before != after && super::get_byte(link, 15)? == before && power()? == old.battery,
             "{changed}"
         );
         link.request(TX, 7, 15, 1, &[after]).context(unconfirmed)?;
