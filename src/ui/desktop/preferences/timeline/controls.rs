@@ -529,6 +529,10 @@ impl App {
         let mut save = false;
         let mut copy = false;
         let mut applied = false;
+        // The size is saved when the line is let go.
+        if !ui.input(|i| i.pointer.primary_down() || i.pointer.primary_released()) {
+            self.desk.prefs.studio.rack.effects = self.desk.prefs.data.studio_effects_height;
+        }
         let mut auto = self.desk.prefs.data.studio_auto_apply;
         let apply = {
             let state = &self.desk.prefs.studio;
@@ -656,6 +660,14 @@ impl App {
                 }
                 crate::ui::focus::reveal(ui);
             });
+        let effects = self.desk.prefs.studio.rack.effects;
+        if effects != self.desk.prefs.data.studio_effects_height
+            && !ui.input(|i| i.pointer.primary_down())
+        {
+            let mut next = self.desk.prefs.data.clone();
+            next.studio_effects_height = effects;
+            self.store_preferences(next);
+        }
         self.follow_edits(ui);
     }
 
