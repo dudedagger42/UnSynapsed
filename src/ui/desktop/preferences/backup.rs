@@ -106,7 +106,7 @@ impl Panel {
                 for row in &mut report.rows {
                     if row.kind == Kind::Scene
                         && row.status == Status::Included
-                        && prefs.scene_linked(&row.name)
+                        && (prefs.scene_linked(&row.name) || prefs.kept.names_scene(&row.name))
                     {
                         row.status = Status::NameTaken;
                     }

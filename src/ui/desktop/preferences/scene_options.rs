@@ -12,8 +12,8 @@ use ring::digest::{SHA256, digest};
 use serde::{Deserialize, Serialize};
 use std::{borrow::Cow, collections::BTreeMap};
 
-const EXTENSION: &str = "studio_ambient_v1";
-const PREVIEWS: &str = "studio_preview_v1";
+pub(super) const EXTENSION: &str = "studio_ambient_v1";
+pub(super) const PREVIEWS: &str = "studio_preview_v1";
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -254,7 +254,12 @@ mod tests {
             serde_json::json!([]);
         let bytes = serde_json::to_vec(&old)?;
         std::fs::write(&path, &bytes)?;
-        assert!(Preferences::read(&path).is_err());
+        let read = Preferences::read(&path)?;
+        assert!(!read.timelines.contains_key("0221") && read.timelines.contains_key("0C00"));
+        assert_eq!(
+            read.file()?[PREVIEWS],
+            serde_json::to_value(&old)?[PREVIEWS]
+        );
         assert!(prefs.save(&path, &prefs).is_err());
         assert_eq!(std::fs::read(&path)?, bytes);
         Ok(())
@@ -431,10 +436,12 @@ mod tests {
                 .contains_key(EXTENSION)
         );
 
-        // Invalid settings bound to a matching scene must fail validation.
+        // Invalid settings bound to a matching scene never apply, and stay saved.
         let mut invalid = serde_json::to_value(prefs.portable_preferences()?)?;
         invalid[EXTENSION]["Sun"]["preset"]["region"] = serde_json::json!([50, 0, 50, 95]);
-        assert!(Preferences::decode(Some(&serde_json::to_vec(&invalid)?)).is_err());
+        let read = Preferences::decode(Some(&serde_json::to_vec(&invalid)?))?;
+        assert!(!read.timelines["Sun"].has_ambient_settings());
+        assert_eq!(read.file()?[EXTENSION], invalid[EXTENSION]);
         Ok(())
     }
 }

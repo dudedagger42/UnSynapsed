@@ -142,6 +142,7 @@ impl Editor {
                         action = Some(Intent::Load(name.clone()));
                     }
                 }
+                p.kept.rows(ui, &p.timelines);
             });
         ui.menu_button("•••", |ui| {
             if ui.button(tr("New timeline")).clicked() {
