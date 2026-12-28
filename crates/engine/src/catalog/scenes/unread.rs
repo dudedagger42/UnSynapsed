@@ -27,6 +27,9 @@ const FRAME: Duration = Duration::from_millis(33);
 /// A device can miss a report in passing. This many failed frames in a row end
 /// a scene that already worked.
 const FAILURES: u8 = 15;
+/// A picture that doesn't change is sent again after this long, in case the
+/// device lost it. All seven reports of a keyboard hold up the other devices.
+const REPEAT: Duration = Duration::from_secs(10);
 
 struct Format {
     tx: u8,
@@ -192,6 +195,7 @@ pub(super) fn prepare(
             zone: known(l.pid)?.zone,
             map,
             last: None,
+            sent: Instant::now(),
             failed: None,
         },
     ))
@@ -206,6 +210,8 @@ pub(super) struct Stream {
     map: std::sync::Arc<Layout>,
     /// What the device shows. Unknown after a failed frame.
     last: Option<Vec<u8>>,
+    /// When the device took `last`.
+    pub(super) sent: Instant,
     /// Failed frames in a row. `None` until the first frame was taken.
     failed: Option<u8>,
 }
@@ -224,7 +230,7 @@ impl Stream {
     /// The first frame must be taken. A later one that fails is skipped, and
     /// the next is sent completely.
     pub(super) fn show(&mut self, l: &mut Link, image: Vec<u8>, full: bool) -> Result<()> {
-        if !full && self.last.as_ref() == Some(&image) {
+        if self.last.as_ref() == Some(&image) && !(full && self.sent.elapsed() >= REPEAT) {
             return Ok(());
         }
         // Only a picture that keeps changing needs the fast pace.
@@ -233,6 +239,7 @@ impl Stream {
             Ok(()) => {
                 self.failed = Some(0);
                 self.last = Some(image);
+                self.sent = Instant::now();
                 Ok(())
             }
             Err(e) => {
@@ -505,7 +512,12 @@ mod tests {
             assert_eq!(sent(&s), frame);
             p.frame()?;
             assert!(sent(&s).is_empty());
+            // The check every second doesn't send the same picture again.
             p.verified -= Duration::from_secs(1);
+            p.frame()?;
+            assert!(sent(&s).is_empty());
+            p.verified -= Duration::from_secs(1);
+            p.unread.as_mut().unwrap().sent -= REPEAT;
             p.frame()?;
             assert_eq!(sent(&s), frame);
             p.restore()?;
