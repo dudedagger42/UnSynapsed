@@ -43,6 +43,9 @@ impl Session {
         } else {
             self.dispatch_report(job)
         };
+        if let Some(reached) = self.reached.take() {
+            send(reached);
+        }
         if let Some((pid, reviewed, prior)) = before
             && let Some((current, slot, key)) = self.extra.get(pid).observed_panel()
             && current == pid

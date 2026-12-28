@@ -1641,6 +1641,8 @@ pub struct Bank(
     /// Scenes that ended because the device didn't answer.
     std::collections::BTreeSet<Output>,
 );
+/// The devices an automatic start left out, and why.
+pub type Failed = BTreeMap<Output, anyhow::Error>;
 impl Bank {
     /// The scenes that ended without anyone asking since the last call.
     pub fn take_lost(&mut self) -> std::collections::BTreeSet<Output> {
@@ -1940,6 +1942,83 @@ impl Bank {
         arrivals: &BTreeMap<u16, Unit>,
         batch: &mut AmbientBatch,
     ) -> Result<()> {
+        self.start_checked(group, routes, arrivals, batch, None)
+    }
+    /// A start that nobody pressed. A device that fails, for example because
+    /// it's asleep, is left out and returned, and the others still play.
+    pub fn start_each(
+        &mut self,
+        group: &Group,
+        routes: &radio::Routes,
+        arrivals: &BTreeMap<u16, Unit>,
+        batch: &mut AmbientBatch,
+    ) -> Result<Failed> {
+        let mut failed = Failed::new();
+        self.start_checked(group, routes, arrivals, batch, Some(&mut failed))?;
+        Ok(failed)
+    }
+    fn prepare_player(
+        &self,
+        target: Output,
+        program: &Program,
+        group: &Group,
+        routes: &radio::Routes,
+        arrivals: &BTreeMap<u16, Unit>,
+    ) -> Result<Player> {
+        let Output::Product(model) = target else {
+            bail!("The lighting target changed.")
+        };
+        let panel = group.panels.get(&model).context("Inspect lighting first")?;
+        // A grouped preview may open several transports. Pin each one
+        // to its own physical arrival, including any input stream.
+        let unit = *arrivals
+            .get(&panel.pid)
+            .context("Refresh the lighting device.")?;
+        let prior = self.0.get(&target);
+        ensure!(
+            PRODUCTS.get(&panel.pid).is_some_and(|p| p.model == model)
+                && prior.map(|p| p.token) == group.replacing.get(&target).copied()
+                && prior.is_none_or(|p| p.token != group.token),
+            "The lighting target changed."
+        );
+        let mut selected = program.clone();
+        self.prepare_dock(panel.pid, &mut selected)?;
+        Scope::Device(unit).run(|| {
+            Player::prepare(
+                open(panel.pid, routes)?,
+                routes,
+                panel,
+                group,
+                selected,
+                prior,
+            )
+        })
+    }
+    fn prepare_cooler(
+        &self,
+        program: &Program,
+        group: &Group,
+        arrivals: &BTreeMap<u16, Unit>,
+    ) -> Result<cooler::Cooler> {
+        let panel = group
+            .panels
+            .get(&hanbo::PID)
+            .context("Inspect lighting first")?;
+        let unit = *arrivals
+            .get(&panel.pid)
+            .context("Refresh the lighting device.")?;
+        Scope::Device(unit)
+            .run(|| cooler::Cooler::prepare(self.1.as_deref(), panel, group, program))
+    }
+    /// With `failed`, a device that can't start doesn't stop the others.
+    fn start_checked(
+        &mut self,
+        group: &Group,
+        routes: &radio::Routes,
+        arrivals: &BTreeMap<u16, Unit>,
+        batch: &mut AmbientBatch,
+        mut failed: Option<&mut Failed>,
+    ) -> Result<()> {
         ensure!(
             group.token != 0 && !group.targets.is_empty(),
             "No lighting destination"
@@ -1964,42 +2043,25 @@ impl Bank {
         let mut lights = None;
         for (&target, program) in &group.targets {
             require_management()?;
-            let Output::Product(model) = target else {
-                continue;
-            };
-            let panel = group.panels.get(&model).context("Inspect lighting first")?;
-            // A grouped preview may open several transports. Pin each one
-            // to its own physical arrival, including any input stream.
-            let unit = *arrivals
-                .get(&panel.pid)
-                .context("Refresh the lighting device.")?;
-            let scope = Scope::Device(unit);
-            if target == cooler::TARGET {
-                lights = Some(Box::new(scope.run(|| {
-                    cooler::Cooler::prepare(self.1.as_deref(), panel, group, program)
-                })?));
+            if target.dedicated().is_some() {
                 continue;
             }
-            let prior = self.0.get(&target);
-            ensure!(
-                PRODUCTS.get(&panel.pid).is_some_and(|p| p.model == model)
-                    && prior.map(|p| p.token) == group.replacing.get(&target).copied()
-                    && prior.is_none_or(|p| p.token != group.token),
-                "The lighting target changed."
-            );
-            let mut selected = program.clone();
-            self.prepare_dock(panel.pid, &mut selected)?;
-            let p = scope.run(|| {
-                Player::prepare(
-                    open(panel.pid, routes)?,
-                    routes,
-                    panel,
-                    group,
-                    selected,
-                    prior,
-                )
-            })?;
-            next.insert(target, p);
+            let prepared = if target == cooler::TARGET {
+                self.prepare_cooler(program, group, arrivals)
+                    .map(|scene| lights = Some(Box::new(scene)))
+            } else {
+                self.prepare_player(target, program, group, routes, arrivals)
+                    .map(|player| {
+                        next.insert(target, player);
+                    })
+            };
+            if let Err(e) = prepared {
+                let Some(failed) = failed.as_deref_mut() else {
+                    return Err(e);
+                };
+                require_management()?;
+                failed.insert(target, e);
+            }
         }
         for (t, mut player) in next {
             require_management()?;
@@ -2021,6 +2083,15 @@ impl Bank {
                 // Revocation transfers ownership without restoring the
                 // old colors. The worker relinquishes all remaining players.
                 require_management()?;
+                if let Some(failed) = failed.as_deref_mut() {
+                    if !crate::live_effects::displaced(&e) {
+                        self.3.insert(t);
+                    }
+                    // A device that doesn't answer can't be restored either.
+                    let _ = player.restore();
+                    failed.insert(t, e);
+                    continue;
+                }
                 self.failed_start(group.token, t, &e);
                 let own = player.restore();
                 let others = self.stop(Some(group.token), None, None);
@@ -2044,6 +2115,17 @@ impl Bank {
         if let Some(mut scene) = lights {
             require_management()?;
             if let Err(err) = scene.activate(self.1.as_deref_mut()) {
+                if let Some(failed) = failed {
+                    if !crate::live_effects::displaced(&err) {
+                        self.3.insert(cooler::TARGET);
+                    }
+                    if let Some(mut old) = self.1.take() {
+                        let _ = old.stop();
+                    }
+                    let _ = scene.stop();
+                    failed.insert(cooler::TARGET, err);
+                    return Ok(());
+                }
                 self.failed_start(group.token, cooler::TARGET, &err);
                 let before = self.1.take().map(|mut v| v.stop()).transpose();
                 let failed = scene.stop();
