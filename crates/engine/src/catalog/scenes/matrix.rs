@@ -390,6 +390,8 @@ pub(super) struct Stream {
     pub(super) reactive: Option<reactive::Input>,
     last: Vec<u8>,
     refresh: Option<Instant>,
+    /// Which zone to look at before the next repeated custom mode.
+    turn: usize,
     #[cfg(windows)]
     fast: Option<port::Animation>,
 }
@@ -462,6 +464,7 @@ impl Stream {
             ids: panel.zones.keys().copied().collect(),
             last: Vec::new(),
             refresh: None,
+            turn: 0,
             #[cfg(windows)]
             fast: None,
         })
@@ -775,13 +778,15 @@ impl Stream {
         }
         if changed && let Some((tx, length)) = show_report(l, self.tx) {
             // Repeating the mode could take the lighting back from another
-            // controller, so look right before every repeat.
-            for (id, z) in zones.iter() {
+            // controller, so look right before every repeat. Reading every
+            // zone of a wireless mouse would slow the animation, so take turns.
+            if let Some((id, z)) = zones.iter().nth(self.turn % zones.len().max(1)) {
                 ensure!(
                     z.region.color().read_at(l, 0)? == CUSTOM,
                     "Zone {id} changed in another controller"
                 );
             }
+            self.turn = self.turn.wrapping_add(1);
             l.show_lighting_rows(tx, length)?;
         }
         self.last = image;
@@ -914,7 +919,19 @@ mod tests {
             let before = state.borrow().writes.len();
             edit(&mut player, [4, 5, 6]);
             assert!(player.frame().is_err());
-            assert!(state.borrow().writes[before..].iter().all(|w| w[1] == 3));
+            {
+                let writes = &state.borrow().writes[before..];
+                assert_eq!(writes.len(), 1);
+                assert_eq!(writes[0][1], 3);
+            }
+            // Its own effect comes back when nobody else took over.
+            state.borrow_mut().custom_echo = None;
+            player.restore()?;
+            let writes = &state.borrow().writes;
+            let restored = writes
+                .iter()
+                .filter(|w| w[1] == 2 && w[3] != 0 && w[4] == 1);
+            assert_eq!(restored.count(), if pid == 0x00ab { 3 } else { 1 });
         }
         Ok(())
     }

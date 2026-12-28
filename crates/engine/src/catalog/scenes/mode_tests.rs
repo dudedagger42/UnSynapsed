@@ -110,7 +110,8 @@ impl Transport for Device {
                 if s.writes
                     .iter()
                     .rev()
-                    .find(|w| w[1] == 2)
+                    // The mouse restores its zones one at a time.
+                    .find(|w| w[1] == 2 && (self.lights.pid != 0xab || w[3] == 0 || w[3] == zone))
                     .is_some_and(|w| w.starts_with(&[15, 2, 0, 0, 8])) =>
             {
                 s.custom_echo.clone().unwrap_or_else(|| {
