@@ -106,7 +106,9 @@ impl Panel {
                 for row in &mut report.rows {
                     if row.kind == Kind::Scene
                         && row.status == Status::Included
-                        && (prefs.scene_linked(&row.name) || prefs.kept.names_scene(&row.name))
+                        && (prefs.scene_linked(&row.name)
+                            || prefs.kept.names_scene(&row.name)
+                            || prefs.kept.links_scene(&row.name))
                     {
                         row.status = Status::NameTaken;
                     }
@@ -143,9 +145,14 @@ impl Panel {
                         let library = backup::snapshot(library);
                         let scenes = prefs.scenes.clone();
                         let studio = prefs.timelines.clone();
+                        let waiting = prefs.kept.scene_count(&studio);
                         self.phase = Pending::spawn_cancellable(move |flag| {
                             backup::prepare_cancellable(library, scenes, studio, || {
                                 flag.load(std::sync::atomic::Ordering::Relaxed)
+                            })
+                            .map(|mut export| {
+                                export.report.omitted.entries.scenes += waiting;
+                                export
                             })
                         })
                         .map_or(Phase::Error(PREPARE_ERROR), Phase::Preparing);

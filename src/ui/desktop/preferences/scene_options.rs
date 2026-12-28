@@ -78,6 +78,19 @@ impl Preferences {
         Ok(())
     }
 
+    /// Linked scenes that `portable_preferences` can't write.
+    pub(super) fn unwritable_previews(&self) -> impl Iterator<Item = &String> {
+        self.timelines
+            .iter()
+            .filter(|(name, t)| {
+                needs_preview(t)
+                    && self.scene_linked(name)
+                    && (self.check_preview_link(name, t).is_err()
+                        || legacy_view(t).validate().is_err())
+            })
+            .map(|(name, _)| name)
+    }
+
     pub(super) fn portable_preferences(&self) -> Result<Cow<'_, Self>> {
         if !self
             .timelines
@@ -161,7 +174,7 @@ impl Preferences {
                     view.validate()?;
                     self.timelines.get(&name) == Some(&view)
                 } else {
-                    !self.scene_name_taken(&name)
+                    !self.scene_name_known(&name)
                 };
                 if restore {
                     self.timelines.insert(name, t);

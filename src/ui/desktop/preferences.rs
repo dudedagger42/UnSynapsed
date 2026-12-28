@@ -290,6 +290,10 @@ impl Preferences {
     // Stale links can survive an older build or a partial restore. A
     // newly created or imported effect must never inherit those triggers.
     fn scene_name_taken(&self, name: &str) -> bool {
+        self.scene_name_known(name) || self.kept.links_scene(name)
+    }
+
+    fn scene_name_known(&self, name: &str) -> bool {
         self.scenes.contains_key(name)
             || self.timelines.contains_key(name)
             || self.kept.names_scene(name)
@@ -315,12 +319,9 @@ impl Preferences {
             return Ok(Self::default());
         };
         let mut value = kept::read(bytes)?;
-        // Test builds before 0.5 used this number for a Modules page. Every
-        // version that knows Device lighting also writes the changelog option.
+        // Test builds before 0.5 used this number for a Modules page.
         let device_lighting = Screen::LightingSettings as usize;
-        if value.pages.contains(&device_lighting)
-            && !kept::has_key(bytes, "show_changelog_after_updates")
-        {
+        if value.pages.contains(&device_lighting) && kept::before_device_lighting(bytes) {
             for page in value.pages.iter_mut().filter(|p| **p == device_lighting) {
                 *page = MODULES;
             }
