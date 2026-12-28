@@ -169,10 +169,10 @@ fn edited(old: &Timeline, new: &Timeline, lit: bool) -> bool {
             .iter()
             .filter(|l| l.enabled())
             .cloned()
-            .map(|l| Layer {
-                name: String::new(),
-                folder: None,
-                ..l
+            .map(|mut l| {
+                l.name.clear();
+                l.folder = None;
+                l
             })
             .collect()
     };
@@ -1406,9 +1406,10 @@ mod tests {
         };
         let lit = |app: &App| [a, b].map(|t| app.playing_on(t));
         settle(&mut app);
-        let effect = |target| Layer {
-            target: Some(target),
-            ..Layer::new(Kind::Static, 1000)
+        let effect = |target| {
+            let mut l = Layer::new(Kind::Static, 1000);
+            l.target = Some(target);
+            l
         };
         app.desk.prefs.studio.draft.layers = vec![effect(a), effect(b)];
         settle(&mut app);
