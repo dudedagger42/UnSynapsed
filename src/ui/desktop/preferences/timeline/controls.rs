@@ -280,6 +280,7 @@ impl Editor {
                         ui.close();
                     }
                 }
+                p.kept.rows(ui, &p.timelines);
             });
             ui.separator();
             if ui.button(tr("Rename")).clicked() {

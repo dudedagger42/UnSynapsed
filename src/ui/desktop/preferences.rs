@@ -4,6 +4,7 @@ use crate::catalog::levels::surround::broadcast::Bank as MixerBank;
 use crate::ui::studio::Startup;
 use crate::ui::units::{LightingPreference, WindowOptions};
 mod backup;
+mod kept;
 mod lighting;
 mod scene_options;
 mod timeline;
@@ -38,6 +39,9 @@ const DESTINATIONS: &[(Screen, &str)] = &[
     (Screen::SyncLighting, "Sync lighting"),
     (Screen::StartupLighting, "Startup lighting"),
 ];
+
+// Where the Modules shortcut of earlier test builds goes.
+const MODULES: usize = Screen::Modules as usize;
 
 fn shortcut_screen(id: usize) -> Option<Screen> {
     DESTINATIONS
@@ -191,6 +195,9 @@ struct Preferences {
     /// Show the timeline under the Studio canvas.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     studio_timeline: bool,
+    // Saved items this version can't use, put back unchanged on every save.
+    #[serde(skip)]
+    kept: kept::Kept,
 }
 // Early development builds saved only a scene name. That is not a device
 // authorization. Keep unrelated desktop settings readable without arming it.
@@ -262,6 +269,7 @@ impl Default for Preferences {
             studio_auto_apply: false,
             studio_effects_height: None,
             studio_timeline: false,
+            kept: Default::default(),
         }
     }
 }
@@ -284,6 +292,7 @@ impl Preferences {
     fn scene_name_taken(&self, name: &str) -> bool {
         self.scenes.contains_key(name)
             || self.timelines.contains_key(name)
+            || self.kept.names_scene(name)
             || self.scene_linked(name)
     }
 
@@ -305,7 +314,25 @@ impl Preferences {
         let Some(bytes) = bytes else {
             return Ok(Self::default());
         };
+        let mut value = kept::read(bytes)?;
+        // Test builds before 0.5 used this number for a Modules page. Every
+        // version that knows Device lighting also writes the changelog option.
+        let device_lighting = Screen::LightingSettings as usize;
+        if value.pages.contains(&device_lighting)
+            && !kept::has_key(bytes, "show_changelog_after_updates")
+        {
+            for page in value.pages.iter_mut().filter(|p| **p == device_lighting) {
+                *page = MODULES;
+            }
+        }
+        Ok(value)
+    }
+
+    // Any error here rejects the whole file. Checks of a single item belong
+    // here too: `kept` then sets that item aside instead.
+    fn parse(bytes: &[u8], kept: kept::Kept) -> Result<Self> {
         let mut value: Self = serde_json::from_slice(bytes)?;
+        value.kept = kept;
         ensure!(
             value.schema_version == 1,
             "Unsupported desktop settings version {}. Your settings were left intact.",
@@ -326,13 +353,7 @@ impl Preferences {
             }),
             "Invalid lighting setting"
         );
-        ensure!(
-            value
-                .pages
-                .iter()
-                .all(|id| shortcut_screen(*id).is_some() || shortcut_model(*id).is_some()),
-            "Unknown shortcut destination"
-        );
+        // An unknown page number stays saved. Its keys open Devices & Modules.
         ensure!(
             value.scenes.values().all(|l| (l.effect as usize) < FX.len()
                 && l.level <= 100
@@ -389,11 +410,26 @@ impl Preferences {
             Self::decode(original.as_deref())? == *previous,
             "Another instance changed these preferences. Reopen UnSynapsed first."
         );
-        crate::storage::persist_checked(
-            path,
-            original.as_deref(),
-            self.portable_preferences()?.as_ref(),
-        )
+        if self.kept.is_empty() {
+            let disk = self.portable_preferences()?;
+            return crate::storage::persist_checked(path, original.as_deref(), disk.as_ref());
+        }
+        crate::storage::persist_checked(path, original.as_deref(), &self.file()?)
+    }
+
+    fn file(&self) -> Result<serde_json::Value> {
+        let mut file = serde_json::to_value(self.portable_preferences()?.as_ref())?;
+        self.kept.put_back(&mut file);
+        Ok(file)
+    }
+
+    // A change can free an item that was set aside, or replace it. Hold what
+    // the next start would read, so the check for other instances stays exact.
+    fn settled(self) -> Result<Self> {
+        if self.kept.is_empty() {
+            return Ok(self);
+        }
+        Self::decode(Some(&serde_json::to_vec(&self.file()?)?))
     }
 }
 
@@ -775,6 +811,11 @@ impl App {
                 if self.desk.prefs.studio.recover(&data) {
                     let ambient = self.ambient_draft().ambient;
                     self.studio.load_ambient(ambient);
+                }
+                if !data.kept.is_empty() {
+                    self.msg =
+                        "Some saved items don’t work with this version. They stay saved unchanged."
+                            .into();
                 }
                 self.desk.prefs.data = data;
                 true
@@ -1339,13 +1380,13 @@ impl App {
     // Lighting switches call this directly. After a failed opt-out, the
     // cached settings can still say "on" while the runtime is already off.
     fn persist_preferences(&mut self, data: Preferences) -> bool {
-        match self
-            .desk
-            .prefs
-            .path()
-            .and_then(|file| data.save(&file, &self.desk.prefs.data))
-        {
-            Ok(()) => {
+        let saved = data.settled().and_then(|data| {
+            let file = self.desk.prefs.path()?;
+            data.save(&file, &self.desk.prefs.data)?;
+            Ok(data)
+        });
+        match saved {
+            Ok(data) => {
                 let previous = &self.desk.prefs.data;
                 if data.timelines != previous.timelines {
                     self.studio.timelines_changed();
@@ -3950,9 +3991,11 @@ mod tests {
         next.save(&file, &old).unwrap();
         assert!(Preferences::read(&file).unwrap() == next);
         assert!(old.save(&file, &old).is_err());
+        // A page of another version keeps its number and rejects nothing.
         next.pages[2] = 42;
         fs::write(&file, serde_json::to_vec(&next).unwrap()).unwrap();
-        assert!(Preferences::read(&file).is_err());
+        assert!(Preferences::read(&file).unwrap() == next);
+        assert_eq!(shortcut_screen(42), None);
     }
     #[test]
     fn sign_in_file_is_opt_in_and_keeps_other_files() {
