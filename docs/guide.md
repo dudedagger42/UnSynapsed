@@ -735,7 +735,7 @@ For Mouse Dock Chroma and Mouse Dock Pro, start **Battery Level** once on the Li
 
 ### Chroma Studio
 
-Open the **Studio** tab in the top bar for **Studio**, **Quick Effects** or **Ambient**. Quick Effects keeps its own temporary draft. You can stop live sessions from any of these three views.
+Open the **Studio** tab in the top bar, then choose **Studio**, **Quick Effects** or **Ambient** beside the title. Quick Effects keeps its own temporary draft. You can stop live sessions from any of these three views.
 
 In **Quick Effects**, pick an effect and choose **Play** on one device or **Play in sync** for all compatible devices. Use **Lighting scenes** to edit a saved scene. From there, **Sync lighting** stages the scene in a device profile and **Quick Effects** returns to your temporary draft.
 

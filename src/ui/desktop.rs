@@ -441,6 +441,44 @@ impl App {
             && ui.memory(|m| m.top_modal_layer().is_none())
             && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F5))
     }
+    /// The title and the three views of the Studio share one line, so its
+    /// workspace starts right below. Returns where they begin.
+    fn studio_heading(&mut self, ui: &mut Ui, title: &str, left: f32, right: f32) -> f32 {
+        const GAP: f32 = 20.;
+        const BETWEEN: f32 = 8.;
+        let middle = pos2(ui.max_rect().center().x, ui.max_rect().top() + 60.);
+        let views = self.room_views().map(|(name, current)| {
+            let text = ui
+                .painter()
+                .layout_no_wrap(name.clone(), FontId::proportional(12.), INK);
+            (name, current, text.size().x.ceil() + 20.)
+        });
+        let tabs = views.iter().map(|v| v.2).sum::<f32>() + 2. * BETWEEN;
+        // The window tab names the Studio too. Drop a title without room.
+        let room = right - left - tabs - GAP;
+        let galley = (room >= 60.).then(|| input_line(ui, title, 14., room, SOFT));
+        let heading = galley.as_ref().map_or(0., |g| g.size().x + GAP);
+        let start = (middle.x - (heading + tabs) / 2.)
+            .min(right - heading - tabs)
+            .max(left);
+        if let Some(galley) = galley {
+            let at = pos2(start, middle.y - galley.size().y / 2.);
+            draw_title(ui, at, galley, title);
+        }
+        let mut x = start + heading;
+        let mut chosen = None;
+        for (i, (name, current, width)) in views.iter().enumerate() {
+            let b = Rect::from_min_size(pos2(x, middle.y - 14.), vec2(*width, 28.));
+            if tab(ui, b, name, *current) {
+                chosen = Some(i);
+            }
+            x += width + BETWEEN;
+        }
+        if let Some(i) = chosen {
+            self.open_room_view(i);
+        }
+        start
+    }
     pub(super) fn header(&mut self, ui: &mut Ui) {
         if self.onboard.is_none() {
             self.desktop_input(ui);
@@ -451,7 +489,8 @@ impl App {
         let ctx = ui.ctx().clone();
         ui.painter().rect_filled(r, 0, BG);
         ui.painter().rect_filled(rect(o, 0., 0., w, 40.), 0, BLACK);
-        ui.painter().rect_filled(rect(o, 0., 124., w, 2.), 0, BLACK);
+        let end = if self.page.in_studio() { 82. } else { 124. };
+        ui.painter().rect_filled(rect(o, 0., end, w, 2.), 0, BLACK);
         let x = self.workspace_tabs(ui, o, w);
         let max = ui.input(|i| i.viewport().maximized.unwrap_or(false));
         let drag = ui.interact(
@@ -576,15 +615,6 @@ impl App {
             title
         };
         let language = self.language_prompt(ui, o + vec2(w - 145., 60.));
-        let center = o + vec2(w / 2., 60.);
-        let width = (language - center.x - 12.) * 2.;
-        let galley = input_line(ui, &title, 14., width, SOFT);
-        let title_rect = Rect::from_center_size(center, galley.size());
-        if galley.elided {
-            ui.interact(title_rect, ui.id().with("full-title"), Sense::hover())
-                .on_hover_text(title);
-        }
-        ui.painter().galley(title_rect.min, galley, SOFT);
         // Keep temporary system-wide changes visible on every page. Measure
         // against the actual title so long model names never cover Stop.
         let mut start = o + vec2(if home { 55. } else { 22. }, 60.);
@@ -594,7 +624,18 @@ impl App {
             + usize::from(self.keyboard_block_status().is_some());
         #[cfg(target_os = "linux")]
         let count = count + usize::from(!self.app_audio.is_empty());
-        let wide = title_rect.left() - start.x > 115. * count as f32;
+        let title_left = if self.page.in_studio() {
+            let left = o.x + 36. * count as f32 + 12.;
+            self.studio_heading(ui, &title, left, language - 12.)
+        } else {
+            let center = o + vec2(w / 2., 60.);
+            let width = (language - center.x - 12.) * 2.;
+            let galley = input_line(ui, &title, 14., width, SOFT);
+            let r = Rect::from_center_size(center, galley.size());
+            draw_title(ui, r.min, galley, &title);
+            r.left()
+        };
+        let wide = title_left - start.x > 115. * count as f32;
         if self.freyja.active() {
             if stop_session(
                 ui,
@@ -1561,6 +1602,16 @@ fn card_content(
     }
 }
 
+/// The page title. Hovering a shortened one shows it in full.
+fn draw_title(ui: &Ui, at: Pos2, galley: std::sync::Arc<Galley>, full: &str) {
+    if galley.elided {
+        let r = Rect::from_min_size(at, galley.size());
+        ui.interact(r, ui.id().with("full-title"), Sense::hover())
+            .on_hover_text(full);
+    }
+    ui.painter().galley(at, galley, SOFT);
+}
+
 pub(super) fn tab(ui: &mut Ui, b: Rect, t: &str, current: bool) -> bool {
     let resp = hit(ui, b, ("section", t));
     if current {
@@ -2412,7 +2463,7 @@ mod tests {
             frame(&mut app, vec![button(false)]);
             assert_eq!(app.page, page, "{label}");
         }
-        // Its scene editors belong to the same tab and have no sub-tabs.
+        // Its scene editors belong to the same tab, not to the dashboard.
         for page in [
             Screen::GamerRoom,
             Screen::LightingScenes,
@@ -2427,7 +2478,83 @@ mod tests {
                 })
             };
             assert!(shown("STUDIO") && shown("CHROMA STUDIO"));
+            assert!(shown("QUICK EFFECTS") && shown("AMBIENT"));
             assert!(!shown("DASHBOARD"));
         }
+    }
+
+    #[test]
+    fn the_studio_views_fit_beside_the_title_in_every_language() {
+        use crate::catalog::units::Unit;
+        let old = Language::current();
+        for &language in Language::ALL {
+            language.activate();
+            let ctx = Context::default();
+            style::configure(&ctx);
+            configure_fonts(&ctx);
+            let mut app = App::workspace(&ctx);
+            for (prompt, second) in [(false, false), (true, false), (false, true), (true, true)] {
+                app.desk.language_prompt = prompt;
+                app.devices.current = second.then(|| (Unit::new(0x28d, b"second", 2), 2));
+                for (view, page, selected) in [
+                    (0, Screen::GamerRoom, 0),
+                    (1, Screen::GamerRoom, 1),
+                    (2, Screen::GamerRoom, 2),
+                    (2, Screen::LightingScenes, 1),
+                    (0, Screen::SyncLighting, 1),
+                ] {
+                    app.page = Screen::GamerRoom;
+                    app.open_room_view(view);
+                    app.page = page;
+                    let input = RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(920., 630.))),
+                        ..Default::default()
+                    };
+                    let frame = offscreen_frame(&ctx, input, |ui| {
+                        let r = ui.max_rect().with_max_y(84.);
+                        app.header(&mut child(ui, r, "header"));
+                    });
+                    let strip = Rect::from_min_max(pos2(0., 42.), pos2(920., 82.));
+                    let mut texts: Vec<_> = frame
+                        .shapes
+                        .iter()
+                        .filter_map(|s| match &s.shape {
+                            Shape::Text(t) => {
+                                let r = t.visual_bounding_rect();
+                                strip
+                                    .contains(r.center())
+                                    .then(|| (r, t.galley.text().to_owned(), t.galley.elided))
+                            }
+                            _ => None,
+                        })
+                        .collect();
+                    texts.sort_by(|a, b| a.0.left().total_cmp(&b.0.left()));
+                    let state = format!("{language:?} {prompt} {second} {page:?}: {texts:?}");
+                    // The flag and its close button start 82 points earlier.
+                    let right = if prompt { 693. } else { 775. };
+                    assert!(texts.iter().all(|t| strip.contains_rect(t.0)), "{state}");
+                    assert!(texts.iter().all(|t| t.0.right() < right), "{state}");
+                    assert!(
+                        texts
+                            .windows(2)
+                            .all(|t| t[0].0.right() + 8. < t[1].0.left()),
+                        "{state}"
+                    );
+                    let views = app.room_views();
+                    assert_eq!(texts.len(), 4, "{state}");
+                    for (i, (name, current)) in views.iter().enumerate() {
+                        let (r, text, elided) = &texts[i + 1];
+                        assert!(text == name && !elided, "{state}");
+                        assert_eq!(*current, i == selected, "{state}");
+                        let lit = frame.shapes.iter().any(|s| {
+                            matches!(&s.shape, Shape::Rect(b)
+                                if b.fill == accent() && b.rect.contains_rect(*r))
+                        });
+                        assert_eq!(lit, *current, "{state}");
+                    }
+                }
+            }
+        }
+        old.activate();
     }
 }
