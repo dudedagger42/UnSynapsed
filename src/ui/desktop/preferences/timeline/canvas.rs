@@ -420,14 +420,15 @@ impl Canvas {
         action: CanvasAction,
         t: &mut Timeline,
         active: usize,
-        target: Output,
+        b: &Board<'_>,
+        zones: &Zones,
     ) {
         match action {
             CanvasAction::Copy => {
                 self.clipboard = vec![t.layers[active].clone()];
                 self.notice = "Copied effect".into();
             }
-            CanvasAction::Paste => self.paste(t, active, Some(target), false),
+            CanvasAction::Paste => self.paste(t, active, Some(b.target), false),
             CanvasAction::Move => {
                 self.tool = Tool::Move;
                 self.hand = false;
@@ -438,17 +439,12 @@ impl Canvas {
             }
             CanvasAction::Clear => {
                 let layer = &mut t.layers[active];
-                if !layer.parts.is_empty() {
-                    let mut parts = layer.parts.clone();
-                    if parts.remove(&target).is_some() {
-                        layer.cover(parts);
-                    }
-                } else if layer.target.is_none_or(|t| t == target) {
-                    layer.target = Some(target);
-                    layer.clear_selection();
+                if layer.on(b.target).is_some() {
+                    name_devices(layer, b.target, zones);
+                    b.set(layer, Set::new());
                 }
             }
-            CanvasAction::Refresh => self.retry_lighting = Some(model(target)),
+            CanvasAction::Refresh => self.retry_lighting = Some(model(b.target)),
         }
     }
 
@@ -1294,8 +1290,8 @@ impl Canvas {
         b: &Board<'_>,
         t: &mut Timeline,
         active: usize,
-        ms: u32,
-        battery: Option<u8>,
+        (ms, battery): (u32, Option<u8>),
+        zones: &Zones,
     ) {
         let art = art::get(b.layout.outline);
         let rect = Rect::from_min_size(
@@ -1490,6 +1486,7 @@ impl Canvas {
             if select {
                 self.picks = b.pick(stroke.op.apply(&stroke.initial, &stroke.hits));
             } else if !stroke.hits.is_empty() {
+                name_devices(layer, b.target, zones);
                 b.set(layer, stroke.op.apply(&stroke.initial, &stroke.hits));
             }
         }
@@ -1683,7 +1680,7 @@ impl Canvas {
         if menu_action == Some(CanvasAction::Clear) && self.picks.is_some() {
             self.clear = true;
         } else if let Some(action) = menu_action {
-            self.apply_action(action, t, active, b.target);
+            self.apply_action(action, t, active, b, zones);
         }
     }
 }
@@ -1691,6 +1688,27 @@ impl Canvas {
 /// device has instead of clearing the selection.
 fn dark(l: &Layer) -> bool {
     l.selection_cleared() || l.parts.is_empty() && l.mask == [u8::MAX].into()
+}
+/// Name the devices of an effect that plays everywhere, so that a change can
+/// stay on this one.
+fn name_devices(l: &mut Layer, target: Output, zones: &Zones) {
+    if l.target.is_some() || !l.parts.is_empty() || l.pixels.is_some() || dark(l) {
+        return;
+    }
+    let parts: BTreeMap<_, _> = zones
+        .iter()
+        .filter_map(|(&t, zones)| {
+            let here: BTreeSet<_> = zones
+                .iter()
+                .map(|z| z.0)
+                .filter(|z| l.mask.is_empty() || l.mask.contains(z))
+                .collect();
+            (!here.is_empty()).then_some((t, Part::Zones(here)))
+        })
+        .collect();
+    if parts.keys().any(|t| *t != target) {
+        l.cover(parts);
+    }
 }
 /// The effect on every device but this one, as one layer for each.
 fn elsewhere(l: &Layer, target: Output, zones: &Zones) -> Vec<Layer> {
@@ -1768,6 +1786,14 @@ impl Editor {
         };
         self.canvas.tool = Tool::Select;
         self.canvas.picks = next;
+    }
+    /// An effect dropped on a device plays on all of its lights.
+    pub(super) fn place_on(&mut self, kind: Kind, target: Output, zones: &Zones, maps: &Maps) {
+        let cover = self
+            .board_at(target, zones, maps)
+            .and_then(|b| b.pick(b.layout.all()))
+            .map_or_else(|| whole_device(Some(target)), |all| all.cover);
+        self.place(kind, 0, None, Some(&cover));
     }
     /// Turn the effect off on the selected lights. It keeps playing everywhere
     /// else.
@@ -2072,8 +2098,8 @@ impl Editor {
             &board,
             &mut self.draft,
             self.selected,
-            self.position,
-            battery,
+            (self.position, battery),
+            zones,
         );
     }
 }

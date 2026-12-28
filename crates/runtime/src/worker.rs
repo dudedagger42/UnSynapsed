@@ -76,6 +76,10 @@ pub enum Job {
         Option<Slot>,
     ),
     StopScene(u64, Option<Output>),
+    // Sent without a press. These leave lights alone that a game or a rule
+    // holds. `Reply::SceneOutputs` tells which ones they really change.
+    AutoScene(Group, BTreeMap<u16, crate::catalog::units::Unit>),
+    AutoStop(u64, Output),
     Switch(profiles::Switch),
     InputMode(input_mode::Command),
     Turns(Vec<(crate::catalog::units::Unit, crate::catalog::turn::Rule)>),
@@ -289,6 +293,7 @@ pub enum Reply {
     GlobalBrightness(crate::brightness::Report),
     Backlight(u16, Result<u8, String>),
     Scene(Result<(), String>),
+    SceneOutputs(u64, std::collections::BTreeSet<Output>),
     ObservedDpi(sensitivity::Change),
     #[cfg(windows)]
     LightingOwner(u16, Result<crate::catalog::dynamic_lighting::Owner, String>),
@@ -1866,6 +1871,10 @@ impl Worker {
                             );
                             continue;
                         }
+                        let Some(job) = state.leave_held(job, &send) else {
+                            finish(id, Reply::Scene(Ok(())));
+                            continue;
+                        };
                         if let Err(e) = job
                             .check_startup(
                                 |pid| input_modes.active(pid),
@@ -2166,7 +2175,11 @@ fn aborted(job: Job, reason: String) -> Reply {
         Job::Backlight(r) => Reply::Backlight(r.pid, Err(reason)),
         Job::ReadSlots(pid) => Reply::Slots(pid, Err(reason)),
         Job::Switch(_) => Reply::Switched(Err(reason)),
-        Job::Scene(..) | Job::StartupScene(..) | Job::StopScene(..) => Reply::Scene(Err(reason)),
+        Job::Scene(..)
+        | Job::StartupScene(..)
+        | Job::StopScene(..)
+        | Job::AutoScene(..)
+        | Job::AutoStop(..) => Reply::Scene(Err(reason)),
         #[cfg(windows)]
         Job::LightingOwner(pid, _) => Reply::LightingOwner(pid, Err(reason)),
         #[cfg(windows)]
@@ -2468,9 +2481,9 @@ impl Session {
             Job::Fans(r) if r.start.is_some() => self.arrival(r.pid).is_none(),
             Job::SystemAudio(r) => self.arrival(r.pid).is_none(),
             Job::Emote(Some(_)) => self.arrival(crate::catalog::emote::PID).is_none(),
-            Job::Scene(group, arrivals) | Job::StartupScene(group, arrivals, _) => {
-                self.scene_arrivals_match(group, arrivals)
-            }
+            Job::Scene(group, arrivals)
+            | Job::AutoScene(group, arrivals)
+            | Job::StartupScene(group, arrivals, _) => self.scene_arrivals_match(group, arrivals),
             Job::GamePresets(presets) => presets
                 .iter()
                 .all(|(&(pid, _), &(unit, _))| self.arrival(pid) == Some(unit)),
@@ -3010,6 +3023,10 @@ impl Session {
                     self.lighting_request(|s| s.play_startup(request, &arrivals, slot))
                         .map_err(|e| format!("{e:#}")),
                 ));
+            }
+            // The worker loop turns these into one of the jobs above.
+            Job::AutoScene(..) | Job::AutoStop(..) => {
+                anyhow::bail!("The playing scene changed. Choose the scene again.")
             }
             Job::StopScene(token, only) => {
                 return Ok(Reply::Scene(

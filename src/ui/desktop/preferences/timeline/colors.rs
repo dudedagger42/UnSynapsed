@@ -350,7 +350,7 @@ impl Stops {
         &mut self,
         ui: &mut Ui,
         l: &mut Layer,
-        position: u32,
+        position: Option<u32>,
         layer: usize,
         swatches: &mut Vec<Rgb>,
         preview_open: bool,
@@ -430,23 +430,48 @@ impl Stops {
             self.shade_slider(ui, key, c);
         }
         self.swatch_row(ui, l, swatches);
-        let t = ((position.saturating_sub(l.start) as u64 * 1000) / (l.end - l.start) as u64)
-            .min(1000) as u16;
-        if ui
-            .add_enabled(
-                l.stops.len() < 64 && !l.stops.contains_key(&t),
-                Button::new(tr("Add color at playhead")),
-            )
-            .clicked()
+        // Without the timeline nobody sees where it plays.
+        let (label, place) = match position {
+            Some(at) => {
+                let t = ((at.saturating_sub(l.start) as u64 * 1000) / (l.end - l.start) as u64)
+                    .min(1000) as u16;
+                (
+                    tr("Add color at playhead"),
+                    (!l.stops.contains_key(&t)).then_some(t),
+                )
+            }
+            None => (tr("Add color"), widest_gap(l)),
+        };
+        let free = l.stops.len() < 64 && place.is_some();
+        if ui.add_enabled(free, Button::new(label)).clicked()
+            && let Some(t) = place
         {
             self.insert(l, t);
         }
         self.eyedropper_row(ui, preview_open);
     }
 }
+/// The middle of the widest space between two colors.
+fn widest_gap(l: &Layer) -> Option<u16> {
+    l.stops
+        .keys()
+        .zip(l.stops.keys().skip(1))
+        .max_by_key(|(a, b)| *b - *a)
+        .filter(|(a, b)| *b - *a > 1)
+        .map(|(a, b)| a + (b - a) / 2)
+}
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_new_color_goes_into_the_widest_gap() {
+        let mut l = Layer::new(Kind::Gradient, 4000);
+        let first = l.stops[&0];
+        l.stops = [(0, first), (300, first), (1000, first)].into();
+        assert_eq!(widest_gap(&l), Some(650));
+        l.stops = [(0, first), (1, first)].into();
+        assert_eq!(widest_gap(&l), None);
+    }
     fn draw_panel(
         ctx: &Context,
         stops: &mut Stops,
@@ -464,7 +489,7 @@ mod tests {
             },
             |ui| {
                 ui.set_width(300.);
-                stops.show(ui, layer, 0, 0, swatches, preview_open);
+                stops.show(ui, layer, Some(0), 0, swatches, preview_open);
             },
         )
     }
@@ -827,7 +852,7 @@ mod tests {
                         );
                     });
                 }
-                stops.show(ui, layer, 0, 0, swatches, false);
+                stops.show(ui, layer, Some(0), 0, swatches, false);
             },
         );
     }

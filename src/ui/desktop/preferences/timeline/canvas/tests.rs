@@ -679,6 +679,59 @@ fn a_change_on_one_device_keeps_the_effect_on_the_others() {
     e.draft.validate().unwrap();
 }
 #[test]
+fn tools_and_clear_change_an_effect_on_everything_only_on_the_device_in_view() {
+    let ctx = Context::default();
+    let (keys, mouse) = (Output::Product(619), Output::Product(0x0c00));
+    let zones = Zones::from([
+        (keys, vec![(5, "Backlight")]),
+        (mouse, vec![(0, "All zones")]),
+    ]);
+    let maps = Maps::new();
+    let everywhere = Editor::default().draft.layers[0].clone();
+    assert!(everywhere.targets().next().is_none());
+    let start = |tool| {
+        let mut e = Editor::default();
+        e.canvas.focus_target(keys);
+        e.canvas.tool = tool;
+        e
+    };
+    let frame = |e: &mut Editor, events| {
+        crate::ui::offscreen_frame(
+            &ctx,
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(700., 700.))),
+                events,
+                ..Default::default()
+            },
+            |ui| e.canvas(ui, &zones, &maps, None),
+        )
+    };
+    let there = |e: &Editor| {
+        e.draft.validate().unwrap();
+        let l = &e.draft.layers[0];
+        let l = l.on(mouse).expect("the other device keeps the effect");
+        l.enabled() && l.contains(0)
+    };
+    let m = Modifiers::NONE;
+    for tool in [Tool::Pen, Tool::Bucket, Tool::Clear] {
+        let mut e = start(tool);
+        frame(&mut e, vec![]);
+        let shown = frame(&mut e, vec![]);
+        let at = label(&shown, "W");
+        frame(&mut e, vec![Event::PointerMoved(at), pointer(at, true, m)]);
+        frame(&mut e, vec![pointer(at, false, m)]);
+        assert_ne!(e.draft.layers[0], everywhere);
+        assert!(there(&e));
+    }
+    // Clear in the menu, without selected lights.
+    let mut e = start(Tool::Select);
+    let board = e.board_at(keys, &zones, &maps).unwrap();
+    e.canvas
+        .apply_action(CanvasAction::Clear, &mut e.draft, 0, &board, &zones);
+    assert!(e.draft.layers[0].on(keys).is_none());
+    assert!(there(&e));
+}
+#[test]
 fn an_effect_dropped_on_a_card_lights_that_device_and_beside_them_all_devices() {
     let ctx = Context::default();
     let (keys, mouse) = (Output::Product(0x226), Output::Product(0x0c00));

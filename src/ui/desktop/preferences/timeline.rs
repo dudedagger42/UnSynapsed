@@ -85,6 +85,8 @@ pub(super) struct Editor {
     position: u32,
     draft: Timeline,
     animation: Option<(Instant, u32)>,
+    /// The preview rests while the timeline and its Play button are hidden.
+    paused: bool,
     loaded: Option<String>,
     origin: Option<Output>,
     pending: Option<controls::Intent>,
@@ -207,7 +209,7 @@ fn color_section(
     ui: &mut Ui,
     l: &mut Layer,
     colors: &mut colors::Stops,
-    position: u32,
+    position: Option<u32>,
     selected: usize,
     ambient: Option<crate::studio::ambient::Preset>,
     palette: &mut Palette<'_>,
@@ -307,6 +309,7 @@ impl Editor {
             draft: t,
             follow: self.follow.reopened(),
             show_timeline: self.show_timeline,
+            paused: self.paused,
             recovered: self.recovered,
             ..Default::default()
         };
@@ -668,7 +671,7 @@ impl Editor {
             ui,
             l,
             &mut self.colors,
-            self.position,
+            self.show_timeline.then_some(self.position),
             self.selected,
             self.draft.ambient,
             palette,
@@ -927,6 +930,9 @@ impl Editor {
         }
         if let Some((target, modifiers)) = picked.device {
             self.aim_device(target, modifiers, zones, maps);
+        }
+        if let Some((kind, target)) = picked.effect {
+            self.place_on(kind, target, zones, maps);
         }
         self.center(&mut child(ui, middle, "canvas-panel"), zones, maps, battery);
         if !self.hide_properties {
@@ -1238,7 +1244,7 @@ mod tests {
         "Swatches",
         "Eyedropper",
         "Remove",
-        "Add color at playhead",
+        "Add color",
     ];
     const COLOR_SOLID: &[&str] = &["COLOR", "Color", "Shade", "Swatches", "Eyedropper"];
     const COLOR_PAIR: &[&str] = &[
@@ -1271,6 +1277,7 @@ mod tests {
         "Swatches",
         "Eyedropper",
         "Remove",
+        "Add color",
         "Add color at playhead",
         "Fade duration",
         "Fast",
