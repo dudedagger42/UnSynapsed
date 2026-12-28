@@ -576,6 +576,12 @@ fn blackwidow_v4_tkl_accepts_its_wider_grid_by_cable_and_receiver() {
                 expected,
                 "{pid:04X} {size:?}"
             );
+            // A shared mouse dock has not been tested with the wider grid.
+            state.borrow_mut().paired = true;
+            assert_eq!(
+                matrix::probe(&mut link, &zones).unwrap().frames.is_ok(),
+                expected && size != [6, 22]
+            );
             assert!(state.borrow().writes.is_empty());
         }
     }

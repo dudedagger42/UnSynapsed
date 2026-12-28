@@ -206,7 +206,7 @@ fn verify(
             // A real BlackWidow V4 Tenkeyless has room for 22 columns, like
             // the full-size models. Its LED table ends at column 18.
             let captured = captured
-                || (matches!(l.pid, 0x02d5 | 0x02d7)
+                || (direct_blackwidow_tkl(l)
                     && id == 5
                     && dimensions == [6, 22]
                     && (layout.rows, layout.cols) == (6, 18));
@@ -356,10 +356,11 @@ pub(super) fn render_argb(t: &Timeline, layout: &Layout, ids: &[u8], ms: u32) ->
     Ok(image)
 }
 
-/// A BlackWidow V4 Tenkeyless, on its cable or its own receiver, kept the old
-/// picture until custom mode was selected again after the rows.
-fn repeats_custom(pid: u16) -> bool {
-    matches!(pid, 0x02d5 | 0x02d7)
+/// A BlackWidow V4 Tenkeyless on its cable or its own receiver. It kept the old
+/// picture until custom mode was selected again after the rows. Behind a
+/// shared mouse dock nobody has tested it.
+fn direct_blackwidow_tkl(l: &Link) -> bool {
+    matches!(l.pid, 0x02d5 | 0x02d7) && l.io.paired_receiver().is_none()
 }
 
 pub(super) struct Stream {
@@ -754,9 +755,9 @@ impl Stream {
             result?;
             changed = true;
         }
-        if changed && repeats_custom(l.pid) {
-            // Repeating the mode must never take the lighting back from
-            // another controller, so look right before every repeat.
+        if changed && direct_blackwidow_tkl(l) {
+            // Repeating the mode could take the lighting back from another
+            // controller, so look right before every repeat.
             for (id, z) in zones.iter() {
                 ensure!(
                     z.region.color().read_at(l, 0)? == CUSTOM,
@@ -779,14 +780,8 @@ mod legacy;
 mod tests {
     use super::*;
     #[test]
-    fn blackwidow_v4_tkl_shows_each_changed_frame_but_never_takes_lighting_back() -> Result<()> {
+    fn blackwidow_v4_tkl_shows_each_changed_frame_and_yields_to_another_controller() -> Result<()> {
         const CUSTOM_MODE: [u8; 8] = [15, 2, 0, 0, 8, 0, 0, 0];
-        let found: Vec<_> = PRODUCTS
-            .keys()
-            .copied()
-            .filter(|&pid| repeats_custom(pid))
-            .collect();
-        assert_eq!(found, [0x02d5, 0x02d7]);
         let (mut player, state) = super::super::mode_tests::keyboard_player(0x02d7, 6, 22, 0x62)?;
         player.frame()?;
         {
@@ -822,7 +817,22 @@ mod tests {
         let before = state.borrow().writes.len();
         edit(&mut player, [4, 5, 6]);
         assert!(player.frame().is_err());
-        assert!(state.borrow().writes[before..].iter().all(|w| w[1] == 3));
+        let writes = &state.borrow().writes[before..];
+        assert_eq!(writes.len(), 1);
+        assert_eq!((writes[0][1], writes[0][4]), (3, 3));
+        Ok(())
+    }
+    #[test]
+    fn blackwidow_v4_tkl_restores_its_effect_after_repeated_frames() -> Result<()> {
+        let (mut player, state) = super::super::mode_tests::keyboard_player(0x02d7, 6, 22, 0x62)?;
+        player.frame()?;
+        player.restore()?;
+        let writes = &state.borrow().writes;
+        assert_eq!(
+            writes[writes.len() - 2],
+            [15, 2, 0, 5, 1, 0, 0, 1, 0, 255, 0]
+        );
+        assert_eq!(writes.last().unwrap(), &[15, 4, 0, 5, 127]);
         Ok(())
     }
     use crate::{
