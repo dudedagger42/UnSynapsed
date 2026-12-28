@@ -891,7 +891,7 @@ Use **Settings > General** for sign-in launch, tray startup, language, accent co
 
 **Devices** includes connection diagnostics, device permissions and manual firmware checks. **Profiles** contains profile management, migration and portable backup. **Integrations** contains the optional read-only Local API. **About** includes the license, credits, app updates and changelog.
 
-**App Shortcuts** assigns Ctrl+1 through Ctrl+9 (Command on macOS) to pages. These shortcuts work in the focused window outside menus, text fields and recordings. Alt+Left and Alt+Right navigate history. Global shortcuts are configured separately and can run while the window is hidden. Back up `desktop.json` with your library to keep preferences, shortcuts and lighting scenes.
+**App Shortcuts** assigns Ctrl+1 through Ctrl+9 (Command on macOS) to pages. These shortcuts work in the focused window outside menus, text fields and recordings. Alt+Left and Alt+Right, or the back and forward buttons of your mouse, move through the history, even when app shortcuts are off. Global shortcuts are configured separately and can run while the window is hidden. Back up `desktop.json` with your library to keep preferences, shortcuts and lighting scenes.
 
 To switch a profile or lighting from a laptop keyboard or a Stream Deck, open **App Shortcuts → Global shortcuts → Add shortcut**. Choose an unused combination such as Ctrl+Shift+F10 and select an available onboard profile, lighting scene or brightness action. For a profile, **Switch lighting** lets the same shortcut change the scene too. Save it, then set a Stream Deck **Hotkey** to that same combination. Keep UnSynapsed running.
 
