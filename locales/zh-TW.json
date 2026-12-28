@@ -9384,6 +9384,7 @@
   "Turn off the cooling pad fan": "關閉散熱墊風扇",
   "Turn on": "開啟",
   "Turn on Bluetooth in System Settings.": "請在「系統設定」中開啟藍牙。",
+  "Turn on Max fan on {0}? The fans run at full speed until you turn it off, even after you unplug the laptop or close UnSynapsed.": "要在 {0} 上開啟風扇全速模式嗎？即使拔掉電源或關閉 UnSynapsed，風扇仍會全速運轉，直到您將其關閉。",
   "Turn on Max fan…": "開啟風扇全速模式…",
   "Turn on UnSynapsed override to stream a Studio effect.": "啟用「優先使用 UnSynapsed」以串流工作室效果。",
   "Turn on color lighting before starting a Studio effect.": "啟動工作室效果前請開啟彩色燈光。",

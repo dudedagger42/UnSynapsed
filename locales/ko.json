@@ -9384,6 +9384,7 @@
   "Turn off the cooling pad fan": "쿨링 패드 팬 끄기",
   "Turn on": "켜기",
   "Turn on Bluetooth in System Settings.": "시스템 설정에서 Bluetooth를 켜세요.",
+  "Turn on Max fan on {0}? The fans run at full speed until you turn it off, even after you unplug the laptop or close UnSynapsed.": "{0}에서 최대 팬 속도 모드를 켤까요? 전원을 분리하거나 UnSynapsed를 닫아도 끌 때까지 팬이 최대 속도로 작동합니다.",
   "Turn on Max fan…": "최대 팬 속도 모드 켜기…",
   "Turn on UnSynapsed override to stream a Studio effect.": "스튜디오 효과를 스트리밍하려면 ‘UnSynapsed 우선’을 켜세요.",
   "Turn on color lighting before starting a Studio effect.": "스튜디오 효과를 시작하기 전에 컬러 조명을 켜세요.",

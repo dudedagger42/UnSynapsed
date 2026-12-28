@@ -9384,6 +9384,7 @@
   "Turn off the cooling pad fan": "Desligar a ventoinha da base de resfriamento",
   "Turn on": "Ligar",
   "Turn on Bluetooth in System Settings.": "Ative o Bluetooth nos Ajustes do Sistema.",
+  "Turn on Max fan on {0}? The fans run at full speed until you turn it off, even after you unplug the laptop or close UnSynapsed.": "Ativar as ventoinhas no máximo em {0}? Elas funcionam na velocidade máxima até você desativar, mesmo se desconectar o notebook da tomada ou fechar o UnSynapsed.",
   "Turn on Max fan…": "Ativar ventoinhas no máximo…",
   "Turn on UnSynapsed override to stream a Studio effect.": "Ative a opção Prioridade do UnSynapsed para transmitir um efeito do Studio.",
   "Turn on color lighting before starting a Studio effect.": "Ative a iluminação colorida antes de iniciar um efeito do Studio.",
