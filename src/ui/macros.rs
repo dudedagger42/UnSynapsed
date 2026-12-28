@@ -134,7 +134,7 @@ pub(super) struct Editor {
     phase: phases::State,
     pub(super) record_at: Option<f64>,
     pub(super) take_movement: Movement,
-    listening: bool,
+    pub(super) listening: bool,
     game_name: Option<String>,
     game_keys: Vec<u8>,
     game_scroll: bool,
@@ -1179,15 +1179,13 @@ impl App {
         self.editor.capture_key || self.editor.listening
     }
 
-    /// Recordings and key fields use F5 themselves. So does the shortcut
-    /// that starts a recording on the macro page.
-    pub(super) fn macro_wants_f5(&self, ctx: &Context) -> bool {
-        const F5: crate::hotkeys::Chord = crate::hotkeys::Chord { usage: 62, mods: 0 };
-        self.recorder.is_some()
+    /// A recording or a field is waiting for the next key or mouse button.
+    pub(super) fn captures_input(&self, ctx: &Context) -> bool {
+        keyboard::listening(ctx)
+            || self.recorder.is_some()
             || self.editor.game_take.is_some()
             || self.editor.capture_key
             || self.editor.listening
-            || (self.page == Screen::Macro && self.editor.record.shortcut == Some(F5))
             || key_binds::picking(ctx)
     }
 

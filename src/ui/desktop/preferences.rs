@@ -651,18 +651,36 @@ enum TargetPage {
     Page(usize),
 }
 
+/// Alt with an arrow and the mouse's back and forward buttons move through the
+/// history. The page shortcuts can be turned off and wait for a focused widget.
 fn navigation(ui: &Ui, prefs: &Preferences) -> Option<TargetPage> {
-    if !prefs.shortcuts
+    if !ui.is_enabled()
         || Popup::is_any_open(ui.ctx())
-        || ui.memory(|m| m.focused().is_some() || m.top_modal_layer().is_some())
+        || ui.memory(|m| m.top_modal_layer().is_some())
     {
         return None;
     }
+    let pages = prefs.shortcuts && ui.memory(|m| m.focused().is_none());
+    let typing = ui.ctx().text_edit_focused();
     ui.input_mut(|i| {
         if !i.focused {
             return None;
         }
+        // Leaving a page halfway through a drag would drop it anywhere.
+        let dragging = i.pointer.primary_down();
         let (index, page) = i.events.iter().enumerate().find_map(|(index, e)| {
+            if let Event::PointerButton {
+                button,
+                pressed: true,
+                ..
+            } = e
+            {
+                return match button {
+                    PointerButton::Extra1 if !dragging => Some((index, TargetPage::Previous)),
+                    PointerButton::Extra2 if !dragging => Some((index, TargetPage::Next)),
+                    _ => None,
+                };
+            }
             let Event::Key {
                 key,
                 pressed: true,
@@ -673,10 +691,10 @@ fn navigation(ui: &Ui, prefs: &Preferences) -> Option<TargetPage> {
             else {
                 return None;
             };
-            let action = if modifiers.matches_exact(Modifiers::COMMAND) {
+            let action = if pages && modifiers.matches_exact(Modifiers::COMMAND) {
                 let n = KEYS.iter().position(|k| k == key)?;
                 TargetPage::Page(prefs.pages[n])
-            } else if modifiers.matches_exact(Modifiers::ALT) {
+            } else if !typing && modifiers.matches_exact(Modifiers::ALT) {
                 match key {
                     Key::ArrowLeft => TargetPage::Previous,
                     Key::ArrowRight => TargetPage::Next,
@@ -888,7 +906,7 @@ impl App {
         }
         if self.confirmation.is_some()
             || self.profile_removal.is_some()
-            || self.recorder.is_some()
+            || self.captures_input(ui.ctx())
             || self.editor.loading
             || self.desk.games_open
             || self.desk.more
@@ -3883,6 +3901,96 @@ mod tests {
             assert_eq!(matched, focused);
         }
     }
+    #[test]
+    fn history_keys_and_mouse_buttons_only_yield_to_text_drags_and_captures() {
+        let alt = |key| Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::ALT,
+        };
+        let mouse = |button| Event::PointerButton {
+            pos: pos2(500., 100.),
+            button,
+            pressed: true,
+            modifiers: Modifiers::NONE,
+        };
+        // Page shortcuts are off. The history does not depend on them.
+        let prefs = Preferences {
+            shortcuts: false,
+            ..Default::default()
+        };
+        // Nothing, a button or a text field has the focus.
+        for focus in 0..3 {
+            for (event, forward, by_mouse) in [
+                (alt(Key::ArrowLeft), false, false),
+                (alt(Key::ArrowRight), true, false),
+                (mouse(PointerButton::Extra1), false, true),
+                (mouse(PointerButton::Extra2), true, true),
+            ] {
+                let ctx = Context::default();
+                let mut text = String::new();
+                let mut frame = |events| {
+                    let mut found = None;
+                    let input = RawInput {
+                        events,
+                        ..Default::default()
+                    };
+                    crate::ui::offscreen_frame(&ctx, input, |ui| {
+                        match navigation(ui, &prefs) {
+                            Some(TargetPage::Previous) => found = Some(false),
+                            Some(TargetPage::Next) => found = Some(true),
+                            _ => (),
+                        }
+                        match focus {
+                            1 => ui.button("Button").request_focus(),
+                            2 => ui.text_edit_singleline(&mut text).request_focus(),
+                            _ => (),
+                        }
+                    });
+                    found
+                };
+                frame(vec![]);
+                frame(vec![]);
+                let expected = (by_mouse || focus != 2).then_some(forward);
+                assert_eq!(frame(vec![event]), expected, "{focus} {forward} {by_mouse}");
+                assert_eq!(frame(vec![]), None);
+            }
+        }
+
+        let ctx = Context::default();
+        let mut app = App::workspace(&ctx);
+        app.go(Screen::Settings);
+        let press = |app: &mut App, events| {
+            let input = RawInput {
+                events,
+                ..Default::default()
+            };
+            crate::ui::offscreen_frame(&ctx, input, |ui| app.desktop_input(ui));
+        };
+        // A field that waits for a key or button gets the press itself.
+        app.editor.listening = true;
+        press(&mut app, vec![mouse(PointerButton::Extra1)]);
+        assert_eq!(app.page, Screen::Settings);
+        app.editor.listening = false;
+        // So does a drag with the main button.
+        press(&mut app, vec![mouse(PointerButton::Primary)]);
+        press(&mut app, vec![mouse(PointerButton::Extra1)]);
+        assert_eq!(app.page, Screen::Settings);
+        let release = Event::PointerButton {
+            pos: pos2(500., 100.),
+            button: PointerButton::Primary,
+            pressed: false,
+            modifiers: Modifiers::NONE,
+        };
+        press(&mut app, vec![release]);
+        press(&mut app, vec![mouse(PointerButton::Extra1)]);
+        assert_eq!(app.page, Screen::Dashboard);
+        press(&mut app, vec![mouse(PointerButton::Extra2)]);
+        assert_eq!(app.page, Screen::Settings);
+    }
+
     #[test]
     fn color_swatches_round_trip_and_older_files_load_empty() {
         let default = Preferences::default();

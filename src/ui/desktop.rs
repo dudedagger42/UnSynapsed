@@ -427,13 +427,15 @@ impl App {
     /// F5 refreshes on every page. An open menu, dialog, text field, key
     /// capture or a macro recording that uses F5 keeps the key for itself.
     fn refresh_key(&self, ui: &Ui) -> bool {
+        const F5: crate::hotkeys::Chord = crate::hotkeys::Chord { usage: 62, mods: 0 };
         ui.is_enabled()
-            && !self.macro_wants_f5(ui.ctx())
+            && !self.captures_input(ui.ctx())
+            && !(self.page == Screen::Macro && self.editor.record.shortcut == Some(F5))
             && self.onboard.is_none()
             && self.confirmation.is_none()
-            && !keyboard::listening(ui.ctx())
             && !Popup::is_any_open(ui.ctx())
-            && ui.memory(|m| m.focused().is_none() && m.top_modal_layer().is_none())
+            && !ui.ctx().text_edit_focused()
+            && ui.memory(|m| m.top_modal_layer().is_none())
             && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F5))
     }
     pub(super) fn header(&mut self, ui: &mut Ui) {
@@ -1954,6 +1956,34 @@ mod tests {
         }
         // A recording shortcut on F5 still starts the recording.
         assert!(!left(Screen::Macro, true, vec![f5(true)]).1);
+        left(Screen::Macro, true, vec![f5(false)]);
+        // A focused button leaves F5 alone, a text field keeps it.
+        let focused = Context::default();
+        let app = App::workspace(&focused);
+        let mut text = String::new();
+        for (field, expected) in [(false, true), (true, false)] {
+            let mut frame = |events| {
+                let mut refresh = false;
+                let input = RawInput {
+                    events,
+                    ..Default::default()
+                };
+                crate::ui::offscreen_frame(&focused, input, |ui| {
+                    refresh |= app.refresh_key(ui);
+                    let r = if field {
+                        ui.text_edit_singleline(&mut text)
+                    } else {
+                        ui.button("Button")
+                    };
+                    r.request_focus();
+                });
+                refresh
+            };
+            frame(vec![]);
+            frame(vec![]);
+            assert_eq!(frame(vec![f5(true)]), expected);
+            frame(vec![f5(false)]);
+        }
     }
 
     #[test]
