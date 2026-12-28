@@ -426,9 +426,11 @@ impl App {
 
     // Successful explicit play opts the saved linked Quick Effect into
     // startup for the exact reviewed profile. Never approve audio/screen
-    // capture or replace an existing explicit Studio scene grant.
+    // capture or replace an existing explicit Studio scene grant. A device
+    // that can't go back to its earlier lighting never starts unasked.
     pub(super) fn remember_frame_quick_startup(&mut self, target: Output, program: &Program) {
-        if !program.frame_quick_startup_safe(target)
+        if matches!(target, Output::Product(model) if scenes::keeps_colors(model))
+            || !program.frame_quick_startup_safe(target)
             || self.frame_quick_startup_program(target).as_ref() != Some(program)
             || self
                 .startup_lighting()

@@ -103,7 +103,8 @@ impl Panel {
         }
         // Frame-only players have no per-zone registers to read, edit and
         // restore. They can still render a complete uniform Studio preset.
-        let program = if self.pid == hanbo::PID || nommo::supported(self.pid) {
+        let whole = nommo::supported(self.pid) || keeps_colors(self.pid);
+        let program = if whole || self.pid == hanbo::PID {
             let first = *zones.values().next()?;
             if zones.len() != self.zones.len() || !zones.values().all(|v| *v == first) {
                 return None;
@@ -137,6 +138,7 @@ impl ProfileLighting {
             && self.pid != hanbo::PID
             && self.pid != kraken::HUB
             && !nommo::supported(self.pid)
+            && !keeps_colors(self.pid)
             && !self.zones.is_empty()
             && (self.battery.is_none()
                 || dock::supported(panel.pid) && self.zones.len() == panel.zones.len())

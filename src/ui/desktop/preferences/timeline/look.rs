@@ -61,6 +61,8 @@ pub(super) struct Power<'a> {
     pub(super) auto: &'a mut bool,
     pub(super) live: bool,
     pub(super) can_stop: bool,
+    /// What Stop does to the lit devices.
+    pub(super) after: String,
 }
 impl Power<'_> {
     /// A narrow window has the switch in the menu instead.
@@ -80,7 +82,7 @@ impl Power<'_> {
                     .min_size(vec2(74., 34.));
                 asks.stop = ui
                     .add_enabled(self.can_stop, stop)
-                    .on_hover_text(tr("Give each device back its own lighting"))
+                    .on_hover_text(self.after.as_str())
                     .clicked();
             }
             if Self::roomy(bar) {
@@ -149,12 +151,16 @@ pub(super) fn device_list(
             DeviceState::Off => (SOFT, None),
             DeviceState::Checking => (SOFT, Some(tr("Checking…").to_owned())),
             DeviceState::Blocked(why) => (AMBER, Some(notice(why))),
+            DeviceState::Unusable(why) => (SOFT, Some(tr(why).to_owned())),
         };
         let size = vec2(ui.available_width(), if note.is_some() { 38. } else { 26. });
         let (r, hit) = ui.allocate_exact_size(size, Sense::click());
         let p = ui.painter();
         let on = chosen == Some(*output);
-        let known = !matches!(state, DeviceState::Checking | DeviceState::Blocked(_));
+        let known = !matches!(
+            state,
+            DeviceState::Checking | DeviceState::Blocked(_) | DeviceState::Unusable(_)
+        );
         let over = known && hit.dnd_hover_payload::<Kind>().is_some();
         if on || over || hit.hovered() {
             p.rect_filled(r, 6, Color32::from_gray(if on { 46 } else { 36 }));
@@ -200,6 +206,9 @@ pub(super) fn device_list(
                 }
                 DeviceState::Blocked(why) => {
                     ui.label(notice(why));
+                }
+                DeviceState::Unusable(why) => {
+                    ui.label(tr(why));
                 }
                 DeviceState::Off => {}
             }

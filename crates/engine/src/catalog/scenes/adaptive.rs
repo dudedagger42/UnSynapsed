@@ -552,10 +552,12 @@ impl Rule {
         // Changing between two dimmed states always starts from that base.
         let mut levels = Vec::new();
         for &c in &self.controls {
+            // Whole frames get darker themselves. Don't dim them twice.
             if scene.as_ref().is_some_and(|s| {
-                s.zones
-                    .values()
-                    .any(|z| live_selector(c) == z.region.level())
+                s.unread.is_some()
+                    || s.zones
+                        .values()
+                        .any(|z| live_selector(c) == z.region.level())
             }) {
                 continue;
             }

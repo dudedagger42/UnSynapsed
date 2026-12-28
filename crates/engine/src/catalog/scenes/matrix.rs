@@ -28,7 +28,7 @@ pub(super) struct Map {
     pub(super) frames: Result<(), FrameIssue>,
     pub(super) ports: Option<strips::Ports>,
 }
-fn edition(l: &mut Link, model: u16, tx: u8) -> Option<u8> {
+pub(super) fn edition(l: &mut Link, model: u16, tx: u8) -> Option<u8> {
     if layout::find(model, 0).is_some() {
         return Some(0);
     }

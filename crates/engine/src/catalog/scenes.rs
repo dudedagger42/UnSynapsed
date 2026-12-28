@@ -34,6 +34,7 @@ mod port;
 mod profile;
 pub use profile::ProfileLighting;
 mod reactive;
+mod unread;
 use super::hanbo;
 use super::strips;
 use super::units::{Scope, Unit};
@@ -50,6 +51,7 @@ use std::{
     collections::BTreeMap,
     time::{Duration, Instant},
 };
+pub use unread::keeps_colors;
 
 mod diagnostics;
 pub use diagnostics::frame_debug;
@@ -330,6 +332,7 @@ pub fn reset_candidate(pid: u16) -> bool {
         && pid != hanbo::PID
         && pid != kraken::HUB
         && !nommo::supported(pid)
+        && !keeps_colors(pid)
 }
 
 /// Recover a live Custom Frame mode (or select Static explicitly). Never
@@ -516,6 +519,9 @@ impl Panel {
         }
         if nommo::supported(pid) {
             return nommo::probe(&mut l, routes);
+        }
+        if keeps_colors(pid) {
+            return unread::probe(&mut l, routes);
         }
         Ok(Self::capture(&mut l, routes)?.0)
     }
@@ -718,7 +724,11 @@ impl Panel {
         if crate::studio::quick::handles(self.pid) || self.frame_check().is_err() {
             return None;
         }
-        let native = super::presets::from_preferences(&get).ok().flatten();
+        // An effect that the device only acknowledges is no alternative.
+        let native = super::presets::from_preferences(&get)
+            .ok()
+            .flatten()
+            .filter(|_| !keeps_colors(self.pid));
         if native.is_some_and(|v| {
             self.zones
                 .values()
@@ -1002,6 +1012,7 @@ struct Player {
     shared_argb_ports: Option<strips::Ports>,
     nommo: Option<nommo::Stream>,
     kraken: Option<kraken::Stream>,
+    unread: Option<unread::Stream>,
     game: Option<game::Layer>,
 }
 // The verified long-frame USB ARGB path can request a shorter interval
@@ -1187,6 +1198,7 @@ impl Player {
         program: Program,
         prior: Option<&Self>,
     ) -> Result<Self> {
+        let mut unread = None;
         let (mut fresh, key, original, nommo, kraken) = if link.pid == kraken::HUB {
             ensure!(group.token != 0, "Unexpected headset lighting target");
             let (panel, stream) = kraken::prepare(&mut link, routes, prior)?;
@@ -1194,6 +1206,10 @@ impl Player {
         } else if nommo::supported(link.pid) {
             let (panel, stream) = nommo::prepare(&mut link, routes, prior)?;
             (panel, Profile(None), BTreeMap::new(), Some(stream), None)
+        } else if keeps_colors(link.pid) {
+            let (panel, stream) = unread::prepare(&mut link, routes, prior, group.token)?;
+            unread = Some(stream);
+            (panel, Profile(None), BTreeMap::new(), None, None)
         } else {
             let (panel, key, original) = Panel::capture_playing(
                 &mut link,
@@ -1218,9 +1234,9 @@ impl Player {
         if let Some(old) = prior {
             old.check_previous(&fresh, &key, &original)?;
         }
-        // The speaker and headset targets have dedicated frame protocols.
+        // These targets have dedicated frame protocols.
         // Never let the generic zone player own those regions.
-        let stream = if nommo.is_some() || kraken.is_some() {
+        let stream = if nommo.is_some() || kraken.is_some() || unread.is_some() {
             fresh.zones.clear();
             None
         } else {
@@ -1287,6 +1303,7 @@ impl Player {
             shared_argb_ports,
             nommo,
             kraken,
+            unread,
             game: None,
             verified: Instant::now(),
             scale: 100,
@@ -1349,6 +1366,10 @@ impl Player {
                 self.scale,
             )?;
             return s.show(&mut self.link, &rgb, full);
+        }
+        if let Some(s) = &mut self.unread {
+            let image = s.render(&self.program, self.start.elapsed(), peak, self.scale)?;
+            return s.show(&mut self.link, image, full);
         }
         let elapsed = self.start.elapsed().as_millis();
         if let (Some(stream), Program::Layers(t)) = (&mut self.stream, &self.program) {
@@ -1432,7 +1453,8 @@ impl Player {
         }
         #[cfg(target_os = "linux")]
         self.ambient.interrupt();
-        if management::revoked() {
+        // Nothing is known about the colors before the scene.
+        if management::revoked() || self.unread.is_some() {
             return Ok(());
         }
         self.key.check(&mut self.link, true)?;
@@ -1759,6 +1781,9 @@ impl Bank {
         if player.kraken.is_some() {
             return kraken::probe(&mut player.link, routes);
         }
+        if player.unread.is_some() {
+            return unread::probe(&mut player.link, routes);
+        }
         let follow_levels = player.follows_frame_levels();
         let (panel, key, frames) = Panel::capture_playing(
             &mut player.link,
@@ -1835,6 +1860,8 @@ impl Bank {
             // Only a game override replaces its timeline.
             if p.game.is_some() {
                 Some(crate::live_effects::FRAME)
+            } else if p.unread.is_some() {
+                Some(unread::Stream::interval(&p.program))
             } else if p.nommo.is_some()
                 || p.kraken.is_some()
                 || p.stream.is_some()
@@ -1866,7 +1893,11 @@ impl Bank {
         FrameDeadline::native(
             earliest,
             self.0.values().map(|player| {
-                if player.game.is_some() || player.nommo.is_some() || player.kraken.is_some() {
+                if player.game.is_some()
+                    || player.nommo.is_some()
+                    || player.kraken.is_some()
+                    || player.unread.is_some()
+                {
                     return None;
                 }
                 Some((
@@ -1882,6 +1913,7 @@ impl Bank {
                 p.game.is_some()
                     || p.nommo.is_some()
                     || p.kraken.is_some()
+                    || p.unread.is_some()
                     || p.stream.is_some()
                     || matches!(&p.program, Program::Layers(t) if !t.reactive())
             })

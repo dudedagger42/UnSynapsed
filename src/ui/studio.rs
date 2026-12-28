@@ -1582,6 +1582,42 @@ impl App {
             }
         }
     }
+    /// What Stop does to the devices that are lit now.
+    pub(super) fn after_stop(&self) -> String {
+        let lit = self.studio.current.values().flat_map(|r| r.targets.keys());
+        let (keep, back): (BTreeSet<_>, BTreeSet<_>) = lit
+            .copied()
+            .partition(|t| matches!(t, Output::Product(model) if scenes::keeps_colors(*model)));
+        let mut lines = Vec::new();
+        if !back.is_empty() || keep.is_empty() {
+            lines.push(tr("Give each device back its own lighting").to_owned());
+        }
+        lines.extend(keep.into_iter().map(|t| {
+            trf!(
+                "{0} keeps the last colors, because it can’t report earlier ones.",
+                output_name(t)
+            )
+        }));
+        lines.join("\n")
+    }
+    /// Why a connected device isn't in the Studio, or `None` while it's about
+    /// to be read.
+    fn unusable(&self, pid: u16) -> Option<&'static str> {
+        if !scenes::candidate(pid) {
+            return Some("No compatible lighting zones");
+        }
+        if self.hardware.lighting_paused(pid) {
+            return Some("Manage device lighting is off in Settings → Lighting.");
+        }
+        #[cfg(windows)]
+        if let Some(why) = crate::catalog::dynamic_lighting::blocked(&self.hardware.owners, pid) {
+            return Some(why);
+        }
+        self.hardware
+            .arrival(pid)
+            .is_none()
+            .then_some("Could not identify this device’s connection. Refresh the device list.")
+    }
     /// The devices for the Studio's list, in the order of the page.
     pub(super) fn studio_devices(&self) -> Vec<(Output, DeviceState)> {
         let mut list = BTreeMap::new();
@@ -1607,6 +1643,27 @@ impl App {
         {
             list.entry(Output::Product(p.model))
                 .or_insert(DeviceState::Checking);
+        }
+        let mut other = BTreeMap::new();
+        for &pid in &self.hardware.connected {
+            if let Some(p) = PRODUCTS.get(&pid)
+                && !p.dedicated()
+                && !self.hardware.receiver_beside_cable(pid)
+                && !list.contains_key(&Output::Product(p.model))
+            {
+                let state = match self.unusable(pid) {
+                    Some(why) => DeviceState::Unusable(why),
+                    None => DeviceState::Checking,
+                };
+                other.insert(Output::Product(p.model), (scenes::candidate(pid), state));
+            }
+        }
+        // Name a device without lights only if nothing else would be listed.
+        let empty = list.is_empty() && !other.values().any(|(lights, _)| *lights);
+        for (target, (lights, state)) in other {
+            if lights || empty {
+                list.insert(target, state);
+            }
         }
         list.into_iter().collect()
     }
@@ -1844,6 +1901,8 @@ pub(super) enum DeviceState {
     Off,
     Checking,
     Blocked(String),
+    /// Connected, but the Studio has no way to light it right now.
+    Unusable(&'static str),
 }
 pub(super) struct ApplyButton {
     scope: Id,
@@ -2414,6 +2473,55 @@ mod tests {
             start: Instant::now(),
         }
     }
+    #[test]
+    fn a_connected_device_without_a_way_to_light_it_says_why() {
+        let mut app = App::workspace(&Context::default());
+        let blade = Output::Product(0x029f);
+        let why = |app: &App| match app.studio_devices().as_slice() {
+            [] => None,
+            [(t, DeviceState::Unusable(why))] => Some((*t, *why)),
+            [(t, DeviceState::Checking)] => Some((*t, "Checking")),
+            [(t, DeviceState::Live | DeviceState::Ready)] => Some((*t, "")),
+            _ => panic!("Unexpected device list"),
+        };
+        assert_eq!(why(&app), None);
+        app.hardware.connected = vec![0x029f];
+        let (t, reason) = why(&app).unwrap();
+        assert!(t == blade && reason.contains("connection"), "{reason}");
+        let unit = Unit::new(0x029f, b"built in", 1);
+        app.hardware.arrivals.insert(0x029f, unit);
+        app.hardware.lighting_disabled = true;
+        assert!(why(&app).unwrap().1.contains("Manage device lighting"));
+        app.hardware.lighting_disabled = false;
+        assert_eq!(why(&app), Some((blade, "Checking")));
+        let panel = Panel::ambient_sample(0x029f, 5, 1, true);
+        app.studio.panels.insert(0x029f, (unit, Ok(panel)));
+        assert_eq!(why(&app), Some((blade, "")));
+        // A device without lights is named only when the list is empty.
+        app.hardware.connected.push(0x000e);
+        assert_eq!(why(&app), Some((blade, "")));
+        app.hardware.connected = vec![0x000e];
+        app.studio.panels.clear();
+        assert_eq!(
+            why(&app),
+            Some((Output::Product(0x000e), "No compatible lighting zones"))
+        );
+    }
+
+    #[test]
+    fn stop_names_the_devices_that_keep_their_last_colors() {
+        let mut app = App::workspace(&Context::default());
+        let own = tr("Give each device back its own lighting");
+        assert_eq!(app.after_stop(), own);
+        let blade = Output::Product(0x029f);
+        app.studio.started(4, run("Studio", &[blade], false));
+        assert!(!app.after_stop().contains(own));
+        assert!(app.after_stop().starts_with(output_name(blade)));
+        app.studio.started(5, run("Studio", &[Output::Dock], false));
+        let both = app.after_stop();
+        assert!(both.starts_with(own) && both.contains(output_name(blade)));
+    }
+
     #[test]
     fn an_automatic_start_only_counts_where_the_worker_played_it() {
         let mut state = State::default();

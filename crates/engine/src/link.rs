@@ -187,6 +187,33 @@ fn packet(tx: u8, class: u8, op: u8, len: u8, args: &[u8]) -> Result<[u8; 90]> {
     b[88] = crc(&b);
     Ok(b)
 }
+/// How long to wait for the reply to one volatile lighting report, in
+/// milliseconds. Rows wait once, and longer only while the device is busy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Pace {
+    Row,
+    Commit,
+    /// A single picture outside an animation.
+    Still,
+}
+impl Pace {
+    fn waits(self) -> [u64; 3] {
+        match self {
+            Self::Row => [1, 2, 4],
+            Self::Commit => [3, 5, 10],
+            Self::Still => [15; 3],
+        }
+    }
+}
+/// A lighting report that did not reach the device or was refused.
+#[derive(Debug)]
+pub(crate) struct Undelivered(String);
+impl std::fmt::Display for Undelivered {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for Undelivered {}
 /// rzDevice25 rotates the transaction counters in the low five bits.
 /// Only for devices addressed directly on the base transaction channel.
 pub(crate) fn fresh_transaction() -> u8 {
@@ -369,6 +396,54 @@ impl Link {
         crate::catalog::scenes::require_device_management(self.pid)?;
         self.io.send(&packet(tx, 15, 3, len as u8, &data[..len])?)?;
         thread::sleep(Duration::from_millis(1));
+        Ok(())
+    }
+    /// Send one volatile lighting report and look for its reply. Never send
+    /// it again. A refusal and a transport error are [`Undelivered`]. Some
+    /// firmware never answers, so a missing reply is not an error.
+    pub(crate) fn lighting_report(
+        &mut self,
+        tx: u8,
+        (class, op): (u8, u8),
+        len: u8,
+        args: &[u8],
+        pace: Pace,
+    ) -> Result<()> {
+        let cmd = packet(tx, class, op, len, args)?;
+        crate::catalog::scenes::require_device_management(self.pid)?;
+        self.io
+            .send(&cmd)
+            .map_err(|e| Undelivered(format!("{e:#}")))?;
+        // Rows echo their number. A different one answers an older row.
+        let row = ((class, op) == (3, 11)).then_some(1);
+        for wait in pace.waits() {
+            thread::sleep(Duration::from_millis(wait));
+            let b = self.io.recv().map_err(|e| Undelivered(format!("{e:#}")))?;
+            let ours = b[1] == tx
+                && b[2..5] == [0; 3]
+                && b[5] <= len
+                && b[6..8] == cmd[6..8]
+                && b[88] == crc(&b)
+                && row.is_none_or(|i| usize::from(b[5]) <= i || b[8 + i] == cmd[8 + i]);
+            if ours {
+                match b[0] {
+                    0 | 1 => {}
+                    2 => return Ok(()),
+                    code => {
+                        let status = DeviceStatus {
+                            pid: self.pid,
+                            class,
+                            op,
+                            code,
+                        };
+                        return Err(Undelivered(status.to_string()).into());
+                    }
+                }
+            }
+            if pace == Pace::Row && !(ours && b[0] == 1) {
+                break;
+            }
+        }
         Ok(())
     }
     /// Select custom mode again after the rows of a changed frame. Like the
