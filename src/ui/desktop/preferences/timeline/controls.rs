@@ -577,6 +577,13 @@ impl App {
         state.follow.sent(&state.draft);
         self.play_studio(title, &program, targets, leaving, by_itself);
     }
+    pub(in crate::ui) fn auto_applies(&self) -> bool {
+        self.desk.prefs.data.studio_auto_apply
+    }
+    #[cfg(test)]
+    pub(in crate::ui) fn test_auto_apply(&mut self, on: bool) {
+        self.desk.prefs.data.studio_auto_apply = on;
+    }
     /// With Auto apply on, an edit reaches the devices once it settles.
     fn follow_edits(&mut self, ui: &Ui) {
         let lit = self.devices_lit();
@@ -670,6 +677,7 @@ impl App {
             let mut next = self.desk.prefs.data.clone();
             next.studio_auto_apply = auto;
             self.store_preferences(next);
+            self.forget_held_edits();
         }
         {
             let prefs = &self.desk.prefs;
