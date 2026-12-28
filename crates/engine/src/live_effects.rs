@@ -650,8 +650,10 @@ impl LiveEffects {
                     Ok(count) => changed += count,
                     Err(e) => {
                         if let Some(&(token, _)) = self.previews.get(&target) {
-                            if !displaced(&e) {
-                                self.lose(token);
+                            // Nobody touched the other light of this scene.
+                            self.lose(token);
+                            if displaced(&e) {
+                                self.lost.remove(&target);
                             }
                             let _ = self.stop_preview(l, Some(token));
                         } else {
@@ -719,6 +721,32 @@ mod tests {
         assert!(live.tick(&mut l, None, &Default::default()).is_err());
         assert!(live.tokens().is_empty());
         assert_eq!(live.take_lost(), [Target::Mouse, Target::Dock].into());
+
+        // Another app takes the dock. Only that one isn't ours any more.
+        dark.set(false);
+        let request = Request {
+            pid: l.pid,
+            slot: l.slot()?,
+            token: 4,
+            start: Instant::now(),
+            replacing: BTreeMap::new(),
+            targets: [(Target::Mouse, paint(9)), (Target::Dock, paint(9))].into(),
+        };
+        live.preview(&mut l, request, None)?;
+        let theirs = effect_data(
+            0,
+            DOCK_ZONE,
+            Light {
+                effect: 1,
+                rgb: [1, 2, 3],
+                ..Light::for_zone(DOCK_ZONE)
+            },
+        );
+        cmd::EFFECT.write_on(&mut l, tx(DOCK_ZONE), theirs.len() as u8, &theirs)?;
+        live.previews.get_mut(&Target::Dock).unwrap().1.program = Some(paint(80));
+        assert!(live.tick(&mut l, None, &Default::default()).is_err());
+        assert!(live.tokens().is_empty());
+        assert_eq!(live.take_lost(), [Target::Mouse].into());
         Ok(())
     }
     #[test]
