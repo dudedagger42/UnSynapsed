@@ -1438,8 +1438,7 @@ impl App {
                             } else if self.hardware.connected.is_empty()
                                 && self.hardware.units.is_empty()
                             {
-                                "No devices detected. Browse Devices & Modules to work offline."
-                                    .into()
+                                "No devices detected. Browse Devices to work offline.".into()
                             } else {
                                 "Device list refreshed.".into()
                             };
@@ -2553,6 +2552,7 @@ impl App {
                 |ui| match self.page {
                     Screen::Dashboard => self.overview(ui),
                     Screen::Devices => self.hardware_page(ui),
+                    Screen::Modules => self.modules(ui),
                     Screen::Product => self.product_page(ui),
                     Screen::Customize => self.buttons(ui),
                     Screen::Performance => self.sensor(ui),

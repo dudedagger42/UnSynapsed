@@ -29,6 +29,7 @@ pub(super) enum Screen {
     LightingScenes = 33,
     SyncLighting = 34,
     StartupLighting = 35,
+    Modules = 36,
 }
 
 /// The active top-level tab. These groups are UI state, never persisted IDs.
@@ -60,6 +61,7 @@ impl Screen {
             | Self::SyncLighting
             | Self::StartupLighting
             | Self::Devices
+            | Self::Modules
             | Self::Shortcuts => Workspace::Dashboard,
             Self::Macro => Workspace::Macros,
             Self::Games | Self::LinkedDevices => Workspace::Games,

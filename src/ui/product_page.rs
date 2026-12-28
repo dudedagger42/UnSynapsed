@@ -905,7 +905,7 @@ impl App {
         if crate::catalog::room_lights::supported(p.pid) || p.pid == 0x301 {
             self.light_header(ui, o, p.pid);
         } else if tabs.len() == 1 && !onboard {
-            if link_at(ui, o + vec2(23., 101.), tr("Devices & Modules")) {
+            if link_at(ui, o + vec2(23., 101.), tr("Devices")) {
                 self.go(Screen::Devices);
             }
         } else {
@@ -1121,7 +1121,7 @@ impl App {
                             }
                         });
                         wireless::compatible_receivers(ui, p.model);
-                        if command(ui, tr("Devices & Modules")).clicked() {
+                        if command(ui, tr("Devices")).clicked() {
                             self.go(Screen::Devices);
                         }
                     });

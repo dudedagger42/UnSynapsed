@@ -959,8 +959,7 @@ impl App {
         }
     }
     pub(super) fn hardware_page(&mut self, ui: &mut Ui) {
-        // Keep Wi-Fi setup visible below the independently scrolling catalog.
-        let height = (ui.ctx().content_rect().height() - 478.).max(240.);
+        let height = (ui.ctx().content_rect().height() - 342.).max(240.);
         ui.add_space(20.);
         ui.horizontal_top(|ui| {
             ui.add_space(22.);
@@ -968,7 +967,6 @@ impl App {
             ui.vertical(|ui| {
                 ui.set_width(width);
                 card(ui, |ui| self.hardware.list(ui, height, &mut self.photos));
-                self.wifi_lights(ui);
             });
             ui.add_space(4.);
             ui.vertical(|ui| {
@@ -1291,7 +1289,7 @@ impl App {
             caption(ui, tr("Read the device to check its current settings."));
             return;
         }
-        // Devices & Modules lists controls without the product page's
+        // Devices lists controls without the product page's
         // group filter. Do not expose a second editor for the same motion rule.
         let local_dim = self.prefer_local_dimming(p);
         let wheel_card = filter == Some(("Customize", "Scroll Wheel"));
@@ -2016,7 +2014,7 @@ impl App {
                 let commit = ready && can_save && (committed || metadata || choice == Choice::Save);
                 let live_only = c.live_only_for(pid);
                 // Keep the same profile for these controls on the device
-                // page and in Devices & Modules.
+                // page and in Devices.
                 if !c.read_only() && !live_only && commit {
                     sensor_edit = committed && matches!(*c, Control::Dpi { .. } | Control::Stages { .. });
                     save = Some((key, *edit, options.clone()));

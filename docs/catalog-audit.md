@@ -1,6 +1,6 @@
 # Device compatibility
 
-Search for a model in **UnSynapsed → Devices & Modules** and choose the connection you use. Open **Overview** for its available controls. For a local search from the extracted app folder, replace `MODEL` with part of the product name or a hexadecimal connection ID.
+Search for a model in **UnSynapsed → Devices** and choose the connection you use. Open **Overview** for its available controls. For a local search from the extracted app folder, replace `MODEL` with part of the product name or a hexadecimal connection ID.
 
 - Windows PowerShell · `.\UnSynapsed.exe --catalog "MODEL" | Out-String`
 - Linux and macOS · `./UnSynapsed --catalog "MODEL"`

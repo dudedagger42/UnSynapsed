@@ -250,7 +250,7 @@ impl App {
             return;
         }
         let parent = match page {
-            Screen::WifiLights => Screen::Devices,
+            Screen::WifiLights => Screen::Modules,
             Screen::StartupLighting => Screen::LightingSettings,
             _ => page,
         };
@@ -530,7 +530,7 @@ impl App {
             .and_then(|pid| crate::catalog::PRODUCTS.get(&pid));
         let title = match self.page.group() {
             Workspace::Product => active.map_or_else(
-                || tr("DEVICES & MODULES").into(),
+                || tr("DEVICES").into(),
                 |p| {
                     #[cfg(target_os = "linux")]
                     if p.pid == crate::catalog::display::FAST
@@ -679,7 +679,8 @@ impl App {
             Workspace::Dashboard => tabs.extend([
                 (Screen::Dashboard, "DASHBOARD", 90.),
                 (Screen::GamerRoom, "CHROMA STUDIO", 122.),
-                (Screen::Devices, "DEVICES & MODULES", 136.),
+                (Screen::Devices, "DEVICES", 74.),
+                (Screen::Modules, "MODULES", 78.),
                 (Screen::Shortcuts, "APP SHORTCUTS", 120.),
             ]),
             Workspace::Macros => {
@@ -865,6 +866,21 @@ impl App {
     }
 
     pub(super) fn overview(&mut self, ui: &mut Ui) {
+        self.cards(ui, 0);
+    }
+    /// The modules, then the saved Wi-Fi lights.
+    pub(super) fn modules(&mut self, ui: &mut Ui) {
+        self.cards(ui, 1);
+        ui.horizontal_top(|ui| {
+            ui.add_space(20.);
+            ui.vertical(|ui| {
+                ui.set_width(ui.available_width() - 20.);
+                self.wifi_lights(ui);
+            });
+        });
+    }
+    /// One section of cards, 0 for the devices and 1 for the modules.
+    fn cards(&mut self, ui: &mut Ui, shown: usize) {
         let w = ui.available_width();
         let tile = (w - 120.) / 4.;
         let o = ui.cursor().min;
@@ -884,7 +900,12 @@ impl App {
                 .map(|(i, light)| Tile::Product(light.pid, Some(i))),
         );
         let modules: [Tile; MODULES.len()] = std::array::from_fn(Tile::Module);
-        for (section, label) in [tr("DEVICES"), tr("MODULES")].into_iter().enumerate() {
+        for (section, label) in [tr("DEVICES"), tr("MODULES")]
+            .into_iter()
+            .enumerate()
+            .skip(shown)
+            .take(1)
+        {
             let b = rect(o, 30., y, 160., 27.);
             let at = b.left_center() + vec2(5., 0.);
             let open = !self.desk.collapsed[section];
@@ -912,7 +933,7 @@ impl App {
                 let hint = if self.scan.is_some() {
                     tr("Scanning for devices…")
                 } else {
-                    tr("No devices detected. Browse the catalog in Devices & Modules.")
+                    tr("No devices detected. Browse the catalog in Devices.")
                 };
                 label_at(ui, o, 50., y + 13., hint);
                 y += 44.;
@@ -1255,7 +1276,7 @@ impl App {
                     ),
                 );
             }
-            if command(ui, tr("Devices & Modules")).clicked() {
+            if command(ui, tr("Devices")).clicked() {
                 self.go(Screen::Devices);
             }
         });
@@ -1642,6 +1663,8 @@ mod tests {
                 app.header(&mut child(ui, r.with_max_y(r.top() + 126.), "header"));
                 if app.page == Screen::Dashboard {
                     app.overview(&mut child(ui, r.with_min_y(r.top() + 126.), "body"));
+                } else if app.page == Screen::Modules {
+                    app.modules(&mut child(ui, r.with_min_y(r.top() + 126.), "body"));
                 }
             },
         )
@@ -1959,10 +1982,21 @@ mod tests {
         for &language in Language::ALL {
             language.activate();
             configure_fonts(&ctx);
+            app.page = Screen::Modules;
+            let modules = labels(&ctx, &mut app);
+            app.page = Screen::Dashboard;
             let visible = labels(&ctx, &mut app);
             for source in ["DEVICES", "MODULES"].into_iter().chain(MODULES) {
                 let label = tr(source);
-                assert!(visible.iter().any(|s| s == label), "{language:?}: {source}");
+                assert!(modules.iter().any(|s| s == label), "{language:?}: {source}");
+                // The dashboard has the devices alone. Only the last two
+                // modules also have a window tab with the same name.
+                if MODULES[..2].contains(&source) {
+                    assert!(
+                        !visible.iter().any(|s| s == label),
+                        "{language:?}: {source}"
+                    );
+                }
                 if language == Language::Japanese {
                     assert_ne!(label, source);
                 }
@@ -2321,7 +2355,8 @@ mod tests {
         }
         for (label, page) in [
             ("CHROMA STUDIO", Screen::GamerRoom),
-            ("DEVICES & MODULES", Screen::Devices),
+            ("DEVICES", Screen::Devices),
+            ("MODULES", Screen::Modules),
             ("APP SHORTCUTS", Screen::Shortcuts),
             ("DASHBOARD", Screen::Dashboard),
         ] {

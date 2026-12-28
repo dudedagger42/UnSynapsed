@@ -16,7 +16,7 @@ use std::{collections::BTreeMap, io, path::Path};
 // The first nine entries also define the default keyboard shortcuts.
 const DESTINATIONS: &[(Screen, &str)] = &[
     (Screen::Dashboard, "Dashboard"),
-    (Screen::Devices, "Devices & Modules"),
+    (Screen::Devices, "Devices"),
     (Screen::Macro, "Macro"),
     (Screen::Games, "Linked Games"),
     (Screen::Settings, "Settings"),
@@ -32,6 +32,7 @@ const DESTINATIONS: &[(Screen, &str)] = &[
     (Screen::LightingSettings, "Device lighting"),
     (Screen::Integrations, "Local API"),
     (Screen::AboutSettings, "About"),
+    (Screen::Modules, "Modules"),
     (Screen::WifiLights, "Wi-Fi lights"),
     (Screen::LightingScenes, "Lighting scenes"),
     (Screen::SyncLighting, "Sync lighting"),
@@ -1814,7 +1815,7 @@ impl App {
         card(left, |ui| {
             heading(ui, tr("Device controls"));
             ui.vertical(|ui| {
-                if ui.add(Raised(Button::new(tr("Devices & Modules")).min_size(vec2(ui.available_width(), 28.)), false))
+                if ui.add(Raised(Button::new(tr("Devices")).min_size(vec2(ui.available_width(), 28.)), false))
                     .on_hover_text(tr("For supported devices, open the device page and choose … > Import Razer profiles."))
                     .clicked()
                 {
@@ -3446,8 +3447,8 @@ mod tests {
             (
                 32,
                 Screen::WifiLights,
-                Screen::Devices,
-                App::hardware_page as fn(&mut App, &mut Ui),
+                Screen::Modules,
+                App::modules as fn(&mut App, &mut Ui),
                 "WI-FI LIGHTS",
             ),
             (

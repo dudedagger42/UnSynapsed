@@ -10,9 +10,9 @@
 
 ## Device support
 
-Hover over a tab and click **×**, or middle-click it to close it. The dashboard stays open. Closing a tab keeps the device connected and the app remembers your choice. Reopen a device or module from the dashboard, use the gear for Settings, or choose **Settings > Devices > Device controls > Restore closed tabs**.
+Hover over a tab and click **×**, or middle-click it to close it. The dashboard stays open. Closing a tab keeps the device connected and the app remembers your choice. Reopen a device from the dashboard or a module from **Modules**, use the gear for Settings, or choose **Settings > Devices > Device controls > Restore closed tabs**.
 
-Open **UnSynapsed → Devices & Modules**, search for a product or connection ID and choose **Open device page**. **Connected** filters by the latest hardware scan. A verified mouse connected through a supported dock appears alongside the dock. **Via dock** identifies the receiver. **With controls** filters by registered hardware support. The **Overview** tab lists controls for the selected connection. Settings marked local only stay on this computer.
+Open **UnSynapsed → Devices**, search for a product or connection ID and choose **Open device page**. **Connected** filters by the latest hardware scan. A verified mouse connected through a supported dock appears alongside the dock. **Via dock** identifies the receiver. **With controls** filters by registered hardware support. The **Overview** tab lists controls for the selected connection. Settings marked local only stay on this computer.
 
 When you connect two copies of the same model, look for **(1)** and **(2)** on the dashboard and device tabs. Choose the numbered device before editing profiles, changing lighting or assigning buttons. Return to the dashboard to access the main library. For Bluetooth devices, use **Scan paired Bluetooth** first. [Multiple Raptor monitors on Linux](#multiple-raptor-monitors-on-linux) have a separate selection procedure.
 
@@ -44,7 +44,7 @@ For a Raptor 27, search for the display ID to identify the video input. Use the 
 ### Pairing a mouse or keyboard
 
 1. Close Synapse. Connect only the receiver you want to use. Disconnect the new device’s charging cable and original dongle. Turn off other devices of the same model.
-2. Open **Pairing → Open Pairing Utility** on the dock page, or select the receiver under **Devices & Modules**. Select **Check receiver**. A sleeping device still occupies its slot.
+2. Open **Pairing → Open Pairing Utility** on the dock page, or select the receiver under **Devices**. Select **Check receiver**. A sleeping device still occupies its slot.
 3. Choose **Scan for mouse** or **Scan for keyboard**. Set the device to 2.4 GHz and press a button or key near the receiver. Bluetooth pairing in Windows is separate.
 4. Check the model in the scan results, then select **Pair device**. Wait for verification before reconnecting other receivers.
 
@@ -101,7 +101,7 @@ If the keyboard wheel scrolls, close Synapse and open **Customize → Volume whe
 
 ### Add WiFi Device
 
-Use **Dashboard > Add WiFi Device** or **Devices & Modules > Wi-Fi lights**. Open the dialog explicitly and select **Search** to browse the local lighting service for five seconds. **Add by IP** accepts a numeric, directly connected private or link-local IPv4 address. A search result alone never saves a device. Select **Verify and add** to check the product number and hardware address. **Identify**, **Read settings** and **Apply** reconnect and check the identity again. After a DHCP address change, add the light again to update its address. **Forget locally** removes the saved record without resetting the light.
+Use **Modules > Add WiFi Device**. Open the dialog explicitly and select **Search** to browse the local lighting service for five seconds. **Add by IP** accepts a numeric, directly connected private or link-local IPv4 address. A search result alone never saves a device. Select **Verify and add** to check the product number and hardware address. **Identify**, **Read settings** and **Apply** reconnect and check the identity again. After a DHCP address change, add the light again to update its address. **Forget locally** removes the saved record without resetting the light.
 
 - For a new **Key Light Chroma**, join the light's setup Wi-Fi from your operating system. Select **Set up Key Light → Identify Key Light** and check that your light flashes. Its setup protocol sends the home Wi-Fi name and password in clear text on that network. Only continue on the isolated network you trust. After setup, rejoin the home network and select **Search**. UnSynapsed never stores the password in its configuration or runs a shell command with it.
 - For **Aether Lamp Pro, Lamp, Light Bulb, Light Strip, Monitor Light Bar and Standing Light Bars**, complete initial Matter commissioning separately. Use **Find lights** once the light has joined your network. UnSynapsed does not implement Matter commissioning or cloud accounts.
@@ -111,7 +111,7 @@ These paths are experimental. The Windows hardware check read the actual V3 pair
 
 ### Philips Hue
 
-Choose **Devices & Modules > Wi-Fi lights > Philips Hue** or **Add WiFi Device > Philips Hue**. Enter a Hue Bridge v2 address on the same local subnet. Press the physical link button and choose **Pair**. Turn lights on or off, then adjust brightness, white temperature or color where available. Changes are sent when you release the control. The focused **Lights** tab checks for changes from other apps about every five seconds while you’re idle.
+Choose **Modules > Wi-Fi lights > Philips Hue** or **Add WiFi Device > Philips Hue**. Enter a Hue Bridge v2 address on the same local subnet. Press the physical link button and choose **Pair**. Turn lights on or off, then adjust brightness, white temperature or color where available. Changes are sent when you release the control. The focused **Lights** tab checks for changes from other apps about every five seconds while you’re idle.
 
 For a room effect, create an Entertainment area in the Philips Hue app first. Open **Entertainment areas**, select the area and an effect or compatible saved Studio scene, then choose **Start streaming**. If the bridge needs a new streaming key, disconnect and pair again using its link button. The effect keeps running when you close the panel. Choose **Stop** or exit UnSynapsed to end it.
 
@@ -137,7 +137,7 @@ Pairing uses direct HTTPS. UnSynapsed checks the Signify certificate chain and b
   - The gauge shows the reported target. The pad has no tachometer readout. Some pads report a firmware preset and a separate software target. Neither tells you which is active, and an **Off preset** alone cannot tell you whether the fan is spinning. If the pad reports an unknown setting, review and confirm the first change. **Smart Fan Curve** always requires review and one verified setting to restore.
   - The chart shows the last two minutes of available CPU and GPU temperatures. Switch between °C and °F for the chart, curve and session reading together. Sampling runs while the connected pad’s page is visible, during a reviewed curve or with the optional [Mac menu bar display](#macos-temperatures). If the desktop cannot report window visibility, the chart samples only while UnSynapsed has focus. History stays in memory. Missing readings appear as dashes. Windows uses an already running LibreHardwareMonitor with WMI enabled for CPU temperature and the Windows driver for a single NVIDIA GPU. Linux uses supported `hwmon` sensors. See the [Razer guide](https://dl.razerzone.com/master-guides/RazerSynapse4/LaptopCoolingPad-00003907-en.pdf#page=18) for preset and curve controls.
 - **Other cooling controls** vary by connection. The PWM PC Fan Controller reports speeds and runs fan programs on selected ports. Core X V2 supports automatic control and temperature curves. Supported Hanbo coolers report temperature and pump RPM. Check the temperature source and fan connections before starting a session.
-- **Bluetooth** uses devices already connected through your operating system. Pair the device in system settings first. Choose **Devices & Modules → Scan paired Bluetooth**, then **Read controls**. Select Kitty headsets support brightness and sleep timers. The Head Cushion supports brightness when all its zones agree. Use **Read Control Pod** for battery and mode information. Pairing and switching the Pod to Audio mode require an explicit action.
+- **Bluetooth** uses devices already connected through your operating system. Pair the device in system settings first. Choose **Devices → Scan paired Bluetooth**, then **Read controls**. Select Kitty headsets support brightness and sleep timers. The Head Cushion supports brightness when all its zones agree. Use **Read Control Pod** for battery and mode information. Pairing and switching the Pod to Audio mode require an explicit action.
 - **USB headsets and receivers** expose different subsets of brightness, sleep timers, indicator lights, sidetone and Do Not Disturb. On supported Kitty headsets, **Cosplay Mode** has its own stored effect. It stays separate from the lighting used with the computer. Some receivers briefly enter remote control mode to read sidetone. The app attempts to restore the original mode even after a failed read. Close other controllers first.
 - **Microphone and mixer controls** depend on the device. Windows endpoint controls require a uniquely identified adapter and [hardware volume or mute support](https://learn.microsoft.com/en-us/windows/win32/api/endpointvolume/nf-endpointvolume-queryhardwaresupport). On 64-bit Linux, **USB microphone** controls the matching adapter's ALSA capture switch or volume. A separate system fader may also appear. USB levels snap to the nearest hardware step. The app leaves unequal channel levels alone. The Seiren V3 Mini has a separate HID mute command. Ripsaw HD supports four monitoring levels. The Audio Mixer has individual lighting and processor controls plus a separate local mixing session.
 - **Headsets** can restore confirmed settings such as vibration intensity on reconnect. Some receivers also detect a wireless wake. For settings the headset manages itself, such as a firmware EQ bank, UnSynapsed reads the current value. See [what happens on reconnect](#what-happens-on-reconnect).
@@ -209,7 +209,7 @@ A failed read after submission can still mean a change took effect. Check the de
 
 ### Test a USB controller
 
-In **Devices & Modules**, select a gamepad or arcade controller and choose **Test inputs**. On a model with settings, you can also open **?** for the Overview page. Select **Start test**, then press buttons and move the sticks, triggers or directional switches. Highlighted numbers show pressed buttons. Axis percentages run from the minimum to the maximum reported by the system. The numbers follow the system's input order and may differ from the printed labels. A driver can combine controls or omit extra buttons.
+In **Devices**, select a gamepad or arcade controller and choose **Test inputs**. On a model with settings, you can also open **?** for the Overview page. Select **Start test**, then press buttons and move the sticks, triggers or directional switches. Highlighted numbers show pressed buttons. Axis percentages run from the minimum to the maximum reported by the system. The numbers follow the system's input order and may differ from the printed labels. A driver can combine controls or omit extra buttons.
 
 Choose **Stop test** to finish. Leaving Overview, switching apps or disconnecting the device also ends the test. The test keeps no input history and sends no calibration, mapping or vibration commands.
 
@@ -509,7 +509,7 @@ On Linux, if `hid-razer` already exposes the M keys, UnSynapsed needs read acces
 
 Reading the list leaves the device unchanged. A link to an existing device slot can work on a fresh installation without a local copy. UnSynapsed checks the stored slot before switching. If you replace a profile, read the slots again and update the link.
 
-For a **Naga V3 Pro** over Bluetooth, save the onboard profiles over USB or the receiver first. Switch the mouse to Bluetooth and choose **Devices & Modules > Scan paired Bluetooth**. Linked Games uses your saved names and checks the slot numbers on the mouse. Bluetooth cannot verify the contents of a slot. If another computer changed them, check your links over USB before using them again.
+For a **Naga V3 Pro** over Bluetooth, save the onboard profiles over USB or the receiver first. Switch the mouse to Bluetooth and choose **Devices > Scan paired Bluetooth**. Linked Games uses your saved names and checks the slot numbers on the mouse. Bluetooth cannot verify the contents of a slot. If another computer changed them, check your links over USB before using them again.
 
 ### Wayland input setup
 
@@ -739,7 +739,7 @@ Choose **Chroma Studio** for **Studio**, **Quick Effects** or **Ambient**. Quick
 
 In **Quick Effects**, pick an effect and choose **Play** on one device or **Play in sync** for all compatible devices. Use **Lighting scenes** to edit a saved scene. From there, **Sync lighting** stages the scene in a device profile and **Quick Effects** returns to your temporary draft.
 
-Manage **Startup lighting** under **Settings > Lighting**. Add and open **Wi-Fi lights** under **Devices & Modules**. Existing app shortcuts still open the corresponding controls.
+Manage **Startup lighting** under **Settings > Lighting**. Add and open **Wi-Fi lights** under **Modules**. Existing app shortcuts still open the corresponding controls.
 
 ### Import Studio lighting
 
@@ -976,7 +976,7 @@ Check which app macOS names before granting either permission. When you launch t
 
 For a saved Tartarus assignment, choose **Customize → Local playback → Retry playback**. Replacing a keypad key requires exclusive access to the keypad inputs. macOS can refuse this even with Input Monitoring enabled. If the error says exclusive access was refused, the assignment stays saved and the original controls remain active. UnSynapsed stops replacement to avoid sending both actions.
 
-For a busy device, close other device controllers and reconnect it. Check the USB, receiver and Bluetooth entries separately in **Devices & Modules**. The BlackWidow V3 Pro has lighting controls over USB (`1532:025A`) and its receiver (`1532:025C`). The Bluetooth entry (`1532:025B`) has no lighting controls. If the problem persists, include the connection ID, macOS version and exact `IOHID` error code in your report.
+For a busy device, close other device controllers and reconnect it. Check the USB, receiver and Bluetooth entries separately in **Devices**. The BlackWidow V3 Pro has lighting controls over USB (`1532:025A`) and its receiver (`1532:025C`). The Bluetooth entry (`1532:025B`) has no lighting controls. If the problem persists, include the connection ID, macOS version and exact `IOHID` error code in your report.
 
 ### macOS temperatures
 
@@ -1124,7 +1124,7 @@ Maintainers can find build and signing instructions in [Preparing a release](rel
 
 #### Copy a device report
 
-Choose **Copy device report** beside a failed setting. If the device won't open, try **Devices & Modules > Connected hardware** or **Settings > Devices > Connection status**. You can also find the report in device help or **Overview** on supported pages.
+Choose **Copy device report** beside a failed setting. If the device won't open, try **Devices > Connected hardware** or **Settings > Devices > Connection status**. You can also find the report in device help or **Overview** on supported pages.
 
 When a mouse profile fails to activate, **Activation step** can identify the check that stopped it. **Device status** stays unknown unless that mouse returned an explicit rejection. The report leaves out the actions and profile names.
 

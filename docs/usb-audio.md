@@ -1,6 +1,6 @@
 # USB audio connections
 
-In **Devices & Modules**, open the connection with the matching four-digit USB product ID. All IDs here use vendor `1532`. Some headsets expose a receiver and a charging cable at the same time. The cable cannot take the place of the receiver.
+In **Devices**, open the connection with the matching four-digit USB product ID. All IDs here use vendor `1532`. Some headsets expose a receiver and a charging cable at the same time. The cable cannot take the place of the receiver.
 
 - **System audio** changes the selected operating system channel. If the device has multiple channels, choose one first. Only active endpoints on the selected USB adapter qualify. Changing the system default, recording audio and opening a microphone monitor are separate operations.
 - **Mic** on Windows and 64-bit Linux can offer physical capture controls. A descriptor identifies a candidate. Windows must report [hardware support for the individual field](https://learn.microsoft.com/en-us/windows/win32/api/endpointvolume/nf-endpointvolume-iaudioendpointvolume-queryhardwaresupport). Linux must expose a unique, writable USB capture mixer control. The app checks the current reading again before writing and verifies the result.

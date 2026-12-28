@@ -401,7 +401,7 @@ impl App {
             ui.separator();
             if !connected {
                 ui.label(tr(
-                    "Connect this device and refresh Devices & Modules to read onboard memory.",
+                    "Connect this device and refresh Devices to read onboard memory.",
                 ));
             } else if busy {
                 ui.horizontal(|ui| {

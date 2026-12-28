@@ -48,7 +48,7 @@ impl Device {
 impl App {
     fn catalog_device(&self, pid: u16) -> Device {
         if Screen::dedicated(pid) == Some(Screen::Customize) {
-            // Mirror the single synthetic cable card in Devices & Modules.
+            // Mirror the single synthetic cable card in Devices.
             Device::Mouse(self.hardware.dock_route(pid).map_or(pid, |r| r.id))
         } else {
             Device::Catalog(pid)

@@ -16,7 +16,7 @@ Full parity still needs work, particularly physical hardware validation, native 
 - **Tune performance.** Set DPI stages, adjust scrolling, and switch polling rates when a game runs in full screen.
 - **Manage lighting and power.** [Import Synapse 3 or 4 lighting](docs/guide.md#import-studio-lighting), [match your lights to the screen](docs/guide.md#ambient-in-chroma-studio), [let compatible games control RGB](docs/guide.md#game-lighting), and set brightness, sleep and low-battery thresholds. You can [leave lighting to another RGB app](docs/guide.md#desktop-preferences) for one connection or all devices.
 
-Search the [device catalog](https://remesis.github.io/UnSynapsed/) by model or USB ID to see what works on your operating system. You can also check **Devices & Modules** in the app or [explore lighting, audio and cooling controls](docs/controls.md).
+Search the [device catalog](https://remesis.github.io/UnSynapsed/) by model or USB ID to see what works on your operating system. You can also check **Devices** in the app or [explore lighting, audio and cooling controls](docs/controls.md).
 
 If a setting doesn’t stick, check [what the save message means](docs/guide.md#checking-a-save) and [preview a device report](docs/guide.md#copy-a-device-report) before sharing it.
 
@@ -56,7 +56,7 @@ You can also [export a portable backup](docs/guide.md#portable-backup-beta) of s
 
 ## Supported languages
 
-On first launch, UnSynapsed uses your system’s first supported language or falls back to English. Use the flag next to **Devices & Modules** to switch languages. UnSynapsed remembers your choice.
+On first launch, UnSynapsed uses your system’s first supported language or falls back to English. Use the flag next to **Devices** to switch languages. UnSynapsed remembers your choice.
 
 | English name | Native name |
 | --- | --- |
