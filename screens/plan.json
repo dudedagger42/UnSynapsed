@@ -1,2 +1,2 @@
-[{"name":"old","release":"test-blackwidow-11","run":"","steps":[
+[{"name":"new","release":"","run":"52386635974","steps":[
 {"name":"studio","x":205,"y":24},{"name":"settings","x":607,"y":24},{"name":"home","x":80,"y":24},{"name":"devices","x":576,"y":102},{"name":"modules","x":672,"y":102},{"name":"plus","x":684,"y":24}]}]
