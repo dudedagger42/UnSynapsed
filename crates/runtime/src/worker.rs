@@ -294,6 +294,8 @@ pub enum Reply {
     Backlight(u16, Result<u8, String>),
     Scene(Result<(), String>),
     SceneOutputs(u64, std::collections::BTreeSet<Output>),
+    /// No game covers these any more. An automatic change had left them alone.
+    SceneReleased(std::collections::BTreeSet<Output>),
     ObservedDpi(sensitivity::Change),
     #[cfg(windows)]
     LightingOwner(u16, Result<crate::catalog::dynamic_lighting::Owner, String>),
@@ -1122,6 +1124,10 @@ impl Worker {
                 if tokens != last_tokens {
                     last_tokens.clone_from(&tokens);
                     send(Reply::SceneTokens(tokens));
+                }
+                let released = state.released_lights();
+                if !released.is_empty() {
+                    send(Reply::SceneReleased(released));
                 }
                 if state.held_map.as_ref().is_some_and(|m| !m.pressed()) {
                     state.end_keymap(&send);
@@ -2267,6 +2273,8 @@ struct Session {
     reset_lighting: std::collections::BTreeSet<(u16, crate::catalog::units::Unit)>,
     lighting: crate::lighting::Lighting,
     live: crate::live_effects::LiveEffects,
+    /// Covered outputs that `leave_held` took out of an automatic change.
+    held_lights: std::collections::BTreeSet<Output>,
     panels: scenes::Bank,
     games: game_lights::Games,
     headset_lights: crate::catalog::nxp::GameLights,
