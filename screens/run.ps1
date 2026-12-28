@@ -18,15 +18,20 @@ function Shot($name) {
   $g = [Drawing.Graphics]::FromImage($i); $g.CopyFromScreen($b.Location, [Drawing.Point]::Empty, $b.Size)
   $i.Save("$PWD/shots/$name.png"); $g.Dispose(); $i.Dispose()
 }
+# The runner has no GPU. Mesa draws OpenGL on the processor there.
+gh release download -R pal1000/mesa-dist-win -p 'mesa3d-*-release-msvc.7z' -D mesa
+7z x (Get-ChildItem mesa/*.7z).FullName -omesa -y | Out-Null
+$env:GALLIUM_DRIVER = 'llvmpipe'
 foreach ($build in $plan) {
   $dir = "build-$($build.name)"; New-Item -ItemType Directory -Force $dir | Out-Null
   if ($build.release) {
     gh release download $build.release -p '*.zip' -D $dir; Expand-Archive "$dir/*.zip" $dir -Force
   } else { gh run download $build.run -n candidates-Windows -D $dir }
   $exe = Get-ChildItem $dir -Recurse -Filter *.exe | Select-Object -First 1
+  Copy-Item mesa/x64/*.dll $exe.DirectoryName -Force
   $settings = "$env:LOCALAPPDATA/UnSynapsed"; Remove-Item $settings -Recurse -Force -ErrorAction SilentlyContinue
   New-Item -ItemType Directory -Force $settings | Out-Null
-  '{"desktop_composition":true,"welcome_complete":true}' | Set-Content "$settings/desktop.json" -Encoding ascii
+  '{"welcome_complete":true}' | Set-Content "$settings/desktop.json" -Encoding ascii
   $p = Start-Process $exe.FullName -PassThru -RedirectStandardError "shots/$($build.name)-errors.txt"
   Start-Sleep 15; $p.Refresh()
   "$($build.name) exited=$($p.HasExited) window=$($p.MainWindowHandle)"
