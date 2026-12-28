@@ -442,9 +442,12 @@ impl App {
             ui.id().with("drag"),
             Sense::click_and_drag(),
         );
+        if drag.secondary_clicked() {
+            self.desk.tabs.open_menu(ui, None);
+        }
         if drag.double_clicked() {
             ctx.send_viewport_cmd(ViewportCommand::Maximized(!max));
-        } else if drag.drag_started() {
+        } else if drag.drag_started_by(PointerButton::Primary) {
             ctx.send_viewport_cmd(ViewportCommand::StartDrag);
         }
         for i in 0..3 {
@@ -563,6 +566,7 @@ impl App {
             Workspace::Dock => device_title(self.profile_device_name(Target::Dock)),
             Workspace::Mouse => device_title(self.profile_device_name(Target::Mouse)),
             Workspace::Dashboard => crate::APP_NAME.into(),
+            Workspace::Studio => tr("CHROMA STUDIO").into(),
             Workspace::Macros => tr("MACRO").into(),
             Workspace::Games => tr("LINKED GAMES").into(),
             Workspace::Settings => tr("SETTINGS").into(),
@@ -570,7 +574,7 @@ impl App {
         let title = if let Some((unit, n)) = self.devices.current {
             if matches!(
                 self.page.group(),
-                Workspace::Settings | Workspace::Games | Workspace::Macros
+                Workspace::Settings | Workspace::Games | Workspace::Macros | Workspace::Studio
             ) {
                 format!("{title} · {} ({n})", PRODUCTS[&unit.pid].name)
             } else {
@@ -691,10 +695,10 @@ impl App {
             }
             Workspace::Dashboard => tabs.extend([
                 (Screen::Dashboard, "DASHBOARD", 90.),
-                (Screen::GamerRoom, "CHROMA STUDIO", 122.),
                 (Screen::Devices, "DEVICES & MODULES", 136.),
                 (Screen::Shortcuts, "APP SHORTCUTS", 120.),
             ]),
+            Workspace::Studio => return,
             Workspace::Macros => {
                 self.macro_header(ui, o);
                 return;
@@ -741,12 +745,7 @@ impl App {
             Workspace::Settings => 8.,
             _ => 357.,
         };
-        let active = if self.page.in_studio() {
-            Screen::GamerRoom
-        } else {
-            self.page
-        };
-        if let Some(page) = page_tabs(ui, o, w, min_x, &mut tabs, active) {
+        if let Some(page) = page_tabs(ui, o, w, min_x, &mut tabs, self.page) {
             self.go(page);
         }
         if matches!(group, Workspace::Mouse | Workspace::Dock) {
@@ -2253,7 +2252,7 @@ mod tests {
     }
 
     #[test]
-    fn dashboard_navigation_groups_lighting_under_chroma_studio() {
+    fn chroma_studio_has_its_own_tab_and_the_dashboard_keeps_its_pages() {
         let ctx = Context::default();
         let mut app = App::workspace(&ctx);
         let frame = |app: &mut App, events| {
@@ -2273,6 +2272,7 @@ mod tests {
         let home = frame(&mut app, vec![]);
         for label in [
             "GAMER ROOM",
+            "CHROMA STUDIO",
             "WI-FI LIGHTS",
             "LIGHTING SCENES",
             "SYNC LIGHTING",
@@ -2285,10 +2285,10 @@ mod tests {
             );
         }
         for (label, page) in [
-            ("CHROMA STUDIO", Screen::GamerRoom),
             ("DEVICES & MODULES", Screen::Devices),
             ("APP SHORTCUTS", Screen::Shortcuts),
             ("DASHBOARD", Screen::Dashboard),
+            ("STUDIO", Screen::GamerRoom),
         ] {
             let pos = frame(&mut app, vec![])
                 .shapes
@@ -2309,6 +2309,23 @@ mod tests {
             frame(&mut app, vec![Event::PointerMoved(pos), button(true)]);
             frame(&mut app, vec![button(false)]);
             assert_eq!(app.page, page, "{label}");
+        }
+        // Its scene editors belong to the same tab and have no sub-tabs.
+        for page in [
+            Screen::GamerRoom,
+            Screen::LightingScenes,
+            Screen::SyncLighting,
+        ] {
+            app.go(page);
+            let studio = frame(&mut app, vec![]);
+            let shown = |label: &str| {
+                studio.shapes.iter().any(|s| {
+                    matches!(&s.shape,
+                    Shape::Text(t) if t.galley.text() == label)
+                })
+            };
+            assert!(shown("STUDIO") && shown("CHROMA STUDIO"));
+            assert!(!shown("DASHBOARD"));
         }
     }
 }

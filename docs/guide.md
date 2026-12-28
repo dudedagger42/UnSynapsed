@@ -10,7 +10,7 @@
 
 ## Device support
 
-Hover over a tab and click **×**, or middle-click it to close it. The dashboard stays open. Closing a tab keeps the device connected and the app remembers your choice. Reopen a device or module from the dashboard, use the gear for Settings, or choose **Settings > Devices > Device controls > Restore closed tabs**.
+Click **×** on a tab, or middle-click it, to close it. The dashboard stays open. Select **+** after the last tab to reopen a closed one. Drag a tab to move it. The app remembers which tabs are open and their order. Closing a tab keeps the device connected, and linked game rules, macros on your buttons and lighting keep working. Opening a closed page from the dashboard or a shortcut shows its tab again. **Settings > Devices > Device controls > Restore closed tabs** restores everything.
 
 Open **UnSynapsed → Devices & Modules**, search for a product or connection ID and choose **Open device page**. **Connected** filters by the latest hardware scan. A verified mouse connected through a supported dock appears alongside the dock. **Via dock** identifies the receiver. **With controls** filters by registered hardware support. The **Overview** tab lists controls for the selected connection. Settings marked local only stay on this computer.
 
@@ -735,7 +735,7 @@ For Mouse Dock Chroma and Mouse Dock Pro, start **Battery Level** once on the Li
 
 ### Chroma Studio
 
-Choose **Chroma Studio** for **Studio**, **Quick Effects** or **Ambient**. Quick Effects keeps its own temporary draft. You can stop live sessions from any of these three tabs.
+Open the **Studio** tab in the top bar for **Studio**, **Quick Effects** or **Ambient**. Quick Effects keeps its own temporary draft. You can stop live sessions from any of these three views.
 
 In **Quick Effects**, pick an effect and choose **Play** on one device or **Play in sync** for all compatible devices. Use **Lighting scenes** to edit a saved scene. From there, **Sync lighting** stages the scene in a device profile and **Quick Effects** returns to your temporary draft.
 
