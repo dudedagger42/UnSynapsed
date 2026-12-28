@@ -3338,6 +3338,54 @@ mod tests {
     }
 
     #[test]
+    fn tabs_of_an_earlier_build_load_with_their_order_and_nothing_else_is_lost() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("desktop.json");
+        std::fs::write(
+            &file,
+            br#"{
+                "schema_version": 1,
+                "language": "en",
+                "welcome_complete": true,
+                "manage_lighting": true,
+                "game_lighting": false,
+                "closed_tabs": ["device-00c0", "module-10"],
+                "tab_order": ["module-2", "module-12", "device-00c0", "module-11", "module-10"],
+                "tab_memory": {
+                    "last": "module-12",
+                    "spots": {"module-12": {"page": 12, "device": [0, 0, 0], "macro_tab": 0}},
+                    "studio_options": {"auto": true, "effects": 180.0}
+                },
+                "desk": {"Mouse": [12, -4]},
+                "accent": [68, 214, 44],
+                "start_in_tray": false,
+                "hide_notices": false,
+                "shortcuts": true,
+                "key_navigation": true,
+                "pages": [0, 13, 2, 10, 11, 12, 7, 19, 5],
+                "scenes": {}
+            }"#,
+        )?;
+        let mut app = App::workspace(&Context::default());
+        app.test_desktop(&dir);
+        assert_eq!(
+            app.desk.tabs.closed,
+            std::collections::BTreeSet::from(["device-00c0", "module-10"].map(String::from))
+        );
+        assert_eq!(app.desk.tabs.order[..2], ["module-2", "module-12"]);
+        let mut order = app.desk.tabs.order.clone();
+        order.swap(0, 1);
+        assert!(app.save_tab_order(order.clone()));
+        let loaded = Preferences::read(&file)?;
+        assert_eq!(loaded.tab_order, order);
+        assert_eq!(loaded.closed_tabs, app.desk.tabs.closed);
+        for key in ["tab_memory", "desk", "accent"] {
+            assert!(loaded.extensions.contains_key(key), "{key}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn saved_navigation_ids_roundtrip_and_retired_previews_stay_closed() {
         assert_eq!(
             Preferences::default().pages,

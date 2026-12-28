@@ -1680,6 +1680,7 @@
   "Close other Switchblade apps and check USB device permissions for interface 03.": "다른 Switchblade 앱을 닫고 USB 장치의 인터페이스 03에 대한 권한을 확인하세요.",
   "Close other Switchblade apps. The display needs WinUSB on interface 03 only. Leave the keyboard and pointer drivers unchanged.": "다른 Switchblade 앱을 닫으세요. 디스플레이는 인터페이스 03에만 WinUSB가 필요합니다. 키보드 및 포인팅 장치 드라이버는 변경하지 마세요.",
   "Close {0}": "{0} 닫기",
+  "Closed tabs of disconnected devices are not listed.": "연결이 해제된 장치의 닫힌 탭은 표시되지 않습니다.",
   "Closing this panel keeps the effect running. Stop it here or exit UnSynapsed.": "이 패널을 닫아도 효과가 계속 실행됩니다. 여기에서 중지하거나 UnSynapsed를 종료하세요.",
   "Clutch sensitivity": "클러치 감도",
   "Collapse": "접기",

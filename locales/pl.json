@@ -1680,6 +1680,7 @@
   "Close other Switchblade apps and check USB device permissions for interface 03.": "Zamknij inne aplikacje Switchblade i sprawdź uprawnienia dostępu do interfejsu 03 urządzenia USB.",
   "Close other Switchblade apps. The display needs WinUSB on interface 03 only. Leave the keyboard and pointer drivers unchanged.": "Zamknij inne aplikacje Switchblade. Wyświetlacz wymaga WinUSB tylko na interfejsie 03. Nie zmieniaj sterowników klawiatury ani urządzenia wskazującego.",
   "Close {0}": "Zamknij {0}",
+  "Closed tabs of disconnected devices are not listed.": "Zamknięte karty odłączonych urządzeń nie są wyświetlane.",
   "Closing this panel keeps the effect running. Stop it here or exit UnSynapsed.": "Po zamknięciu panelu efekt nadal działa. Zatrzymaj go tutaj lub zamknij UnSynapsed.",
   "Clutch sensitivity": "Czułość tymczasowa",
   "Collapse": "Zwiń",

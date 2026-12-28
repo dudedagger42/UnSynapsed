@@ -1680,6 +1680,7 @@
   "Close other Switchblade apps and check USB device permissions for interface 03.": "请关闭其他 Switchblade 应用，并检查 USB 设备接口 03 的访问权限。",
   "Close other Switchblade apps. The display needs WinUSB on interface 03 only. Leave the keyboard and pointer drivers unchanged.": "请关闭其他 Switchblade 应用。显示屏仅需在接口 03 上使用 WinUSB。请勿更改键盘和指针设备驱动程序。",
   "Close {0}": "关闭 {0}",
+  "Closed tabs of disconnected devices are not listed.": "未列出已断开连接的设备的已关闭标签页。",
   "Closing this panel keeps the effect running. Stop it here or exit UnSynapsed.": "关闭此面板后效果仍会运行。请在此处停止效果或退出 UnSynapsed。",
   "Clutch sensitivity": "按住切换键时的灵敏度",
   "Collapse": "折叠",
