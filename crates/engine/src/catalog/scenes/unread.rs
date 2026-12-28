@@ -47,7 +47,7 @@ pub fn keeps_colors(pid: u16) -> bool {
     format(pid).is_some()
 }
 fn known(pid: u16) -> Result<Format> {
-    format(pid).context("This keyboard has no known color format")
+    format(pid).context("No compatible lighting zones")
 }
 
 /// Send one frame. The last report shows it, so a failed row shows nothing.
@@ -56,7 +56,7 @@ fn send(l: &mut Link, image: &[u8], moving: bool) -> Result<()> {
     let width = usize::from(f.cols) * 3;
     ensure!(
         image.len() == usize::from(f.rows) * width,
-        "Unexpected lighting frame size"
+        "Check the lighting layout and live frame support"
     );
     let (pace, last) = if moving {
         (Pace::Row, Pace::Commit)
@@ -247,7 +247,7 @@ impl Stream {
                 let at = (led / 32 * width + led % 32) * 3;
                 image
                     .get_mut(at..at + 3)
-                    .context("Unexpected lighting frame size")?
+                    .context("Check the lighting layout and live frame support")?
                     .copy_from_slice(&rgb);
             }
             colors.push(rgb);

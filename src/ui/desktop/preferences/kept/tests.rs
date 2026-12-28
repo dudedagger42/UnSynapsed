@@ -51,7 +51,7 @@ fn saved() -> Value {
         "timelines": {
             // Single keys on a keyboard that this version lights by zone.
             "Keys": scene(vec![layer(
-                "Product-029F",
+                "Product-02B7",
                 json!({"layout": 1, "cells": [257, 258, 259]}),
             )]),
             // All fifteen lights of the mat, numbered 0 to 14.
@@ -106,10 +106,24 @@ fn scenes_for_lights_this_version_lacks_wait_without_taking_the_rest_down() -> R
             .any(|s| matches!(&s.shape, Shape::Text(t) if t.galley.text() == name));
         assert_eq!(found, shown, "{name}");
     }
-    for (name, model) in [("Keys", 0x29f), ("Mat", 0xc00)] {
+    for (name, model) in [("Keys", 0x2b7), ("Mat", 0xc00)] {
         let reason = reason(&original["timelines"][name]);
         assert!(reason.contains(PRODUCTS[&model].name), "{reason}");
     }
+    Ok(())
+}
+
+#[test]
+fn scenes_for_single_keys_of_the_2023_blade_16_play_again() -> Result<()> {
+    let mut file = saved();
+    let keys = layer(
+        "Product-029F",
+        json!({"layout": 1, "cells": [257, 258, 259]}),
+    );
+    file["timelines"] = json!({"Keys": scene(vec![keys])});
+    let prefs = decode(&file)?;
+    assert!(prefs.kept.is_empty() && prefs.timelines.contains_key("Keys"));
+    assert_eq!(prefs.file()?["timelines"], file["timelines"]);
     Ok(())
 }
 
@@ -122,7 +136,7 @@ fn effects_on_several_devices_never_lose_a_device() -> Result<()> {
     let mut zones = keys.clone();
     keys["parts"] = json!({
         "Mouse": {"Zones": [4]},
-        "Product-029F": {"Lights": {"layout": 1, "cells": [257]}}
+        "Product-02B7": {"Lights": {"layout": 1, "cells": [257]}}
     });
     zones["parts"] = json!({"Mouse": {"Zones": [4]}, "Dock": {"Zones": [1]}});
     let mut file = saved();
@@ -153,13 +167,13 @@ fn effects_on_several_devices_never_lose_a_device() -> Result<()> {
 fn approvals_and_games_of_a_waiting_scene_stay_saved_but_never_start_it() -> Result<()> {
     let mut file = saved();
     file["startup_lighting"] = json!({
-        "Product-029F": {
+        "Product-02B7": {
             "name": "Keys", "endpoint": "unit", "profile": null, "local": false,
             "content": vec![7; 32]
         }
     });
     let mut game = crate::games::Game::new_link();
-    game.scenes.insert(Output::Product(0x29f), "Keys".into());
+    game.scenes.insert(Output::Product(0x2b7), "Keys".into());
     file["games"] = json!({"game.exe": game});
     let prefs = decode(&file)?;
     assert!(prefs.startup_lighting.is_empty());

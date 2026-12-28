@@ -2637,6 +2637,7 @@ mod tests {
             shared_argb_ports: panel.map.as_ref().and_then(|m| m.ports),
             nommo: None,
             kraken: None,
+            unread: None,
             game: None,
         };
         // An external mode must not be overwritten during Stop.
@@ -2863,6 +2864,7 @@ mod frame_quick_tests {
             shared_argb_ports: None,
             nommo: None,
             kraken: None,
+            unread: None,
             game: None,
         };
         let mut bank = Bank::default();
