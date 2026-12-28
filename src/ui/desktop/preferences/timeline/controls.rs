@@ -1431,6 +1431,19 @@ mod tests {
         settle(&mut app);
         finish(&mut app);
         assert_eq!(lit(&app), [true; 2]);
+        // Neither does an effect for lights that the device doesn't have.
+        app.desk.prefs.studio.draft.layers[1].mask.insert(7);
+        settle(&mut app);
+        finish(&mut app);
+        finish(&mut app);
+        assert_eq!(
+            (lit(&app), app.studio.test_pending()),
+            ([true, false], false)
+        );
+        app.desk.prefs.studio.draft.layers[1].mask.clear();
+        settle(&mut app);
+        finish(&mut app);
+        assert_eq!(lit(&app), [true; 2]);
         // Without any effect, every device gets its own lighting back.
         for l in &mut app.desk.prefs.studio.draft.layers {
             l.visible = false;

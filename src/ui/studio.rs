@@ -315,14 +315,14 @@ impl State {
             _ => {}
         }
     }
-    /// Devices that the Studio lit and this lighting doesn't cover.
-    pub(super) fn uncovered(&self, draft: &crate::studio::Timeline) -> BTreeSet<Output> {
+    /// Devices that the Studio lit and its lighting doesn't cover any more.
+    fn uncovered(&self, covers: impl Fn(Output) -> bool) -> BTreeSet<Output> {
         self.current
             .values()
             .chain(self.paused.values())
             .filter(|run| run.origin != Origin::Other && !run.game)
             .flat_map(|run| run.targets.keys().copied())
-            .filter(|&t| !lights(draft, t))
+            .filter(|&t| !covers(t))
             .collect()
     }
     pub(super) fn tokens(&mut self, tokens: &BTreeMap<Output, u64>) {
@@ -1268,7 +1268,14 @@ impl App {
         targets
     }
     pub(super) fn uncovered_outputs(&self, draft: &crate::studio::Timeline) -> BTreeSet<Output> {
-        self.studio.uncovered(draft)
+        let program = saved_playback(draft);
+        self.studio.uncovered(|t| {
+            // Support is only known while the device can be controlled.
+            lights(draft, t)
+                && (!self.can_play_target(t)
+                    || self.scene_route(t).is_none()
+                    || self.scene_supported(&program, t))
+        })
     }
     /// Lighting that no game started is playing.
     pub(super) fn devices_lit(&self) -> bool {
@@ -2154,13 +2161,20 @@ mod tests {
         state.started(5, run("Quick Effects", &[Output::Product(0x28d)], false));
         let mut draft = crate::studio::Timeline::default();
         draft.layers.truncate(1);
-        assert!(state.uncovered(&draft).is_empty());
+        assert!(state.uncovered(|t| lights(&draft, t)).is_empty());
         draft.layers[0].target = Some(Output::Dock);
-        assert_eq!(state.uncovered(&draft), [Output::Mouse].into());
+        assert_eq!(
+            state.uncovered(|t| lights(&draft, t)),
+            [Output::Mouse].into()
+        );
         draft.layers[0].visible = false;
-        assert_eq!(state.uncovered(&draft), both.into());
+        assert_eq!(state.uncovered(|t| lights(&draft, t)), both.into());
         state.started(6, run("Game", &both, true));
-        assert_eq!(state.uncovered(&draft), both.into(), "paused under a game");
+        assert_eq!(
+            state.uncovered(|t| lights(&draft, t)),
+            both.into(),
+            "paused under a game"
+        );
     }
     #[test]
     fn handing_off_a_receiver_prunes_live_pending_and_suspended_targets_only_on_that_route() {
