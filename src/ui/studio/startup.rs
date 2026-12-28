@@ -86,7 +86,7 @@ impl State {
             return;
         }
         let pid = match job {
-            Job::Scene(group, _) => {
+            Job::Scene(group, _) | Job::AutoScene(group, _) => {
                 self.startup.retain(|t, _| !group.targets.contains_key(t));
                 return;
             }
@@ -535,6 +535,7 @@ impl App {
             (approval.name.clone(), program)
         };
         self.play_scene(Run {
+            origin: Origin::default(),
             title,
             startup: Some(Box::new(approval)),
             targets: [(target, program)].into(),

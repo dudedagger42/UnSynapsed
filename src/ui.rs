@@ -485,7 +485,7 @@ impl App {
                 || job
                     .lighting_pid(Some(route(self.pid).pid))
                     .is_some_and(|pid| self.hardware.lighting_opted_out(pid))
-                || matches!(&job,Job::Scene(_,arrivals)|Job::StartupScene(_,arrivals,_)
+                || matches!(&job,Job::Scene(_,arrivals)|Job::AutoScene(_,arrivals)|Job::StartupScene(_,arrivals,_)
                    if arrivals.values().any(|unit| self.hardware.lighting_excluded.contains(&unit.folder()))))
         {
             if matches!(
@@ -1128,7 +1128,8 @@ impl App {
                     }
                 }
                 Reply::Scene(result) => self.scene_result(result),
-                Reply::SceneTokens(tokens) => self.studio.tokens(&tokens),
+                Reply::SceneTokens(tokens) => self.scene_tokens(&tokens),
+                Reply::SceneOutputs(token, left) => self.studio.trim(token, &left),
                 Reply::Slots(pid, result) => self.linked_slots_read(pid, result),
                 Reply::Switched(result) => self.switched(result),
                 Reply::ObservedDpi(change) => self.notify_dpi(change.pid, change.slot, change.dpi),

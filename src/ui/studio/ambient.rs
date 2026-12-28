@@ -1066,6 +1066,7 @@ mod tests {
         let ctx = Context::default();
         let mut app = App::workspace(&ctx);
         let run = || Run {
+            origin: Origin::default(),
             startup: None,
             title: tr("Ambient").into(),
             targets: [(Output::Mouse, ambient()), (Output::Dock, ambient())].into(),
@@ -1119,6 +1120,7 @@ mod tests {
             app.studio.started(
                 token,
                 Run {
+                    origin: Origin::default(),
                     startup: None,
                     title: tr("Ambient").into(),
                     targets,
@@ -1202,6 +1204,7 @@ mod tests {
                 app.studio.started(
                     7,
                     Run {
+                        origin: Origin::default(),
                         startup: None,
                         routes: targets.map(|o| (o, (pid, unit))).into(),
                         targets: targets.map(|o| (o, ambient())).into(),
@@ -1253,6 +1256,7 @@ mod tests {
             app.studio.started(
                 id,
                 Run {
+                    origin: Origin::default(),
                     startup: None,
                     routes: [(Output::Mouse, (pid, unit))].into(),
                     targets: [(Output::Mouse, ambient())].into(),
@@ -1459,6 +1463,7 @@ mod tests {
             state.started(
                 token,
                 Run {
+                    origin: Origin::default(),
                     startup: None,
                     title: String::new(),
                     targets: [(target, program)].into(),

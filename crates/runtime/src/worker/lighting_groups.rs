@@ -1,6 +1,7 @@
 //! Route one synchronized play or stop across dedicated and discovered zones.
 use super::*;
 use crate::catalog::{Control, onboard::Request as Memory, scenes::AmbientBatch, units::Unit};
+use std::collections::BTreeSet;
 impl Job {
     // A game or replacement test can start after the UI queues playback.
     // Recheck both here, before the next game tick or any live writes.
@@ -54,6 +55,7 @@ impl Job {
             | Self::DockLight(_, Some(_))
             | Self::Backlight(_)
             | Self::Scene(..)
+            | Self::AutoScene(..)
             | Self::StartupScene(..)
             | Self::QuickLighting(_)
             | Self::Emote(Some(_))
@@ -505,6 +507,67 @@ impl Session {
             }
         }
         Ok(())
+    }
+    fn in_game(&self, out: Output) -> bool {
+        self.games.owns(out)
+            || self.panels.game_owner(out).is_some()
+            || out
+                .dedicated()
+                .is_some_and(|t| self.live.game_owner(t).is_some())
+    }
+    /// A brightness or power rule holds this output. A scene that already
+    /// plays there shares it with a brightness rule, except while it's dimmed.
+    fn ruled(&self, out: Output, group: &Group, playing: bool) -> bool {
+        match out {
+            Output::Product(model) => group.panels.get(&model).is_some_and(|panel| {
+                self.extra.has_power_rule(panel.pid)
+                    || !playing && self.adaptive.has_session(panel.pid)
+            }),
+            _ => out.dedicated().is_some_and(|t| {
+                self.lighting.overriding(t) || !playing && self.lighting.options().contains_key(&t)
+            }),
+        }
+    }
+    /// Lighting that wasn't asked for with a press never takes lights from a
+    /// game or a rule. None when nothing is left to do.
+    pub(super) fn leave_held(&self, job: Job, send: &impl Fn(Reply)) -> Option<Job> {
+        match job {
+            Job::AutoScene(mut group, mut arrivals) => {
+                let playing = self.scene_tokens();
+                let held: BTreeSet<_> = group
+                    .targets
+                    .keys()
+                    .copied()
+                    .filter(|out| {
+                        self.in_game(*out) || self.ruled(*out, &group, playing.contains_key(out))
+                    })
+                    .collect();
+                if !held.is_empty() {
+                    group.targets.retain(|out, _| !held.contains(out));
+                    group.replacing.retain(|out, _| !held.contains(out));
+                    let left: BTreeSet<_> = group.targets.keys().copied().collect();
+                    group
+                        .panels
+                        .retain(|&model, _| left.contains(&Output::Product(model)));
+                    let route = ROUTES
+                        .iter()
+                        .find(|r| r.id == group.pid)
+                        .filter(|_| left.iter().any(|out| out.dedicated().is_some()))
+                        .map(|r| r.pid);
+                    arrivals.retain(|&pid, _| {
+                        route == Some(pid) || group.panels.values().any(|p| p.pid == pid)
+                    });
+                    send(Reply::SceneOutputs(group.token, left));
+                }
+                (!group.targets.is_empty()).then_some(Job::Scene(group, arrivals))
+            }
+            Job::AutoStop(token, out) if self.in_game(out) => {
+                send(Reply::SceneOutputs(token, BTreeSet::new()));
+                None
+            }
+            Job::AutoStop(token, out) => Some(Job::StopScene(token, Some(out))),
+            job => Some(job),
+        }
     }
     fn interrupt_group(&mut self, token: u64, only: Option<Output>) {
         self.panels.interrupt_ambient(token, only);
@@ -1044,6 +1107,60 @@ mod tests {
         session.usb.push(DOCK);
         session.arrivals.insert(DOCK, Unit::new(DOCK, b"dock", 1));
         Ok((session, group))
+    }
+
+    #[test]
+    fn automatic_lighting_leaves_games_and_rules_alone() -> Result<()> {
+        let (mut session, group) = ambient_pair()?;
+        let arrivals = session.arrivals.clone();
+        let told = std::cell::RefCell::new(Vec::new());
+        let send = |r: Reply| {
+            if let Reply::SceneOutputs(token, left) = r {
+                told.borrow_mut().push((token, left));
+            }
+        };
+        let auto = || Job::AutoScene(group.clone(), arrivals.clone());
+        // Nothing holds the lights.
+        let Some(Job::Scene(all, checks)) = session.leave_held(auto(), &send) else {
+            panic!("an ordinary scene");
+        };
+        assert_eq!((all.targets.len(), &checks), (2, &arrivals));
+        assert!(told.borrow().is_empty());
+
+        // A game has the mouse. Only the dock gets the edit.
+        assert!(session.games.begin(Output::Mouse, DONGLE, 7));
+        let Some(Job::Scene(rest, checks)) = session.leave_held(auto(), &send) else {
+            panic!("the dock is free");
+        };
+        assert!(rest.targets.keys().eq([&Output::Dock]));
+        assert_eq!(checks, arrivals);
+        session.before_lighting_change(&Job::Scene(rest, checks))?;
+        assert!(session.games.owns(Output::Mouse), "the game keeps playing");
+        assert_eq!(
+            told.borrow_mut().pop(),
+            Some((17, BTreeSet::from([Output::Dock])))
+        );
+        assert!(
+            session
+                .leave_held(Job::AutoStop(17, Output::Mouse), &send)
+                .is_none()
+        );
+        assert!(matches!(
+            session.leave_held(Job::AutoStop(17, Output::Dock), &send),
+            Some(Job::StopScene(17, Some(Output::Dock)))
+        ));
+
+        // With both in the game, nothing is left to do.
+        assert!(session.games.begin(Output::Dock, DOCK, 7));
+        assert!(session.leave_held(auto(), &send).is_none());
+        // A press still takes them.
+        assert!(matches!(
+            session.leave_held(Job::Scene(group.clone(), arrivals.clone()), &send),
+            Some(Job::Scene(..))
+        ));
+        session.before_lighting_change(&Job::Scene(group.clone(), arrivals))?;
+        assert!(!session.games.owns(Output::Mouse) && !session.games.owns(Output::Dock));
+        Ok(())
     }
 
     #[test]

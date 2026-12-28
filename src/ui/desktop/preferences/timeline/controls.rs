@@ -119,9 +119,6 @@ pub(super) struct Follow {
     /// The lighting as it was opened or last sent.
     rested: Option<Timeline>,
     edit: Option<(Timeline, Instant)>,
-    lit: BTreeSet<Output>,
-    /// Devices the user stopped. Only Apply lights them again.
-    stopped: BTreeSet<Output>,
     seen: u64,
 }
 impl Follow {
@@ -144,21 +141,10 @@ impl Follow {
         }
         self.seen = frame;
     }
-    fn playing(&mut self, now: &BTreeMap<Output, bool>, connected: impl Fn(Output) -> bool) {
-        let ended = self.lit.iter().filter(|t| !now.contains_key(t));
-        self.stopped
-            .extend(ended.copied().filter(|&t| connected(t)));
-        self.stopped.retain(|t| !now.contains_key(t));
-        self.lit = now
-            .iter()
-            .filter(|(_, game)| !**game)
-            .map(|(&t, _)| t)
-            .collect();
-    }
     /// An edit has settled and the devices don't have it yet.
-    fn due(&mut self, draft: &Timeline, held: bool, now: Instant) -> bool {
+    fn due(&mut self, draft: &Timeline, held: bool, lit: bool, now: Instant) -> bool {
         let rested = self.rested.get_or_insert_with(|| draft.clone());
-        if !edited(rested, draft, !self.lit.is_empty()) {
+        if !edited(rested, draft, lit) {
             self.edit = None;
             return false;
         }
@@ -180,6 +166,11 @@ impl Follow {
 fn edited(old: &Timeline, new: &Timeline, lit: bool) -> bool {
     (old.length, old.level, &old.layers) != (new.length, new.level, &new.layers)
         || lit && old.positions != new.positions
+}
+
+/// Every effect is hidden or turned off, so nothing should play.
+fn unlit(t: &Timeline) -> bool {
+    !t.layers.iter().any(Layer::enabled)
 }
 
 /// Test builds of December 2026 kept the open lighting here between starts.
@@ -546,7 +537,7 @@ impl App {
         &self.desk.prefs.studio.draft
     }
 
-    fn play_draft(&mut self, targets: Vec<Output>) {
+    fn play_draft(&mut self, targets: Vec<Output>, leaving: BTreeSet<Output>, by_itself: bool) {
         let state = &mut self.desk.prefs.studio;
         let program = crate::ui::studio::saved_playback(&state.draft);
         let title = match state.name.trim() {
@@ -554,28 +545,23 @@ impl App {
             name => name.to_owned(),
         };
         state.follow.sent(&state.draft);
-        let targets = targets.into_iter().map(|t| (t, program.clone()));
-        self.start_scene(title, targets.collect(), false);
+        self.play_studio(title, &program, targets, leaving, by_itself);
     }
     /// With Auto apply on, an edit reaches the devices once it settles.
     fn follow_edits(&mut self, ui: &Ui) {
-        let lit = self.lit_outputs();
-        let mut follow = std::mem::take(&mut self.desk.prefs.studio.follow);
-        follow.drawn(ui.ctx().cumulative_frame_nr());
-        if let Some(lit) = &lit {
-            follow.playing(lit, |t| self.output_connected(t));
-        }
+        let lit = self.devices_lit();
         let state = &mut self.desk.prefs.studio;
-        state.follow = follow;
+        state.follow.drawn(ui.ctx().cumulative_frame_nr());
         if !self.desk.prefs.data.studio_auto_apply {
             state.follow.forget();
             return;
         }
-        if state.draft.validate().is_err() {
+        let playable = state.draft.validate().is_ok();
+        if !playable && !unlit(&state.draft) {
             return;
         }
         let held = ui.input(|i| i.pointer.any_down());
-        let due = state.follow.due(&state.draft, held, Instant::now());
+        let due = state.follow.due(&state.draft, held, lit, Instant::now());
         if state.follow.edit.is_none() {
             return;
         }
@@ -585,10 +571,14 @@ impl App {
         }
         let state = &self.desk.prefs.studio;
         let program = crate::ui::studio::saved_playback(&state.draft);
-        let mut targets = self.auto_apply_outputs(&program);
-        targets.retain(|t| !state.follow.stopped.contains(t));
+        let targets = if playable {
+            self.auto_apply_outputs(&program)
+        } else {
+            Vec::new()
+        };
+        let leaving = self.uncovered_outputs(&state.draft);
         // Without a device to light, a later connection must not start this.
-        self.play_draft(targets);
+        self.play_draft(targets, leaving, true);
     }
     pub(in super::super) fn studio_editor(&mut self, ui: &mut Ui) {
         let all = ui.available_rect_before_wrap();
@@ -614,9 +604,15 @@ impl App {
         let mut auto = self.desk.prefs.data.studio_auto_apply;
         let apply = {
             let state = &self.desk.prefs.studio;
-            let program = (state.draft.validate().is_ok() && !self.studio_modal_open())
+            let open = !self.studio_modal_open();
+            let program = (state.draft.validate().is_ok() && open)
                 .then(|| crate::ui::studio::saved_playback(&state.draft));
-            self.studio_apply(&state.name, program.as_ref())
+            let leaving = if program.is_some() || open && unlit(&state.draft) {
+                self.uncovered_outputs(&state.draft)
+            } else {
+                BTreeSet::new()
+            };
+            self.studio_apply(&state.name, program.as_ref(), leaving)
         };
         let power = look::Power {
             apply: &apply,
@@ -635,8 +631,7 @@ impl App {
         } = asks;
         if applied {
             // The current draft plays as it is. Saving stays a separate choice.
-            self.desk.prefs.studio.follow.stopped.clear();
-            self.play_draft(apply.targets);
+            self.play_draft(apply.targets, apply.leaving, false);
         }
         if stop {
             self.stop_all_scenes();
@@ -1289,7 +1284,6 @@ mod tests {
     fn only_a_settled_edit_is_due_and_a_stopped_device_stays_dark() {
         let start = Instant::now();
         let later = start + SETTLE;
-        let dock = BTreeMap::from([(Output::Dock, false)]);
         let mut old = Timeline::default();
         old.layers.push(Layer::new(Kind::Static, old.length));
         type Change = fn(&mut Timeline);
@@ -1302,40 +1296,102 @@ mod tests {
         ];
         for change in changes {
             let mut f = Follow::default();
-            assert!(!f.due(&old, false, start), "opening is not an edit");
-            assert!(!f.due(&old, false, later));
+            assert!(!f.due(&old, false, false, start), "opening is not an edit");
+            assert!(!f.due(&old, false, false, later));
             let mut new = old.clone();
             change(&mut new);
-            assert!(!f.due(&new, false, start), "wait until it settles");
-            assert!(!f.due(&new, true, later), "still dragging");
-            assert!(f.due(&new, false, later));
+            assert!(!f.due(&new, false, false, start), "wait until it settles");
+            assert!(!f.due(&new, true, false, later), "still dragging");
+            assert!(f.due(&new, false, false, later));
             // Undone again before it was sent.
-            assert!(!f.due(&old, false, later) && f.edit.is_none());
+            assert!(!f.due(&old, false, false, later) && f.edit.is_none());
             f.sent(&new);
-            assert!(!f.due(&new, false, later + SETTLE));
+            assert!(!f.due(&new, false, false, later + SETTLE));
             // Other lighting was opened, or the Studio was left and reopened.
             f = f.reopened();
-            assert!(!f.due(&old, false, later) && f.edit.is_none());
+            assert!(!f.due(&old, false, false, later) && f.edit.is_none());
             f.drawn(5);
-            assert!(!f.due(&new, false, later) && f.edit.is_none());
+            assert!(!f.due(&new, false, false, later) && f.edit.is_none());
         }
         let mut f = Follow::default();
         let mut moved = old.clone();
         moved.positions.insert(Output::Dock, [200, 0]);
-        assert!(!f.due(&old, false, start));
-        assert!(!f.due(&moved, false, start) && f.edit.is_none());
-        f.playing(&dock, |_| true);
-        assert!(!f.due(&moved, false, start) && f.edit.is_some());
-        // A game that takes over or an unplugged device is not a stop.
-        f.playing(&BTreeMap::from([(Output::Dock, true)]), |_| true);
-        assert!(f.stopped.is_empty());
-        f.playing(&dock, |_| true);
-        f.playing(&BTreeMap::new(), |_| false);
-        assert!(f.stopped.is_empty());
-        f.playing(&dock, |_| true);
-        f.playing(&BTreeMap::new(), |_| true);
-        assert_eq!(f.stopped, [Output::Dock].into());
-        assert_eq!(f.reopened().stopped, [Output::Dock].into());
+        assert!(!f.due(&old, false, false, start));
+        assert!(!f.due(&moved, false, false, start) && f.edit.is_none());
+        assert!(!f.due(&moved, false, true, start) && f.edit.is_some());
+    }
+
+    #[test]
+    fn a_device_without_the_effect_gets_its_own_lighting_back() {
+        use crate::catalog::{scenes::Panel, units::Unit};
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = Context::default();
+        let mut app = App::workspace(&ctx);
+        app.test_desktop(&dir);
+        let pids = [0x28d, 0x26c];
+        let [a, b] = pids.map(Output::Product);
+        for pid in pids {
+            let unit = Unit::new(pid, b"keyboard", 1);
+            app.hardware.connected.push(pid);
+            app.hardware.arrivals.insert(pid, unit);
+            app.studio
+                .test_panel(pid, unit, Panel::static_sample(pid, 5));
+        }
+        app.desk.prefs.data.studio_auto_apply = true;
+        app.open_studio(a);
+        let frame = |app: &mut App| {
+            crate::ui::offscreen_frame(
+                &ctx,
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280., 740.))),
+                    ..Default::default()
+                },
+                |ui| app.gamer_room(ui),
+            );
+        };
+        let settle = |app: &mut App| {
+            frame(app);
+            std::thread::sleep(SETTLE + Duration::from_millis(30));
+            frame(app);
+        };
+        let finish = |app: &mut App| {
+            assert!(app.studio.test_pending());
+            app.pending = None;
+            app.scene_result(Ok(()));
+        };
+        let lit = |app: &App| [a, b].map(|t| app.playing_on(t));
+        settle(&mut app);
+        let effect = |target| Layer {
+            target: Some(target),
+            ..Layer::new(Kind::Static, 1000)
+        };
+        app.desk.prefs.studio.draft.layers = vec![effect(a), effect(b)];
+        settle(&mut app);
+        finish(&mut app);
+        assert_eq!((lit(&app), app.studio.test_pending()), ([true; 2], false));
+        // Turned off on one device: first the rest, then that device.
+        app.desk.prefs.studio.draft.layers[1].visible = false;
+        settle(&mut app);
+        finish(&mut app);
+        assert_eq!(lit(&app), [true, true]);
+        finish(&mut app);
+        assert_eq!(
+            (lit(&app), app.studio.test_pending()),
+            ([true, false], false)
+        );
+        // That wasn't the user's Stop, so the effect can come back.
+        app.desk.prefs.studio.draft.layers[1].visible = true;
+        settle(&mut app);
+        finish(&mut app);
+        assert_eq!(lit(&app), [true; 2]);
+        // Without any effect, every device gets its own lighting back.
+        for l in &mut app.desk.prefs.studio.draft.layers {
+            l.visible = false;
+        }
+        settle(&mut app);
+        finish(&mut app);
+        finish(&mut app);
+        assert_eq!((lit(&app), app.studio.test_pending()), ([false; 2], false));
     }
 
     #[test]
@@ -1410,9 +1466,13 @@ mod tests {
         assert!(app.timelines().is_empty());
         settle(&mut app);
         assert!(!app.studio.test_pending(), "sent once");
+        // Stopped on another page.
         app.stop_playing_on(target);
         finish(&mut app);
         assert!(!app.playing_on(target));
+        for _ in 0..3 {
+            crate::ui::offscreen_frame(&ctx, RawInput::default(), |_| {});
+        }
         settle(&mut app);
         app.desk.prefs.studio.draft.level = 80;
         settle(&mut app);

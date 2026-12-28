@@ -33,7 +33,10 @@ impl LightingRelease {
             return false;
         }
         let Some(unit) = self.unit() else { return true };
-        if let Job::Scene(_, arrivals) | Job::StartupScene(_, arrivals, _) = job {
+        if let Job::Scene(_, arrivals)
+        | Job::AutoScene(_, arrivals)
+        | Job::StartupScene(_, arrivals, _) = job
+        {
             return match self {
                 Self::Reset(pid, _) => arrivals.get(pid) == Some(&unit),
                 _ => arrivals.values().any(|&u| u == unit),
@@ -52,7 +55,7 @@ impl LightingRelease {
             return false;
         }
         let Some(unit) = self.unit() else { return true };
-        if let Job::Scene(..) | Job::StartupScene(..) = &request.job {
+        if let Job::Scene(..) | Job::AutoScene(..) | Job::StartupScene(..) = &request.job {
             return self.cancel_submission(&request.job, request.arrival);
         }
         if let Self::Reset(pid, _) = self

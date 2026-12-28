@@ -128,6 +128,15 @@ pub(super) fn saved_playback(t: &crate::studio::Timeline) -> Program {
     Program::Layers(playback)
 }
 
+/// The lighting has an effect for this device.
+fn lights(t: &crate::studio::Timeline, target: Output) -> bool {
+    t.layers
+        .iter()
+        .filter(|l| l.enabled())
+        .filter_map(|l| l.on(target))
+        .any(|l| l.mask != [u8::MAX].into())
+}
+
 pub(super) fn offline_layer(layer: &crate::studio::Layer) -> bool {
     let mut targets = layer.targets().peekable();
     targets.peek().is_some() && targets.all(offline_output)
@@ -141,8 +150,29 @@ pub(super) fn offline_only(t: &crate::studio::Timeline) -> bool {
     t.layers.iter().filter(|l| l.enabled()).all(offline_layer)
 }
 
+/// Who started a scene.
+#[derive(Clone, Copy, Default, PartialEq)]
+enum Origin {
+    #[default]
+    Other,
+    /// The Studio's Apply button.
+    Studio,
+    /// An edit in the Studio that is sent by itself.
+    Edit,
+}
+/// Who ends a scene.
+#[derive(Clone, Copy, Default, PartialEq)]
+enum Stopper {
+    #[default]
+    User,
+    /// The game that lit it has ended.
+    Game,
+    /// The Studio's lighting doesn't cover the device any more.
+    Studio,
+}
 #[derive(Clone)]
 struct Run {
+    origin: Origin,
     startup: Option<Box<Startup>>,
     title: String,
     targets: BTreeMap<Output, Program>,
@@ -186,6 +216,13 @@ pub(super) struct State {
     current: BTreeMap<u64, Run>,
     /// Scenes that Stop still has to end.
     stopping: BTreeSet<u64>,
+    stopper: Stopper,
+    /// Devices that get their own lighting back after the next start.
+    leaving: BTreeSet<Output>,
+    /// The worker left the scene playing, because a game covers it.
+    kept: bool,
+    /// Devices whose lighting the user ended. Only a press lights them again.
+    ended: BTreeSet<Output>,
     paused: BTreeMap<Output, Run>,
     pending: Option<Pending>,
     requested: BTreeMap<Output, Link>,
@@ -265,6 +302,29 @@ impl State {
             .find(|(_, run)| run.targets.contains_key(&t))
             .map(|(&id, run)| (id, run))
     }
+    /// Games and rules kept the other devices of an automatic start or stop.
+    pub(super) fn trim(&mut self, token: u64, left: &BTreeSet<Output>) {
+        match &mut self.pending {
+            Some(Pending::Start(id, run)) if *id == token => {
+                run.targets.retain(|t, _| left.contains(t));
+                run.routes.retain(|t, _| left.contains(t));
+            }
+            Some(Pending::Stop(id, Some(t), _)) if *id == token => {
+                self.kept = !left.contains(t);
+            }
+            _ => {}
+        }
+    }
+    /// Devices that the Studio lit and this lighting doesn't cover.
+    pub(super) fn uncovered(&self, draft: &crate::studio::Timeline) -> BTreeSet<Output> {
+        self.current
+            .values()
+            .chain(self.paused.values())
+            .filter(|run| run.origin != Origin::Other && !run.game)
+            .flat_map(|run| run.targets.keys().copied())
+            .filter(|&t| !lights(draft, t))
+            .collect()
+    }
     pub(super) fn tokens(&mut self, tokens: &BTreeMap<Output, u64>) {
         self.current.retain(|&id, r| {
             r.targets.retain(|t, _| tokens.get(t) == Some(&id));
@@ -277,7 +337,13 @@ impl State {
                 .any(|r| r.game && r.targets.contains_key(t))
         });
     }
-    fn started(&mut self, id: u64, run: Run) {
+    fn started(&mut self, id: u64, mut run: Run) {
+        if run.origin == Origin::Edit {
+            run.origin = Origin::Studio;
+        }
+        if !run.game && run.startup.is_none() {
+            self.ended.retain(|t| !run.targets.contains_key(t));
+        }
         for &t in run.targets.keys() {
             if run.game {
                 if let Some((_, old)) = self.running(t)
@@ -635,6 +701,7 @@ impl App {
         game: bool,
     ) {
         self.play_scene(Run {
+            origin: Origin::default(),
             startup: None,
             title,
             targets,
@@ -642,6 +709,48 @@ impl App {
             game,
             start: Instant::now(),
         });
+    }
+    /// Play the Studio's lighting. The devices in `leaving` get their own
+    /// lighting back. An edit that is sent by itself leaves games, rules and
+    /// everything the user stopped alone.
+    pub(super) fn play_studio(
+        &mut self,
+        title: String,
+        program: &Program,
+        targets: Vec<Output>,
+        leaving: BTreeSet<Output>,
+        by_itself: bool,
+    ) {
+        if !self.scene_ready() {
+            return;
+        }
+        if !by_itself {
+            self.studio.ended.clear();
+        }
+        self.studio
+            .paused
+            .retain(|t, run| run.origin == Origin::Other || !leaving.contains(t));
+        self.studio.leaving = leaving;
+        if targets.is_empty() {
+            self.stop_next_scene();
+            return;
+        }
+        self.play_scene(Run {
+            origin: if by_itself {
+                Origin::Edit
+            } else {
+                Origin::Studio
+            },
+            startup: None,
+            title,
+            targets: targets.into_iter().map(|t| (t, program.clone())).collect(),
+            routes: BTreeMap::new(),
+            game: false,
+            start: Instant::now(),
+        });
+        if self.studio.pending.is_none() {
+            self.studio.leaving.clear();
+        }
     }
     fn scene_route(&self, target: Output) -> Option<(u16, Unit)> {
         let pid = match target {
@@ -700,6 +809,8 @@ impl App {
                 None
             };
             Job::StartupScene(group, arrivals, slot)
+        } else if run.origin == Origin::Edit {
+            Job::AutoScene(group, arrivals)
         } else {
             Job::Scene(group, arrivals)
         };
@@ -709,12 +820,20 @@ impl App {
         }
     }
     fn stop_scene(&mut self, id: u64, only: Option<Output>) {
+        self.end_scene(id, only, Stopper::User);
+    }
+    fn end_scene(&mut self, id: u64, only: Option<Output>, stopper: Stopper) {
         if self.pending.is_some() || self.studio.pending.is_some() {
             return;
         }
         self.stop_battery_resume(id, only);
-        self.send(Job::StopScene(id, only));
+        self.send(match only {
+            Some(t) if stopper == Stopper::Studio => Job::AutoStop(id, t),
+            _ => Job::StopScene(id, only),
+        });
         if self.pending.is_some() {
+            self.studio.stopper = stopper;
+            self.studio.kept = false;
             self.studio.pending = Some(Pending::Stop(id, only, None));
         }
     }
@@ -749,6 +868,7 @@ impl App {
                     }
                     self.studio.started(token, run);
                 }
+                self.stop_next_scene();
             }
             Pending::Start(_, run) if !run.game => {
                 for (target, (pid, unit)) in run.routes {
@@ -776,7 +896,19 @@ impl App {
                     self.play_scene(*run);
                 }
             }
+            Pending::Stop(..) if result.is_ok() && self.studio.kept => self.stop_next_scene(),
             Pending::Stop(token, only, resume) if result.is_ok() => {
+                let stopper = self.studio.stopper;
+                if stopper == Stopper::User {
+                    let run = self.studio.current.get(&token);
+                    let ended: Vec<_> = run
+                        .into_iter()
+                        .flat_map(|run| run.targets.keys().copied())
+                        .filter(|t| only.is_none_or(|one| one == *t))
+                        .chain(only)
+                        .collect();
+                    self.studio.ended.extend(ended);
+                }
                 self.studio.stopped(token, only);
                 if let (Some(target), Some(previous)) = (only, resume)
                     && let Some(&route) = previous.routes.get(&target)
@@ -786,15 +918,39 @@ impl App {
                 {
                     self.studio.startup.insert(target, Some(route));
                 }
-                self.msg = "Stopped live lighting.".into();
+                if stopper != Stopper::Studio {
+                    self.msg = "Stopped live lighting.".into();
+                }
                 self.stop_next_scene();
             }
             _ => {}
         }
         if let Err(e) = result {
             self.studio.stopping.clear();
+            self.studio.leaving.clear();
             self.info(e);
         }
+    }
+    /// The worker's list of playing scenes. Other lighting that the user chose
+    /// for a device ends its scene without a Stop.
+    pub(super) fn scene_tokens(&mut self, tokens: &BTreeMap<Output, u64>) {
+        if self.studio.pending.is_none() {
+            let ended: Vec<_> = self
+                .studio
+                .current
+                .iter()
+                .filter(|(_, run)| !run.game)
+                .flat_map(|(id, run)| run.targets.keys().map(move |t| (id, t, run.routes.get(t))))
+                .filter(|&(id, &t, route)| {
+                    tokens.get(&t) != Some(id)
+                        && route.is_some()
+                        && self.scene_route(t).as_ref() == route
+                })
+                .map(|(_, &t, _)| t)
+                .collect();
+            self.studio.ended.extend(ended);
+        }
+        self.studio.tokens(tokens);
     }
     fn game_lighting(
         &self,
@@ -860,7 +1016,7 @@ impl App {
                 // A startup grant never authorizes replacing another session. Stop
                 // the game first, then run all the startup checks again.
                 if previous.startup.is_some() {
-                    self.stop_scene(id, Some(target));
+                    self.end_scene(id, Some(target), Stopper::Game);
                     if !wanted.contains_key(&target)
                         && let Some(Pending::Stop(_, _, resume)) = &mut self.studio.pending
                     {
@@ -873,7 +1029,7 @@ impl App {
             // If resuming isn't possible, or a queued resume failed on
             // the previous tick, release just this game's original token.
             if self.studio.pending.is_none() {
-                self.stop_scene(id, Some(target));
+                self.end_scene(id, Some(target), Stopper::Game);
             }
             return;
         }
@@ -1102,28 +1258,28 @@ impl App {
     }
 
     /// Auto apply lights the same devices as Apply, but leaves a game's scene
-    /// alone.
+    /// alone and doesn't relight what the user stopped.
     pub(super) fn auto_apply_outputs(&self, program: &Program) -> Vec<Output> {
         let mut targets = self.playable_outputs(program);
-        targets.retain(|&t| self.studio.running(t).is_none_or(|(_, run)| !run.game));
+        targets.retain(|t| {
+            !self.studio.ended.contains(t)
+                && self.studio.running(*t).is_none_or(|(_, run)| !run.game)
+        });
         targets
     }
-    /// Every lit output, and whether a game lit it. Unknown while a start or
-    /// stop is on its way.
-    pub(super) fn lit_outputs(&self) -> Option<BTreeMap<Output, bool>> {
-        self.studio.pending.is_none().then(|| {
-            self.studio
-                .current
-                .values()
-                .flat_map(|run| run.targets.keys().map(|&t| (t, run.game)))
-                .collect()
-        })
+    pub(super) fn uncovered_outputs(&self, draft: &crate::studio::Timeline) -> BTreeSet<Output> {
+        self.studio.uncovered(draft)
+    }
+    /// Lighting that no game started is playing.
+    pub(super) fn devices_lit(&self) -> bool {
+        self.studio.current.values().any(|run| !run.game)
     }
     pub(super) fn scenes_running(&self) -> bool {
         !self.studio.current.is_empty()
     }
     /// Stop one scene after the other. Each stop waits for the previous one.
     pub(super) fn stop_all_scenes(&mut self) {
+        self.studio.leaving.clear();
         self.studio.stopping = self.studio.current.keys().copied().collect();
         self.stop_next_scene();
     }
@@ -1131,6 +1287,14 @@ impl App {
         while let Some(id) = self.studio.stopping.pop_first() {
             if self.studio.current.contains_key(&id) {
                 self.stop_scene(id, None);
+                return;
+            }
+        }
+        while let Some(t) = self.studio.leaving.pop_first() {
+            if let Some((id, run)) = self.studio.running(t)
+                && run.origin != Origin::Other
+            {
+                self.end_scene(id, Some(t), Stopper::Studio);
                 return;
             }
         }
@@ -1167,19 +1331,21 @@ impl App {
     pub(super) fn retry_panels(&mut self) {
         self.studio.panels.retain(|_, (_, panel)| panel.is_ok());
     }
-    pub(super) fn output_connected(&self, target: Output) -> bool {
-        self.scene_route(target).is_some()
-    }
 
     /// The Studio's Apply button. A press is bound to the devices that were
     /// shown, so a device replaced in between never gets the lighting.
-    pub(super) fn studio_apply(&self, name: &str, program: Option<&Program>) -> ApplyButton {
+    pub(super) fn studio_apply(
+        &self,
+        name: &str,
+        program: Option<&Program>,
+        leaving: BTreeSet<Output>,
+    ) -> ApplyButton {
         let targets = program.map_or_else(Vec::new, |p| self.playable_outputs(p));
         let blocked = if self.hardware.lighting_disabled {
             Some(
                 "Scenes are saved locally. Enable Manage device lighting in Settings to play them on devices.",
             )
-        } else if program.is_some() && targets.is_empty() {
+        } else if program.is_some() && targets.is_empty() && leaving.is_empty() {
             Some("No compatible lighting zones")
         } else {
             None
@@ -1189,10 +1355,12 @@ impl App {
                 "studio-apply",
                 name,
                 &targets,
+                &leaving,
             )),
-            ready: self.scene_ready() && !targets.is_empty(),
+            ready: self.scene_ready() && !(targets.is_empty() && leaving.is_empty()),
             blocked,
             targets,
+            leaving,
         }
     }
 
@@ -1399,6 +1567,8 @@ pub(super) struct ApplyButton {
     ready: bool,
     blocked: Option<&'static str>,
     pub(super) targets: Vec<Output>,
+    /// Devices that get their own lighting back.
+    pub(super) leaving: BTreeSet<Output>,
 }
 impl ApplyButton {
     pub(super) fn show(&self, ui: &mut Ui) -> bool {
@@ -1517,6 +1687,7 @@ mod tests {
         app.studio.started(
             17,
             Run {
+                origin: Origin::default(),
                 startup: None,
                 title: "Existing".into(),
                 targets: BTreeMap::from([(target, program.clone())]),
@@ -1550,6 +1721,7 @@ mod tests {
         app.studio.started(
             17,
             Run {
+                origin: Origin::default(),
                 startup: None,
                 title: "Existing".into(),
                 targets: BTreeMap::from([(target, Program::Preset(Light::default()))]),
@@ -1946,6 +2118,7 @@ mod tests {
     }
     fn run(name: &str, targets: &[Output], game: bool) -> Run {
         Run {
+            origin: Origin::default(),
             startup: None,
             title: name.into(),
             routes: BTreeMap::new(),
@@ -1957,6 +2130,37 @@ mod tests {
             game,
             start: Instant::now(),
         }
+    }
+    #[test]
+    fn an_automatic_start_only_counts_where_the_worker_played_it() {
+        let mut state = State::default();
+        let both = [Output::Mouse, Output::Dock];
+        state.pending = Some(Pending::Start(3, run("Studio", &both, false)));
+        state.trim(2, &BTreeSet::new());
+        state.trim(3, &[Output::Dock].into());
+        let Some(Pending::Start(_, left)) = state.pending.take() else {
+            panic!("the start is still on its way");
+        };
+        assert!(left.targets.keys().eq([&Output::Dock]));
+        // A game covers the scene that should end.
+        state.pending = Some(Pending::Stop(3, Some(Output::Dock), None));
+        state.trim(3, &BTreeSet::new());
+        assert!(state.kept);
+
+        // Only lighting from the Studio is the Studio's to end.
+        let mut mine = run("Studio", &both, false);
+        mine.origin = Origin::Edit;
+        state.started(4, mine);
+        state.started(5, run("Quick Effects", &[Output::Product(0x28d)], false));
+        let mut draft = crate::studio::Timeline::default();
+        draft.layers.truncate(1);
+        assert!(state.uncovered(&draft).is_empty());
+        draft.layers[0].target = Some(Output::Dock);
+        assert_eq!(state.uncovered(&draft), [Output::Mouse].into());
+        draft.layers[0].visible = false;
+        assert_eq!(state.uncovered(&draft), both.into());
+        state.started(6, run("Game", &both, true));
+        assert_eq!(state.uncovered(&draft), both.into(), "paused under a game");
     }
     #[test]
     fn handing_off_a_receiver_prunes_live_pending_and_suspended_targets_only_on_that_route() {
