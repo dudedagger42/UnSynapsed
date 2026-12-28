@@ -286,7 +286,7 @@ impl Canvas {
                 }
             }
             let on = id == focus || handle.hovered() || resize.hovered();
-            let edge = if on { GREEN } else { SOFT };
+            let edge = if on { accent() } else { SOFT };
             painter.rect_filled(rect, 3., Color32::from_gray(if on { 37 } else { 26 }));
             if let Some(layout) = self
                 .arrangement_map(id, maps, t)
@@ -302,7 +302,7 @@ impl Canvas {
                     clipped.rect_filled(
                         tile,
                         1.,
-                        GREEN.gamma_multiply(if on { 0.68 } else { 0.34 }),
+                        accent().gamma_multiply(if on { 0.68 } else { 0.34 }),
                     );
                 }
             }

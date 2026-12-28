@@ -287,7 +287,7 @@ fn display_map(ui: &mut Ui, screens: &[Monitor], selected: &mut Option<Monitor>)
         }
         let active = *selected == Some(display);
         let edge = if active {
-            GREEN
+            accent()
         } else if response.hovered() {
             INK
         } else {
@@ -297,7 +297,7 @@ fn display_map(ui: &mut Ui, screens: &[Monitor], selected: &mut Option<Monitor>)
             cell,
             3,
             if active {
-                GREEN.gamma_multiply(0.25)
+                accent().gamma_multiply(0.25)
             } else {
                 Color32::from_gray(45)
             },

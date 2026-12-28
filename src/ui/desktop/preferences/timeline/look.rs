@@ -19,7 +19,7 @@ pub(super) fn soften(ui: &mut Ui) {
     for (state, fill, ink) in [
         (&mut w.inactive, Color32::from_gray(41), INK),
         (&mut w.hovered, Color32::from_gray(56), Color32::WHITE),
-        (&mut w.active, SELECTED, GREEN),
+        (&mut w.active, accent_fill(), accent()),
         (&mut w.open, Color32::from_gray(56), Color32::WHITE),
     ] {
         state.corner_radius = CornerRadius::same(6);
@@ -31,7 +31,7 @@ pub(super) fn soften(ui: &mut Ui) {
     // Checkboxes and sliders use this one. Buttons use the weaker fill.
     w.inactive.bg_fill = Color32::from_gray(62);
     w.noninteractive.bg_stroke = Stroke::new(1., Color32::from_gray(42));
-    s.visuals.selection.stroke = Stroke::new(1., GREEN);
+    s.visuals.selection.stroke = Stroke::new(1., accent());
 }
 pub(super) fn section(ui: &mut Ui, title: &str) {
     ui.label(

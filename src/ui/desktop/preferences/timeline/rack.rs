@@ -228,7 +228,7 @@ fn row(
     let visible = ui.interact(eye_rect, ui.id().with("visible"), Sense::click());
     let active = selected == i && !item.folder;
     let color = if active {
-        GREEN
+        accent()
     } else if !item.folder && !layer.enabled() {
         SOFT
     } else {
@@ -293,7 +293,7 @@ fn row(
     if entry.is_some() || effect.is_some() {
         let below = ui.input(|i| i.pointer.hover_pos().is_some_and(|p| p.y > r.center().y));
         let y = if below { r.bottom() - 1. } else { r.top() + 1. };
-        line(ui, pos2(r.left(), y), pos2(r.right(), y), GREEN);
+        line(ui, pos2(r.left(), y), pos2(r.right(), y), accent());
         let clip = ui.clip_rect();
         if r.top() < clip.top() + 8. || r.bottom() > clip.bottom() - 8. {
             ui.scroll_to_rect(r.expand(16.), None);
@@ -525,7 +525,7 @@ impl Editor {
             grip = place(height);
         }
         let ink = if hit.hovered() || hit.dragged() {
-            GREEN
+            accent()
         } else {
             Color32::from_gray(72)
         };
@@ -672,7 +672,7 @@ impl Editor {
                 ghost(ui, kind, label);
             }
         } else {
-            let stroke = Stroke::new(1.4, GREEN);
+            let stroke = Stroke::new(1.4, accent());
             ui.painter().rect_stroke(
                 Rect::from_center_size(center - vec2(0., 2.), vec2(14., 10.)),
                 1,

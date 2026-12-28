@@ -144,7 +144,7 @@ impl Stops {
                     Stroke::new(
                         if selected { 2. } else { 1. },
                         if selected {
-                            GREEN
+                            accent()
                         } else if response.hovered() {
                             INK
                         } else {
@@ -299,7 +299,11 @@ impl Stops {
         p.add(Shape::mesh(mesh));
         for (&stop, &c) in &l.stops {
             let a = pos2(x(stop), y + 8.);
-            let color = if stop == self.selected { GREEN } else { SOFT };
+            let color = if stop == self.selected {
+                accent()
+            } else {
+                SOFT
+            };
             p.circle_filled(a, 6., Color32::BLACK);
             p.circle_filled(a, 3.5, swatch(c));
             p.circle_stroke(a, 6., Stroke::new(1.5, color));

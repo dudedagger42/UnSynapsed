@@ -1406,7 +1406,7 @@ impl ApplyButton {
             // The largest control on the page, because people look for it.
             let label = RichText::new(tr("Apply")).size(14.5).strong().color(BLACK);
             let button = Button::new(label)
-                .fill(GREEN)
+                .fill(accent())
                 .corner_radius(8)
                 .min_size(vec2(110., 34.));
             ui.add_enabled(self.ready, button).clicked()

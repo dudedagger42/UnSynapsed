@@ -193,7 +193,7 @@ fn panel(
 /// The line between two panels. It's always visible, so people find it.
 fn grip_line(ui: &Ui, r: Rect, handle: &Response) {
     let ink = if handle.hovered() || handle.dragged() {
-        GREEN
+        accent()
     } else {
         Color32::from_gray(72)
     };
@@ -520,7 +520,7 @@ impl Editor {
                             painter.rect_stroke(
                                 clip,
                                 2,
-                                Stroke::new(1., GREEN),
+                                Stroke::new(1., accent()),
                                 StrokeKind::Inside,
                             );
                         }
@@ -573,7 +573,7 @@ impl Editor {
                                     let below = p.y > r.center().y;
                                     let y = if below { r.bottom() - 1. } else { r.top() + 1. };
                                     let gap = i + usize::from(below);
-                                    line(ui, pos2(r.left(), y), pos2(r.right(), y), GREEN);
+                                    line(ui, pos2(r.left(), y), pos2(r.right(), y), accent());
                                     reorder =
                                         Some((drag.source, gap - usize::from(gap > drag.source)));
                                     let scroll = ui.clip_rect();
@@ -633,7 +633,11 @@ impl Editor {
         let l = &mut self.draft.layers[self.selected];
         ui.spacing_mut().slider_width = 109.;
         ui.spacing_mut().combo_width = 80.;
-        ui.label(RichText::new(effect_label(l.kind)).size(19.).color(GREEN));
+        ui.label(
+            RichText::new(effect_label(l.kind))
+                .size(19.)
+                .color(accent()),
+        );
         ui.horizontal_wrapped(|ui| {
             ComboBox::from_id_salt("kind")
                 .width((text_width(ui, effect_label(l.kind), 14.) + 44.).clamp(84., 224.))
@@ -995,7 +999,7 @@ impl Editor {
                     r.shrink2(vec2(0., 3.)),
                     1,
                     if handle.hovered() || handle.dragged() {
-                        GREEN
+                        accent()
                     } else {
                         EDGE
                     },

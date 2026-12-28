@@ -16,7 +16,7 @@ fn screen_region_icon(
     let response = response.on_hover_text(label);
     let painter = ui.painter();
     let fg = if selected {
-        GREEN
+        accent()
     } else {
         ui.visuals().text_color()
     };
@@ -25,7 +25,7 @@ fn screen_region_icon(
             bounds,
             3.,
             if selected {
-                GREEN.gamma_multiply(0.18)
+                accent().gamma_multiply(0.18)
             } else {
                 Color32::from_gray(55)
             },
@@ -33,7 +33,7 @@ fn screen_region_icon(
         painter.rect_stroke(
             bounds,
             3.,
-            Stroke::new(1., if selected { GREEN } else { fg }),
+            Stroke::new(1., if selected { accent() } else { fg }),
             StrokeKind::Inside,
         );
     }
@@ -200,7 +200,7 @@ pub(super) fn edit_region(
         |i: usize| r.left_top() + r.size() * vec2(rect[i] as f32 * 0.01, rect[i + 1] as f32 * 0.01);
     let area = Rect::from_two_pos(pos(0), pos(2));
     ui.painter()
-        .rect_filled(area, 2., GREEN.gamma_multiply(0.22));
+        .rect_filled(area, 2., accent().gamma_multiply(0.22));
     if ui.is_rect_visible(r)
         && let Some((runs, source)) = live
     {
@@ -226,7 +226,7 @@ pub(super) fn edit_region(
         }
     }
     ui.painter()
-        .rect_stroke(area, 2., Stroke::new(1., GREEN), StrokeKind::Inside);
+        .rect_stroke(area, 2., Stroke::new(1., accent()), StrokeKind::Inside);
     *selection = rect;
 }
 

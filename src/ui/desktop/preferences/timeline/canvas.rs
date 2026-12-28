@@ -1168,7 +1168,7 @@ impl Canvas {
             ui.painter().rect_stroke(
                 rect,
                 4,
-                Stroke::new(1., if on { GREEN } else { SOFT }),
+                Stroke::new(1., if on { accent() } else { SOFT }),
                 StrokeKind::Inside,
             );
             let painter = ui.painter_at(rect);
@@ -1242,7 +1242,7 @@ impl Canvas {
                         let border = if light == Some(c.id) {
                             Stroke::new(1.5, Color32::WHITE)
                         } else if picked {
-                            Stroke::new(1., GREEN)
+                            Stroke::new(1., accent())
                         } else {
                             Stroke::NONE
                         };
@@ -1266,7 +1266,7 @@ impl Canvas {
             }
             if picks.is_some() {
                 ui.painter()
-                    .rect_stroke(rect, 4, Stroke::new(1., GREEN), StrokeKind::Inside);
+                    .rect_stroke(rect, 4, Stroke::new(1., accent()), StrokeKind::Inside);
             }
             if handle.double_clicked() {
                 self.focus_target(id);
@@ -1280,7 +1280,7 @@ impl Canvas {
         if room.dnd_hover_payload::<Kind>().is_some() {
             if landing.is_none() {
                 ui.painter()
-                    .rect_stroke(r, 5, Stroke::new(2., GREEN), StrokeKind::Inside);
+                    .rect_stroke(r, 5, Stroke::new(2., accent()), StrokeKind::Inside);
             }
             if let Some(kind) = room.dnd_release_payload::<Kind>() {
                 self.dropped = Some((*kind, whole_device(landing)));
@@ -1463,7 +1463,7 @@ impl Canvas {
                         hit_at(pt).map(|c| Set::from([c.id])).unwrap_or_default()
                     } else {
                         p.rect_filled(marquee, 0, Color32::from_rgba_unmultiplied(68, 215, 44, 40));
-                        p.rect_stroke(marquee, 0, Stroke::new(1., GREEN), StrokeKind::Inside);
+                        p.rect_stroke(marquee, 0, Stroke::new(1., accent()), StrokeKind::Inside);
                         rects
                             .iter()
                             .filter(|(_, r)| r.intersects(marquee))
@@ -1516,7 +1516,7 @@ impl Canvas {
                 .and_then(hit_at)
                 .is_some_and(|c| b.picked(&self.picks).contains(&c.id));
             if !onto_picks {
-                p.rect_stroke(frame, 2, Stroke::new(2., GREEN), StrokeKind::Inside);
+                p.rect_stroke(frame, 2, Stroke::new(2., accent()), StrokeKind::Inside);
             }
             if let Some(kind) = response.dnd_release_payload::<Kind>() {
                 let cover = match &self.picks {
@@ -1568,9 +1568,9 @@ impl Canvas {
             let border = if active {
                 Stroke::new(2., Color32::WHITE)
             } else if onto_picks && selected.contains(&c.id) {
-                Stroke::new(2.5, GREEN)
+                Stroke::new(2.5, accent())
             } else if explicit && selected.contains(&c.id) {
-                Stroke::new(1., GREEN)
+                Stroke::new(1., accent())
             } else {
                 Stroke::NONE
             };
