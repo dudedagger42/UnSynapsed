@@ -1128,6 +1128,7 @@ impl App {
                     }
                 }
                 Reply::Scene(result) => self.scene_result(result),
+                Reply::SceneClocks(clocks) => self.studio.clocks = clocks,
                 Reply::SceneTokens(tokens, lost) => self.scene_tokens(&tokens, &lost),
                 Reply::SceneOutputs(token, left, failed) => {
                     self.scene_reached(token, &left, &failed)

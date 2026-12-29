@@ -917,11 +917,19 @@ fn the_canvas_shows_what_the_device_shows_for_every_effect() {
         ] {
             let mut e = Editor::default();
             e.draft.layers[0].change(kind);
-            e.draft.layers[0].angle = 330;
             assert!(e.draft.matrix_layout().is_none());
-            let t = e.draft.selected(target);
-            let board = e.board_at(target, &zones, &maps).unwrap();
-            for ms in [0, 430, 1700] {
+            for (angle, ms) in [
+                (330, 0),
+                (330, 430),
+                (330, 1700),
+                (0, 430),
+                (90, 430),
+                (180, 430),
+                (270, 430),
+            ] {
+                e.draft.layers[0].angle = angle;
+                let t = e.draft.selected(target);
+                let board = e.board_at(target, &zones, &maps).unwrap();
                 let shown: BTreeMap<_, _> = board
                     .layout
                     .visible()
@@ -939,6 +947,98 @@ fn the_canvas_shows_what_the_device_shows_for_every_effect() {
             }
         }
     }
+}
+
+#[test]
+fn the_canvas_shows_the_same_moment_as_the_device() {
+    use crate::catalog::{scenes::Panel, units::Unit};
+    use unsynapsed_engine::simulation::{Blade, with_control_links};
+    let ctx = Context::default();
+    let mut app = App::workspace(&ctx);
+    app.test_auto_apply(false);
+    let (pid, target) = (Blade::PID, Output::Product(Blade::PID));
+    let unit = Unit::new(pid, b"keyboard", 1);
+    let routes = Default::default();
+    let blade = Blade::default();
+    let probe = || Panel::probe(pid, &routes);
+    let panel = with_control_links(vec![blade.link()], probe).unwrap();
+    app.hardware.connected = vec![pid];
+    app.hardware.arrivals.insert(pid, unit);
+    app.studio.test_panel(pid, unit, panel);
+    let zones = app.studio_zones();
+    let maps = connected(target, 1, true);
+    let draft = &mut app.desk.prefs.studio.draft;
+    draft.level = 100;
+    draft.layers[0].change(Kind::Wave);
+    draft.layers[0].angle = 330;
+
+    // The moment the page shows for this device.
+    let moment = |app: &mut App| {
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280., 740.))),
+            ..Default::default()
+        };
+        crate::ui::offscreen_frame(&ctx, input, |ui| app.studio_editor(ui));
+        let e = &app.desk.prefs.studio;
+        e.moments.get(&target).copied().unwrap_or(e.position)
+    };
+    let mut bank = scenes::Bank::default();
+    let play = |app: &mut App, bank: &mut scenes::Bank| {
+        let program = crate::ui::studio::saved_playback(&app.desk.prefs.studio.draft);
+        app.play_studio("Wave".into(), &program, vec![target], [].into(), false);
+        let group = app.test_request();
+        with_control_links(vec![blade.link()], || {
+            bank.start(&group, &routes, &[(pid, unit)].into())
+        })
+        .unwrap();
+        app.test_played(bank.clocks().collect());
+    };
+    let matches = |app: &mut App, bank: &mut scenes::Bank| {
+        let from = moment(app);
+        bank.tick().unwrap();
+        let mut to = moment(app);
+        let e = &app.desk.prefs.studio;
+        if to < from {
+            to += e.draft.length;
+        }
+        assert!(to - from < e.draft.length / 2, "too slow to compare");
+        let t = e.draft.selected(target);
+        let board = e.board_at(target, &zones, &maps).unwrap();
+        let cells: Vec<_> = board.layout.visible().collect();
+        let sent: Vec<_> = cells.iter().map(|c| blade.color(c.leds[0])).collect();
+        (from..=to).any(|ms| {
+            let ms = ms % e.draft.length;
+            let shown = |c: &Cell| board.color(&t, c, ms, None, None).unwrap();
+            cells.iter().zip(&sent).all(|(c, rgb)| shown(c) == *rgb)
+        })
+    };
+
+    // The canvas moves long before Apply.
+    let opened = moment(&mut app);
+    std::thread::sleep(Duration::from_millis(1100));
+    assert_ne!(moment(&mut app), opened);
+    play(&mut app, &mut bank);
+    assert!(matches(&mut app, &mut bank));
+    std::thread::sleep(Duration::from_millis(400));
+    assert!(matches(&mut app, &mut bank));
+
+    // Another length and speed only count once they play.
+    let draft = &mut app.desk.prefs.studio.draft;
+    draft.layers[0].motion.period = Some(2300);
+    app.desk.prefs.studio.resize(5200);
+    assert!(app.studio_clocks(&app.desk.prefs.studio.draft).is_empty());
+    moment(&mut app);
+    assert!(app.desk.prefs.studio.moments.is_empty());
+    play(&mut app, &mut bank);
+    assert!(matches(&mut app, &mut bank));
+
+    // A paused canvas rests, and Apply isn't needed to go on.
+    app.desk.prefs.studio.paused = true;
+    let rests = moment(&mut app);
+    std::thread::sleep(Duration::from_millis(60));
+    assert_eq!(moment(&mut app), rests);
+    app.desk.prefs.studio.paused = false;
+    assert!(matches(&mut app, &mut bank));
 }
 
 #[test]

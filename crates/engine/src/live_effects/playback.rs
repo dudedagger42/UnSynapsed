@@ -26,6 +26,13 @@ impl LiveEffects {
     pub fn tokens(&self) -> BTreeMap<Target, u64> {
         self.previews.iter().map(|(&t, (id, _))| (t, *id)).collect()
     }
+    /// When the animation of every preview started, with its token.
+    pub fn clocks(&self) -> BTreeMap<Target, (u64, Instant)> {
+        self.previews
+            .iter()
+            .map(|(&t, (id, scene))| (t, (*id, scene.start)))
+            .collect()
+    }
     /// The previews that ended without anyone asking since the last call.
     pub fn take_lost(&mut self) -> BTreeSet<Target> {
         std::mem::take(&mut self.lost)

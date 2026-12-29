@@ -255,6 +255,8 @@ pub(super) struct State {
     unread: BTreeMap<u16, (Instant, u32)>,
     token: u64,
     current: BTreeMap<u64, Run>,
+    /// When the animation on every playing device started, from the worker.
+    pub(super) clocks: BTreeMap<Output, (u64, Instant)>,
     /// Scenes that Stop still has to end.
     stopping: BTreeSet<u64>,
     stopper: Stopper,
@@ -1595,6 +1597,54 @@ impl App {
                     || self.scene_supported(&program, t))
         })
     }
+    /// The clocks of the devices that play exactly this lighting.
+    pub(super) fn studio_clocks(
+        &self,
+        draft: &crate::studio::Timeline,
+    ) -> BTreeMap<Output, Instant> {
+        let clocks = self.studio.clocks.iter();
+        clocks
+            .filter(|&(&t, &(token, _))| {
+                self.studio
+                    .running(t)
+                    .is_some_and(|(id, run)| id == token && same_playback(draft, &run.targets[&t]))
+            })
+            .map(|(&t, &(_, start))| (t, start))
+            .collect()
+    }
+    /// What the last Apply asked the worker for.
+    #[cfg(test)]
+    pub(super) fn test_request(&self) -> Group {
+        let Some(Pending::Start(token, run)) = &self.studio.pending else {
+            panic!("no scene was sent");
+        };
+        let models = run.targets.keys().filter_map(|t| match t {
+            Output::Product(model) => Some(*model),
+            _ => None,
+        });
+        Group {
+            pid: self.pid,
+            panels: models
+                .map(|model| (model, self.prepared_panel(model).unwrap()))
+                .collect(),
+            slot: self.snap.slot,
+            token: *token,
+            targets: run.targets.clone(),
+            replacing: run
+                .targets
+                .keys()
+                .filter_map(|&t| Some((t, self.studio.running(t)?.0)))
+                .collect(),
+            start: run.start,
+        }
+    }
+    /// The worker plays it.
+    #[cfg(test)]
+    pub(super) fn test_played(&mut self, clocks: BTreeMap<Output, (u64, Instant)>) {
+        self.pending = None;
+        self.scene_result(Ok(()));
+        self.studio.clocks = clocks;
+    }
     /// Lighting that no game started is playing.
     pub(super) fn devices_lit(&self) -> bool {
         self.studio.current.values().any(|run| !run.game)
@@ -2694,6 +2744,18 @@ mod tests {
             assert!(level(&app).is_none());
             assert_eq!(app.auto_apply_outputs(&program(70)).is_empty(), ended);
         }
+
+        // After a game, the lighting from before goes on with its own clock.
+        edit(&mut app, 60);
+        finish(&mut app);
+        let start = app.studio.running(t).unwrap().1.start;
+        app.start_scene("Game".into(), [(t, program(10))].into(), true);
+        finish(&mut app);
+        assert_ne!(app.studio.running(t).unwrap().1.start, start);
+        app.linked_lighting(&[]);
+        finish(&mut app);
+        assert_eq!(level(&app), Some(60));
+        assert_eq!(app.studio.running(t).unwrap().1.start, start);
 
         // The same with a scene that is linked to the game.
         edit(&mut app, 60);

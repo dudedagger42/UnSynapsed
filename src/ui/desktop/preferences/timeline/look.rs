@@ -250,6 +250,7 @@ impl Editor {
                 self.animation = Some((Instant::now(), self.position));
             }
         }
+        self.follow_devices(Instant::now());
         if let Some((since, at)) = self.animation {
             self.position = ((u128::from(at) + since.elapsed().as_millis())
                 % u128::from(self.draft.length)) as u32;
@@ -267,6 +268,7 @@ impl Editor {
         };
         // The canvas moves with the devices, also next to the timeline.
         if asks.applied {
+            self.paused = false;
             self.animate();
         }
         let title = top.with_max_x((edge - GAP).max(top.left() + 40.));
@@ -291,6 +293,32 @@ impl Editor {
         ui.advance_cursor_after_rect(all.with_max_y(bottom));
         let original = original.unwrap_or_else(|| self.draft.clone());
         (asks, original)
+    }
+    /// A moving canvas shows the same moment as the devices that play the
+    /// draft. It goes on from there once the draft is edited.
+    fn follow_devices(&mut self, now: Instant) {
+        self.moments.clear();
+        if self.animation.is_none() {
+            return;
+        }
+        let length = u128::from(self.draft.length.max(1));
+        let moment =
+            |start: Instant| (now.saturating_duration_since(start).as_millis() % length) as u32;
+        self.moments = self
+            .clocks
+            .iter()
+            .map(|(&t, &start)| (t, moment(start)))
+            .collect();
+        // The timeline has a single playhead. It belongs to the chosen device.
+        let layer = self.draft.layers.get(self.selected);
+        let chosen = self.canvas.picked_device().into_iter();
+        let shown = chosen
+            .chain(layer.into_iter().flat_map(Layer::targets))
+            .find_map(|t| self.moments.get(&t))
+            .or_else(|| self.moments.values().next());
+        if let Some(&at) = shown {
+            self.animation = Some((now, at));
+        }
     }
     /// The devices play this scene now, so the canvas moves too.
     pub(super) fn animate(&mut self) {
@@ -357,6 +385,40 @@ mod tests {
         assert!(started.is_some_and(|(_, at)| at == 700));
         e.animate();
         assert_eq!(e.animation, started);
+    }
+
+    #[test]
+    fn every_device_has_its_own_clock_in_the_canvas() {
+        let mut e = Editor::default();
+        e.draft.layers[0].change(Kind::Wave);
+        let (a, b, idle) = (Output::Mouse, Output::Dock, Output::Product(0x226));
+        let start = Instant::now();
+        let later = |ms| start + Duration::from_millis(ms);
+        e.clocks = [(a, start), (b, later(300))].into();
+        // Paused or scrubbed, the canvas stays where it is.
+        e.position = 77;
+        e.follow_devices(later(1000));
+        assert!(e.moments.is_empty() && e.animation.is_none());
+        // The clock of the canvas itself no longer counts.
+        e.animation = Some((start, 1234));
+        e.follow_devices(later(1000));
+        assert_eq!(e.moments, [(a, 1000), (b, 700)].into());
+        assert!(!e.moments.contains_key(&idle));
+        assert_eq!(e.animation, Some((later(1000), 1000)));
+        e.draft.layers[0].target = Some(b);
+        e.follow_devices(later(1000));
+        assert_eq!(e.animation, Some((later(1000), 700)));
+        // The loop has the length of the scene.
+        e.follow_devices(later(300 + u64::from(e.draft.length) + 5));
+        assert_eq!(e.moments[&b], 5);
+        // An edit goes on from the moment the devices show.
+        e.clocks.clear();
+        e.follow_devices(later(9000));
+        assert!(e.moments.is_empty());
+        assert_eq!(
+            e.animation,
+            Some((later(300 + u64::from(e.draft.length) + 5), 5))
+        );
     }
 
     #[test]

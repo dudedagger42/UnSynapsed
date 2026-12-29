@@ -661,7 +661,9 @@ impl App {
             can_stop: self.scene_ready(),
             after: self.after_stop(),
         };
+        let clocks = self.studio_clocks(&self.desk.prefs.studio.draft);
         let prefs = &mut self.desk.prefs;
+        prefs.studio.clocks = clocks;
         let (asks, original) = prefs.studio.shell(ui, &prefs.data, Some(power));
         let look::Asks {
             mut save,

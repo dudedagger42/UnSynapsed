@@ -60,7 +60,7 @@ pub(super) struct Cooler {
     pub(super) program: Program,
     rows: [bool; 3],
     lights: Lights,
-    start: Instant,
+    pub(super) start: Instant,
     verified: Instant,
     meter: Option<meter::Meter>,
 }

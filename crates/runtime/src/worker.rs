@@ -312,6 +312,8 @@ pub enum Reply {
     /// Every playing scene, and the outputs that lost theirs because the
     /// device didn't answer. Any other missing scene was ended or replaced.
     SceneTokens(BTreeMap<Output, u64>, std::collections::BTreeSet<Output>),
+    /// The token and the start of the animation on every playing device.
+    SceneClocks(BTreeMap<Output, (u64, Instant)>),
     LightingRules(scenes::adaptive::Status),
     #[cfg(any(target_os = "windows", target_os = "macos"))]
     DesktopPowerCapabilities(unsynapsed_base::power_events::Capabilities),
@@ -1071,6 +1073,7 @@ impl Worker {
             let mut tick = Instant::now() + TICK;
             let mut frame_floor = Instant::now();
             let mut last_tokens = BTreeMap::new();
+            let mut last_clocks = BTreeMap::new();
             let mut last_rules = BTreeMap::new();
             let mut last_power = BTreeMap::new();
             let mut last_cooling = BTreeMap::new();
@@ -1128,6 +1131,11 @@ impl Worker {
                 if rules != last_rules {
                     last_rules.clone_from(&rules);
                     send(Reply::LightingRules(rules));
+                }
+                let clocks = state.scene_clocks();
+                if clocks != last_clocks {
+                    last_clocks.clone_from(&clocks);
+                    send(Reply::SceneClocks(clocks));
                 }
                 let tokens = state.scene_tokens();
                 let lost = state.lost_scenes();

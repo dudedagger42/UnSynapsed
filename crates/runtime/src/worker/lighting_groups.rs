@@ -250,6 +250,17 @@ impl Session {
             .chain(self.panels.tokens())
             .collect()
     }
+    /// The clocks that the playing scenes really run on.
+    pub(super) fn scene_clocks(&self) -> BTreeMap<Output, (u64, Instant)> {
+        let live = self.live.clocks().into_iter();
+        live.filter_map(|(t, clock)| match t {
+            Target::Mouse => Some((Output::Mouse, clock)),
+            Target::Dock => Some((Output::Dock, clock)),
+            Target::V2 => None,
+        })
+        .chain(self.panels.clocks())
+        .collect()
+    }
     pub(super) fn lost_scenes(&mut self) -> BTreeSet<Output> {
         let mut lost = self.panels.take_lost();
         lost.extend(self.live.take_lost().into_iter().filter_map(|t| match t {
@@ -1416,8 +1427,14 @@ mod tests {
         let own = BTreeSet::from([Output::Mouse, Output::Dock]);
         assert_eq!(session.released_lights(), own);
         let next = edit(&mut session, 4);
+        let start = match &next {
+            Job::AutoScene(group, _) => group.start,
+            _ => panic!("an automatic change"),
+        };
         play(&mut session, next)?;
         assert_eq!((session.scene_tokens(), keys.rgb()), (all(4), [4; 3]));
+        // They all run on the clock of the request.
+        assert!(session.scene_clocks().into_values().eq([(4, start); 3]));
 
         // It falls asleep right after the check. The keyboard keeps the edit.
         let next = edit(&mut session, 5);

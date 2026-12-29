@@ -1214,9 +1214,9 @@ impl Canvas {
         t: &Timeline,
         zones: &Zones,
         maps: &Maps,
-        preview: (u32, Option<u8>),
+        (position, battery): (u32, Option<u8>),
+        moments: &BTreeMap<Output, u32>,
     ) {
-        let (position, battery) = preview;
         let origins = self.origins(t, zones);
         if origins.is_empty() {
             return;
@@ -1236,6 +1236,7 @@ impl Canvas {
         let area = r.shrink2(half + vec2(6., 6.));
         let unit = area.size().max(Vec2::splat(1.)) / 2000.;
         for (&id, &xy) in &origins {
+            let position = moments.get(&id).copied().unwrap_or(position);
             let at = area.center() + vec2(xy[0] as f32, xy[1] as f32) * unit;
             let rect = Rect::from_center_size(at, half * 2.);
             let handle = ui.interact(rect, ui.id().with(("overview", id)), Sense::click());
@@ -1335,6 +1336,7 @@ impl Canvas {
                     }
                 }
             } else if selected.matrix_layout().is_none() {
+                let preview = (position, battery);
                 self.zone_overview(&painter, rect, (id, &selected), items, preview);
             }
             if !self.no_names {
@@ -2103,7 +2105,8 @@ impl Editor {
             return;
         }
         if overview {
-            c.overview(ui, &self.draft, zones, maps, (self.position, battery));
+            let preview = (self.position, battery);
+            c.overview(ui, &self.draft, zones, maps, preview, &self.moments);
             return;
         }
         let Some(target) = target else { return };
@@ -2209,7 +2212,10 @@ impl Editor {
             &board,
             &mut self.draft,
             self.selected,
-            (self.position, battery),
+            (
+                self.moments.get(&target).copied().unwrap_or(self.position),
+                battery,
+            ),
             zones,
         );
     }

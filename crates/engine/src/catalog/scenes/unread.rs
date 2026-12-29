@@ -545,6 +545,51 @@ mod tests {
         Ok(())
     }
 
+    /// Every key of the US keyboard and its light, from the build whose lights
+    /// were right on the real keyboard.
+    #[rustfmt::skip]
+    const US: [(u16, u16); 80] = [
+        (0x000, 0x01), (0x001, 0x02), (0x002, 0x03), (0x003, 0x04), (0x004, 0x05), (0x005, 0x06),
+        (0x006, 0x07), (0x007, 0x08), (0x008, 0x09), (0x009, 0x0a), (0x00a, 0x0b), (0x00b, 0x0c),
+        (0x00c, 0x0d), (0x00d, 0x0e), (0x00e, 0x0f), (0x100, 0x21), (0x101, 0x22), (0x102, 0x23),
+        (0x103, 0x24), (0x104, 0x25), (0x105, 0x26), (0x106, 0x27), (0x107, 0x28), (0x108, 0x29),
+        (0x109, 0x2a), (0x10a, 0x2b), (0x10b, 0x2c), (0x10c, 0x2d), (0x10e, 0x2f), (0x200, 0x41),
+        (0x201, 0x42), (0x202, 0x43), (0x203, 0x44), (0x204, 0x45), (0x205, 0x46), (0x206, 0x47),
+        (0x207, 0x48), (0x208, 0x49), (0x209, 0x4a), (0x20a, 0x4b), (0x20b, 0x4c), (0x20c, 0x4d),
+        (0x20e, 0x4f), (0x300, 0x61), (0x301, 0x62), (0x302, 0x63), (0x303, 0x64), (0x304, 0x65),
+        (0x305, 0x66), (0x306, 0x67), (0x307, 0x68), (0x308, 0x69), (0x309, 0x6a), (0x30a, 0x6b),
+        (0x30b, 0x6c), (0x30e, 0x6f), (0x400, 0x81), (0x402, 0x83), (0x403, 0x84), (0x404, 0x85),
+        (0x405, 0x86), (0x406, 0x87), (0x407, 0x88), (0x408, 0x89), (0x409, 0x8a), (0x40a, 0x8b),
+        (0x40b, 0x8c), (0x40e, 0x8f), (0x500, 0xa1), (0x501, 0xa2), (0x502, 0xa3), (0x503, 0xa5),
+        (0x506, 0xa6), (0x509, 0xa9), (0x50a, 0xaa), (0x50b, 0xab), (0x50c, 0xac), (0x50d, 0xad),
+        (0x50e, 0xae), (0x60d, 0xaf),
+    ];
+    #[test]
+    fn every_key_of_the_us_keyboard_keeps_its_light() -> Result<()> {
+        assert_eq!(map().all(), US.iter().map(|key| key.0).collect());
+        // Seven pictures number all keys. Each shows one binary digit.
+        let mut numbers = [0; 6 * 16];
+        for digit in 0..7 {
+            let lit = (1..).zip(US).filter(|(n, _)| (n >> digit) & 1 == 1);
+            let lit: Vec<u16> = lit.map(|(_, (key, _))| key).collect();
+            let s = keyboard();
+            let red = program(Kind::Static, [255, 0, 0], Some(&lit));
+            player(&s, red, None)?.frame()?;
+            let rows = sent(&s);
+            for (at, number) in numbers.iter_mut().enumerate() {
+                if rows[at / 16][12 + at % 16 * 3] == 255 {
+                    *number |= 1 << digit;
+                }
+            }
+        }
+        let mut expected = [0; 6 * 16];
+        for (n, (_, light)) in (1..).zip(US) {
+            expected[usize::from(light / 32 * 16 + light % 32)] = n;
+        }
+        assert_eq!(numbers, expected);
+        Ok(())
+    }
+
     #[test]
     fn a_wave_moves_and_every_key_has_its_own_color() -> Result<()> {
         let s = keyboard();
@@ -572,7 +617,14 @@ mod tests {
 
     #[test]
     fn frames_carry_the_colors_that_previews_compare_with() -> Result<()> {
-        for pid in [BLADE, MAT] {
+        for (pid, angle) in [
+            (BLADE, 0),
+            (BLADE, 90),
+            (BLADE, 180),
+            (BLADE, 270),
+            (BLADE, 330),
+            (MAT, 330),
+        ] {
             let s = keyboard();
             let mut p = if pid == BLADE {
                 player(&s, program(Kind::Wave, [0; 3], None), None)?
@@ -582,7 +634,7 @@ mod tests {
             let Program::Layers(t) = &mut p.program else {
                 unreachable!()
             };
-            t.layers[0].angle = 330;
+            t.layers[0].angle = angle;
             let t = t.clone();
             p.start -= Duration::from_millis(700);
             let from = p.start.elapsed().as_millis() as u32;
@@ -603,7 +655,7 @@ mod tests {
                 .collect();
             let mut moments =
                 (from..=to).map(|ms| simulated_colors(pid, (id, true), &[5], &t, ms).unwrap());
-            assert!(moments.any(|colors| colors == shown), "{pid:04X}");
+            assert!(moments.any(|colors| colors == shown), "{pid:04X} {angle}");
         }
         Ok(())
     }

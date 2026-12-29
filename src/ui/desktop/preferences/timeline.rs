@@ -85,6 +85,10 @@ pub(super) struct Editor {
     position: u32,
     draft: Timeline,
     animation: Option<(Instant, u32)>,
+    /// When the devices that play the draft started, from the worker.
+    clocks: BTreeMap<Output, Instant>,
+    /// What those devices show right now. The others use `position`.
+    moments: BTreeMap<Output, u32>,
     /// The preview rests while the timeline and its Play button are hidden.
     paused: bool,
     loaded: Option<String>,
@@ -809,13 +813,15 @@ impl Editor {
         if !items.iter().any(|(id, _)| selected.uses(*id)) {
             return;
         }
-        let peak = preview_level(self.position, selected.length);
+        let position = self.moments.get(&target).copied();
+        let position = position.unwrap_or(self.position);
+        let peak = preview_level(position, selected.length);
         ui.horizontal_wrapped(|ui| {
             ui.label(output_name(target));
             for &(id, label) in items {
                 let rank = canvas::zone_rank(target, &selected, items, id);
                 if selected.uses(id)
-                    && let Ok(rgb) = selected.sample(self.position, id, rank, battery, peak)
+                    && let Ok(rgb) = selected.sample(position, id, rank, battery, peak)
                 {
                     preview_chip(ui, rgb, selected.level, tr(label));
                 }

@@ -359,6 +359,41 @@ impl Backlight {
     }
 }
 
+/// The keyboard of the 2023 Blade 16. It takes whole frames and shows them.
+#[derive(Default)]
+pub struct Blade(std::rc::Rc<std::cell::RefCell<BTreeMap<u16, [u8; 3]>>>);
+impl Blade {
+    pub const PID: u16 = 0x029f;
+    /// The color of a light, by its address in the layout.
+    pub fn color(&self, led: u16) -> [u8; 3] {
+        self.0.borrow()[&led]
+    }
+    pub fn link(&self) -> Link {
+        let lights = self.0.clone();
+        let mut link = intercept(move |endpoint, d| {
+            assert_eq!((d[1], d[88]), (0x1f, checksum(d)));
+            let data = match (d[6], d[7]) {
+                (15, 0x80) => vec![5, 0x19, 3, 6, 16, 4, 0x19, 5, 1, 1, 0],
+                (0, 0x86) => vec![1, 0, 0],
+                (15, 0x84) => vec![0, 5, 200],
+                (3, 11) => {
+                    let row = u16::from(d[9]) * 32;
+                    let colors = d[12..60].chunks_exact(3);
+                    let colors = colors.map(|c| [c[0], c[1], c[2]]);
+                    lights.borrow_mut().extend((row..).zip(colors));
+                    d[8..60].to_vec()
+                }
+                (3, 10) => vec![5, 0],
+                (class, op) => panic!("Unexpected laptop command {class:02X}/{op:02X}"),
+            };
+            endpoint.reply = response(d, &data);
+            Ok(())
+        });
+        link.pid = Self::PID;
+        link
+    }
+}
+
 /// The Blade power rule darkens the live selector, never the stored one.
 pub fn blade_backlight(mut live: u8, mut observe: impl FnMut(&[u8; 90]) + 'static) -> Link {
     let mut link = intercept(move |endpoint, d| {

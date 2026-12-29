@@ -1937,6 +1937,14 @@ impl Bank {
     pub fn owes_lighting(&self) -> bool {
         !self.4.is_empty()
     }
+    /// When the animation on every playing device started, with its token.
+    pub fn clocks(&self) -> impl Iterator<Item = (Output, (u64, Instant))> + '_ {
+        self.0
+            .iter()
+            .map(|(t, p)| (*t, (p.token, p.start)))
+            .chain(self.1.iter().map(|c| (cooler::TARGET, (c.token, c.start))))
+            .filter(|(_, (token, _))| *token != 0)
+    }
     pub fn tokens(&self) -> impl Iterator<Item = (Output, u64)> + '_ {
         self.0
             .iter()
