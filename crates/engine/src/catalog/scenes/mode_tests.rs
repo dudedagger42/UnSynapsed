@@ -647,6 +647,66 @@ fn blackwidow_v4_tkl_accepts_its_wider_grid_by_cable_and_receiver() {
 }
 
 #[test]
+fn applying_the_same_quick_effect_sends_the_full_picture_once() -> Result<()> {
+    let routes = radio::Routes::new();
+    for (pid, size, address, rows) in [
+        (0x02d5, [6, 22], 0x62, 6),
+        (0x02d7, [6, 22], 0x62, 6),
+        (0x0226, [12, 23], 0x62, 9),
+        (0x00ab, [0; 2], 0, 1),
+    ] {
+        let (mut player, state) = keyboard_player(pid, size[0], size[1], address)?;
+        let mut link = Link {
+            pid,
+            io: Box::new(Device {
+                pid,
+                state: state.clone(),
+                request: [0; 90],
+            }),
+        };
+        let panel = Panel::capture(&mut link, &routes)?.0;
+        let Program::Layers(t) = &mut player.program else {
+            unreachable!()
+        };
+        t.layers[0].quick = Some(Default::default());
+        let unit = Unit::new(pid, b"quick", 1);
+        player.arrival = Some(unit);
+        player.frame()?;
+
+        let target = Output::Product(PRODUCTS[&pid].model);
+        let program = player.program.clone();
+        let group = Group {
+            pid: 0,
+            slot: 0,
+            token: 2,
+            targets: Default::default(),
+            panels: Default::default(),
+            replacing: [(target, 1)].into(),
+            start: Instant::now(),
+        };
+        let before = state.borrow().writes.len();
+        Scope::Device(unit)
+            .run(|| player.retune_frame_quick(target, &panel, &group, program, &routes))?;
+        assert_eq!(state.borrow().writes.len(), before, "{pid:04X}");
+        player.frame()?;
+        let ops: Vec<_> = state.borrow().writes[before..]
+            .iter()
+            .map(|w| w[1])
+            .collect();
+        let mut expected = vec![3; rows];
+        expected.push(2);
+        assert_eq!(ops, expected, "{pid:04X}");
+
+        // The regular check afterwards sends nothing.
+        let sent = state.borrow().writes.len();
+        player.verified = Instant::now() - Duration::from_secs(2);
+        player.frame()?;
+        assert_eq!(state.borrow().writes.len(), sent, "{pid:04X}");
+    }
+    Ok(())
+}
+
+#[test]
 fn an_interrupted_picture_is_sent_again_in_full() -> Result<()> {
     let (mut player, state) = keyboard_player(0x02d7, 6, 22, 0x62)?;
     player.frame()?;

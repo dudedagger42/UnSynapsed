@@ -1203,6 +1203,10 @@ impl Player {
                 self.link.pid, self.token, group.token
             );
         }
+        // The device may have lost the picture. An edit sends all of it again.
+        if let Some(stream) = &mut self.stream {
+            stream.forget_picture();
+        }
         self.program = program;
         self.token = group.token;
         self.verified = Instant::now() - Duration::from_secs(1);

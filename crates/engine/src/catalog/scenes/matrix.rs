@@ -626,6 +626,10 @@ impl Stream {
             ports: self.ports.as_ref().map(|(p, _)| *p),
         }
     }
+    /// The next frame sends every row, also when nothing changed.
+    pub(super) fn forget_picture(&mut self) {
+        self.last.clear();
+    }
     /// Stop and join before a local control write, game takeover or rollback.
     /// A failed sender does not prevent guarded restoration of the old mode.
     pub(super) fn stop_fast(&mut self) {
