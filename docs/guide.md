@@ -1086,7 +1086,7 @@ Exit the desktop app to run `--status`, `--probe`, `--check-device` or `--read-c
 
 ### Verify a download
 
-Choose the archive or AppImage for your operating system and processor from the [latest release](https://github.com/remesis/UnSynapsed/releases/latest). For macOS, choose `arm64` for Apple Silicon or `x64` for Intel. Keep its original filename until verification.
+Choose the archive or AppImage for your operating system and processor from the [latest release](https://github.com/dudedagger42/UnSynapsed/releases/latest). On Windows, use the `.zip` and keep the name `UnSynapsed.exe`. For macOS, choose `arm64` for Apple Silicon or `x64` for Intel. Keep its original filename until verification.
 
 1. Save your download, its matching `.sig`, `UnSynapsed-release.json` and `UnSynapsed-release.json.sig` together.
 2. Use the [verification script](../tools/verify-release.py) and [public key](../release/public-key.hex) from a trusted source checkout of this release. Compare the key with an independently trusted copy. Keep the same key for future updates.
@@ -1121,7 +1121,7 @@ If Razer lists an updater guide, confirm the exact model and connection on that 
 
 An explicit update check can also show an unsigned preview of the GitHub release text. The app never follows links in this text. Use **View release on GitHub** to open the project’s page for that version.
 
-**Settings > About > Updates > View repository** opens the [project on GitHub](https://github.com/remesis/UnSynapsed) in your default browser. For a manual download, choose [Releases](https://github.com/remesis/UnSynapsed/releases). Exit the app, including the Windows tray process, before replacing a portable installation. Profiles and macros are stored separately.
+**Settings > About > Updates > View repository** opens [this unofficial build of remesis’ project on GitHub](https://github.com/dudedagger42/UnSynapsed) in your default browser. For a manual download, choose [Releases](https://github.com/dudedagger42/UnSynapsed/releases). Exit the app, including the Windows tray process, before replacing a portable installation. Profiles and macros are stored separately.
 
 **Check for updates** contacts GitHub only when you click it. The request does not send your installed version, hardware details, profiles or macros. UnSynapsed compares versions locally and verifies the signed manifest before offering an update. **Not now** dismisses the prompt without downloading an executable.
 

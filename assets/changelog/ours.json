@@ -1,30 +1,16 @@
 {
   "schema_version": 1,
-  "version": "0.6.100",
+  "version": "0.6.101",
   "published_at": "2026-12-29",
   "contributors": ["remesis", "dudedagger42"],
   "sections": [
     {
-      "id": "our-studio",
-      "title": "Studio",
+      "id": "our-fixes",
+      "title": "Fixes",
       "icon": "lighting",
       "changes": [
-        {"text": "Studio has its own tab. Drag effects onto devices, choose Apply to send them, or turn on Auto apply.", "type": "new-feature"},
-        {"text": "Studio effects play on the 2023 Blade 16 keyboard, key by key. Stop keeps the last colors, because the keyboard cannot report what it showed before.", "type": "new-feature", "targets": {"pids": ["029F"]}},
-        {"text": "Studio effects play on the first Firefly.", "type": "new-feature", "targets": {"pids": ["0C00"]}},
-        {"text": "The Studio picture uses the same colors and the same clock as the device it shows.", "type": "bug-fix"},
-        {"text": "If a mouse falls asleep during an effect, its own lighting comes back after it wakes.", "type": "bug-fix"}
-      ]
-    },
-    {
-      "id": "our-app",
-      "title": "Tabs, look and settings",
-      "icon": "polling",
-      "changes": [
-        {"text": "Close, reopen and drag tabs. The plus button opens a closed one.", "type": "new-feature"},
-        {"text": "Choose an accent color in Settings. The language picker is in Settings after the first launch.", "type": "improvement"},
-        {"text": "Turn Max fan on and off on the 2023 Blade 16.", "type": "new-feature", "targets": {"pids": ["029F"]}},
-        {"text": "This version updates from its own page: Settings, About, Check for updates.", "type": "information"}
+        {"text": "Applying a quick effect again always sends the full picture, even if the device lost it.", "type": "bug-fix", "targets": {"pids": ["0226", "00AB", "02D5", "02D7"]}},
+        {"text": "The guide and the readme link to the downloads of this build.", "type": "information"}
       ]
     }
   ]

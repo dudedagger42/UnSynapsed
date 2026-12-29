@@ -5,6 +5,8 @@
 
 UnSynapsed is an open-source alternative to Razer Synapse for **Windows, macOS, and Linux**. Configure your devices, manage profiles, and edit macros from a single desktop app written in Rust.
 
+This is an unofficial build of [remesis’ UnSynapsed](https://github.com/remesis/UnSynapsed) with its own releases and updates.
+
 **Your profiles and macros stay on your computer.** UnSynapsed works offline, requires no account, and collects no telemetry.
 
 Full parity still needs work, particularly physical hardware validation, native macOS and Linux testing, legacy imports, duplicate handling and some driver-dependent Windows remaps.
@@ -24,11 +26,11 @@ If a setting doesn’t stick, check [what the save message means](docs/guide.md#
 
 ### Download a signed build
 
-The easiest setup is to grab a portable archive from the [latest release](https://github.com/remesis/UnSynapsed/releases/latest).
+The easiest setup is to grab a portable archive from the [latest release](https://github.com/dudedagger42/UnSynapsed/releases/latest).
 
 1. Choose the `UnSynapsed-` archive for your system and processor. Use the Windows `.zip` or the Linux or macOS `.tar.gz`. Skip the **Source code** downloads.
 2. [Verify the download](docs/guide.md#verify-a-download) and extract the archive.
-3. Open `UnSynapsed.exe` on Windows or run `./UnSynapsed` on Linux and macOS.
+3. Open `UnSynapsed.exe` on Windows or run `./UnSynapsed` on Linux and macOS. Keep the name, because in-app updates need it.
 
 Each archive and standalone binary has a detached Ed25519 signature. The app checks for updates only when you ask.
 
