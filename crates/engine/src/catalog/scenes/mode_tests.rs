@@ -1922,7 +1922,8 @@ fn owed_lighting_never_replaces_what_somebody_else_chose() -> Result<()> {
             Ok(())
         },
         |_, state| {
-            state.borrow_mut().identity += 1;
+            // The first profile of a mouse has no identity, only its mode.
+            state.borrow_mut().mode = vec![0, 1];
             Ok(())
         },
         |bank, _| {
