@@ -885,7 +885,8 @@ fn tkl_and_tartarus_confirm_custom_before_rows_and_restore_after_a_dropped_row()
         let (mut player, state) = keyboard_player(pid, rows, cols, key)?;
         state.borrow_mut().custom_echo = Some(vec![0, 5, 8, 1, 0, 0]);
         assert!(player.frame().is_err());
-        player.restore()?;
+        // Without a readable effect, nobody knows whose lighting this is.
+        assert!(player.restore().is_err());
         assert_eq!(state.borrow().writes, [vec![15, 2, 0, 0, 8, 0, 0, 0]]);
 
         let (mut player, state) = keyboard_player(pid, rows, cols, key)?;

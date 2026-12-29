@@ -128,7 +128,19 @@ impl Region {
         let color = if self.shared_argb {
             read_shared_argb(l, self.tx, self.mask)?
         } else {
-            self.color().read_at(l, 0)?
+            let mut control = self.color();
+            // These mice report the firmware Wave on every connection, also
+            // where it can't be set. Recognize it to say what's wrong.
+            if let Control::Effect {
+                tx: 0x1f,
+                zone: 1 | 4 | 10,
+                mask,
+            } = &mut control
+                && *mask == 0x12f
+            {
+                *mask |= 1 << 4;
+            }
+            control.read_at(l, 0)?
         };
         let wave = !self.shared_argb && super::presets::supported(1 << 4, color);
         let restorable = color == matrix::CUSTOM
