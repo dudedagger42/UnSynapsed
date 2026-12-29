@@ -647,6 +647,30 @@ fn blackwidow_v4_tkl_accepts_its_wider_grid_by_cable_and_receiver() {
 }
 
 #[test]
+fn an_interrupted_picture_is_sent_again_in_full() -> Result<()> {
+    let (mut player, state) = keyboard_player(0x02d7, 6, 22, 0x62)?;
+    player.frame()?;
+    let first = player.program.clone();
+    let Program::Layers(t) = &mut player.program else {
+        unreachable!()
+    };
+    t.layers[0].stops.insert(0, [1, 2, 3]);
+    // Its row arrives, but the command that shows it does not.
+    state.borrow_mut().fail_lighting = Some((2, 1));
+    assert!(player.frame().is_err());
+    // The device still holds that row when the old picture comes back.
+    player.program = first;
+    let before = state.borrow().writes.len();
+    player.frame()?;
+    let ops: Vec<_> = state.borrow().writes[before..]
+        .iter()
+        .map(|w| w[1])
+        .collect();
+    assert_eq!(ops, [3, 3, 3, 3, 3, 3, 2]);
+    Ok(())
+}
+
+#[test]
 fn huntsman_elite_accepts_its_taller_grid() {
     for (size, expected) in [
         ([12, 23], true),
@@ -767,9 +791,8 @@ pub(super) fn keyboard_player(
     let panel = Panel::capture(&mut link, &routes)?.0;
     let id = u8::from(!matches!(pid, 0x022b | 0x00ab));
     assert_eq!(panel.lighting_map(), Some((id, true)));
-    // A receiver shares the map and the Studio target of its mouse.
-    let output = if pid == 0x00ab { 0x00aa } else { pid };
-    let key = layout::find(output, id)
+    let model = PRODUCTS[&pid].model;
+    let key = layout::find(model, id)
         .unwrap()
         .visible()
         .find(|c| {
@@ -782,7 +805,7 @@ pub(super) fn keyboard_player(
         .unwrap();
     assert_eq!(key.leds, [address]);
     let mut layer = Layer::new(Kind::Static, 4000);
-    layer.target = Some(Output::Product(output));
+    layer.target = Some(Output::Product(model));
     layer.pixels = Some(layout::Selection {
         layout: id,
         cells: [key.id].into(),

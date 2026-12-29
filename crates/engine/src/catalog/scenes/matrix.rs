@@ -228,17 +228,17 @@ fn verify(
             // A real BlackWidow V4 Tenkeyless has room for 22 columns, like
             // the full-size models. Its LED table ends at column 18.
             let captured = captured
-                || (id == 5
-                    && show_report(l, tx).is_some()
-                    && match l.pid {
-                        0x02d5 | 0x02d7 => {
-                            dimensions == [6, 22] && (layout.rows, layout.cols) == (6, 18)
-                        }
-                        // The Huntsman Elite has room for 12 rows. Its LED
-                        // table ends at the ninth.
-                        0x0226 => dimensions == [12, 23] && (layout.rows, layout.cols) == (9, 23),
-                        _ => false,
-                    });
+                || (direct_blackwidow_tkl(l)
+                    && id == 5
+                    && dimensions == [6, 22]
+                    && (layout.rows, layout.cols) == (6, 18))
+                // The Huntsman Elite has room for 12 rows. Its LED table ends
+                // at the ninth.
+                || (l.pid == 0x0226
+                    && l.io.paired_receiver().is_none()
+                    && id == 5
+                    && dimensions == [12, 23]
+                    && (layout.rows, layout.cols) == (9, 23));
             if (keyboard || !dimensions.contains(&0))
                 && !captured
                 && dimensions != [layout.cols, layout.rows]
@@ -386,16 +386,21 @@ pub(super) fn render_argb(t: &Timeline, layout: &Layout, ids: &[u8], ms: u32) ->
     Ok(image)
 }
 
-/// These models kept the old picture until custom mode was selected again
-/// after the rows. Returns the transaction ID and length seen to work on a
-/// cable or the device's own receiver. Nobody has tested a shared mouse dock.
+/// A BlackWidow V4 Tenkeyless on its cable or its own receiver. It kept the old
+/// picture until custom mode was selected again after the rows. Behind a
+/// shared mouse dock nobody has tested it.
+fn direct_blackwidow_tkl(l: &Link) -> bool {
+    matches!(l.pid, 0x02d5 | 0x02d7) && l.io.paired_receiver().is_none()
+}
+
+/// The transaction ID and length seen to show the rows, on the Tenkeyless and
+/// on other models that also need it. None behind a shared mouse dock.
 fn show_report(l: &Link, tx: u8) -> Option<(u8, u8)> {
     if l.io.paired_receiver().is_some() {
         return None;
     }
     match l.pid {
-        // BlackWidow V4 Tenkeyless
-        0x02d5 | 0x02d7 => Some((tx, 6)),
+        _ if direct_blackwidow_tkl(l) => Some((tx, 6)),
         // Huntsman Elite
         0x0226 => Some((0xff, 12)),
         // Basilisk V3 Pro receiver
@@ -749,6 +754,10 @@ impl Stream {
         {
             self.show_staged(l, zones, image)?;
         }
+        // Some models need one additional mode command for each changed
+        // picture. A periodic ownership check alone is not a new picture.
+        let latch = show_report(l, self.tx);
+        let entering = latch.is_some() && zones.values().any(|z| z.last.color != CUSTOM);
         if staged.is_none() || refresh {
             self.activate(l, key, zones, staged)?;
         }
@@ -809,9 +818,12 @@ impl Stream {
         }
         let stride = self.layout.cols as usize * 3;
         let mut guard = Instant::now();
+        let resend = if latch.is_some() { entering } else { refresh };
         let mut changed = false;
+        // After an interrupted picture, the next one starts over.
+        let last = std::mem::take(&mut self.last);
         for (i, row) in image.chunks_exact(stride).enumerate() {
-            if !refresh && self.last.get(i * stride..(i + 1) * stride) == Some(row) {
+            if !resend && last.get(i * stride..(i + 1) * stride) == Some(row) {
                 continue;
             }
             if guard.elapsed() >= Duration::from_millis(60) {
@@ -827,15 +839,19 @@ impl Stream {
             result?;
             changed = true;
         }
-        if changed && let Some((tx, length)) = show_report(l, self.tx) {
+        if changed && let Some((tx, length)) = latch {
             // Repeating the mode could take the lighting back from another
             // controller, so look right before every repeat. Reading every
             // zone of a wireless mouse would slow the animation, so take turns.
-            if let Some((id, z)) = zones.iter().nth(self.turn % zones.len().max(1)) {
+            let turn = self.turn % zones.len().max(1);
+            if let Some((id, z)) = zones.iter().nth(turn) {
                 ensure!(
                     z.region.color().read_at(l, 0)? == CUSTOM,
                     "Zone {id} changed in another controller"
                 );
+            }
+            if turn == 0 {
+                key.check(l, false)?;
             }
             self.turn = self.turn.wrapping_add(1);
             l.show_lighting_rows(tx, length)?;
@@ -896,6 +912,36 @@ mod tests {
         assert_eq!((writes[0][1], writes[0][4]), (3, 3));
         Ok(())
     }
+    #[test]
+    fn blackwidow_v4_tkl_rechecks_idle_frames_without_reselecting_the_mode() -> Result<()> {
+        // The other models that select it after the rows do the same.
+        for (pid, rows, cols, address) in [
+            (0x02d5, 6, 22, 0x62),
+            (0x02d7, 6, 22, 0x62),
+            (0x0226, 12, 23, 0x62),
+            (0x00ab, 0, 0, 0),
+        ] {
+            let (mut player, state) =
+                super::super::mode_tests::keyboard_player(pid, rows, cols, address)?;
+            player.frame()?;
+            let before = state.borrow().writes.len();
+            // Simulate both periodic layout checks, without a wall-clock sleep.
+            let elapsed = Instant::now() - Duration::from_secs(2);
+            player.verified = elapsed;
+            player.stream.as_mut().unwrap().refresh = Some(elapsed);
+            player.frame()?;
+            assert_eq!(state.borrow().writes.len(), before, "idle {pid:04X}");
+
+            // Ownership must still be checked before any future changes.
+            let zone = if pid == 0x00ab { 1 } else { 5 };
+            state.borrow_mut().custom_echo = Some(vec![0, zone, 1, 0, 0, 1, 10, 11, 12]);
+            player.verified = elapsed;
+            assert!(player.frame().is_err());
+            assert_eq!(state.borrow().writes.len(), before);
+        }
+        Ok(())
+    }
+
     #[test]
     fn blackwidow_v4_tkl_restores_its_effect_after_repeated_frames() -> Result<()> {
         let (mut player, state) = super::super::mode_tests::keyboard_player(0x02d7, 6, 22, 0x62)?;
