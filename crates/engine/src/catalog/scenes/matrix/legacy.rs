@@ -281,6 +281,38 @@ fn an_existing_custom_mode_cannot_confirm_a_lost_frame_acknowledgment() -> Resul
 }
 
 #[test]
+fn the_lighting_kit_runs_the_full_checks_once_a_second() -> Result<()> {
+    let (link, s) = setup();
+    let mut player = start(link)?;
+    player.frame()?;
+    let next = |player: &mut Player, green| {
+        let Program::Layers(t) = &mut player.program else {
+            unreachable!()
+        };
+        t.layers[0].stops.insert(0, [0, green, 0]);
+        let before = s.borrow().writes.len();
+        let result = player.frame();
+        let sent: Vec<_> = s.borrow().writes[before..].iter().map(|w| w[0]).collect();
+        (result, sent)
+    };
+    // The layout isn't read again for the next picture.
+    s.borrow_mut().regions = vec![5];
+    let (result, sent) = next(&mut player, 100);
+    result?;
+    assert_eq!(sent, [3, 3, 2]);
+    player.verified -= Duration::from_secs(1);
+    let (result, sent) = next(&mut player, 110);
+    assert!(!crate::live_effects::displaced(&result.unwrap_err()));
+    assert!(sent.is_empty());
+    // Another controller is noticed before the very next picture.
+    s.borrow_mut().mode = STATIC.into();
+    let (result, sent) = next(&mut player, 120);
+    assert!(crate::live_effects::displaced(&result.unwrap_err()));
+    assert!(sent.is_empty());
+    Ok(())
+}
+
+#[test]
 fn unsupported_effects_and_malformed_lists_never_enable_custom_output() -> Result<()> {
     for effects in [vec![5], vec![26, 1, 8], vec![5, 8], vec![5, 6, 7, 8, 9, 12]] {
         let (link, s) = setup();

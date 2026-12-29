@@ -30,6 +30,7 @@ mod matrix;
 pub use matrix::FrameIssue;
 pub(crate) use matrix::supports_edition;
 pub(super) mod nommo;
+mod owed;
 mod port;
 mod profile;
 pub use profile::ProfileLighting;
@@ -1015,6 +1016,8 @@ fn pixel(
     };
     Ok(color.map(|x| adaptive::scale(x, level)))
 }
+/// The scene can never start while the device shows its firmware Wave.
+pub const KEEPS_WAVE: &str = "This device can’t go back from this scene to its firmware Wave. Choose another effect on its Lighting page first.";
 struct Player {
     link: Link,
     arrival: Option<Unit>,
@@ -1255,43 +1258,47 @@ impl Player {
         }
         // These targets have dedicated frame protocols.
         // Never let the generic zone player own those regions.
-        let stream = if nommo.is_some() || kraken.is_some() || unread.is_some() {
+        let mut stream = if nommo.is_some() || kraken.is_some() || unread.is_some() {
             fresh.zones.clear();
             None
         } else {
             matrix::Stream::create(&fresh, &program)?
         };
-        if fresh.zones.iter().any(|(&id, r)| {
-            original.get(&id).is_some_and(|f| {
-                !super::presets::supported(r.mask, f.color)
-                    && super::presets::supported(1 << 4, f.color)
-            }) && super::quick_lighting::global_wave_readback(&link, r.tx, id, r.mask)
-        }) {
-            ensure!(
-                stream.is_some(),
-                "Global Wave needs a whole-device frame stream for restoration"
-            );
-        }
         // The firmware Wave runs across all zones, and only all of them can go
-        // back to it. Keep the previous scene instead of splitting it up.
-        let splits_wave = fresh.zones.iter().any(|(&id, r)| {
-            let saved = prior
-                .and_then(|p| p.zones.get(&id))
-                .map(|z| z.saved.color)
-                .or_else(|| original.get(&id).map(|f| f.color));
-            saved.is_some_and(|color| {
+        // back to it. Never split it up zone by zone.
+        let wave = |id: u8, r: &Region, color: Option<Value>| {
+            color.is_some_and(|color| {
                 !super::presets::supported(r.mask, color)
                     && super::presets::supported(1 << 4, color)
             }) && super::quick_lighting::global_wave_readback(&link, r.tx, id, r.mask)
-        }) && fresh.zones.keys().any(|&id| match &program {
-            Program::Catalog(profile) => !profile.uses(id),
-            Program::Layers(t) => stream.is_none() && !t.uses(id),
-            _ => false,
+        };
+        let live_wave = fresh
+            .zones
+            .iter()
+            .any(|(&id, r)| wave(id, r, original.get(&id).map(|f| f.color)));
+        let saved_wave = fresh.zones.iter().any(|(&id, r)| {
+            let saved = prior.and_then(|p| p.zones.get(&id)).map(|z| z.saved);
+            wave(id, r, saved.or(original.get(&id).copied()).map(|f| f.color))
         });
-        ensure!(
-            !splits_wave,
-            "Global Wave needs a whole-device frame stream for restoration"
-        );
+        // Live frames take over all zones at once. Those that the scene leaves
+        // out stay dark, and the others look the same as without frames.
+        if (live_wave || saved_wave)
+            && stream.is_none()
+            && let Program::Layers(t) = &program
+            && !t.reactive()
+            && let Some((id, true)) = fresh.lighting_map()
+        {
+            stream = Some(matrix::Stream::by_zone(&fresh, id)?);
+        }
+        let leaves_out = || {
+            fresh.zones.keys().any(|&id| match &program {
+                Program::Catalog(profile) => !profile.uses(id),
+                Program::Layers(t) => !t.uses(id),
+                _ => false,
+            })
+        };
+        let strands = stream.is_none() && (live_wave || (saved_wave && leaves_out()));
+        ensure!(!strands, KEEPS_WAVE);
         let shared_argb_ports = if fresh.zones.values().any(|r| r.shared_argb) {
             Some(
                 fresh
@@ -1480,13 +1487,13 @@ impl Player {
         }
         Ok(())
     }
-    fn restore(self) -> Result<()> {
+    fn restore(&mut self) -> Result<()> {
         if !device_pid_allowed(self.link.pid) {
             return Ok(());
         }
         with_device_target(self.link.pid, || self.restore_managed())
     }
-    fn restore_managed(mut self) -> Result<()> {
+    fn restore_managed(&mut self) -> Result<()> {
         if let Some(stream) = &mut self.stream {
             stream.stop_fast();
         }
@@ -1701,8 +1708,10 @@ pub struct Bank(
     BTreeMap<u16, dock::Reading>,
     /// Scenes that ended because the device didn't answer.
     std::collections::BTreeSet<Output>,
+    /// Lighting that a device still has to get back.
+    BTreeMap<Output, owed::Owed>,
 );
-/// The devices an automatic start left out, and why.
+/// The devices a start left out, and why.
 pub type Failed = BTreeMap<Output, anyhow::Error>;
 impl Bank {
     /// The scenes that ended without anyone asking since the last call.
@@ -1805,7 +1814,12 @@ impl Bank {
         {
             return cooler.probe();
         }
-        let Some(player) = self.0.values_mut().find(|p| p.link.pid == pid) else {
+        if !self.0.values().any(|p| p.link.pid == pid) {
+            self.recall(pid, routes)?;
+        }
+        let owed = self.4.values_mut().map(|o| &mut o.player);
+        let mut players = self.0.values_mut().chain(owed);
+        let Some(player) = players.find(|p| p.link.pid == pid) else {
             return Panel::probe(pid, routes);
         };
         // The user can open Studio after a game entered custom mode. Check
@@ -1852,6 +1866,7 @@ impl Bank {
             );
         }
         self.0.clear();
+        self.4.clear();
         if let Some(mut cooler) = self.1.take() {
             cooler.relinquish();
         }
@@ -1875,6 +1890,10 @@ impl Bank {
             .values()
             .map(|p| p.link.pid)
             .chain(self.1.iter().map(|_| hanbo::PID))
+    }
+    /// A device still has to get its own lighting back.
+    pub fn owes_lighting(&self) -> bool {
+        !self.4.is_empty()
     }
     pub fn tokens(&self) -> impl Iterator<Item = (Output, u64)> + '_ {
         self.0
@@ -1968,6 +1987,7 @@ impl Bank {
             }
             keep
         });
+        self.4.retain(|_, owed| ids.contains(&owed.player.link.pid));
         if !ids.contains(&hanbo::PID)
             && let Some(mut cooler) = self.1.take()
         {
@@ -1979,6 +1999,7 @@ impl Bank {
         let Some(p) = self
             .0
             .values()
+            .chain(self.4.values().map(|o| &o.player))
             .find(|p| p.link.pid == pid && p.key.id() == session.2)
         else {
             return;
@@ -2002,18 +2023,21 @@ impl Bank {
         routes: &radio::Routes,
         arrivals: &BTreeMap<u16, Unit>,
     ) -> Result<()> {
-        self.start_in(group, routes, arrivals, &mut AmbientBatch::default())
+        let batch = &mut AmbientBatch::default();
+        let failed = self.start_in(group, routes, arrivals, batch)?;
+        failed.into_values().next().map_or(Ok(()), Err)
     }
     /// One explicit Start can include both catalog and dedicated players.
-    /// Share its samples and its single opportunity to open a portal.
+    /// Share its samples and its single opportunity to open a portal. Only a
+    /// device that can never take this scene is left out and returned.
     pub fn start_in(
         &mut self,
         group: &Group,
         routes: &radio::Routes,
         arrivals: &BTreeMap<u16, Unit>,
         batch: &mut AmbientBatch,
-    ) -> Result<()> {
-        self.start_checked(group, routes, arrivals, batch, None)
+    ) -> Result<Failed> {
+        self.start_checked(group, routes, arrivals, batch, false)
     }
     /// A start that nobody pressed. A device that fails, for example because
     /// it's asleep, is left out and returned, and the others still play.
@@ -2024,12 +2048,10 @@ impl Bank {
         arrivals: &BTreeMap<u16, Unit>,
         batch: &mut AmbientBatch,
     ) -> Result<Failed> {
-        let mut failed = Failed::new();
-        self.start_checked(group, routes, arrivals, batch, Some(&mut failed))?;
-        Ok(failed)
+        self.start_checked(group, routes, arrivals, batch, true)
     }
     fn prepare_player(
-        &self,
+        &mut self,
         target: Output,
         program: &Program,
         group: &Group,
@@ -2045,13 +2067,21 @@ impl Bank {
         let unit = *arrivals
             .get(&panel.pid)
             .context("Refresh the lighting device.")?;
-        let prior = self.0.get(&target);
+        let playing = self.0.get(&target);
         ensure!(
             PRODUCTS.get(&panel.pid).is_some_and(|p| p.model == model)
-                && prior.map(|p| p.token) == group.replacing.get(&target).copied()
-                && prior.is_none_or(|p| p.token != group.token),
+                && playing.map(|p| p.token) == group.replacing.get(&target).copied()
+                && playing.is_none_or(|p| p.token != group.token),
             "The lighting target changed."
         );
+        if playing.is_none() {
+            // The scene takes over what the last one still owes the device.
+            self.4
+                .retain(|t, o| *t != target || o.player.arrival == Some(unit));
+            Scope::Device(unit).run(|| self.recall(panel.pid, routes))?;
+        }
+        let owed = self.4.get(&target).map(|o| &o.player);
+        let prior = self.0.get(&target).or(owed);
         let mut selected = program.clone();
         self.prepare_dock(panel.pid, &mut selected)?;
         Scope::Device(unit).run(|| {
@@ -2081,15 +2111,16 @@ impl Bank {
         Scope::Device(unit)
             .run(|| cooler::Cooler::prepare(self.1.as_deref(), panel, group, program))
     }
-    /// With `failed`, a device that can't start doesn't stop the others.
+    /// With `each`, no device that can't start stops the others.
     fn start_checked(
         &mut self,
         group: &Group,
         routes: &radio::Routes,
         arrivals: &BTreeMap<u16, Unit>,
         batch: &mut AmbientBatch,
-        mut failed: Option<&mut Failed>,
-    ) -> Result<()> {
+        each: bool,
+    ) -> Result<Failed> {
+        let mut failed = Failed::new();
         ensure!(
             group.token != 0 && !group.targets.is_empty(),
             "No lighting destination"
@@ -2107,8 +2138,9 @@ impl Bank {
             let unit = *arrivals
                 .get(&panel.pid)
                 .context("Refresh the lighting device.")?;
-            return Scope::Device(unit)
-                .run(|| player.retune_frame_quick(target, panel, group, program.clone(), routes));
+            Scope::Device(unit)
+                .run(|| player.retune_frame_quick(target, panel, group, program.clone(), routes))?;
+            return Ok(failed);
         }
         let mut next = BTreeMap::new();
         let mut lights = None;
@@ -2127,9 +2159,9 @@ impl Bank {
                     })
             };
             if let Err(e) = prepared {
-                let Some(failed) = failed.as_deref_mut() else {
+                if !each && e.to_string() != KEEPS_WAVE {
                     return Err(e);
-                };
+                }
                 require_management()?;
                 failed.insert(target, e);
             }
@@ -2137,7 +2169,8 @@ impl Bank {
         for (t, mut player) in next {
             require_management()?;
             let attempt = (|| {
-                if let Some(mut old) = self.0.remove(&t) {
+                let owed = self.4.remove(&t).map(|o| o.player);
+                if let Some(mut old) = self.0.remove(&t).or(owed) {
                     old.zones.retain(|id, _| !player.zones.contains_key(id));
                     if player.nommo.is_some() {
                         // prepare transferred the checked mode and release duty.
@@ -2146,7 +2179,11 @@ impl Bank {
                     if player.kraken.is_some() {
                         old.kraken = None;
                     }
-                    old.restore()?;
+                    if let Err(e) = old.restore() {
+                        // Whatever it still shows is restored with the rest.
+                        player.zones.append(&mut old.zones);
+                        return Err(e);
+                    }
                 }
                 player.frame_in(batch)
             })();
@@ -2154,17 +2191,17 @@ impl Bank {
                 // Revocation transfers ownership without restoring the
                 // old colors. The worker relinquishes all remaining players.
                 require_management()?;
-                if let Some(failed) = failed.as_deref_mut() {
+                if each {
                     if !crate::live_effects::displaced(&e) {
                         self.3.insert(t);
                     }
-                    // A device that doesn't answer can't be restored either.
-                    let _ = player.restore();
+                    // A device that doesn't answer is restored later.
+                    let _ = self.give_back(t, player);
                     failed.insert(t, e);
                     continue;
                 }
                 self.failed_start(group.token, t, &e);
-                let own = player.restore();
+                let own = self.give_back(t, player);
                 let others = self.stop(Some(group.token), None, None);
                 if own.is_err() || others.is_err() {
                     return Err(e).context("Scene interrupted. Check device lighting");
@@ -2186,7 +2223,7 @@ impl Bank {
         if let Some(mut scene) = lights {
             require_management()?;
             if let Err(err) = scene.activate(self.1.as_deref_mut()) {
-                if let Some(failed) = failed {
+                if each {
                     if !crate::live_effects::displaced(&err) {
                         self.3.insert(cooler::TARGET);
                     }
@@ -2195,7 +2232,7 @@ impl Bank {
                     }
                     let _ = scene.stop();
                     failed.insert(cooler::TARGET, err);
-                    return Ok(());
+                    return Ok(failed);
                 }
                 self.failed_start(group.token, cooler::TARGET, &err);
                 let before = self.1.take().map(|mut v| v.stop()).transpose();
@@ -2208,7 +2245,7 @@ impl Bank {
             }
             self.1 = Some(scene);
         }
-        Ok(())
+        Ok(failed)
     }
     pub fn stop(
         &mut self,
@@ -2223,21 +2260,22 @@ impl Bank {
         {
             error = l.stop().err();
         }
-        for (t, p) in self.0.extract_if(.., |t, p| {
+        if token.is_none() {
+            self.settle(target, pid);
+        }
+        let ended = self.0.extract_if(.., |t, p| {
             target.is_none_or(|o| o == *t)
                 && token.is_none_or(|id| p.token == id)
                 && pid.is_none_or(|id| p.link.pid == id)
-        }) {
+        });
+        for (t, p) in ended.collect::<Vec<_>>() {
             if frame_debug(p.link.pid) && p.stream.is_some() {
                 eprintln!(
                     "[FRAME {:04X}] token={} stop requested token={token:?} target={target:?} pid={pid:?}",
                     p.link.pid, p.token
                 );
             }
-            if let Err(e) = p.restore() {
-                if crate::live_effects::displaced(&e) {
-                    self.3.remove(&t);
-                }
+            if let Err(e) = self.give_back(t, p) {
                 error = Some(e.context(format!("Stopped lighting for {}", t.name())));
             }
         }
@@ -2247,6 +2285,7 @@ impl Bank {
         self.tick_in(&mut AmbientBatch::default())
     }
     pub fn tick_in(&mut self, batch: &mut AmbientBatch) -> Result<()> {
+        self.retry_owed(Instant::now());
         let mut error = None;
         let mut restore_failure = None;
         if let Some(l) = self.1.as_mut()
@@ -2257,9 +2296,15 @@ impl Bank {
             }
             error = Some(e.context("Stopped cooler lighting"));
             restore_failure = l.stop().err();
+            if restore_failure
+                .as_ref()
+                .is_some_and(crate::live_effects::displaced)
+            {
+                self.3.remove(&cooler::TARGET);
+            }
             self.1 = None;
         }
-        for (_, p) in self.0.extract_if(.., |t, p| match p.frame_in(batch) {
+        let failed = self.0.extract_if(.., |t, p| match p.frame_in(batch) {
             Ok(()) => {
                 #[cfg(target_os = "linux")]
                 if error.is_none() {
@@ -2282,11 +2327,12 @@ impl Bank {
                 error = Some(e.context(format!("Stopped lighting for {}", t.name())));
                 true
             }
-        }) {
+        });
+        for (t, p) in failed.collect::<Vec<_>>() {
             let pid = p.link.pid;
             let token = p.token;
             let debug = frame_debug(pid) && p.stream.is_some();
-            match p.restore() {
+            match self.give_back(t, p) {
                 Ok(()) => {
                     if debug {
                         eprintln!("[FRAME {pid:04X}] token={token} RESTORE OK");
@@ -2296,7 +2342,10 @@ impl Bank {
                     if debug {
                         eprintln!("[FRAME {pid:04X}] token={token} RESTORE FAILED: {e:#}");
                     }
-                    restore_failure = Some(e.context("Check device lighting before playing again"));
+                    if !self.4.contains_key(&t) {
+                        restore_failure =
+                            Some(e.context("Check device lighting before playing again"));
+                    }
                 }
             }
         }

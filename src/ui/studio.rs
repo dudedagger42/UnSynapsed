@@ -929,10 +929,12 @@ impl App {
     pub(super) fn forget_held_edits(&mut self) {
         if !self.auto_applies() {
             self.studio.held.retain(|_, held| !held.edit);
-            self.studio.refused.clear();
+            self.studio
+                .refused
+                .retain(|_, why| why == scenes::KEEPS_WAVE);
         }
     }
-    /// The worker's answer to an automatic change that skips some devices.
+    /// The worker's answer to a change that skips some devices.
     pub(super) fn scene_reached(
         &mut self,
         token: u64,
@@ -940,8 +942,23 @@ impl App {
         failed: &BTreeMap<Output, String>,
     ) {
         self.studio.trim(token, left, failed);
+        if let Some(Pending::Start(id, run)) = &self.studio.pending
+            && *id == token
+            && run.origin != Origin::Edit
+            && !failed.is_empty()
+        {
+            let skipped = failed
+                .iter()
+                .map(|(&t, why)| format!("{}\n{why}", output_name(t)));
+            self.info(skipped.collect::<Vec<_>>().join("\n\n"));
+        }
         for (&t, why) in failed {
             self.studio.refused.insert(t, why.clone());
+            if why == scenes::KEEPS_WAVE {
+                // Another try can't end differently.
+                self.studio.held.remove(&t);
+                continue;
+            }
             if let Some((pid, _)) = self.scene_route(t)
                 && (crate::studio::quick::handles(pid) || !self.quick_port_playing(t, pid))
             {
@@ -1090,6 +1107,17 @@ impl App {
             return;
         };
         self.battery_result(matches!(&op, Pending::Start(..)) && result.is_ok());
+        // The device list says why an automatic start failed. Without any
+        // device left, `scene_reached` has told it already.
+        let told = match (&result, &op) {
+            (Err(e), Pending::Start(_, run)) if run.origin == Origin::Edit => {
+                let left = run.targets.keys().map(|&t| (t, e.clone()));
+                self.studio.refused.extend(left);
+                true
+            }
+            (_, Pending::Start(_, run)) => run.targets.is_empty(),
+            _ => false,
+        };
         match op {
             Pending::Start(token, mut run) if result.is_ok() => {
                 // Never give a replacement device an earlier arrival's Stop
@@ -1184,7 +1212,9 @@ impl App {
             }
             self.studio.stopping.clear();
             self.studio.leaving.clear();
-            self.info(e);
+            if !told {
+                self.info(e);
+            }
         }
     }
     /// The worker's list of playing scenes. Other lighting that the user chose
@@ -2842,6 +2872,57 @@ mod tests {
         answer(&mut app);
         assert!(app.studio.running(a).is_some() && app.studio.running(b).is_some());
         assert!(app.studio.held.is_empty() && why(&app).is_none());
+    }
+    #[test]
+    fn a_scene_that_a_device_can_never_play_is_not_sent_again() {
+        use crate::studio::{Kind, Layer, Timeline};
+        let ctx = Context::default();
+        let mut app = App::workspace(&ctx);
+        app.test_auto_apply(true);
+        let pids = [0x28d, 0x26c];
+        let [a, b] = pids.map(Output::Product);
+        for pid in pids {
+            let unit = Unit::new(pid, b"keyboard", 1);
+            app.hardware.connected.push(pid);
+            app.hardware.arrivals.insert(pid, unit);
+            app.studio
+                .test_panel(pid, unit, Panel::static_sample(pid, 5));
+        }
+        let program = saved_playback(&Timeline {
+            layers: vec![Layer::new(Kind::Static, 4000)],
+            ..Default::default()
+        });
+        let never = || scenes::KEEPS_WAVE.to_owned();
+        for by_itself in [true, false] {
+            for some in [true, false] {
+                app.desk.message = None;
+                let title = "Studio".to_owned();
+                app.play_studio(title, &program, vec![a, b], [].into(), by_itself);
+                let Some(Pending::Start(id, _)) = app.studio.pending else {
+                    panic!("the scene was sent");
+                };
+                let mut left = BTreeSet::from([a]);
+                let mut failed = BTreeMap::from([(b, never())]);
+                if !some {
+                    left.clear();
+                    failed.insert(a, never());
+                }
+                app.scene_reached(id, &left, &failed);
+                app.pending = None;
+                app.scene_result(if some { Ok(()) } else { Err(never()) });
+                app.resume_held(&ctx);
+                assert!(app.studio.held.is_empty() && app.studio.pending.is_none());
+                let list = app.studio_devices();
+                let refused = list.iter().filter(
+                    |(_, state)| matches!(state, DeviceState::Refused(why) if *why == never()),
+                );
+                assert_eq!(refused.count(), failed.len());
+                // Only an answer to a press opens a dialog. It names the device.
+                let told = app.desk.message.clone().unwrap_or_default();
+                assert_eq!(told.is_empty(), by_itself);
+                assert_eq!(told.contains(&output_name(b)), !by_itself);
+            }
+        }
     }
     #[test]
     fn a_device_that_could_not_be_read_is_read_again_later() {
