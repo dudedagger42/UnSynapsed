@@ -742,6 +742,8 @@ For Mouse Dock Chroma and Mouse Dock Pro, start **Battery Level** once on the Li
 
 Open the **Studio** tab in the top bar, then choose **Studio**, **Quick Effects** or **Ambient** beside the title. Quick Effects keeps its own temporary draft. You can stop live sessions from any of these three views.
 
+If a device falls asleep before it gets its previous lighting back, UnSynapsed keeps trying for up to 30 minutes. After that, it restores the lighting when you next start a scene or change the lighting on that device in the app. It leaves the device alone if another app has set a different effect. An app that sends its own live frames looks the same as a Studio scene to UnSynapsed, so a retry can replace those frames.
+
 In **Quick Effects**, pick an effect and choose **Play** on one device or **Play in sync** for all compatible devices. Use **Lighting scenes** to edit a saved scene. From there, **Sync lighting** stages the scene in a device profile and **Quick Effects** returns to your temporary draft.
 
 Manage **Startup lighting** under **Settings > Lighting**. Add and open **Wi-Fi lights** under **Modules**. Existing app shortcuts still open the corresponding controls.

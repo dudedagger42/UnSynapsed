@@ -130,16 +130,21 @@ impl Region {
         } else {
             self.color().read_at(l, 0)?
         };
-        ensure!(
-            color == matrix::CUSTOM
-                || if self.shared_argb {
-                    shared_argb_restorable(self.mask, color)
-                } else {
-                    super::presets::supported(self.mask, color)
-                        || (super::quick_lighting::global_wave_readback(
+        let wave = !self.shared_argb && super::presets::supported(1 << 4, color);
+        let restorable = color == matrix::CUSTOM
+            || if self.shared_argb {
+                shared_argb_restorable(self.mask, color)
+            } else {
+                super::presets::supported(self.mask, color)
+                    || (wave
+                        && super::quick_lighting::global_wave_readback(
                             l, self.tx, self.id, self.mask,
-                        ) && super::presets::supported(1 << 4, color))
-                },
+                        ))
+            };
+        // For example a Basilisk V3 Pro that is paired with a mouse dock.
+        ensure!(restorable || !wave, KEEPS_WAVE);
+        ensure!(
+            restorable,
             "Zone {} needs a restorable quick effect",
             self.id
         );
@@ -884,6 +889,9 @@ struct Zone {
     region: Region,
     saved: Frame,
     last: Frame,
+    /// Sent, but the device didn't answer whether it took it. It counts as our
+    /// own lighting until the next complete read.
+    pending: Option<Frame>,
 }
 impl Zone {
     // An unscaled Quick Effect owns the custom mode, not hardware brightness.
@@ -945,6 +953,9 @@ impl Zone {
                 l.pid, r.id, self.last
             );
         }
+        if self.pending.take() == Some(current) {
+            self.last = current;
+        }
         ensure!(
             current == self.last,
             "Zone {} changed in another controller",
@@ -963,11 +974,15 @@ impl Zone {
             let before = std::mem::replace(part, next);
             key.check(l, false)?;
             r.verify_legacy(l)?;
+            self.pending = Some(expected);
             let ack = control.write_at(l, 0, before, next);
             // A lost acknowledgement can still be a confirmed write.
             // Only a complete echo authorizes a later restore.
             match r.read(l) {
-                Ok(current) if current == expected => self.last = expected,
+                Ok(current) if current == expected => {
+                    self.last = expected;
+                    self.pending = None;
+                }
                 reply => {
                     ack?;
                     reply?;
@@ -1266,20 +1281,29 @@ impl Player {
         };
         // The firmware Wave runs across all zones, and only all of them can go
         // back to it. Never split it up zone by zone.
-        let wave = |id: u8, r: &Region, color: Option<Value>| {
-            color.is_some_and(|color| {
-                !super::presets::supported(r.mask, color)
-                    && super::presets::supported(1 << 4, color)
-            }) && super::quick_lighting::global_wave_readback(&link, r.tx, id, r.mask)
+        let wave = |r: &Region, frame: Option<Frame>| {
+            !r.shared_argb
+                && frame.is_some_and(|f| {
+                    !super::presets::supported(r.mask, f.color)
+                        && super::presets::supported(1 << 4, f.color)
+                })
         };
         let live_wave = fresh
             .zones
             .iter()
-            .any(|(&id, r)| wave(id, r, original.get(&id).map(|f| f.color)));
-        let saved_wave = fresh.zones.iter().any(|(&id, r)| {
+            .any(|(id, r)| wave(r, original.get(id).copied()));
+        let mut saved_wave = false;
+        for (&id, r) in &fresh.zones {
             let saved = prior.and_then(|p| p.zones.get(&id)).map(|z| z.saved);
-            wave(id, r, saved.or(original.get(&id).copied()).map(|f| f.color))
-        });
+            if wave(r, saved.or(original.get(&id).copied())) {
+                // Without this route nothing could ever bring it back.
+                ensure!(
+                    super::quick_lighting::global_wave_readback(&link, r.tx, id, r.mask),
+                    KEEPS_WAVE
+                );
+                saved_wave = true;
+            }
+        }
         // Live frames take over all zones at once. Those that the scene leaves
         // out stay dark, and the others look the same as without frames.
         if (live_wave || saved_wave)
@@ -1331,6 +1355,7 @@ impl Player {
                     region,
                     saved,
                     last,
+                    pending: None,
                 },
             );
         }
@@ -1503,7 +1528,12 @@ impl Player {
         if management::revoked() || self.unread.is_some() {
             return Ok(());
         }
-        self.key.check(&mut self.link, true)?;
+        if self.zones.values().any(|z| z.pending.is_some()) {
+            // First find out whether our last write arrived.
+            self.recall()?;
+        } else {
+            self.key.check(&mut self.link, true)?;
+        }
         if let Some(s) = self.kraken.take() {
             return s.stop(&mut self.link);
         }
@@ -2441,6 +2471,7 @@ mod tests {
             region: r,
             last: saved,
             saved,
+            pending: None,
         };
         z.put(&mut l, &profile, Frame::from_light(Light::default()))?;
         assert_ne!(saved, r.read(&mut l)?);
@@ -2666,6 +2697,7 @@ mod tests {
                     region,
                     saved,
                     last: saved,
+                    pending: None,
                 },
             );
         }
@@ -2930,6 +2962,7 @@ mod frame_quick_tests {
                         region,
                         saved,
                         last,
+                        pending: None,
                     },
                 )
             })

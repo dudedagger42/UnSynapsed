@@ -217,6 +217,14 @@ impl Session {
         }
         result
     }
+    /// The next frame on every catalog device, or another try to give one its
+    /// own lighting back.
+    pub(super) fn tick_panels(&mut self, batch: &mut scenes::AmbientBatch, send: &impl Fn(Reply)) {
+        if let Some(Err(e)) = self.managed_lighting(|s| s.panels.tick_in(batch)) {
+            self.games.interrupted(&self.live, &self.panels);
+            send(Reply::Error(format!("{e:#}")));
+        }
+    }
     // Unlike a timer tick, a request must always complete its pending reply.
     pub(super) fn lighting_request<T>(
         &mut self,
@@ -1155,6 +1163,7 @@ mod tests {
     }
 
     use crate::studio::quick::Area as ScreenArea;
+    use std::{cell::Cell, rc::Rc};
 
     const SCREEN: ScreenArea = ScreenArea([0, 0, 100, 100]);
     fn ambient_pair() -> Result<(Session, Group)> {
@@ -1248,23 +1257,82 @@ mod tests {
         Ok(())
     }
 
+    struct Sleepy(Box<dyn crate::link::Transport>, Rc<Cell<bool>>);
+    impl crate::link::Transport for Sleepy {
+        fn send(&mut self, d: &[u8; 90]) -> Result<()> {
+            anyhow::ensure!(!self.1.get(), "No response");
+            self.0.send(d)
+        }
+        fn recv(&mut self) -> Result<[u8; 90]> {
+            self.0.recv()
+        }
+    }
+
+    #[test]
+    fn the_worker_gives_a_device_its_lighting_back_once_it_answers() -> Result<()> {
+        use crate::simulation::{Backlight, with_control_links};
+        let pid = Backlight::PID;
+        let out = Output::Product(pid);
+        let send = |_: Reply| ();
+        // It wakes up, or only a new handle reaches it.
+        for reopened in [false, true] {
+            let keys = Backlight::default();
+            let before = keys.rgb();
+            let asleep = Rc::new(Cell::new(false));
+            let panel = with_control_links(vec![keys.link()], || {
+                scenes::Panel::probe(pid, &Default::default())
+            })?;
+            let (mut session, base) = ambient_pair()?;
+            session.usb.push(pid);
+            session.arrivals.insert(pid, Unit::new(pid, b"keyboard", 1));
+            let light = crate::studio::Program::Preset(Light {
+                effect: 1,
+                level: 40,
+                rgb: [1; 3],
+                ..Default::default()
+            });
+            let group = Group {
+                token: 1,
+                targets: [(out, light)].into(),
+                panels: [(pid, panel)].into(),
+                ..base
+            };
+            let job = Job::Scene(group, session.arrivals.clone());
+            session.before_lighting_change(&job)?;
+            let mut link = keys.link();
+            link.io = Box::new(Sleepy(link.io, asleep.clone()));
+            let (reply, ..) =
+                with_control_links(vec![link], || session.dispatch_editor(job, &send));
+            assert!(matches!(reply?, Reply::Scene(Ok(()))));
+            assert_eq!(keys.rgb(), [1; 3]);
+
+            asleep.set(true);
+            assert!(session.stop_group(1, None).is_err());
+            assert!(session.panels.owes_lighting());
+            assert_eq!(keys.rgb(), [1; 3]);
+            if reopened {
+                let (reply, ..) = with_control_links(vec![keys.link()], || {
+                    session.dispatch_editor(Job::Panel(pid), &send)
+                });
+                assert!(matches!(reply?, Reply::Panel(_, Ok(_))));
+                assert!(asleep.get(), "the old handle stays dead");
+            } else {
+                asleep.set(false);
+            }
+            let end = Instant::now() + std::time::Duration::from_secs(30);
+            while session.panels.owes_lighting() {
+                assert!(Instant::now() < end, "never restored");
+                session.tick_panels(&mut AmbientBatch::default(), &send);
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            assert_eq!(keys.rgb(), before);
+        }
+        Ok(())
+    }
+
     #[test]
     fn a_sleeping_mouse_never_takes_the_other_lights_down() -> Result<()> {
-        use crate::{
-            link::Transport,
-            simulation::{Backlight, with_control_links},
-        };
-        use std::{cell::Cell, rc::Rc};
-        struct Sleepy(Box<dyn Transport>, Rc<Cell<bool>>);
-        impl Transport for Sleepy {
-            fn send(&mut self, d: &[u8; 90]) -> Result<()> {
-                anyhow::ensure!(!self.1.get(), "No response");
-                self.0.send(d)
-            }
-            fn recv(&mut self) -> Result<[u8; 90]> {
-                self.0.recv()
-            }
-        }
+        use crate::simulation::{Backlight, with_control_links};
         let pid = Backlight::PID;
         let keys = Backlight::default();
         let out = Output::Product(pid);

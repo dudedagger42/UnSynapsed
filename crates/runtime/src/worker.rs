@@ -2035,12 +2035,7 @@ impl Worker {
                         let mut batch = crate::catalog::scenes::AmbientBatch::default();
                         if now >= colors || !state.panels.animated() {
                             let start = Instant::now();
-                            if let Some(Err(e)) =
-                                state.managed_lighting(|s| s.panels.tick_in(&mut batch))
-                            {
-                                state.games.interrupted(&state.live, &state.panels);
-                                send(Reply::Error(format!("{e:#}")));
-                            }
+                            state.tick_panels(&mut batch, &send);
                             let interval = state.panels.frame_interval();
                             let quiet = Duration::from_millis(80).min(interval * 4 / 5);
                             colors_floor = next_frame(start, Instant::now(), interval, quiet);

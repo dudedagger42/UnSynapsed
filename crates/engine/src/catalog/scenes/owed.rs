@@ -6,16 +6,18 @@ use crate::live_effects::displaced;
 
 /// The first pause between two tries. It doubles up to the second one, because
 /// a mouse can sleep for hours and every try waits for its reply.
-const PAUSE: Duration = Duration::from_secs(4);
-const LONGEST: Duration = Duration::from_secs(60);
-/// After this only a new scene, another lighting change or a read asks again.
-const TIMEOUT: Duration = Duration::from_secs(12 * 60 * 60);
+pub(super) const PAUSE: Duration = Duration::from_secs(4);
+pub(super) const LONGEST: Duration = Duration::from_secs(60);
+/// After this only a new scene or another lighting change from the user brings
+/// the lighting back. The custom mode doesn't say which app sends its frames,
+/// so a later try could take it from an app that started in the meantime.
+pub(super) const TIMEOUT: Duration = Duration::from_secs(30 * 60);
 /// How often a device that answers may fail to take its lighting back.
 const WRITES: u8 = 5;
 
 pub(super) struct Owed {
     pub(super) player: Player,
-    pub(super) next: Instant,
+    next: Instant,
     pause: Duration,
     until: Instant,
     writes: u8,
@@ -59,7 +61,7 @@ impl Owed {
 
 impl Player {
     /// Is what this scene showed, or what it was restoring, still there? A
-    /// restoration that lost its reply may have arrived.
+    /// write that lost its reply may have arrived.
     pub(super) fn recall(&mut self) -> Result<()> {
         with_device_target(self.link.pid, || {
             self.key.check(&mut self.link, true)?;
@@ -67,10 +69,12 @@ impl Player {
             let mut seen = Vec::with_capacity(self.zones.len());
             for (&id, z) in &self.zones {
                 let now = z.region.read(&mut self.link)?;
-                let unowned = follow && z.unowned_level_matches(now);
+                let level_sent = z.pending.is_some_and(|p| p.level != z.last.level);
+                let unowned = follow && !level_sent && z.unowned_level_matches(now);
+                let ours = [z.last, z.saved, z.pending.unwrap_or(z.last)];
                 ensure!(
-                    [z.last.color, z.saved.color].contains(&now.color)
-                        && (unowned || [z.last.level, z.saved.level].contains(&now.level)),
+                    ours.iter().any(|f| f.color == now.color)
+                        && (unowned || ours.iter().any(|f| f.level == now.level)),
                     "Zone {id} changed in another controller"
                 );
                 seen.push((now, unowned));
@@ -80,6 +84,7 @@ impl Player {
                     z.follow_level(now);
                 }
                 z.last = now;
+                z.pending = None;
             }
             Ok(())
         })
@@ -94,7 +99,11 @@ impl Bank {
         if let Err(e) = &result {
             if displaced(e) {
                 self.3.remove(&target);
-            } else if player.zones.values().any(|z| z.saved != z.last) {
+            } else if player
+                .zones
+                .values()
+                .any(|z| z.saved != z.last || z.pending.is_some())
+            {
                 self.4.insert(target, Owed::new(player));
             }
         }
@@ -133,8 +142,9 @@ impl Bank {
         match seen {
             Ok(()) => {
                 let now = Instant::now();
-                owed.next = now;
-                owed.until = now + TIMEOUT;
+                if now < owed.until {
+                    owed.next = now;
+                }
                 Ok(())
             }
             Err(e) if displaced(&e) => {
