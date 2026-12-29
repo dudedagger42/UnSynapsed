@@ -2920,7 +2920,7 @@ mod tests {
                 // Only an answer to a press opens a dialog. It names the device.
                 let told = app.desk.message.clone().unwrap_or_default();
                 assert_eq!(told.is_empty(), by_itself);
-                assert_eq!(told.contains(&output_name(b)), !by_itself);
+                assert_eq!(told.contains(output_name(b)), !by_itself);
             }
         }
     }
