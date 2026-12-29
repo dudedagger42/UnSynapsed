@@ -936,11 +936,13 @@ fn the_canvas_shows_what_the_device_shows_for_every_effect() {
                     .map(|c| (c.id, board.color(&t, c, ms, None, None).unwrap()))
                     .collect();
                 let played = scenes::simulated_colors(pid, (id, frames), ids, &t, ms).unwrap();
-                assert_eq!(shown, played, "{pid:04X} {kind:?} at {ms} ms");
+                assert_eq!(shown, played, "{pid:04X} {kind:?} {angle} at {ms} ms");
                 let colors: BTreeSet<_> = shown.values().collect();
                 if kind == Kind::Wave {
+                    // Along the rows or columns, whole lines share a color.
                     let some = (shown.len() / 2).min(8);
-                    assert_eq!(colors.len() > some, frames, "{pid:04X} at {ms} ms");
+                    let many = colors.len() > some;
+                    assert!(angle != 330 || many == frames, "{pid:04X} at {ms} ms");
                 } else if !kind.varies_by_position() {
                     assert_eq!(colors.len(), 1, "{pid:04X} {kind:?} at {ms} ms");
                 }
