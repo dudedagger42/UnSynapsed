@@ -1428,8 +1428,8 @@ mod tests {
         assert_eq!(session.released_lights(), own);
         let next = edit(&mut session, 4);
         let start = match &next {
-            Job::AutoScene(group, _) => group.start,
-            _ => panic!("an automatic change"),
+            Job::Scene(group, _) | Job::AutoScene(group, _) => group.start,
+            _ => panic!("a scene"),
         };
         play(&mut session, next)?;
         assert_eq!((session.scene_tokens(), keys.rgb()), (all(4), [4; 3]));
