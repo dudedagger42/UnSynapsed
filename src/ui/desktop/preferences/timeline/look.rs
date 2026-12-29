@@ -266,8 +266,8 @@ impl Editor {
             None => (top.right(), 0.),
         };
         // The canvas moves with the devices, also next to the timeline.
-        if asks.applied && self.animation.is_none() && moves(&self.draft) {
-            self.animation = Some((Instant::now(), self.position));
+        if asks.applied {
+            self.animate();
         }
         let title = top.with_max_x((edge - GAP).max(top.left() + 40.));
         let two_rows = title.width() < 720.;
@@ -291,6 +291,12 @@ impl Editor {
         ui.advance_cursor_after_rect(all.with_max_y(bottom));
         let original = original.unwrap_or_else(|| self.draft.clone());
         (asks, original)
+    }
+    /// The devices play this scene now, so the canvas moves too.
+    pub(super) fn animate(&mut self) {
+        if self.animation.is_none() && moves(&self.draft) {
+            self.animation = Some((Instant::now(), self.position));
+        }
     }
     /// Undo, redo and brightness.
     fn edit_bar(&mut self, ui: &mut Ui) -> Timeline {
@@ -334,6 +340,23 @@ mod tests {
         t.layers = vec![Layer::new(Kind::Wave, 4000)];
         t.layers[0].visible = false;
         assert!(!moves(&t));
+    }
+
+    #[test]
+    fn the_canvas_starts_with_the_devices_and_keeps_its_place() {
+        let mut e = Editor {
+            position: 700,
+            ..Default::default()
+        };
+        e.draft.layers[0].change(Kind::Static);
+        e.animate();
+        assert!(e.animation.is_none());
+        e.draft.layers[0].change(Kind::Wave);
+        e.animate();
+        let started = e.animation;
+        assert!(started.is_some_and(|(_, at)| at == 700));
+        e.animate();
+        assert_eq!(e.animation, started);
     }
 
     #[test]

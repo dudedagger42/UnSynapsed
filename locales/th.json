@@ -8652,6 +8652,7 @@
   "The device at this address has changed. Add it again.": "อุปกรณ์ที่อยู่ตามที่อยู่นี้เปลี่ยนไป โปรดเพิ่มอีกครั้ง",
   "The device changed after review. Read the profiles again.": "อุปกรณ์เปลี่ยนไปหลังจากตรวจสอบ อ่านโปรไฟล์อีกครั้ง",
   "The device connection changed. Review the setting again.": "การเชื่อมต่ออุปกรณ์เปลี่ยนไป โปรดตรวจสอบการตั้งค่าอีกครั้ง",
+  "The device did not answer the lighting check": "อุปกรณ์ไม่ตอบสนองระหว่างการตรวจสอบไฟ",
   "The device did not confirm the live DPI change.": "อุปกรณ์ไม่ได้ยืนยันการเปลี่ยน DPI แบบเรียลไทม์",
   "The device did not confirm the profile switch": "อุปกรณ์ไม่ได้ยืนยันการสลับโปรไฟล์",
   "The device did not identify a single keyboard lighting zone.": "ไม่สามารถระบุโซนแสงไฟแป้นพิมพ์เพียงโซนเดียวจากข้อมูลอุปกรณ์ได้",

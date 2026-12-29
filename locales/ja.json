@@ -8652,6 +8652,7 @@
   "The device at this address has changed. Add it again.": "このアドレスのデバイスが変わりました。もう一度追加してください。",
   "The device changed after review. Read the profiles again.": "確認後にデバイスが変わりました。プロファイルを再度読み取ってください。",
   "The device connection changed. Review the setting again.": "デバイスの接続が変わりました。設定をもう一度確認してください。",
+  "The device did not answer the lighting check": "ライティングの確認中にデバイスから応答がありませんでした",
   "The device did not confirm the live DPI change.": "デバイスからリアルタイムの DPI 変更の確認応答がありません。",
   "The device did not confirm the profile switch": "デバイスからプロファイルの切り替えの確認応答がありません",
   "The device did not identify a single keyboard lighting zone.": "デバイスの情報からキーボードのライティングゾーンを 1 つに特定できませんでした。",

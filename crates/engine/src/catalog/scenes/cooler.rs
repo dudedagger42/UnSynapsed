@@ -155,7 +155,7 @@ impl Cooler {
         self.lights.relinquish();
     }
 }
-fn render(program: &Program, now: Duration, peak: f32) -> Result<[u8; 162]> {
+pub(super) fn render(program: &Program, now: Duration, peak: f32) -> Result<[u8; 162]> {
     let map = layout::find(PID, 0).context("Missing cooler light map")?;
     let mut frame = [0; 162];
     for c in &map.cells {

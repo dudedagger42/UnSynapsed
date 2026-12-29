@@ -8652,6 +8652,7 @@
   "The device at this address has changed. Add it again.": "이 주소의 장치가 변경되었습니다. 다시 추가하세요.",
   "The device changed after review. Read the profiles again.": "검토 후 장치가 변경되었습니다. 프로필을 다시 읽으세요.",
   "The device connection changed. Review the setting again.": "장치 연결이 변경되었습니다. 설정을 다시 확인하세요.",
+  "The device did not answer the lighting check": "조명 확인 중 장치가 응답하지 않았습니다",
   "The device did not confirm the live DPI change.": "장치가 실시간 DPI 변경을 확인하지 않았습니다.",
   "The device did not confirm the profile switch": "장치가 프로필 전환을 확인하지 않았습니다",
   "The device did not identify a single keyboard lighting zone.": "장치 정보로 키보드 조명 영역을 하나로 특정할 수 없습니다.",

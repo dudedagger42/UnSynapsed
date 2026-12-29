@@ -886,17 +886,22 @@ fn connected(target: Output, id: u8, frames: bool) -> Maps {
 #[test]
 fn the_canvas_shows_what_the_device_shows_for_every_effect() {
     // A Blade 16, the first Firefly, a Huntsman Elite and a BlackWidow V4
-    // Tenkeyless on its receiver take single lights. The others only zones.
-    for (pid, model, id, frames) in [
-        (0x029f, 0x029f, 1, true),
-        (0x0c00, 0x0c00, 0, true),
-        (0x0226, 0x0226, 1, true),
-        (0x02d5, 0x02d7, 1, true),
-        (0x026c, 0x026c, 1, false),
-        (0x02b7, 0x02b7, 1, false),
+    // Tenkeyless on its receiver take single lights, like a Basilisk V3 Pro,
+    // the Hanbo cooler and Nommo speakers. The others only zones.
+    for (pid, model, id, frames, ids) in [
+        (0x029f, 0x029f, 1, true, &[5][..]),
+        (0x0c00, 0x0c00, 0, true, &[5][..]),
+        (0x0226, 0x0226, 1, true, &[5][..]),
+        (0x02d5, 0x02d7, 1, true, &[5][..]),
+        (0x00ab, 0x00aa, 0, true, &[1, 4, 10][..]),
+        (0x0f35, 0x0f35, 0, true, &[4, 129, 130][..]),
+        (0x055a, 0x055a, 0, true, &[16, 17][..]),
+        (0x055c, 0x055c, 0, true, &[16, 17][..]),
+        (0x026c, 0x026c, 1, false, &[5][..]),
+        (0x02b7, 0x02b7, 1, false, &[5][..]),
     ] {
         let target = Output::Product(model);
-        let zones = Zones::from([(target, vec![(5, "Backlight")])]);
+        let zones = Zones::from([(target, ids.iter().map(|&id| (id, "Zone")).collect())]);
         let maps = connected(target, id, frames);
         for kind in [
             Kind::Static,
@@ -922,11 +927,12 @@ fn the_canvas_shows_what_the_device_shows_for_every_effect() {
                     .visible()
                     .map(|c| (c.id, board.color(&t, c, ms, None, None).unwrap()))
                     .collect();
-                let played = scenes::simulated_colors(pid, (id, frames), &[5], &t, ms).unwrap();
+                let played = scenes::simulated_colors(pid, (id, frames), ids, &t, ms).unwrap();
                 assert_eq!(shown, played, "{pid:04X} {kind:?} at {ms} ms");
                 let colors: BTreeSet<_> = shown.values().collect();
                 if kind == Kind::Wave {
-                    assert_eq!(colors.len() > 8, frames, "{pid:04X} at {ms} ms");
+                    let some = (shown.len() / 2).min(8);
+                    assert_eq!(colors.len() > some, frames, "{pid:04X} at {ms} ms");
                 } else if !kind.varies_by_position() {
                     assert_eq!(colors.len(), 1, "{pid:04X} {kind:?} at {ms} ms");
                 }

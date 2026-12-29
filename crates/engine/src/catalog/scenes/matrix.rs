@@ -101,6 +101,27 @@ pub(super) fn probe(l: &mut Link, zones: &BTreeMap<u8, Region>) -> Option<Map> {
     Some(Map { id, frames, ports })
 }
 
+/// Is this still the lighting the stream was opened for? A reply that got lost
+/// says nothing about other controllers.
+fn check_layout(l: &mut Link, zones: &BTreeMap<u8, Zone>, expected: Map) -> Result<()> {
+    let regions = zones.iter().map(|(&id, z)| (id, z.region)).collect();
+    let observed = probe(l, &regions);
+    if frame_debug(l.pid) && observed.as_ref() != Some(&expected) {
+        eprintln!(
+            "[FRAME {:04X}] layout check FAILED observed={observed:?} expected={expected:?}",
+            l.pid
+        );
+    }
+    ensure!(
+        observed.as_ref().is_some_and(|now| {
+            now.id != expected.id || now.frames != Err(FrameIssue::Unverified)
+        }),
+        "The device did not answer the lighting check"
+    );
+    ensure!(observed == Some(expected), "Lighting layout changed");
+    Ok(())
+}
+
 fn verify(
     l: &mut Link,
     tx: u8,
@@ -521,12 +542,7 @@ impl Stream {
         if let Some(image) = staged {
             legacy_matrix::stage(l, self.tx, image)?;
         }
-        let length = if legacy_matrix::find(l.pid).is_some() {
-            12
-        } else {
-            6
-        };
-        let ack = l.request(self.tx, 15, 2, length, &[0, 0, 8]);
+        let ack = self.request_custom(l);
         if zones.values().any(|z| z.region.shared_argb) {
             return confirm_shared_argb_activation(l, zones, ack);
         }
@@ -553,6 +569,35 @@ impl Stream {
             ack?;
         }
         Ok(())
+    }
+    fn request_custom(&self, l: &mut Link) -> Result<Vec<u8>> {
+        let length = if legacy_matrix::find(l.pid).is_some() {
+            12
+        } else {
+            6
+        };
+        l.request(self.tx, 15, 2, length, &[0, 0, 8])
+    }
+    /// Show the next staged picture between two full checks. Repeating the mode
+    /// could take the lighting back from another controller, so look first.
+    fn show_staged(&self, l: &mut Link, zones: &BTreeMap<u8, Zone>, image: &[u8]) -> Result<()> {
+        for (id, z) in zones {
+            ensure!(
+                z.region.color().read_at(l, 0)? == CUSTOM,
+                "Zone {id} changed in another controller"
+            );
+        }
+        legacy_matrix::stage(l, self.tx, image)?;
+        self.request_custom(l)?;
+        Ok(())
+    }
+    /// The map this stream was opened for.
+    fn expected(&self) -> Map {
+        Map {
+            id: self.id,
+            frames: Ok(()),
+            ports: self.ports.as_ref().map(|(p, _)| *p),
+        }
     }
     /// Stop and join before a local control write, game takeover or rollback.
     /// A failed sender does not prevent guarded restoration of the old mode.
@@ -628,16 +673,7 @@ impl Stream {
             // while interface-0 reads complete. Renew only after checking
             // every previously required ownership/layout/brightness field.
             let result = (|| {
-                let regions = zones.iter().map(|(&id, z)| (id, z.region)).collect();
-                ensure!(
-                    probe(l, &regions)
-                        == Some(Map {
-                            id: self.id,
-                            frames: Ok(()),
-                            ports: self.ports.as_ref().map(|(p, _)| *p),
-                        }),
-                    "Lighting layout changed"
-                );
+                check_layout(l, zones, self.expected())?;
                 verify_shared_argb_current(l, zones)?;
                 self.fast
                     .as_mut()
@@ -679,25 +715,17 @@ impl Stream {
         self.stop_fast();
         let staged = legacy_matrix::staged(l.pid).map(|_| image.as_slice());
         let refresh = full
-            || (staged.is_some() && self.last != image)
             || self
                 .refresh
                 .is_none_or(|t| t.elapsed() >= Duration::from_secs(1));
         if refresh {
-            let regions = zones.iter().map(|(&id, z)| (id, z.region)).collect();
-            let observed = probe(l, &regions);
-            let expected = Some(Map {
-                id: self.id,
-                frames: Ok(()),
-                ports: self.ports.as_ref().map(|(p, _)| *p),
-            });
-            if frame_debug(l.pid) && observed != expected {
-                eprintln!(
-                    "[FRAME {:04X}] layout check FAILED observed={observed:?} expected={expected:?}",
-                    l.pid
-                );
-            }
-            ensure!(observed == expected, "Lighting layout changed");
+            check_layout(l, zones, self.expected())?;
+        }
+        if let Some(image) = staged
+            && !refresh
+            && self.last != image
+        {
+            self.show_staged(l, zones, image)?;
         }
         if staged.is_none() || refresh {
             self.activate(l, key, zones, staged)?;
@@ -743,8 +771,8 @@ impl Stream {
             }
         }
         if staged.is_some() {
+            self.last = image;
             if refresh {
-                self.last = image;
                 self.refresh = Some(Instant::now());
             }
             return Ok(());

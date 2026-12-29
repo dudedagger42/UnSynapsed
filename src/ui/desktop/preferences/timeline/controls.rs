@@ -614,6 +614,9 @@ impl App {
             Vec::new()
         };
         let leaving = self.uncovered_outputs(&state.draft);
+        if !targets.is_empty() {
+            self.desk.prefs.studio.animate();
+        }
         // Without a device to light, a later connection must not start this.
         self.play_draft(targets, leaving, true);
     }

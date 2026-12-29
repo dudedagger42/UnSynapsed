@@ -8652,6 +8652,7 @@
   "The device at this address has changed. Add it again.": "Bu adresteki cihaz değişti. Yeniden ekleyin.",
   "The device changed after review. Read the profiles again.": "İncelemeden sonra cihaz değişti. Profilleri yeniden okuyun.",
   "The device connection changed. Review the setting again.": "Cihaz bağlantısı değişti. Ayarı yeniden inceleyin.",
+  "The device did not answer the lighting check": "Aygıt aydınlatma denetimine yanıt vermedi",
   "The device did not confirm the live DPI change.": "Cihaz anlık DPI değişikliğini doğrulamadı.",
   "The device did not confirm the profile switch": "Cihaz profil geçişini doğrulamadı",
   "The device did not identify a single keyboard lighting zone.": "Cihaz tek bir klavye aydınlatma bölgesi belirtmedi.",

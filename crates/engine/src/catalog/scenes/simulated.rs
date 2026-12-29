@@ -35,8 +35,12 @@ pub fn colors(
     bright.level = 100;
     let program = Program::Layers(bright);
     ensure!(panel.supports(&program), "Unsupported scene");
-    let image = if keeps_colors(pid) {
-        let now = Duration::from_millis(ms.into());
+    let now = Duration::from_millis(ms.into());
+    let image = if pid == hanbo::PID {
+        Some(cooler::render(&program, now, 0.)?.to_vec())
+    } else if nommo::supported(pid) {
+        Some(nommo::render(pid, &program, now, 0., 100)?.to_vec())
+    } else if keeps_colors(pid) {
         Some(unread::Stream::new(&panel)?.render(&program, now, 0., 100)?)
     } else {
         matrix::Stream::create(&panel, &program)?

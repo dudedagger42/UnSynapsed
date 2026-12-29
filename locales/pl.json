@@ -8652,6 +8652,7 @@
   "The device at this address has changed. Add it again.": "Urządzenie pod tym adresem się zmieniło. Dodaj je ponownie.",
   "The device changed after review. Read the profiles again.": "Urządzenie się zmieniło od czasu sprawdzenia. Odczytaj profile ponownie.",
   "The device connection changed. Review the setting again.": "Zmieniono połączenie z urządzeniem. Sprawdź ponownie ustawienie.",
+  "The device did not answer the lighting check": "Urządzenie nie odpowiedziało podczas sprawdzania podświetlenia",
   "The device did not confirm the live DPI change.": "Urządzenie nie potwierdziło zmiany bieżącej wartości DPI.",
   "The device did not confirm the profile switch": "Urządzenie nie potwierdziło przełączenia profilu",
   "The device did not identify a single keyboard lighting zone.": "Urządzenie nie wskazało jednoznacznie jednej strefy podświetlenia klawiatury.",

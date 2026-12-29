@@ -21,9 +21,12 @@ pub(super) struct State {
     lose_ack: bool,
     pub(super) fail_lighting: Option<(u8, u8)>,
     pub(super) writes: Vec<Vec<u8>>,
+    /// The mouse shows its firmware Wave until something is written.
+    wave: bool,
+    lights: Rc<RefCell<Link>>,
 }
 struct Device {
-    lights: Link,
+    pid: u16,
     state: Rc<RefCell<State>>,
     request: [u8; 90],
 }
@@ -41,7 +44,7 @@ impl Transport for Device {
             *remaining -= 1;
             ensure!(*remaining != 0, "Simulated interrupted lighting report");
         }
-        let tx = match self.lights.pid {
+        let tx = match self.pid {
             0x290 | 0x296 | 0x2d5 => 0x80,
             0xa4 => 0xff,
             0xa7 | 0xab => 0x1f,
@@ -54,9 +57,9 @@ impl Transport for Device {
             }
             (5, 0x84 | 0x88) => assert_eq!(b[1], tx),
             (0, 0x86) | (15, _) => {
-                let lighting_tx = if self.lights.pid == 0x21e {
+                let lighting_tx = if self.pid == 0x21e {
                     0x3f
-                } else if self.lights.pid == 0x226 && b[5..11] == [12, 15, 2, 0, 0, 8] {
+                } else if self.pid == 0x226 && b[5..11] == [12, 15, 2, 0, 0, 8] {
                     // The report that shows its rows has its own ID.
                     0xff
                 } else {
@@ -65,7 +68,11 @@ impl Transport for Device {
                 assert_eq!(b[1], lighting_tx);
                 // Row transfers are write-only, unlike quick effects.
                 if b[7] != 3 {
-                    self.lights.io.send(b)?;
+                    let s = self.state.borrow();
+                    // The simulated zones know nothing about all of them at once.
+                    if !(s.wave && b[7] == 2 && b[9] == 0) {
+                        s.lights.borrow_mut().io.send(b)?;
+                    }
                 }
                 if b[7] < 128 {
                     assert_eq!(b[8], 0);
@@ -85,7 +92,7 @@ impl Transport for Device {
     fn recv(&mut self) -> Result<[u8; 90]> {
         let mut b = self.request;
         let s = self.state.borrow();
-        let zone = match (self.lights.pid, b[7]) {
+        let zone = match (self.pid, b[7]) {
             (0xa4, _) => 10,
             // Three zones, each asked for by number.
             (0xab, 0x81) => b[8],
@@ -104,6 +111,17 @@ impl Transport for Device {
             }
             (0, 0x86) => vec![s.edition, s.variant, 0],
             (15, 0x80) => s.regions.clone(),
+            (15, 2) if s.wave && b[9] == 0 => b[8..8 + usize::from(b[5])].to_vec(),
+            (15, 0x81) if s.wave => vec![zone, 0, 1, 2, 3, 5, 8],
+            (15, 0x82)
+                if s.wave
+                    && s.writes
+                        .iter()
+                        .rfind(|w| w[1] == 2 && (w[3] == 0 || w[3] == zone))
+                        .is_none_or(|w| w.starts_with(&[15, 2, 0, 0, 4])) =>
+            {
+                vec![0, zone, 4, 1, 40, 0]
+            }
             (15, 0x81) if !s.frames => vec![zone, 0, 1, 3, 5],
             (15, 0x81) => vec![zone, 0, 1, 3, 5, 8],
             (15, 0x82)
@@ -111,29 +129,29 @@ impl Transport for Device {
                     .iter()
                     .rev()
                     // The mouse restores its zones one at a time.
-                    .find(|w| w[1] == 2 && (self.lights.pid != 0xab || w[3] == 0 || w[3] == zone))
+                    .find(|w| w[1] == 2 && (self.pid != 0xab || w[3] == 0 || w[3] == zone))
                     .is_some_and(|w| w.starts_with(&[15, 2, 0, 0, 8])) =>
             {
                 s.custom_echo.clone().unwrap_or_else(|| {
-                    if self.lights.pid == 0x022b {
+                    if self.pid == 0x022b {
                         vec![0, 5, 8]
                     } else {
                         vec![0, zone, 8, 0, 0, 0]
                     }
                 })
             }
-            (15, 0x82) if self.lights.pid == 0xab && !s.writes.iter().any(|v| v[1] == 2) => {
+            (15, 0x82) if self.pid == 0xab && !s.writes.iter().any(|v| v[1] == 2) => {
                 vec![0, zone, 1, 0, 0, 1, 0, 255, 0]
             }
             // BlackWidow V4 Pro startup reports, through the first edit of
             // each register. Subsequent reads go back to the mock device.
-            (15, 0x82) if self.lights.pid == 0x028d && !s.writes.iter().any(|v| v[1] == 2) => {
+            (15, 0x82) if self.pid == 0x028d && !s.writes.iter().any(|v| v[1] == 2) => {
                 vec![0, 5, 3, 0, 0, 1, 255, 0, 0]
             }
-            (15, 0x84) if self.lights.pid == 0x028d && !s.writes.iter().any(|v| v[1] == 4) => {
+            (15, 0x84) if self.pid == 0x028d && !s.writes.iter().any(|v| v[1] == 4) => {
                 vec![0, 5, 102]
             }
-            _ => return self.lights.io.recv(),
+            _ => return s.lights.borrow_mut().io.recv(),
         };
         b[0] = if s.reject_default_name && b[6..11] == [5, 0x88, 1, 0, 0] {
             3
@@ -162,13 +180,19 @@ pub(super) fn device(pid: u16, mode: &[u8]) -> (Link, Rc<RefCell<State>>) {
         lose_ack: false,
         fail_lighting: None,
         writes: Vec::new(),
+        wave: false,
+        lights: Rc::new(RefCell::new(fake(pid))),
     }));
+    (reopen(pid, &state), state)
+}
+/// Another handle for the same device.
+fn reopen(pid: u16, state: &Rc<RefCell<State>>) -> Link {
     let io = Box::new(Device {
-        lights: fake(pid),
+        pid,
         state: state.clone(),
         request: [0; 90],
     });
-    (Link { pid, io }, state)
+    Link { pid, io }
 }
 
 fn deathstalker(mode: &[u8]) -> Result<(Player, Rc<RefCell<State>>)> {
@@ -1532,37 +1556,51 @@ fn invalid_mode_and_stale_slot_or_identity_block_live_writes() -> Result<()> {
     Ok(())
 }
 
-/// One effect on a whole keyboard, with no lights selected.
-fn whole_keyboard(
-    pid: u16,
-    [rows, cols]: [u8; 2],
-    frames: bool,
-    kind: Kind,
-) -> Result<(Player, Rc<RefCell<State>>)> {
+/// One effect on everything, with no lights selected.
+fn everything(kind: Kind) -> Program {
     use crate::studio::{Layer, Timeline};
-    let (mut link, state) = device(pid, &[3]);
-    state.borrow_mut().regions = vec![5, 1, 3, rows, cols];
-    state.borrow_mut().frames = frames;
-    let routes = radio::Routes::new();
-    let panel = Panel::capture(&mut link, &routes)?.0;
-    assert_eq!(panel.lighting_map(), Some((1, frames)), "{pid:04X}");
     let mut layer = Layer::new(kind, 4000);
     layer.angle = 330;
-    let program = Program::Layers(Timeline {
+    Program::Layers(Timeline {
         layers: vec![layer],
         ..Default::default()
-    });
-    assert!(panel.supports(&program), "{pid:04X} {kind:?}");
+    })
+}
+fn replace(link: Link, panel: &Panel, program: Program, prior: Option<&Player>) -> Result<Player> {
     let group = Group {
         pid: 0,
         slot: 0,
-        token: 1,
+        token: if prior.is_none() { 1 } else { 2 },
         targets: Default::default(),
         panels: Default::default(),
         replacing: Default::default(),
         start: Instant::now(),
     };
-    let mut player = Player::prepare(link, &routes, &panel, &group, program, None)?;
+    Player::prepare(link, &radio::Routes::new(), panel, &group, program, prior)
+}
+const BASILISK: u16 = 0x00ab;
+fn basilisk(wave: bool) -> (Link, Rc<RefCell<State>>) {
+    let (link, state) = device(BASILISK, &[0, 0]);
+    state.borrow_mut().regions = vec![1, 0, 3, 0, 0, 4, 0, 3, 0, 0, 10, 0, 3, 0, 0];
+    state.borrow_mut().wave = wave;
+    (link, state)
+}
+fn whole_device(pid: u16, frames: bool, kind: Kind) -> Result<(Player, Rc<RefCell<State>>)> {
+    let (mut link, state) = if pid == BASILISK {
+        basilisk(false)
+    } else {
+        let (link, state) = device(pid, &[3]);
+        let rows = if pid == 0x0226 { [12, 23] } else { [6, 22] };
+        state.borrow_mut().regions = vec![5, 1, 3, rows[0], rows[1]];
+        (link, state)
+    };
+    state.borrow_mut().frames = frames;
+    let panel = Panel::capture(&mut link, &radio::Routes::new())?.0;
+    let id = u8::from(pid != BASILISK);
+    assert_eq!(panel.lighting_map(), Some((id, frames)), "{pid:04X}");
+    let program = everything(kind);
+    assert!(panel.supports(&program), "{pid:04X} {kind:?}");
+    let mut player = replace(link, &panel, program, None)?;
     player.start -= Duration::from_millis(700);
     Ok((player, state))
 }
@@ -1574,20 +1612,22 @@ fn played(player: &mut Player, frames: bool) -> Result<Vec<BTreeMap<u16, [u8; 3]
     let Program::Layers(t) = &player.program else {
         unreachable!()
     };
+    let pid = player.link.pid;
+    let (id, zones): (_, &[u8]) = if pid == BASILISK {
+        (0, &[1, 4, 10])
+    } else {
+        (1, &[5])
+    };
     (from..=to)
-        .map(|ms| simulated_colors(player.link.pid, (1, frames), &[5], t, ms))
+        .map(|ms| simulated_colors(pid, (id, frames), zones, t, ms))
         .collect()
 }
 
 #[test]
 fn a_traveling_effect_on_everything_lights_every_key_and_restores() -> Result<()> {
-    for (pid, size) in [
-        (0x0226, [12, 23]),
-        (0x02d5, [6, 22]),
-        (0x02d7, [6, 22]),
-        (0x026c, [6, 22]),
-    ] {
-        let map = crate::studio::layout::find(PRODUCTS[&pid].model, 1).unwrap();
+    for pid in [0x0226, 0x02d5, 0x02d7, 0x026c, BASILISK] {
+        let id = u8::from(pid != BASILISK);
+        let map = crate::studio::layout::find(PRODUCTS[&pid].model, id).unwrap();
         for kind in [
             Kind::Wave,
             Kind::Wheel,
@@ -1596,7 +1636,7 @@ fn a_traveling_effect_on_everything_lights_every_key_and_restores() -> Result<()
             Kind::Fire,
             Kind::Tidal,
         ] {
-            let (mut player, state) = whole_keyboard(pid, size, true, kind)?;
+            let (mut player, state) = whole_device(pid, true, kind)?;
             let expected = played(&mut player, true)?;
             let sent: BTreeMap<_, _> = {
                 let writes = &state.borrow().writes;
@@ -1613,8 +1653,14 @@ fn a_traveling_effect_on_everything_lights_every_key_and_restores() -> Result<()
             assert!(expected.contains(&sent), "{pid:04X} {kind:?}");
             player.restore()?;
             let writes = &state.borrow().writes;
-            let effect = writes.iter().rfind(|w| w[1] == 2).unwrap();
-            assert_eq!(effect, &[15, 2, 0, 5, 1, 0, 0, 1, 0, 255, 0]);
+            let zones: &[u8] = if pid == BASILISK { &[1, 4, 10] } else { &[5] };
+            for &zone in zones {
+                let effect = writes
+                    .iter()
+                    .rfind(|w| w[1] == 2 && (w[3] == 0 || w[3] == zone))
+                    .unwrap();
+                assert_eq!(effect, &[15, 2, 0, zone, 1, 0, 0, 1, 0, 255, 0]);
+            }
         }
     }
     Ok(())
@@ -1631,7 +1677,7 @@ fn one_color_and_zone_only_keyboards_keep_the_native_route() -> Result<()> {
         (false, Kind::Wave),
         (false, Kind::Fire),
     ] {
-        let (mut player, state) = whole_keyboard(0x026c, [6, 22], frames, kind)?;
+        let (mut player, state) = whole_device(0x026c, frames, kind)?;
         assert!(player.stream.is_none());
         let expected = played(&mut player, frames)?;
         let writes = &state.borrow().writes;
@@ -1645,6 +1691,103 @@ fn one_color_and_zone_only_keyboards_keep_the_native_route() -> Result<()> {
                 .any(|e| e.values().all(|rgb| rgb[..] == *color)),
             "{kind:?} {color:?}"
         );
+    }
+    Ok(())
+}
+
+#[test]
+fn a_scene_that_leaves_a_zone_out_cannot_strand_the_firmware_wave() -> Result<()> {
+    const WAVE: [u8; 8] = [15, 2, 0, 0, 4, 1, 40, 0];
+    let (mut link, state) = basilisk(true);
+    let panel = Panel::capture(&mut link, &radio::Routes::new())?.0;
+    let mut wave = replace(link, &panel, everything(Kind::Wave), None)?;
+    wave.frame()?;
+    let Program::Layers(mut part) = everything(Kind::Wave) else {
+        unreachable!()
+    };
+    part.layers[0].mask = [4].into();
+    let part = Program::Layers(part);
+    assert!(panel.supports(&part));
+    let before = state.borrow().writes.len();
+    let refuse = |prior: &Player| {
+        let link = reopen(BASILISK, &state);
+        let error = replace(link, &panel, part.clone(), Some(prior))
+            .err()
+            .unwrap();
+        assert!(error.to_string().contains("Global Wave"), "{error:#}");
+    };
+    refuse(&wave);
+    assert_eq!(state.borrow().writes.len(), before);
+    // The previous scene still plays, and one color on every zone is fine.
+    wave.frame()?;
+    let link = reopen(BASILISK, &state);
+    let mut plain = replace(link, &panel, everything(Kind::Static), Some(&wave))?;
+    assert!(plain.stream.is_none());
+    wave.zones.retain(|id, _| !plain.zones.contains_key(id));
+    wave.restore()?;
+    plain.frame()?;
+    refuse(&plain);
+    plain.restore()?;
+    let effect = |state: &State| state.writes.iter().rfind(|w| w[1] == 2).cloned();
+    assert_eq!(effect(&state.borrow()).unwrap(), WAVE);
+    // Without the firmware Wave a scene may still use a single zone.
+    let (mut link, state) = basilisk(false);
+    let panel = Panel::capture(&mut link, &radio::Routes::new())?.0;
+    let mut wave = replace(link, &panel, everything(Kind::Wave), None)?;
+    wave.frame()?;
+    let link = reopen(BASILISK, &state);
+    let next = replace(link, &panel, part.clone(), Some(&wave))?;
+    assert!(next.zones.keys().eq([&4]));
+    Ok(())
+}
+
+#[test]
+fn a_lost_reply_is_no_takeover() -> Result<()> {
+    let target = Output::Product(0x026c);
+    for lost in [true, false] {
+        let (mut player, state) = whole_device(0x026c, true, Kind::Wave)?;
+        player.frame()?;
+        player.verified -= Duration::from_secs(1);
+        if lost {
+            state.borrow_mut().fail_lighting = Some((0x80, 1));
+        } else {
+            state.borrow_mut().edition = 3;
+        }
+        let mut bank = Bank::default();
+        bank.0.insert(target, player);
+        assert!(bank.tick().is_err());
+        assert_eq!(bank.take_lost().contains(&target), lost);
+    }
+    Ok(())
+}
+
+#[test]
+fn staged_keyboards_run_the_full_checks_once_a_second() -> Result<()> {
+    for pid in [0x021e, 0x025d, 0x025e] {
+        let (mut player, state) = whole_device(pid, true, Kind::Wave)?;
+        player.frame()?;
+        let next = |player: &mut Player| {
+            player.start -= Duration::from_millis(300);
+            state.borrow_mut().writes.clear();
+            player.frame()
+        };
+        // The layout isn't read again for the next picture.
+        state.borrow_mut().fail_lighting = Some((0x80, 1));
+        next(&mut player)?;
+        {
+            let writes = &state.borrow().writes;
+            assert_eq!(writes.len(), 7, "{pid:04X}");
+            assert!(writes[..6].iter().all(|w| w[1] == 3));
+            assert_eq!(writes[6], [15, 2, 0, 0, 8, 0, 0, 0]);
+        }
+        player.verified -= Duration::from_secs(1);
+        assert!(next(&mut player).is_err());
+        assert!(state.borrow().writes.is_empty());
+        // Another controller is noticed before the very next picture.
+        state.borrow_mut().custom_echo = Some(vec![0, 5, 1, 0, 0, 1, 10, 11, 12]);
+        let error = next(&mut player).unwrap_err();
+        assert!(crate::live_effects::displaced(&error), "{error:#}");
+        assert!(state.borrow().writes.is_empty());
     }
     Ok(())
 }

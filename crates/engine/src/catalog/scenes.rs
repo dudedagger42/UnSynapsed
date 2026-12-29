@@ -63,7 +63,7 @@ pub fn detail(model: u16, frames: bool) -> Detail {
     if !frames || strips::spec(model).is_some() {
         // ARGB ports need their LED counts and an explicit selection.
         Detail::Zones
-    } else if keeps_colors(model) || nommo::supported(model) {
+    } else if keeps_colors(model) || nommo::supported(model) || model == hanbo::PID {
         Detail::Lights
     } else {
         Detail::Either
@@ -1272,6 +1272,26 @@ impl Player {
                 "Global Wave needs a whole-device frame stream for restoration"
             );
         }
+        // The firmware Wave runs across all zones, and only all of them can go
+        // back to it. Keep the previous scene instead of splitting it up.
+        let splits_wave = fresh.zones.iter().any(|(&id, r)| {
+            let saved = prior
+                .and_then(|p| p.zones.get(&id))
+                .map(|z| z.saved.color)
+                .or_else(|| original.get(&id).map(|f| f.color));
+            saved.is_some_and(|color| {
+                !super::presets::supported(r.mask, color)
+                    && super::presets::supported(1 << 4, color)
+            }) && super::quick_lighting::global_wave_readback(&link, r.tx, id, r.mask)
+        }) && fresh.zones.keys().any(|&id| match &program {
+            Program::Catalog(profile) => !profile.uses(id),
+            Program::Layers(t) => stream.is_none() && !t.uses(id),
+            _ => false,
+        });
+        ensure!(
+            !splits_wave,
+            "Global Wave needs a whole-device frame stream for restoration"
+        );
         let shared_argb_ports = if fresh.zones.values().any(|r| r.shared_argb) {
             Some(
                 fresh
