@@ -26,6 +26,8 @@ pub(super) struct State {
     asleep: bool,
     /// It falls asleep at the interrupted report.
     dozes: bool,
+    /// It takes this write, but falls asleep before it can answer.
+    dozes_after: Option<u8>,
     lights: Rc<RefCell<Link>>,
 }
 struct Device {
@@ -95,6 +97,11 @@ impl Transport for Device {
                         "Dropped RGB row"
                     );
                     ensure!(!std::mem::take(&mut state.lose_ack), "Lost acknowledgment");
+                    if state.dozes_after == Some(b[7]) {
+                        state.dozes_after = None;
+                        state.asleep = true;
+                        bail!("No response");
+                    }
                 }
             }
             _ => panic!("Unexpected command {:?}", &b[6..8]),
@@ -195,6 +202,7 @@ pub(super) fn device(pid: u16, mode: &[u8]) -> (Link, Rc<RefCell<State>>) {
         wave: false,
         asleep: false,
         dozes: false,
+        dozes_after: None,
         lights: Rc::new(RefCell::new(fake(pid))),
     }));
     (reopen(pid, &state), state)
@@ -877,7 +885,8 @@ fn tkl_and_tartarus_confirm_custom_before_rows_and_restore_after_a_dropped_row()
         let (mut player, state) = keyboard_player(pid, rows, cols, key)?;
         state.borrow_mut().custom_echo = Some(vec![0, 5, 8, 1, 0, 0]);
         assert!(player.frame().is_err());
-        player.restore()?;
+        // Without a readable effect, nobody knows whose lighting this is.
+        assert!(player.restore().is_err());
         assert_eq!(state.borrow().writes, [vec![15, 2, 0, 0, 8, 0, 0, 0]]);
 
         let (mut player, state) = keyboard_player(pid, rows, cols, key)?;
@@ -1380,6 +1389,7 @@ fn huntsman_studio_uses_the_connected_edition_only_for_identical_led_maps() -> R
             region: panel.zones[&5],
             saved: original[&5],
             last: original[&5],
+            pending: None,
         };
         let mut zones = BTreeMap::from([(5, zone)]);
         let error = stream
@@ -1536,6 +1546,7 @@ fn invalid_mode_and_stale_slot_or_identity_block_live_writes() -> Result<()> {
         region: panel.zones[&5],
         saved: frames[&5],
         last: frames[&5],
+        pending: None,
     };
     // Even a valid short reply cannot replace the long reply captured
     // above. A fresh lighting session has to observe the same shape twice.
@@ -1870,10 +1881,9 @@ fn asleep(pid: u16, wave: bool, dozes: bool) -> Result<(Bank, Rc<RefCell<State>>
     assert_eq!(bank.take_lost(), [target(pid)].into());
     Ok((bank, state))
 }
-fn due(bank: &mut Bank) {
-    for owed in bank.4.values_mut() {
-        owed.next = Instant::now();
-    }
+/// The next try, without waiting for it.
+fn retry(bank: &mut Bank) {
+    bank.retry_owed(Instant::now() + owed::LONGEST);
 }
 
 #[test]
@@ -1889,15 +1899,13 @@ fn a_mouse_that_slept_through_the_restore_gets_its_lighting_back() -> Result<()>
             let (mut bank, state) = asleep(pid, wave, dozes)?;
             state.borrow_mut().paired = paired;
             let written = state.borrow().writes.len();
-            due(&mut bank);
-            bank.tick()?;
+            retry(&mut bank);
             assert!(bank.owes_lighting(), "still asleep");
             state.borrow_mut().asleep = false;
             bank.tick()?;
             assert!(bank.owes_lighting(), "not on every frame");
             assert_eq!(state.borrow().writes.len(), written);
-            due(&mut bank);
-            bank.tick()?;
+            bank.retry_owed(Instant::now() + 2 * owed::LONGEST);
             assert!(!bank.owes_lighting());
             for zone in [1, 4, 10] {
                 let effect = last_effect(&state, zone);
@@ -1940,8 +1948,7 @@ fn owed_lighting_never_replaces_what_somebody_else_chose() -> Result<()> {
         state.borrow_mut().asleep = false;
         change(&mut bank, &state)?;
         let written = state.borrow().writes.len();
-        due(&mut bank);
-        bank.tick()?;
+        retry(&mut bank);
         assert!(!bank.owes_lighting());
         assert_eq!(state.borrow().writes.len(), written);
     }
@@ -1986,6 +1993,109 @@ fn a_new_scene_inherits_the_lighting_that_is_owed() -> Result<()> {
             );
         }
     }
+    Ok(())
+}
+
+#[test]
+fn a_mouse_that_dozes_off_while_a_scene_starts_gets_its_lighting_back() -> Result<()> {
+    let routes = radio::Routes::new();
+    for (pid, wave) in [(WIRED, false), (WIRED, true), (BASILISK, true)] {
+        let (mut link, state) = basilisk(pid, wave);
+        let panel = Panel::capture(&mut link, &routes)?.0;
+        let player = replace(link, &panel, everything(Kind::Wave), None)?;
+        state.borrow_mut().dozes_after = Some(2);
+        let mut bank = Bank::default();
+        bank.0.insert(target(pid), player);
+        assert!(bank.tick().is_err());
+        assert!(state.borrow().asleep && bank.owes_lighting());
+        assert_eq!(last_effect(&state, 4)[..5], [15, 2, 0, 0, 8]);
+        assert_eq!(bank.take_lost(), [target(pid)].into(), "no takeover");
+        // Awake again, its page opens even though it still shows our mode.
+        state.borrow_mut().asleep = false;
+        bank.probe(pid, &routes)?;
+        bank.tick()?;
+        assert!(!bank.owes_lighting());
+        for zone in [1, 4, 10] {
+            let effect = last_effect(&state, zone);
+            if wave {
+                assert_eq!(effect, WAVE);
+            } else {
+                assert_eq!(effect, [15, 2, 0, zone, 1, 0, 0, 1, 0, 255, 0]);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn an_unconfirmed_write_of_our_own_is_no_other_controller() -> Result<()> {
+    let out = target(0x295);
+    // The color and then the brightness of the first frame.
+    for op in [2, 4] {
+        for taken in [false, true] {
+            let (player, state) = deathstalker(&[0, 1])?;
+            state.borrow_mut().dozes_after = Some(op);
+            let mut bank = Bank::default();
+            bank.0.insert(out, player);
+            assert!(bank.tick().is_err());
+            assert!(state.borrow().asleep && bank.owes_lighting());
+            assert_eq!(bank.take_lost(), [out].into(), "no takeover");
+            state.borrow_mut().asleep = false;
+            if taken {
+                let mut other = reopen(0x295, &state);
+                other.request(0x1f, 15, 2, 9, &[0, 5, 1, 0, 0, 1, 9, 8, 7])?;
+            }
+            let written = state.borrow().writes.len();
+            retry(&mut bank);
+            assert!(!bank.owes_lighting());
+            let writes = &state.borrow().writes[written..];
+            if taken {
+                assert!(writes.is_empty());
+                continue;
+            }
+            assert_eq!(writes[0], [15, 2, 0, 5, 1, 0, 0, 1, 0, 255, 0]);
+            let level = [15, 4, 0, 5, 127];
+            assert!(writes[1..].iter().eq((op == 4).then_some(&level.to_vec())));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn owed_lighting_waits_for_the_user_after_half_an_hour() -> Result<()> {
+    let (mut bank, state) = asleep(WIRED, false, false)?;
+    state.borrow_mut().asleep = false;
+    let written = state.borrow().writes.len();
+    let late = Instant::now() + owed::TIMEOUT + Duration::from_secs(1);
+    bank.retry_owed(late);
+    assert!(bank.owes_lighting());
+    assert_eq!(state.borrow().writes.len(), written);
+    // Other lighting from the user starts from what the mouse had before.
+    bank.stop(None, None, Some(WIRED))?;
+    assert!(!bank.owes_lighting());
+    assert_eq!(last_effect(&state, 4)[4], 1);
+    Ok(())
+}
+
+#[test]
+fn a_paired_mouse_never_loses_its_firmware_wave_to_a_scene() -> Result<()> {
+    let routes = radio::Routes::new();
+    let (mut link, state) = basilisk(BASILISK, true);
+    state.borrow_mut().paired = true;
+    let error = Panel::capture(&mut link, &routes).err().unwrap();
+    assert_eq!(error.to_string(), KEEPS_WAVE);
+    assert!(state.borrow().writes.is_empty());
+    // Nor does it when only the lighting from before the scene is a Wave.
+    let (mut link, state) = basilisk(BASILISK, true);
+    let panel = Panel::capture(&mut link, &routes)?.0;
+    let mut wave = replace(link, &panel, everything(Kind::Wave), None)?;
+    wave.frame()?;
+    let written = state.borrow().writes.len();
+    state.borrow_mut().paired = true;
+    let link = reopen(BASILISK, &state);
+    let next = replace(link, &panel, everything(Kind::Static), Some(&wave));
+    assert_eq!(next.err().unwrap().to_string(), KEEPS_WAVE);
+    assert_eq!(state.borrow().writes.len(), written);
     Ok(())
 }
 

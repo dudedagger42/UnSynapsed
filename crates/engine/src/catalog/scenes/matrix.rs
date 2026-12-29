@@ -279,6 +279,7 @@ pub(super) fn confirm_shared_argb_activation(
     }
     for z in zones.values_mut() {
         z.last.color = CUSTOM;
+        z.pending = None;
     }
     for z in zones.values() {
         ensure!(
@@ -559,20 +560,24 @@ impl Stream {
         if let Some(image) = staged {
             legacy_matrix::stage(l, self.tx, image)?;
         }
+        for z in zones.values_mut() {
+            z.pending = Some(Frame {
+                color: CUSTOM,
+                ..z.last
+            });
+        }
         let ack = self.request_custom(l);
         if zones.values().any(|z| z.region.shared_argb) {
             return confirm_shared_argb_activation(l, zones, ack);
         }
         let mut all = true;
         for z in zones.values_mut() {
-            if z.region.read(l).is_ok_and(|actual| {
-                actual
-                    == Frame {
-                        color: CUSTOM,
-                        ..z.last
-                    }
-            }) {
+            if z.region
+                .read(l)
+                .is_ok_and(|actual| z.pending == Some(actual))
+            {
                 z.last.color = CUSTOM;
+                z.pending = None;
             } else {
                 all = false
             }
