@@ -8,8 +8,10 @@ use serde::{
 };
 use std::{collections::HashSet, sync::LazyLock};
 
-pub const TAG: &str = "v0.6.0";
-const BUNDLED: &[u8] = include_bytes!("../../assets/changelog/v0.6.0.json");
+// This fork numbers its builds after the upstream version it contains: 0.6.100,
+// 0.6.101 and so on for 0.6.0. Its own notes are always in the same file.
+pub const TAG: &str = concat!("v", env!("CARGO_PKG_VERSION"));
+const BUNDLED: &[u8] = include_bytes!("../../assets/changelog/ours.json");
 const MAX_BYTES: usize = 256 * 1024;
 const MAX_PREVIEW: usize = 32 * 1024;
 
@@ -422,6 +424,10 @@ mod tests {
                 "v0.5.0",
                 include_bytes!("../../assets/changelog/v0.5.0.json").as_slice(),
             ),
+            (
+                "v0.6.0",
+                include_bytes!("../../assets/changelog/v0.6.0.json").as_slice(),
+            ),
         ] {
             let doc = Document::parse(previous, tag).unwrap();
             assert!(bundled(previous, super::super::CURRENT).is_none());
@@ -432,7 +438,7 @@ mod tests {
         let url = release_url(TAG).unwrap();
         assert_eq!(
             url,
-            format!("https://github.com/remesis/UnSynapsed/releases/tag/{TAG}")
+            format!("https://github.com/dudedagger42/UnSynapsed/releases/tag/{TAG}")
         );
         assert!(crate::launcher::Launch::approve(&url, true).is_ok());
     }
@@ -582,7 +588,7 @@ mod tests {
             assert_eq!(note.body.as_deref(), Some("A\nB"));
             assert_eq!(
                 release_url(&note.tag).unwrap(),
-                format!("https://github.com/remesis/UnSynapsed/releases/tag/{tag}")
+                format!("https://github.com/dudedagger42/UnSynapsed/releases/tag/{tag}")
             );
         }
         for tag in [

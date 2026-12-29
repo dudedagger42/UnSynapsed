@@ -2003,7 +2003,7 @@ mod tests {
             click_label(frame, tr("View repository"));
             assert_eq!(
                 opened,
-                ["https://github.com/remesis/UnSynapsed"],
+                ["https://github.com/dudedagger42/UnSynapsed"],
                 "width={width} busy={busy}"
             );
             assert_eq!(updates.incoming.is_some(), busy);

@@ -4422,7 +4422,7 @@ dependencies = [
 
 [[package]]
 name = "unsynapsed"
-version = "0.6.0"
+version = "0.6.100"
 dependencies = [
  "anyhow",
  "arboard",
