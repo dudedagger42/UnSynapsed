@@ -8652,6 +8652,7 @@
   "The device at this address has changed. Add it again.": "此地址对应的设备已更改。请重新添加。",
   "The device changed after review. Read the profiles again.": "检查后设备已更改。请重新读取配置文件。",
   "The device connection changed. Review the setting again.": "设备连接已更改。请重新检查设置。",
+  "The device did not answer the lighting check": "检查灯光时设备未响应",
   "The device did not confirm the live DPI change.": "设备未确认实时 DPI 更改。",
   "The device did not confirm the profile switch": "设备未确认配置文件切换",
   "The device did not identify a single keyboard lighting zone.": "无法根据设备信息确定唯一的键盘灯光区域。",

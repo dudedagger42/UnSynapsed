@@ -150,7 +150,7 @@ pub(super) fn device_list(
             DeviceState::Live | DeviceState::Ready => (GREEN, None),
             DeviceState::Off => (SOFT, None),
             DeviceState::Checking => (SOFT, Some(tr("Checking…").to_owned())),
-            DeviceState::Blocked(why) => (AMBER, Some(notice(why))),
+            DeviceState::Blocked(why) | DeviceState::Refused(why) => (AMBER, Some(notice(why))),
             DeviceState::Unusable(why) => (SOFT, Some(tr(why).to_owned())),
         };
         let size = vec2(ui.available_width(), if note.is_some() { 38. } else { 26. });
@@ -190,7 +190,7 @@ pub(super) fn device_list(
         if hit.clicked() {
             out.device = Some((*output, ui.input(|i| i.modifiers)));
         }
-        failed |= matches!(state, DeviceState::Blocked(_));
+        failed |= matches!(state, DeviceState::Blocked(_) | DeviceState::Refused(_));
         hit.on_hover_ui(|ui| {
             ui.set_max_width(300.);
             ui.label(output_name(*output));
@@ -204,7 +204,7 @@ pub(super) fn device_list(
                 DeviceState::Checking => {
                     ui.label(tr("Reading what this device supports."));
                 }
-                DeviceState::Blocked(why) => {
+                DeviceState::Blocked(why) | DeviceState::Refused(why) => {
                     ui.label(notice(why));
                 }
                 DeviceState::Unusable(why) => {
@@ -265,6 +265,10 @@ impl Editor {
             Some(power) => (power.bar(ui, top, &mut asks), power.note(ui, top)),
             None => (top.right(), 0.),
         };
+        // The canvas moves with the devices, also next to the timeline.
+        if asks.applied {
+            self.animate();
+        }
         let title = top.with_max_x((edge - GAP).max(top.left() + 40.));
         let two_rows = title.width() < 720.;
         let auto = power.filter(|_| !Power::roomy(top)).map(|power| power.auto);
@@ -287,6 +291,12 @@ impl Editor {
         ui.advance_cursor_after_rect(all.with_max_y(bottom));
         let original = original.unwrap_or_else(|| self.draft.clone());
         (asks, original)
+    }
+    /// The devices play this scene now, so the canvas moves too.
+    pub(super) fn animate(&mut self) {
+        if self.animation.is_none() && moves(&self.draft) {
+            self.animation = Some((Instant::now(), self.position));
+        }
     }
     /// Undo, redo and brightness.
     fn edit_bar(&mut self, ui: &mut Ui) -> Timeline {
@@ -330,6 +340,23 @@ mod tests {
         t.layers = vec![Layer::new(Kind::Wave, 4000)];
         t.layers[0].visible = false;
         assert!(!moves(&t));
+    }
+
+    #[test]
+    fn the_canvas_starts_with_the_devices_and_keeps_its_place() {
+        let mut e = Editor {
+            position: 700,
+            ..Default::default()
+        };
+        e.draft.layers[0].change(Kind::Static);
+        e.animate();
+        assert!(e.animation.is_none());
+        e.draft.layers[0].change(Kind::Wave);
+        e.animate();
+        let started = e.animation;
+        assert!(started.is_some_and(|(_, at)| at == 700));
+        e.animate();
+        assert_eq!(e.animation, started);
     }
 
     #[test]

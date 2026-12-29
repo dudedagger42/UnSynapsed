@@ -184,6 +184,7 @@ fn legacy_visual_maps_stay_editable_without_offering_live_checks() {
             layout: map,
             pixels: true,
             zones: Vec::new(),
+            detail: Detail::Either,
         };
         board.set(layer, map.all());
         assert!(layer.pixels.is_some());
@@ -229,6 +230,7 @@ fn disconnected_zone_previews_keep_the_two_speaker_rings_and_the_dock_separate()
         layout: layout::find(0x0517, 0).unwrap(),
         pixels: false,
         zones: zones.clone(),
+        detail: Detail::Zones,
     };
     let mut editor = Editor::default();
     let mut right = Layer::new(Kind::Static, editor.draft.length);
@@ -300,6 +302,7 @@ fn simulated_audio_preview_uses_the_timeline_clock_for_keys_and_zones() {
         layout: map,
         pixels: true,
         zones: Vec::new(),
+        detail: Detail::Either,
     };
     let mut audio = Layer::new(Kind::Audio, editor.draft.length);
     audio.motion.palette = true;
@@ -335,6 +338,7 @@ fn simulated_audio_preview_uses_the_timeline_clock_for_keys_and_zones() {
         layout: layout::find(0x007e, 0).unwrap(),
         pixels: false,
         zones: labels.clone(),
+        detail: Detail::Zones,
     };
     let cell = board.layout.visible().next().unwrap();
     audio.target = Some(zone);
@@ -864,6 +868,143 @@ fn ambient_palette_entry_requests_the_live_editor_without_adding_a_capture_instr
     assert_eq!(e.draft, before);
 }
 
+fn connected(target: Output, id: u8, frames: bool) -> Maps {
+    Maps::from([(
+        target,
+        StudioMap {
+            id: Some(id),
+            frames: if frames {
+                Ok(())
+            } else {
+                Err(FrameIssue::NoCustomFrame)
+            },
+            ports: None,
+        },
+    )])
+}
+
+#[test]
+fn the_canvas_shows_what_the_device_shows_for_every_effect() {
+    // A Blade 16, the first Firefly, a Huntsman Elite and a BlackWidow V4
+    // Tenkeyless on its receiver take single lights, like a Basilisk V3 Pro,
+    // the Hanbo cooler and Nommo speakers. The others only zones.
+    for (pid, model, id, frames, ids) in [
+        (0x029f, 0x029f, 1, true, &[5][..]),
+        (0x0c00, 0x0c00, 0, true, &[5][..]),
+        (0x0226, 0x0226, 1, true, &[5][..]),
+        (0x02d5, 0x02d7, 1, true, &[5][..]),
+        (0x00ab, 0x00aa, 0, true, &[1, 4, 10][..]),
+        (0x0f35, 0x0f35, 0, true, &[4, 129, 130][..]),
+        (0x055a, 0x055a, 0, true, &[16, 17][..]),
+        (0x055c, 0x055c, 0, true, &[16, 17][..]),
+        (0x026c, 0x026c, 1, false, &[5][..]),
+        (0x02b7, 0x02b7, 1, false, &[5][..]),
+    ] {
+        let target = Output::Product(model);
+        let zones = Zones::from([(target, ids.iter().map(|&id| (id, "Zone")).collect())]);
+        let maps = connected(target, id, frames);
+        for kind in [
+            Kind::Static,
+            Kind::Breathing,
+            Kind::Spectrum,
+            Kind::Gradient,
+            Kind::Wave,
+            Kind::Wheel,
+            Kind::Ripple,
+            Kind::Starlight,
+            Kind::Fire,
+            Kind::Tidal,
+        ] {
+            let mut e = Editor::default();
+            e.draft.layers[0].change(kind);
+            e.draft.layers[0].angle = 330;
+            assert!(e.draft.matrix_layout().is_none());
+            let t = e.draft.selected(target);
+            let board = e.board_at(target, &zones, &maps).unwrap();
+            for ms in [0, 430, 1700] {
+                let shown: BTreeMap<_, _> = board
+                    .layout
+                    .visible()
+                    .map(|c| (c.id, board.color(&t, c, ms, None, None).unwrap()))
+                    .collect();
+                let played = scenes::simulated_colors(pid, (id, frames), ids, &t, ms).unwrap();
+                assert_eq!(shown, played, "{pid:04X} {kind:?} at {ms} ms");
+                let colors: BTreeSet<_> = shown.values().collect();
+                if kind == Kind::Wave {
+                    let some = (shown.len() / 2).min(8);
+                    assert_eq!(colors.len() > some, frames, "{pid:04X} at {ms} ms");
+                } else if !kind.varies_by_position() {
+                    assert_eq!(colors.len(), 1, "{pid:04X} {kind:?} at {ms} ms");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn zones_without_an_effect_keep_theirs_in_the_canvas_and_on_the_device() {
+    let target = Output::Product(0x0084);
+    let zones = Zones::from([(target, vec![(1, "Wheel"), (4, "Logo")])]);
+    for frames in [false, true] {
+        let maps = connected(target, 0, frames);
+        let mut e = Editor::default();
+        let l = &mut e.draft.layers[0];
+        l.change(Kind::Wave);
+        l.target = Some(target);
+        l.mask = [4].into();
+        let t = e.draft.selected(target);
+        let board = e.board_at(target, &zones, &maps).unwrap();
+        let played = scenes::simulated_colors(0x0084, (0, frames), &[1, 4], &t, 430).unwrap();
+        assert_eq!(played.len(), 1);
+        for c in board.layout.visible().filter(|c| c.region == 4) {
+            let shown = board.color(&t, c, 430, None, None);
+            assert_eq!(shown, played.get(&c.id).copied());
+        }
+    }
+}
+
+#[test]
+fn a_wave_on_everything_has_a_color_per_light_in_the_overview_and_offline() {
+    let ctx = Context::default();
+    let target = Output::Product(0x0226);
+    let zones = Zones::from([(target, vec![(5, "Backlight")])]);
+    let maps = connected(target, 1, true);
+    let mut e = Editor::default();
+    e.draft.layers[0].change(Kind::Wave);
+    let t = e.draft.clone();
+    let painted = |zones: &Zones, maps: &Maps, t: &Timeline| {
+        let mut canvas = Canvas::default();
+        let frame = crate::ui::offscreen_frame(&ctx, RawInput::default(), |ui| {
+            ui.set_width(450.);
+            canvas.overview(ui, t, zones, maps, (430, None));
+        });
+        let mut colors = Vec::new();
+        for s in &frame.shapes {
+            match &s.shape {
+                Shape::Mesh(m) => colors.extend(m.vertices.iter().map(|v| v.color)),
+                Shape::Rect(r) => colors.push(r.fill),
+                _ => {}
+            }
+        }
+        colors
+    };
+    let expected: Vec<_> = scenes::simulated_colors(0x0226, (1, true), &[5], &t, 430)
+        .unwrap()
+        .into_values()
+        .map(|rgb| swatch(rgb).gamma_multiply(t.level as f32 / 100.))
+        .collect();
+    let here = painted(&zones, &maps, &t);
+    assert!(expected.iter().all(|c| here.contains(c)));
+    // A design for the same keyboard while it isn't connected.
+    let mut design = t.clone();
+    design.layers[0].target = Some(target);
+    let away = painted(&Zones::new(), &Maps::new(), &design);
+    assert!(expected.iter().all(|c| away.contains(c)));
+    // Without verified frames the keyboard has one color, here as well.
+    let plain = painted(&zones, &connected(target, 1, false), &t);
+    assert!(!expected.iter().all(|c| plain.contains(c)));
+}
+
 #[test]
 fn room_overview_shows_zone_swatches_without_guessing_a_keyboard_layout() {
     let ctx = Context::default();
@@ -1141,6 +1282,7 @@ fn clear_is_distinct_from_a_real_zone_zero_in_the_editor_and_saved_scenes() {
         layout: layout::find(0x007e, 0).unwrap(),
         pixels: false,
         zones: zones.clone(),
+        detail: Detail::Zones,
     };
     let mut t = Editor::default().draft;
     let l = &mut t.layers[0];

@@ -1,7 +1,9 @@
 //! Editing is local to the draft. The device canvas never opens a transport.
 use super::*;
+use crate::catalog::scenes;
 #[cfg(test)]
 use crate::catalog::scenes::FrameIssue;
+use crate::studio::Detail;
 use crate::studio::layout::{self, Cell, GROUPS, Layout, Part, Selection};
 use crate::ui::studio::{StudioMap, frame_issue};
 use std::collections::BTreeSet;
@@ -289,6 +291,28 @@ fn zone(c: &Cell, z: &[(u8, &str)]) -> u8 {
     } else {
         z.first().map_or(0, |p| p.0)
     }
+}
+/// How finely this device takes the scene. A device that isn't here is drawn
+/// with every light it can have.
+fn detail(target: Output, map: &Layout, connected: Option<&StudioMap>, away: bool) -> Detail {
+    let frames = if matches!(target, Output::Mouse | Output::Dock) {
+        false
+    } else if away {
+        map.individual_lights()
+    } else {
+        connected.is_some_and(|m| m.id.is_some() && m.frames.is_ok())
+    };
+    scenes::detail(model(target), frames)
+}
+/// Effects that run from zone to zone count them like the player, which leaves
+/// zones without an effect alone.
+pub(super) fn zone_rank(target: Output, t: &Timeline, zones: &[(u8, &str)], zone: u8) -> usize {
+    let all = matches!(target, Output::Mouse | Output::Dock);
+    zones
+        .iter()
+        .filter(|(id, _)| all || t.uses(*id))
+        .position(|(id, _)| *id == zone)
+        .unwrap_or(0)
 }
 fn bucket(c: &Cell, map: &Layout) -> Set {
     let first = c.groups.trailing_zeros();
@@ -743,6 +767,7 @@ pub(super) struct Board<'a> {
     pub(super) layout: &'a Layout,
     pub(super) pixels: bool,
     pub(super) zones: Vec<(u8, &'static str)>,
+    pub(super) detail: Detail,
 }
 /// The share of a layer for one device. None for a layer that lights nothing,
 /// and for a whole device whose zones are not known.
@@ -930,16 +955,18 @@ impl Board<'_> {
         press: Option<crate::studio::Press>,
     ) -> Option<Rgb> {
         let z = zone(cell, &self.zones);
-        let rank = self.zones.iter().position(|(id, _)| *id == z).unwrap_or(0);
         let peak = preview_level(ms, t.length);
-        if t.reactive() {
+        if self.per_light(t) {
             t.pixel_with_press(ms, z, self.layout, cell, peak, press)
                 .ok()
-        } else if t.matrix_layout().is_some() || self.layout.preview_only() {
-            t.pixel(ms, z, self.layout, cell, peak).ok()
         } else {
+            let rank = zone_rank(self.target, t, &self.zones, z);
             t.sample(ms, z, rank, battery, peak).ok()
         }
+    }
+    /// The lights of a zone can have different colors.
+    fn per_light(&self, t: &Timeline) -> bool {
+        t.reactive() || t.per_light(self.detail, self.zones.iter().map(|z| z.0))
     }
 }
 /// What the canvas needs to draw for the active device, resolved without
@@ -954,6 +981,7 @@ pub(super) struct Snapshot<'a> {
     available: Vec<u8>,
     id: u8,
     items: Vec<(u8, &'static str)>,
+    away: bool,
 }
 pub(super) struct Ready<'a> {
     pub(super) id: u8,
@@ -988,7 +1016,13 @@ impl<'a> Snapshot<'a> {
             layout: ready.map,
             pixels,
             zones: self.items.clone(),
+            detail: self.detail(ready.map, offline),
         })
+    }
+    /// `offline` previews single lights although they couldn't be verified.
+    fn detail(&self, map: &Layout, offline: Option<Output>) -> Detail {
+        let away = self.away || offline == Some(self.target);
+        detail(self.target, map, self.connected, away)
     }
 }
 fn snapshot<'a>(
@@ -1038,6 +1072,7 @@ fn snapshot<'a>(
         available,
         id,
         items,
+        away: connected.is_none() && !zones.contains_key(&target),
     })
 }
 fn whole_device(target: Option<Output>) -> Layer {
@@ -1118,21 +1153,39 @@ impl Canvas {
         }
         self.arrangement_map(target, maps, t)
     }
+    /// This device shows more than one color per zone.
+    pub(super) fn per_light(
+        &self,
+        target: Output,
+        draft: &Timeline,
+        zones: &Zones,
+        maps: &Maps,
+    ) -> bool {
+        let selected = draft.selected(target);
+        let ids = zones.get(&target).into_iter().flatten().map(|z| z.0);
+        let detail = self
+            .overview_map(target, maps, draft)
+            .map_or(Detail::Zones, |map| {
+                let away = !maps.contains_key(&target) && !zones.contains_key(&target);
+                detail(target, map, maps.get(&target), away)
+            });
+        selected.per_light(detail, ids)
+    }
     // Zone-only connections have colors to preview but no key geometry.
     fn zone_overview(
         &self,
         painter: &Painter,
         rect: Rect,
-        selected: &Timeline,
+        (target, selected): (Output, &Timeline),
         items: &[(u8, &'static str)],
         (position, battery): (u32, Option<u8>),
     ) {
         let peak = preview_level(position, selected.length);
         let colors = items
             .iter()
-            .enumerate()
-            .filter(|(_, (zone, _))| selected.uses(*zone))
-            .filter_map(|(rank, &(zone, _))| {
+            .filter(|(zone, _)| selected.uses(*zone))
+            .filter_map(|&(zone, _)| {
+                let rank = zone_rank(target, selected, items, zone);
                 selected.sample(position, zone, rank, battery, peak).ok()
             })
             .collect::<Vec<_>>();
@@ -1203,6 +1256,7 @@ impl Canvas {
             let selected = t.selected(id);
             let mut light = None;
             let picks = self.picks.clone().filter(|p| p.target == id);
+            let away = !maps.contains_key(&id) && !zones.contains_key(&id);
             let offline = (!zones.contains_key(&id))
                 .then(|| offline_zones(id))
                 .flatten();
@@ -1239,6 +1293,7 @@ impl Canvas {
                         layout,
                         pixels: layout.individual_lights(),
                         zones: items.to_vec(),
+                        detail: detail(id, layout, maps.get(&id), away),
                     };
                     light = handle.hover_pos().and_then(|at| {
                         layout
@@ -1248,9 +1303,7 @@ impl Canvas {
                             .min_by(|a, b| a.1.area().total_cmp(&b.1.area()))
                             .map(|(c, _)| c.id)
                     });
-                    let per_cell = selected.matrix_layout().is_some()
-                        || layout.preview_only()
-                        || selected.reactive();
+                    let per_cell = board.per_light(&selected);
                     let mut zone_colors = BTreeMap::new();
                     for c in layout.visible() {
                         let evaluate = || {
@@ -1282,7 +1335,7 @@ impl Canvas {
                     }
                 }
             } else if selected.matrix_layout().is_none() {
-                self.zone_overview(&painter, rect, &selected, items, preview);
+                self.zone_overview(&painter, rect, (id, &selected), items, preview);
             }
             if !self.no_names {
                 let label = input_line(ui, output_name(id), 12., (rect.width() - 8.).max(1.), INK);
@@ -2149,6 +2202,7 @@ impl Editor {
             layout: ready.map,
             pixels,
             zones: items.clone(),
+            detail: snap.detail(ready.map, c.offline_keys),
         };
         c.view(
             ui,

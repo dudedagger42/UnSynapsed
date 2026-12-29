@@ -27,6 +27,9 @@ const FRAME: Duration = Duration::from_millis(33);
 /// A device can miss a report in passing. This many failed frames in a row end
 /// a scene that already worked.
 const FAILURES: u8 = 15;
+/// A picture that doesn't change is sent again after this long, in case the
+/// device lost it. All seven reports of a keyboard hold up the other devices.
+const REPEAT: Duration = Duration::from_secs(10);
 
 struct Format {
     tx: u8,
@@ -184,17 +187,8 @@ pub(super) fn prepare(
             "Raise the keyboard brightness before playing lighting"
         }
     );
-    let (id, _) = panel.lighting_map().context("Missing lighting layout")?;
-    let map = layout::shared(PRODUCTS[&l.pid].model, id).context("Missing lighting layout")?;
-    Ok((
-        panel,
-        Stream {
-            zone: known(l.pid)?.zone,
-            map,
-            last: None,
-            failed: None,
-        },
-    ))
+    let stream = Stream::new(&panel)?;
+    Ok((panel, stream))
 }
 /// A game would leave its colors behind, because there is nothing to restore.
 pub(super) fn no_scene() -> &'static str {
@@ -206,10 +200,23 @@ pub(super) struct Stream {
     map: std::sync::Arc<Layout>,
     /// What the device shows. Unknown after a failed frame.
     last: Option<Vec<u8>>,
+    /// When the device took `last`.
+    pub(super) sent: Instant,
     /// Failed frames in a row. `None` until the first frame was taken.
     failed: Option<u8>,
 }
 impl Stream {
+    pub(super) fn new(panel: &Panel) -> Result<Self> {
+        let (id, _) = panel.lighting_map().context("Missing lighting layout")?;
+        let model = PRODUCTS[&panel.pid].model;
+        Ok(Self {
+            zone: known(panel.pid)?.zone,
+            map: layout::shared(model, id).context("Missing lighting layout")?,
+            last: None,
+            sent: Instant::now(),
+            failed: None,
+        })
+    }
     pub(super) fn interval(program: &Program) -> Duration {
         match program {
             Program::Layers(t)
@@ -224,7 +231,7 @@ impl Stream {
     /// The first frame must be taken. A later one that fails is skipped, and
     /// the next is sent completely.
     pub(super) fn show(&mut self, l: &mut Link, image: Vec<u8>, full: bool) -> Result<()> {
-        if !full && self.last.as_ref() == Some(&image) {
+        if self.last.as_ref() == Some(&image) && !(full && self.sent.elapsed() >= REPEAT) {
             return Ok(());
         }
         // Only a picture that keeps changing needs the fast pace.
@@ -233,6 +240,7 @@ impl Stream {
             Ok(()) => {
                 self.failed = Some(0);
                 self.last = Some(image);
+                self.sent = Instant::now();
                 Ok(())
             }
             Err(e) => {
@@ -505,7 +513,12 @@ mod tests {
             assert_eq!(sent(&s), frame);
             p.frame()?;
             assert!(sent(&s).is_empty());
+            // The check every second doesn't send the same picture again.
             p.verified -= Duration::from_secs(1);
+            p.frame()?;
+            assert!(sent(&s).is_empty());
+            p.verified -= Duration::from_secs(1);
+            p.unread.as_mut().unwrap().sent -= REPEAT;
             p.frame()?;
             assert_eq!(sent(&s), frame);
             p.restore()?;
@@ -554,6 +567,44 @@ mod tests {
         assert_eq!(led(0), [0; 3]);
         bank.stop(Some(1), None, None)?;
         assert!(bank.0.is_empty() && sent(&s).is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn frames_carry_the_colors_that_previews_compare_with() -> Result<()> {
+        for pid in [BLADE, MAT] {
+            let s = keyboard();
+            let mut p = if pid == BLADE {
+                player(&s, program(Kind::Wave, [0; 3], None), None)?
+            } else {
+                mat_player(&s, mat_program(Kind::Wave, [0; 3], None), None)?
+            };
+            let Program::Layers(t) = &mut p.program else {
+                unreachable!()
+            };
+            t.layers[0].angle = 330;
+            let t = t.clone();
+            p.start -= Duration::from_millis(700);
+            let from = p.start.elapsed().as_millis() as u32;
+            p.frame()?;
+            let to = p.start.elapsed().as_millis() as u32;
+            let id = u8::from(pid == BLADE);
+            let first = if pid == BLADE { 12 } else { 10 };
+            let rows = sent(&s);
+            let shown: BTreeMap<_, _> = layout::find(pid, id)
+                .unwrap()
+                .visible()
+                .map(|c| {
+                    let led = usize::from(c.leds[0]);
+                    let at = first + led % 32 * 3;
+                    let row = &rows[led / 32];
+                    (c.id, [row[at], row[at + 1], row[at + 2]])
+                })
+                .collect();
+            let mut moments =
+                (from..=to).map(|ms| simulated_colors(pid, (id, true), &[5], &t, ms).unwrap());
+            assert!(moments.any(|colors| colors == shown), "{pid:04X}");
+        }
         Ok(())
     }
 

@@ -806,13 +806,14 @@ impl Editor {
     }
     fn zone_preview(&self, ui: &mut Ui, target: Output, items: &[(u8, &str)], battery: Option<u8>) {
         let selected = self.draft.selected(target);
-        if selected.matrix_layout().is_some() || !items.iter().any(|(id, _)| selected.uses(*id)) {
+        if !items.iter().any(|(id, _)| selected.uses(*id)) {
             return;
         }
         let peak = preview_level(self.position, selected.length);
         ui.horizontal_wrapped(|ui| {
             ui.label(output_name(target));
-            for (rank, &(id, label)) in items.iter().enumerate() {
+            for &(id, label) in items {
+                let rank = canvas::zone_rank(target, &selected, items, id);
                 if selected.uses(id)
                     && let Ok(rgb) = selected.sample(self.position, id, rank, battery, peak)
                 {
@@ -984,7 +985,10 @@ impl Editor {
             preview_chip(ui, rgb, self.draft.level, tr("Preview"));
         }
         for (&target, items) in zones.iter().chain(&offline) {
-            self.zone_preview(ui, target, items, battery);
+            // One color per zone says nothing about single lights.
+            if !self.canvas.per_light(target, &self.draft, zones, maps) {
+                self.zone_preview(ui, target, items, battery);
+            }
         }
 
         self.record_edit(original, ui.input(|i| i.pointer.primary_down()));

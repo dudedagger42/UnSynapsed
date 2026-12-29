@@ -96,7 +96,30 @@ pub enum Kind {
     Battery,
     Audio,
 }
+/// How finely a device takes the colors of a scene.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Detail {
+    /// One color per zone.
+    Zones,
+    /// Zones, or every light in verified live frames.
+    Either,
+    /// Whole frames only.
+    Lights,
+}
 impl Kind {
+    /// The color depends on where a light is.
+    pub fn varies_by_position(self) -> bool {
+        matches!(
+            self,
+            Self::Wave
+                | Self::Wheel
+                | Self::Ripple
+                | Self::Starlight
+                | Self::Fire
+                | Self::Tidal
+                | Self::Audio
+        )
+    }
     pub const ALL: [Self; 13] = [
         Self::Gradient,
         Self::Static,
@@ -534,6 +557,30 @@ impl Timeline {
             x as f32 * c + y as f32 * s
         };
         (phase - offset / 1250.).rem_euclid(1.)
+    }
+    /// Whether a device shows its own color on every light instead of one color
+    /// per zone. Playback and every preview ask here, so they can't differ.
+    /// Use only on a timeline filtered to one output, with all its zones.
+    pub fn per_light(&self, detail: Detail, zones: impl IntoIterator<Item = u8>) -> bool {
+        if self.matrix_layout().is_some() {
+            return true;
+        }
+        let active = || self.layers.iter().filter(|l| l.enabled());
+        // The battery color belongs to a zone.
+        if active().any(|l| l.kind == Kind::Battery) {
+            return false;
+        }
+        match detail {
+            Detail::Zones => false,
+            Detail::Lights => true,
+            // Frames replace every zone, so a zone without an effect would go
+            // dark. Quick Effects choose their lights themselves.
+            Detail::Either => {
+                active().any(|l| l.kind.varies_by_position())
+                    && active().all(|l| l.quick.is_none())
+                    && zones.into_iter().all(|zone| self.uses(zone))
+            }
+        }
     }
     /// Use only on a timeline filtered to one output.
     pub fn matrix_layout(&self) -> Option<u8> {
@@ -1006,6 +1053,37 @@ mod tests {
         t.length = 0;
         assert!(!safe(&t));
     }
+    #[test]
+    fn effects_that_travel_use_single_lights_only_where_nothing_goes_dark() {
+        let scene = |kinds: &[(Kind, &[u8])]| Timeline {
+            layers: kinds
+                .iter()
+                .map(|&(kind, mask)| {
+                    let mut l = Layer::new(kind, 4000);
+                    l.mask = mask.iter().copied().collect();
+                    l
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let either = |t: &Timeline| t.per_light(Detail::Either, [1, 4]);
+        for kind in Kind::ALL {
+            let t = scene(&[(kind, &[])]);
+            assert_eq!(either(&t), kind.varies_by_position(), "{kind:?}");
+            assert!(!t.per_light(Detail::Zones, [1, 4]));
+            assert_eq!(t.per_light(Detail::Lights, [5]), kind != Kind::Battery);
+        }
+        assert!(either(&scene(&[(Kind::Static, &[1]), (Kind::Wave, &[4])])));
+        assert!(!either(&scene(&[(Kind::Wave, &[4])])));
+        assert!(!either(&scene(&[(Kind::Battery, &[1]), (Kind::Wave, &[])])));
+        let mut t = scene(&[(Kind::Wave, &[])]);
+        t.layers[0].quick = Some(Default::default());
+        assert!(!either(&t));
+        t.layers[0].quick = None;
+        t.layers[0].visible = false;
+        assert!(!either(&t));
+    }
+
     #[test]
     fn starlight_neighbors_twinkle_on_their_own() -> Result<()> {
         let mut layer = Layer::new(Kind::Starlight, 4000);

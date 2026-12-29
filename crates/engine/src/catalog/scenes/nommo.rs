@@ -309,6 +309,36 @@ mod tests {
     }
 
     #[test]
+    fn a_wave_sends_the_colors_that_previews_compare_with() -> Result<()> {
+        use crate::studio::{Layer, Timeline};
+        for pid in [PRO, V2] {
+            let (mut p, s) = fixture(pid)?;
+            let t = Timeline {
+                level: 100,
+                layers: vec![Layer::new(Kind::Wave, 4000)],
+                ..Default::default()
+            };
+            p.program = Program::Layers(t.clone());
+            p.start -= Duration::from_millis(700);
+            let from = p.start.elapsed().as_millis() as u32;
+            p.frame()?;
+            let to = p.start.elapsed().as_millis() as u32;
+            let row = s.borrow().writes().last().unwrap()[8..].to_vec();
+            let shown: BTreeMap<_, _> = lights(pid)?
+                .visible()
+                .map(|c| {
+                    let at = usize::from(c.leds[0]) * 3;
+                    (c.id, [row[at], row[at + 1], row[at + 2]])
+                })
+                .collect();
+            let mut moments =
+                (from..=to).map(|ms| simulated_colors(pid, (0, true), &[16, 17], &t, ms).unwrap());
+            assert!(moments.any(|colors| colors == shown), "{pid:04X}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn only_confirmed_modes_are_owned_and_external_changes_are_left_alone() -> Result<()> {
         for pid in [0x55b, 0x55d, 0x55e, 0x55f] {
             assert!(!candidate(pid));

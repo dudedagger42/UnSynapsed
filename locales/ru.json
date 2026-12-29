@@ -8652,6 +8652,7 @@
   "The device at this address has changed. Add it again.": "Устройство по этому адресу изменилось. Добавьте его заново.",
   "The device changed after review. Read the profiles again.": "После проверки устройство изменилось. Снова считайте профили.",
   "The device connection changed. Review the setting again.": "Подключение устройства изменилось. Снова проверьте настройку.",
+  "The device did not answer the lighting check": "Устройство не ответило при проверке подсветки",
   "The device did not confirm the live DPI change.": "Устройство не подтвердило изменение текущего значения DPI.",
   "The device did not confirm the profile switch": "Устройство не подтвердило переключение профиля",
   "The device did not identify a single keyboard lighting zone.": "Не удалось однозначно определить зону подсветки клавиатуры по данным устройства.",

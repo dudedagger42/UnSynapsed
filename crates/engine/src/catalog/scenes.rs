@@ -44,7 +44,7 @@ use crate::{
     meter,
     model::{Light, Slot},
     pairing::radio,
-    studio::{Group, Kind, Output, Program},
+    studio::{Detail, Group, Kind, Output, Program},
 };
 use anyhow::{Context, Result, bail, ensure};
 use std::{
@@ -52,6 +52,23 @@ use std::{
     time::{Duration, Instant},
 };
 pub use unread::{frames_only, keeps_colors};
+#[cfg(any(test, feature = "test-support"))]
+mod simulated;
+#[cfg(any(test, feature = "test-support"))]
+pub use simulated::colors as simulated_colors;
+
+/// How finely a model takes scenes. `frames` says that its live frames are
+/// verified, or that a design for a device that isn't here can use them.
+pub fn detail(model: u16, frames: bool) -> Detail {
+    if !frames || strips::spec(model).is_some() {
+        // ARGB ports need their LED counts and an explicit selection.
+        Detail::Zones
+    } else if keeps_colors(model) || nommo::supported(model) || model == hanbo::PID {
+        Detail::Lights
+    } else {
+        Detail::Either
+    }
+}
 
 mod diagnostics;
 pub use diagnostics::frame_debug;
@@ -1255,6 +1272,26 @@ impl Player {
                 "Global Wave needs a whole-device frame stream for restoration"
             );
         }
+        // The firmware Wave runs across all zones, and only all of them can go
+        // back to it. Keep the previous scene instead of splitting it up.
+        let splits_wave = fresh.zones.iter().any(|(&id, r)| {
+            let saved = prior
+                .and_then(|p| p.zones.get(&id))
+                .map(|z| z.saved.color)
+                .or_else(|| original.get(&id).map(|f| f.color));
+            saved.is_some_and(|color| {
+                !super::presets::supported(r.mask, color)
+                    && super::presets::supported(1 << 4, color)
+            }) && super::quick_lighting::global_wave_readback(&link, r.tx, id, r.mask)
+        }) && fresh.zones.keys().any(|&id| match &program {
+            Program::Catalog(profile) => !profile.uses(id),
+            Program::Layers(t) => stream.is_none() && !t.uses(id),
+            _ => false,
+        });
+        ensure!(
+            !splits_wave,
+            "Global Wave needs a whole-device frame stream for restoration"
+        );
         let shared_argb_ports = if fresh.zones.values().any(|r| r.shared_argb) {
             Some(
                 fresh
@@ -2198,6 +2235,9 @@ impl Bank {
                 );
             }
             if let Err(e) = p.restore() {
+                if crate::live_effects::displaced(&e) {
+                    self.3.remove(&t);
+                }
                 error = Some(e.context(format!("Stopped lighting for {}", t.name())));
             }
         }

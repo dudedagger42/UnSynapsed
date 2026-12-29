@@ -269,6 +269,8 @@ pub(super) struct State {
     paused: BTreeMap<Output, Run>,
     /// Edits that the worker kept from a device in a game.
     held: BTreeMap<Output, Held>,
+    /// Why the latest edit didn't start on a device.
+    refused: BTreeMap<Output, String>,
     pending: Option<Pending>,
     requested: BTreeMap<Output, Link>,
     // Only loading desktop preferences at launch can arm these outputs.
@@ -351,15 +353,21 @@ impl State {
     }
     /// Games and rules kept the other devices of an automatic start or stop.
     /// The worker doesn't come back to the ones in `failed`.
-    fn trim(&mut self, token: u64, left: &BTreeSet<Output>, failed: &BTreeSet<Output>) {
-        let mut refused = |t: Output, new: Held| match self.held.get_mut(&t) {
-            Some(held) if held.sent && failed.contains(&t) => held.failed(),
+    fn trim(&mut self, token: u64, left: &BTreeSet<Output>, failed: &BTreeMap<Output, String>) {
+        let mut refused = |t: Output, mut new: Held| match self.held.get_mut(&t) {
+            Some(held) if held.sent && failed.contains_key(&t) => held.failed(),
             Some(held) if held.sent => {
                 held.sent = false;
                 held.released = false;
                 held.tried = None;
             }
             _ => {
+                if failed.contains_key(&t) {
+                    // Nobody reports it as free, so it's tried again from here.
+                    new.released = true;
+                    new.send();
+                    new.failed();
+                }
                 self.held.insert(t, new);
             }
         };
@@ -434,6 +442,7 @@ impl State {
             self.ended.retain(|t| !run.targets.contains_key(t));
         }
         for &t in run.targets.keys() {
+            self.refused.remove(&t);
             if run.game {
                 if let Some(held) = self.held.get_mut(&t) {
                     // It waits for the end of this game now.
@@ -483,6 +492,7 @@ impl State {
         self.panels.remove(&pid);
         self.unread.remove(&pid);
         if let Some(p) = PRODUCTS.get(&pid) {
+            self.refused.remove(&Output::Product(p.model));
             self.forget(Output::Product(p.model), pid);
         }
     }
@@ -848,6 +858,7 @@ impl App {
             self.studio.ended.clear();
         }
         self.studio.held.clear();
+        self.studio.refused.clear();
         self.studio.by_itself = by_itself;
         if by_itself {
             self.play_after_games(&title, program, &leaving);
@@ -918,6 +929,7 @@ impl App {
     pub(super) fn forget_held_edits(&mut self) {
         if !self.auto_applies() {
             self.studio.held.retain(|_, held| !held.edit);
+            self.studio.refused.clear();
         }
     }
     /// The worker's answer to an automatic change that skips some devices.
@@ -925,10 +937,11 @@ impl App {
         &mut self,
         token: u64,
         left: &BTreeSet<Output>,
-        failed: &BTreeSet<Output>,
+        failed: &BTreeMap<Output, String>,
     ) {
         self.studio.trim(token, left, failed);
-        for &t in failed {
+        for (&t, why) in failed {
+            self.studio.refused.insert(t, why.clone());
             if let Some((pid, _)) = self.scene_route(t)
                 && (crate::studio::quick::handles(pid) || !self.quick_port_playing(t, pid))
             {
@@ -1624,7 +1637,9 @@ impl App {
         for t in self.scene_outputs() {
             let live = self.studio.running(t).is_some();
             let ready = self.can_play_target(t);
-            if live {
+            if let Some(why) = self.studio.refused.get(&t) {
+                list.insert(t, DeviceState::Refused(why.clone()));
+            } else if live {
                 list.insert(t, DeviceState::Live);
             } else if ready {
                 list.insert(t, DeviceState::Ready);
@@ -1669,6 +1684,7 @@ impl App {
     }
     /// Read the devices again that couldn't be read.
     pub(super) fn retry_panels(&mut self) {
+        self.studio.refused.clear();
         self.studio.panels.retain(|_, (_, panel)| panel.is_ok());
     }
 
@@ -1901,6 +1917,8 @@ pub(super) enum DeviceState {
     Off,
     Checking,
     Blocked(String),
+    /// It can be lit, but the latest edit failed to start on it.
+    Refused(String),
     /// Connected, but the Studio has no way to light it right now.
     Unusable(&'static str),
 }
@@ -2527,15 +2545,15 @@ mod tests {
         let mut state = State::default();
         let both = [Output::Mouse, Output::Dock];
         state.pending = Some(Pending::Start(3, run("Studio", &both, false)));
-        state.trim(2, &BTreeSet::new(), &BTreeSet::new());
-        state.trim(3, &[Output::Dock].into(), &BTreeSet::new());
+        state.trim(2, &BTreeSet::new(), &BTreeMap::new());
+        state.trim(3, &[Output::Dock].into(), &BTreeMap::new());
         let Some(Pending::Start(_, left)) = state.pending.take() else {
             panic!("the start is still on its way");
         };
         assert!(left.targets.keys().eq([&Output::Dock]));
         // A game covers the scene that should end.
         state.pending = Some(Pending::Stop(3, Some(Output::Dock), None));
-        state.trim(3, &BTreeSet::new(), &BTreeSet::new());
+        state.trim(3, &BTreeSet::new(), &BTreeMap::new());
         assert!(state.kept);
 
         // Only lighting from the Studio is the Studio's to end.
@@ -2595,7 +2613,7 @@ mod tests {
             else {
                 panic!("nothing was sent");
             };
-            app.scene_reached(id, &BTreeSet::new(), &BTreeSet::new());
+            app.scene_reached(id, &BTreeSet::new(), &BTreeMap::new());
             finish(app);
         };
         let free = |app: &mut App| {
@@ -2744,7 +2762,7 @@ mod tests {
         let Some(Pending::Start(id, _)) = app.studio.pending else {
             panic!("sent again");
         };
-        app.scene_reached(id, &BTreeSet::new(), &[t].into());
+        app.scene_reached(id, &BTreeSet::new(), &[(t, "No response".into())].into());
         assert!(!app.studio.panels.contains_key(&pid), "read it again");
         answer(&mut app, Ok(()));
         assert!(level(&app).is_none() && app.studio.held.contains_key(&t));
@@ -2766,6 +2784,64 @@ mod tests {
         }
         later(&mut app);
         assert!(app.studio.pending.is_none() && app.studio.held.is_empty());
+    }
+    #[test]
+    fn an_edit_that_fails_on_one_device_says_why_and_is_sent_again() {
+        use crate::studio::{Kind, Layer, Timeline};
+        let ctx = Context::default();
+        let mut app = App::workspace(&ctx);
+        app.test_auto_apply(true);
+        let pids = [0x28d, 0x26c];
+        let [a, b] = pids.map(Output::Product);
+        let ready = |app: &mut App, pid| {
+            let unit = Unit::new(pid, b"keyboard", 1);
+            app.hardware.arrivals.insert(pid, unit);
+            app.studio
+                .test_panel(pid, unit, Panel::static_sample(pid, 5));
+        };
+        for pid in pids {
+            app.hardware.connected.push(pid);
+            ready(&mut app, pid);
+        }
+        let program = saved_playback(&Timeline {
+            layers: vec![Layer::new(Kind::Static, 4000)],
+            ..Default::default()
+        });
+        let answer = |app: &mut App| {
+            assert!(app.studio.pending.is_some());
+            app.pending = None;
+            app.scene_result(Ok(()));
+        };
+        let why = |app: &App| {
+            let list = app.studio_devices();
+            list.into_iter().find_map(|(t, state)| match state {
+                DeviceState::Refused(why) => Some((t, why)),
+                _ => None,
+            })
+        };
+        app.play_studio("Studio".into(), &program, vec![a, b], [].into(), true);
+        let Some(Pending::Start(id, _)) = app.studio.pending else {
+            panic!("the edit was sent");
+        };
+        app.scene_reached(id, &[a].into(), &[(b, "No response".into())].into());
+        answer(&mut app);
+        assert!(app.studio.running(a).is_some() && app.studio.running(b).is_none());
+        assert!(!app.studio.panels.contains_key(&pids[1]), "read it again");
+        ready(&mut app, pids[1]);
+        assert_eq!(why(&app), Some((b, "No response".into())));
+        assert_eq!(app.studio.held[&b].sends, 1);
+        app.resume_held(&ctx);
+        assert!(app.studio.pending.is_none(), "not right away");
+
+        app.studio.held.get_mut(&b).unwrap().again = None;
+        app.resume_held(&ctx);
+        let Some(Pending::Start(_, run)) = &app.studio.pending else {
+            panic!("sent again without another edit");
+        };
+        assert!(run.targets.keys().eq([&b]));
+        answer(&mut app);
+        assert!(app.studio.running(a).is_some() && app.studio.running(b).is_some());
+        assert!(app.studio.held.is_empty() && why(&app).is_none());
     }
     #[test]
     fn a_device_that_could_not_be_read_is_read_again_later() {
@@ -2837,7 +2913,7 @@ mod tests {
         let Some(Pending::Start(id, _)) = app.studio.pending else {
             panic!("the edit was sent");
         };
-        app.scene_reached(id, &BTreeSet::new(), &BTreeSet::new());
+        app.scene_reached(id, &BTreeSet::new(), &BTreeMap::new());
         finish(&mut app);
         app.test_auto_apply(false);
         app.studio.release(&[t].into());
