@@ -677,6 +677,10 @@ impl Stream {
             }
             ensure!(observed == expected, "Lighting layout changed");
         }
+        // The Tenkeyless needs one additional mode command for each changed
+        // picture. A periodic ownership check alone is not a new picture.
+        let latch = direct_blackwidow_tkl(l);
+        let entering = latch && zones.values().any(|z| z.last.color != CUSTOM);
         if staged.is_none() || refresh {
             self.activate(l, key, zones, staged)?;
         }
@@ -737,9 +741,10 @@ impl Stream {
         }
         let stride = self.layout.cols as usize * 3;
         let mut guard = Instant::now();
+        let resend = if latch { entering } else { refresh };
         let mut changed = false;
         for (i, row) in image.chunks_exact(stride).enumerate() {
-            if !refresh && self.last.get(i * stride..(i + 1) * stride) == Some(row) {
+            if !resend && self.last.get(i * stride..(i + 1) * stride) == Some(row) {
                 continue;
             }
             if guard.elapsed() >= Duration::from_millis(60) {
@@ -755,7 +760,7 @@ impl Stream {
             result?;
             changed = true;
         }
-        if changed && direct_blackwidow_tkl(l) {
+        if changed && latch {
             // Repeating the mode could take the lighting back from another
             // controller, so look right before every repeat.
             for (id, z) in zones.iter() {
@@ -764,6 +769,7 @@ impl Stream {
                     "Zone {id} changed in another controller"
                 );
             }
+            key.check(l, false)?;
             l.show_lighting_rows(self.tx)?;
         }
         self.last = image;
@@ -822,6 +828,28 @@ mod tests {
         assert_eq!((writes[0][1], writes[0][4]), (3, 3));
         Ok(())
     }
+    #[test]
+    fn blackwidow_v4_tkl_rechecks_idle_frames_without_reselecting_the_mode() -> Result<()> {
+        for pid in [0x02d5, 0x02d7] {
+            let (mut player, state) = super::super::mode_tests::keyboard_player(pid, 6, 22, 0x62)?;
+            player.frame()?;
+            let before = state.borrow().writes.len();
+            // Simulate both periodic layout checks, without a wall-clock sleep.
+            let elapsed = Instant::now() - Duration::from_secs(2);
+            player.verified = elapsed;
+            player.stream.as_mut().unwrap().refresh = Some(elapsed);
+            player.frame()?;
+            assert_eq!(state.borrow().writes.len(), before, "idle {pid:04X}");
+
+            // Ownership must still be checked before any future changes.
+            state.borrow_mut().custom_echo = Some(vec![0, 5, 1, 0, 0, 1, 10, 11, 12]);
+            player.verified = elapsed;
+            assert!(player.frame().is_err());
+            assert_eq!(state.borrow().writes.len(), before);
+        }
+        Ok(())
+    }
+
     #[test]
     fn blackwidow_v4_tkl_restores_its_effect_after_repeated_frames() -> Result<()> {
         let (mut player, state) = super::super::mode_tests::keyboard_player(0x02d7, 6, 22, 0x62)?;

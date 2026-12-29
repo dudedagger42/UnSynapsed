@@ -677,14 +677,15 @@ pub(super) fn keyboard_player(
     let panel = Panel::capture(&mut link, &routes)?.0;
     let id = u8::from(pid != 0x022b);
     assert_eq!(panel.lighting_map(), Some((id, true)));
-    let key = layout::find(pid, id)
+    let model = PRODUCTS[&pid].model;
+    let key = layout::find(model, id)
         .unwrap()
         .visible()
         .find(|c| c.key == Some(4))
         .unwrap();
     assert_eq!(key.leds, [address]);
     let mut layer = Layer::new(Kind::Static, 4000);
-    layer.target = Some(Output::Product(pid));
+    layer.target = Some(Output::Product(model));
     layer.pixels = Some(layout::Selection {
         layout: id,
         cells: [key.id].into(),
