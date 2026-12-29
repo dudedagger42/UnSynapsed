@@ -1018,6 +1018,10 @@ fn the_canvas_shows_the_same_moment_as_the_device() {
     std::thread::sleep(Duration::from_millis(1100));
     assert_ne!(moment(&mut app), opened);
     play(&mut app, &mut bank);
+    // Its own clock, which began at opening, shows other colors.
+    let clocks = std::mem::take(&mut app.studio.clocks);
+    assert!(!matches(&mut app, &mut bank));
+    app.studio.clocks = clocks;
     assert!(matches(&mut app, &mut bank));
     std::thread::sleep(Duration::from_millis(400));
     assert!(matches(&mut app, &mut bank));
@@ -1076,7 +1080,7 @@ fn a_wave_on_everything_has_a_color_per_light_in_the_overview_and_offline() {
         let mut canvas = Canvas::default();
         let frame = crate::ui::offscreen_frame(&ctx, RawInput::default(), |ui| {
             ui.set_width(450.);
-            canvas.overview(ui, t, zones, maps, (430, None));
+            canvas.overview(ui, t, zones, maps, (430, None), &BTreeMap::new());
         });
         let mut colors = Vec::new();
         for s in &frame.shapes {
@@ -1126,7 +1130,7 @@ fn room_overview_shows_zone_swatches_without_guessing_a_keyboard_layout() {
     let expected = swatch(rgb).gamma_multiply(selected.level as f32 / 100.);
     let frame = crate::ui::offscreen_frame(&ctx, RawInput::default(), |ui| {
         ui.set_width(450.);
-        canvas.overview(ui, &t, &zones, &maps, (0, None));
+        canvas.overview(ui, &t, &zones, &maps, (0, None), &BTreeMap::new());
     });
     assert!(
         frame
