@@ -13,7 +13,9 @@ impl Panel {
     pub(super) fn stream_layout(&self, t: &Timeline) -> Result<Option<u8>> {
         let saved = t.matrix_layout();
         let reactive = t.reactive();
-        if !reactive && saved.is_none() {
+        let model = PRODUCTS.get(&self.pid).map_or(self.pid, |p| p.model);
+        let frames = self.frame_check().is_ok();
+        if !reactive && !t.per_light(detail(model, frames), self.zones.keys().copied()) {
             return Ok(None);
         }
         let product = PRODUCTS.get(&self.pid).context("Unknown lighting target")?;
@@ -27,6 +29,9 @@ impl Panel {
                 })
                 && saved.is_none_or(|s| layout::same_frame_map(product.model, s, id))
         });
+        if !reactive && saved.is_none() {
+            return Ok(live.map(|(id, _)| id));
+        }
         if !reactive {
             let (id, _) = live.context("Check the lighting layout and live frame support")?;
             return Ok(Some(id));

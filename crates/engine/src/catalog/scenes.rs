@@ -44,7 +44,7 @@ use crate::{
     meter,
     model::{Light, Slot},
     pairing::radio,
-    studio::{Group, Kind, Output, Program},
+    studio::{Detail, Group, Kind, Output, Program},
 };
 use anyhow::{Context, Result, bail, ensure};
 use std::{
@@ -52,6 +52,23 @@ use std::{
     time::{Duration, Instant},
 };
 pub use unread::{frames_only, keeps_colors};
+#[cfg(any(test, feature = "test-support"))]
+mod simulated;
+#[cfg(any(test, feature = "test-support"))]
+pub use simulated::colors as simulated_colors;
+
+/// How finely a model takes scenes. `frames` says that its live frames are
+/// verified, or that a design for a device that isn't here can use them.
+pub fn detail(model: u16, frames: bool) -> Detail {
+    if !frames || strips::spec(model).is_some() {
+        // ARGB ports need their LED counts and an explicit selection.
+        Detail::Zones
+    } else if keeps_colors(model) || nommo::supported(model) {
+        Detail::Lights
+    } else {
+        Detail::Either
+    }
+}
 
 mod diagnostics;
 pub use diagnostics::frame_debug;

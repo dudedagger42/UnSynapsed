@@ -1531,3 +1531,120 @@ fn invalid_mode_and_stale_slot_or_identity_block_live_writes() -> Result<()> {
     assert!(state.borrow().writes.is_empty());
     Ok(())
 }
+
+/// One effect on a whole keyboard, with no lights selected.
+fn whole_keyboard(
+    pid: u16,
+    [rows, cols]: [u8; 2],
+    frames: bool,
+    kind: Kind,
+) -> Result<(Player, Rc<RefCell<State>>)> {
+    use crate::studio::{Layer, Timeline};
+    let (mut link, state) = device(pid, &[3]);
+    state.borrow_mut().regions = vec![5, 1, 3, rows, cols];
+    state.borrow_mut().frames = frames;
+    let routes = radio::Routes::new();
+    let panel = Panel::capture(&mut link, &routes)?.0;
+    assert_eq!(panel.lighting_map(), Some((1, frames)), "{pid:04X}");
+    let mut layer = Layer::new(kind, 4000);
+    layer.angle = 330;
+    let program = Program::Layers(Timeline {
+        layers: vec![layer],
+        ..Default::default()
+    });
+    assert!(panel.supports(&program), "{pid:04X} {kind:?}");
+    let group = Group {
+        pid: 0,
+        slot: 0,
+        token: 1,
+        targets: Default::default(),
+        panels: Default::default(),
+        replacing: Default::default(),
+        start: Instant::now(),
+    };
+    let mut player = Player::prepare(link, &routes, &panel, &group, program, None)?;
+    player.start -= Duration::from_millis(700);
+    Ok((player, state))
+}
+/// Play one frame. Returns the simulated colors for every moment it can show.
+fn played(player: &mut Player, frames: bool) -> Result<Vec<BTreeMap<u16, [u8; 3]>>> {
+    let from = player.start.elapsed().as_millis() as u32;
+    player.frame()?;
+    let to = player.start.elapsed().as_millis() as u32;
+    let Program::Layers(t) = &player.program else {
+        unreachable!()
+    };
+    (from..=to)
+        .map(|ms| simulated_colors(player.link.pid, (1, frames), &[5], t, ms))
+        .collect()
+}
+
+#[test]
+fn a_traveling_effect_on_everything_lights_every_key_and_restores() -> Result<()> {
+    for (pid, size) in [
+        (0x0226, [12, 23]),
+        (0x02d5, [6, 22]),
+        (0x02d7, [6, 22]),
+        (0x026c, [6, 22]),
+    ] {
+        let map = crate::studio::layout::find(PRODUCTS[&pid].model, 1).unwrap();
+        for kind in [
+            Kind::Wave,
+            Kind::Wheel,
+            Kind::Ripple,
+            Kind::Starlight,
+            Kind::Fire,
+            Kind::Tidal,
+        ] {
+            let (mut player, state) = whole_keyboard(pid, size, true, kind)?;
+            let expected = played(&mut player, true)?;
+            let sent: BTreeMap<_, _> = {
+                let writes = &state.borrow().writes;
+                let rows: Vec<_> = writes.iter().filter(|w| w[1] == 3).collect();
+                assert_eq!(rows.len(), usize::from(map.rows), "{pid:04X} {kind:?}");
+                map.visible()
+                    .map(|c| {
+                        let row = rows[usize::from(c.leds[0] / 32)];
+                        let at = 7 + 3 * usize::from(c.leds[0] % 32);
+                        (c.id, [row[at], row[at + 1], row[at + 2]])
+                    })
+                    .collect()
+            };
+            assert!(expected.contains(&sent), "{pid:04X} {kind:?}");
+            player.restore()?;
+            let writes = &state.borrow().writes;
+            let effect = writes.iter().rfind(|w| w[1] == 2).unwrap();
+            assert_eq!(effect, &[15, 2, 0, 5, 1, 0, 0, 1, 0, 255, 0]);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn one_color_and_zone_only_keyboards_keep_the_native_route() -> Result<()> {
+    for (frames, kind) in [
+        (true, Kind::Static),
+        (true, Kind::Breathing),
+        (true, Kind::Spectrum),
+        (true, Kind::Gradient),
+        (false, Kind::Spectrum),
+        (false, Kind::Wave),
+        (false, Kind::Fire),
+    ] {
+        let (mut player, state) = whole_keyboard(0x026c, [6, 22], frames, kind)?;
+        assert!(player.stream.is_none());
+        let expected = played(&mut player, frames)?;
+        let writes = &state.borrow().writes;
+        assert!(writes.iter().all(|w| w[1] != 3));
+        let effect = writes.iter().rfind(|w| w[1] == 2).unwrap();
+        assert_eq!(effect[..8], [15, 2, 0, 5, 1, 0, 0, 1]);
+        let color = &effect[8..11];
+        assert!(
+            expected
+                .iter()
+                .any(|e| e.values().all(|rgb| rgb[..] == *color)),
+            "{kind:?} {color:?}"
+        );
+    }
+    Ok(())
+}

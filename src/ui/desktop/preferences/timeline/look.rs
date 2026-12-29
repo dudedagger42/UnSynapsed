@@ -265,6 +265,10 @@ impl Editor {
             Some(power) => (power.bar(ui, top, &mut asks), power.note(ui, top)),
             None => (top.right(), 0.),
         };
+        // The canvas moves with the devices, also next to the timeline.
+        if asks.applied && self.animation.is_none() && moves(&self.draft) {
+            self.animation = Some((Instant::now(), self.position));
+        }
         let title = top.with_max_x((edge - GAP).max(top.left() + 40.));
         let two_rows = title.width() < 720.;
         let auto = power.filter(|_| !Power::roomy(top)).map(|power| power.auto);
