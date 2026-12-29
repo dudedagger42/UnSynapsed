@@ -1766,28 +1766,29 @@ fn staged_keyboards_run_the_full_checks_once_a_second() -> Result<()> {
     for pid in [0x021e, 0x025d, 0x025e] {
         let (mut player, state) = whole_device(pid, true, Kind::Wave)?;
         player.frame()?;
+        // The simulated mode follows from all writes, so keep the earlier ones.
         let next = |player: &mut Player| {
             player.start -= Duration::from_millis(300);
-            state.borrow_mut().writes.clear();
-            player.frame()
+            let before = state.borrow().writes.len();
+            let result = player.frame();
+            (result, state.borrow().writes[before..].to_vec())
         };
         // The layout isn't read again for the next picture.
         state.borrow_mut().fail_lighting = Some((0x80, 1));
-        next(&mut player)?;
-        {
-            let writes = &state.borrow().writes;
-            assert_eq!(writes.len(), 7, "{pid:04X}");
-            assert!(writes[..6].iter().all(|w| w[1] == 3));
-            assert_eq!(writes[6], [15, 2, 0, 0, 8, 0, 0, 0]);
-        }
+        let (result, writes) = next(&mut player);
+        result?;
+        assert_eq!(writes.len(), 7, "{pid:04X}");
+        assert!(writes[..6].iter().all(|w| w[1] == 3));
+        assert_eq!(writes[6], [15, 2, 0, 0, 8, 0, 0, 0]);
         player.verified -= Duration::from_secs(1);
-        assert!(next(&mut player).is_err());
-        assert!(state.borrow().writes.is_empty());
+        let (result, writes) = next(&mut player);
+        assert!(result.is_err() && writes.is_empty());
         // Another controller is noticed before the very next picture.
         state.borrow_mut().custom_echo = Some(vec![0, 5, 1, 0, 0, 1, 10, 11, 12]);
-        let error = next(&mut player).unwrap_err();
+        let (result, writes) = next(&mut player);
+        let error = result.unwrap_err();
         assert!(crate::live_effects::displaced(&error), "{error:#}");
-        assert!(state.borrow().writes.is_empty());
+        assert!(writes.is_empty());
     }
     Ok(())
 }
