@@ -505,8 +505,7 @@ impl Session {
                 .start_each(&group, &self.radios, arrivals, batch)?
         } else {
             self.panels
-                .start_in(&group, &self.radios, arrivals, batch)?;
-            Default::default()
+                .start_in(&group, &self.radios, arrivals, batch)?
         };
         if let Some(r) = request {
             let result = self
@@ -865,6 +864,7 @@ impl Session {
         !self.lighting_disabled
             && (self.adaptive.has_sessions()
                 || self.panels.tokens().next().is_some()
+                || self.panels.owes_lighting()
                 || self.games.active()
                 || !self.extra.power_status().is_empty())
     }

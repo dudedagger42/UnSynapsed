@@ -410,6 +410,8 @@ pub(super) struct Stream {
     id: u8,
     ids: Vec<u8>,
     pub(super) reactive: Option<reactive::Input>,
+    /// One color per zone, as without live frames.
+    by_zone: bool,
     last: Vec<u8>,
     refresh: Option<Instant>,
     /// Which zone to look at before the next repeated custom mode.
@@ -480,6 +482,7 @@ impl Stream {
         Ok(Self {
             ports,
             reactive: None,
+            by_zone: false,
             layout,
             tx,
             id,
@@ -491,9 +494,23 @@ impl Stream {
             fast: None,
         })
     }
+    /// The scene that would play zone by zone, for all zones at once.
+    pub(super) fn by_zone(panel: &Panel, id: u8) -> Result<Self> {
+        let mut stream = Self::open(panel, id)?;
+        stream.by_zone = true;
+        Ok(stream)
+    }
     pub(super) fn render(&mut self, t: &Timeline, ms: u32, peak: f32) -> Result<Vec<u8>> {
         if let Some(input) = &mut self.reactive {
             input.sample()?;
+        }
+        if self.by_zone {
+            let used = self.ids.iter().filter(|&&id| t.uses(id)).enumerate();
+            let colors = used
+                .map(|(rank, &id)| Ok((id, t.sample(ms, id, rank, None, peak)?)))
+                .collect::<Result<BTreeMap<_, _>>>()?;
+            let dark = [0; 3];
+            return self.image(|_, cell| Ok(*colors.get(&zone(cell, &self.ids)).unwrap_or(&dark)));
         }
         self.image(|_, cell| {
             let press = self

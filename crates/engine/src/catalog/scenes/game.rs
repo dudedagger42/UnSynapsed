@@ -185,9 +185,12 @@ impl Bank {
         } else if begin {
             ensure!(!keeps_colors(pid), unread::no_scene());
             let (program, group) = initial(pid);
-            let panel = Panel::probe(pid, routes)?;
-            let mut p = Player::prepare(open(pid, routes)?, routes, &panel, &group, program, None)?;
+            // An earlier scene may still owe the device its own lighting.
+            let panel = self.probe_current(pid, routes)?;
+            let owed = self.4.get(&key).map(|o| &o.player);
+            let mut p = Player::prepare(open(pid, routes)?, routes, &panel, &group, program, owed)?;
             p.attach_game(&panel, paint)?;
+            self.4.remove(&key);
             self.0.insert(key, p);
         }
         Ok(())
@@ -221,7 +224,7 @@ impl Bank {
         }
         for t in remove {
             if let Some(p) = self.0.remove(&t)
-                && let Err(e) = p.restore()
+                && let Err(e) = self.give_back(t, p)
             {
                 error = Some(e);
             }
