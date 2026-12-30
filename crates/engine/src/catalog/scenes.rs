@@ -15,16 +15,18 @@ mod device_management;
 pub mod dock;
 mod game;
 mod kraken;
-pub(crate) use device_management::target as device_target;
+pub(super) use device_management::frame_context;
 pub use device_management::{
     DeviceLighting, device_lighting_allowed, device_lighting_pending, device_lighting_routes,
     device_pid_allowed, finish_device_lighting, install_device_lighting, with_device_lighting,
     with_device_target,
 };
+pub(crate) use device_management::{lighting_arrival, same_arrival, target as device_target};
 mod management;
 pub use management::{
     MANAGEMENT_DISABLED, require_management, with_management, with_recovery_deadline,
 };
+pub(super) use management::{frame_lease, recovery_deadline};
 pub(crate) use management::{require_device_management, require_transport_management};
 mod matrix;
 pub use matrix::FrameIssue;
@@ -35,7 +37,9 @@ mod port;
 mod profile;
 pub use profile::ProfileLighting;
 mod reactive;
+mod room;
 mod unread;
+use super::elite_lighting;
 use super::hanbo;
 use super::strips;
 use super::units::{Scope, Unit};
@@ -482,7 +486,10 @@ pub fn ambient_candidate(pid: u16) -> bool {
 /// Catalog game players still need live zone validation. Dedicated devices
 /// use the worker's current link instead of opening a catalog endpoint.
 pub fn game_candidate(pid: u16) -> bool {
-    (pid != kraken::HUB && candidate(pid)) || super::nxp::known(pid)
+    pid == elite_lighting::PID
+        || candidate(pid)
+        || super::nxp::known(pid)
+        || super::kraken::game_candidate(pid)
 }
 fn open(pid: u16, routes: &radio::Routes) -> Result<Link> {
     ensure!(candidate(pid), "No Chroma discovery endpoint");
@@ -518,7 +525,7 @@ impl Panel {
         }
         panel.map = Some(matrix::Map {
             id: 0,
-            frames: Ok(()),
+            frames: Ok(matrix::Coverage::Full),
             ports: Some(ports),
         });
         panel
@@ -537,7 +544,9 @@ impl Panel {
         let mut panel = Self::static_sample(pid, zone);
         panel.map = Some(matrix::Map {
             id: layout,
-            frames: frames.then_some(()).ok_or(FrameIssue::ZonesOnly),
+            frames: frames
+                .then_some(matrix::Coverage::Full)
+                .ok_or(FrameIssue::ZonesOnly),
             ports: None,
         });
         if frames {
@@ -696,7 +705,11 @@ impl Panel {
         self.map.as_ref().map(|m| (m.id, m.frames.is_ok()))
     }
     pub fn frame_check(&self) -> Result<(), FrameIssue> {
-        self.map.as_ref().ok_or(FrameIssue::UnknownLayout)?.frames
+        self.map
+            .as_ref()
+            .ok_or(FrameIssue::UnknownLayout)?
+            .frames
+            .map(|_| ())
     }
     pub fn labels(&self) -> impl Iterator<Item = (u8, &'static str)> + '_ {
         self.zones.values().map(|r| {
@@ -708,7 +721,7 @@ impl Panel {
                     "Headset"
                 } else if nommo::supported(self.pid) {
                     nommo::label(r.id)
-                } else if r.shared_argb {
+                } else if r.shared_argb || (self.pid == strips::HDK && (26..=29).contains(&r.id)) {
                     match r.id {
                         26 => "Port 1",
                         27 => "Port 2",
@@ -790,6 +803,10 @@ impl Panel {
     }
 
     pub fn supports(&self, program: &Program) -> bool {
+        self.resolve(program).is_some()
+    }
+
+    fn supports_render(&self, program: &Program) -> bool {
         if self.zones.values().any(|r| r.shared_argb)
             && !matches!(program, Program::Layers(t) if self.stream_layout(t).is_ok_and(|m| m.is_some()))
         {
@@ -906,7 +923,7 @@ struct Zone {
     pending: Option<Frame>,
 }
 impl Zone {
-    // An unscaled Quick Effect owns the custom mode, not hardware brightness.
+    // Unscaled Quick Effects and game-only streams own the custom mode.
     // In particular, firmware Smart Dimming can change every live region
     // without changing the streaming mode. Never infer a new effect owner
     // from brightness alone when we have not overridden that register.
@@ -1062,6 +1079,7 @@ struct Player {
     nommo: Option<nommo::Stream>,
     kraken: Option<kraken::Stream>,
     unread: Option<unread::Stream>,
+    elite: Option<Box<elite_lighting::Game>>,
     game: Option<game::Layer>,
 }
 // The verified long-frame USB ARGB path can request a shorter interval
@@ -1114,15 +1132,35 @@ fn linked_frame_quick(pid: u16, target: Output, program: &Program) -> bool {
 }
 
 impl Player {
+    fn check_arrival(&self) -> Result<()> {
+        ensure!(
+            same_arrival(self.link.pid, self.arrival),
+            "Lighting connection changed"
+        );
+        Ok(())
+    }
+
     fn follows_frame_levels(&self) -> bool {
-        self.token != 0
-            && self.game.is_none()
-            && self.stream.is_some()
-            && !crate::studio::quick::handles(self.link.pid)
-            && self.scale == 100
+        // A Studio probe or replacement during a game still needs the
+        // exact receipt. Only the running game can adopt a changed level.
+        self.game.is_none() && self.unowned_frame_levels()
+    }
+
+    fn unowned_frame_levels(&self) -> bool {
+        if self.scale != 100
+            || crate::studio::quick::handles(self.link.pid)
+            || self.zones.is_empty()
+            || !self.zones.values().all(Zone::unowned_level)
+        {
+            return false;
+        }
+        if self.token == 0 {
+            return self.game.as_ref().is_some_and(|g| g.stream.is_some());
+        }
+        // Suspending a Studio timeline does not give up its brightness
+        // override, even if that value happened to equal the saved one.
+        self.stream.is_some()
             && matches!(&self.program, Program::Layers(t) if t.layers.iter().any(|l| l.quick.is_some()))
-            && !self.zones.is_empty()
-            && self.zones.values().all(Zone::unowned_level)
     }
 
     fn can_retune_frame_quick(&self, target: Output, program: &Program) -> bool {
@@ -1251,9 +1289,13 @@ impl Player {
         program: Program,
         prior: Option<&Self>,
     ) -> Result<Self> {
+        let arrival = super::units::selected();
+        ensure!(
+            same_arrival(link.pid, arrival) && prior.is_none_or(|p| p.arrival == arrival),
+            "Lighting connection changed"
+        );
         let mut unread = None;
         let (mut fresh, key, original, nommo, kraken) = if link.pid == kraken::HUB {
-            ensure!(group.token != 0, "Unexpected headset lighting target");
             let (panel, stream) = kraken::prepare(&mut link, routes, prior)?;
             (panel, Profile(None), BTreeMap::new(), None, Some(stream))
         } else if nommo::supported(link.pid) {
@@ -1281,9 +1323,22 @@ impl Player {
         // without the static preset. Token zero cannot come from Studio.
         let custom_game = group.token == 0 && matches!(fresh.lighting_map(), Some((_, true)));
         ensure!(
-            panel == &fresh && (custom_game || fresh.supports(&program)),
+            panel == &fresh,
             "Lighting capabilities changed. Check the device again."
         );
+        // Rebuild the same live program the picker checked, this time from
+        // the fresh endpoint. Game streams have their own validated frames.
+        let program = if custom_game {
+            program
+        } else {
+            match fresh
+                .resolve(&program)
+                .context("Lighting capabilities changed. Check the device again.")?
+            {
+                std::borrow::Cow::Owned(render) => render,
+                std::borrow::Cow::Borrowed(_) => program,
+            }
+        };
         if let Some(old) = prior {
             old.check_previous(&fresh, &key, &original)?;
         }
@@ -1378,7 +1433,7 @@ impl Player {
         let meter = program.audio().then(meter::open).transpose()?;
         Ok(Self {
             link,
-            arrival: super::units::selected(),
+            arrival,
             key,
             zones,
             token: group.token,
@@ -1391,6 +1446,7 @@ impl Player {
             nommo,
             kraken,
             unread,
+            elite: None,
             game: None,
             verified: Instant::now(),
             scale: 100,
@@ -1404,6 +1460,7 @@ impl Player {
     }
     fn frame_managed(&mut self, batch: &mut ambient::Batch) -> Result<()> {
         require_management()?;
+        self.check_arrival()?;
         let full = self.verified.elapsed() >= Duration::from_secs(1);
         let debug = frame_debug(self.link.pid) && self.stream.is_some();
         let result = self.key.check(&mut self.link, full);
@@ -1544,11 +1601,15 @@ impl Player {
         if management::revoked() || self.unread.is_some() {
             return Ok(());
         }
+        self.check_arrival()?;
         if self.zones.values().any(|z| z.pending.is_some()) {
             // First find out whether our last write arrived.
             self.recall()?;
         } else {
             self.key.check(&mut self.link, true)?;
+        }
+        if let Some(s) = self.elite.take() {
+            return s.stop(&mut self.link);
         }
         if let Some(s) = self.kraken.take() {
             return s.stop(&mut self.link);
@@ -1587,8 +1648,17 @@ impl Player {
         if self.zones.values().any(|z| z.region.shared_argb) {
             return self.restore_shared_argb();
         }
-        let follow_levels = self.follows_frame_levels();
+        let follow_levels = self.unowned_frame_levels();
         if follow_levels {
+            if let Some(game) = &self.game {
+                // Stop can precede the next full game refresh. Verify the
+                // same layout before adopting any new level for recovery.
+                game.stream
+                    .as_ref()
+                    .or(self.stream.as_ref())
+                    .context("Missing game lighting stream")?
+                    .verify_layout(&mut self.link, &self.zones)?;
+            }
             matrix::follow_unowned_levels(&mut self.link, &mut self.zones)?;
         }
         // Global Wave is a whole-device mode, not an individual-zone
@@ -1737,6 +1807,9 @@ impl Player {
         Ok(())
     }
     fn original(&self, c: Control, value: &mut Value) {
+        if let Some(game) = &self.elite {
+            game.original(c, value);
+        }
         for zone in self.zones.values() {
             if c == zone.region.level() && *value == zone.last.level {
                 *value = zone.saved.level;
@@ -2785,6 +2858,7 @@ mod tests {
             nommo: None,
             kraken: None,
             unread: None,
+            elite: None,
             game: None,
         };
         // An external mode must not be overwritten during Stop.
@@ -2886,41 +2960,49 @@ mod frame_quick_tests {
 
     #[test]
     fn frame_quick_requires_verified_layout_and_prefers_native_effects() {
-        let pid = 0x00cc;
-        let mut panel = Panel {
-            pid,
-            receiver: None,
-            slot: None,
-            zones: [1, 4, 10]
-                .into_iter()
-                .map(|id| (id, Region::new(0x1f, id, 0x12f)))
-                .collect(),
-            map: Some(matrix::Map {
-                id: 0,
-                frames: Ok(()),
-                ports: None,
-            }),
-            wiring: None,
-        };
-        let mut prefs = Preferences::from([
-            ("Quick Effect".into(), Preference::Choice("Fire".into())),
-            ("Animation frame rate".into(), Preference::Number(20)),
-        ]);
-        let program = panel.quick_frame(|k| prefs.get(k)).unwrap();
-        assert_eq!(program.frame_interval(), Duration::from_millis(50));
-        assert!(program.frame_quick_startup_safe(Output::Product(pid)));
-        assert!(panel.supports(&program));
-        prefs.insert(
-            "Quick Effect".into(),
-            Preference::Choice("Spectrum Cycling".into()),
-        );
-        assert!(panel.quick_frame(|k| prefs.get(k)).is_none());
-        prefs.insert("Quick Effect".into(), Preference::Choice("Wave".into()));
-        assert!(panel.quick_frame(|k| prefs.get(k)).is_none());
-        prefs.insert("Quick Effect".into(), Preference::Choice("Tidal".into()));
-        assert!(panel.quick_frame(|k| prefs.get(k)).is_some());
-        panel.map.as_mut().unwrap().frames = Err(FrameIssue::NoCustomFrame);
-        assert!(panel.quick_frame(|k| prefs.get(k)).is_none());
+        for pid in [0x00aa, 0x00ab, 0x00cc, 0x00cd] {
+            let model = PRODUCTS[&pid].model;
+            let mut panel = Panel {
+                pid,
+                receiver: None,
+                slot: None,
+                zones: [1, 4, 10]
+                    .into_iter()
+                    .map(|id| (id, Region::new(0x1f, id, 0x12f)))
+                    .collect(),
+                map: Some(matrix::Map {
+                    id: 0,
+                    frames: Ok(matrix::Coverage::Full),
+                    ports: None,
+                }),
+                wiring: None,
+            };
+            let mut prefs = Preferences::from([
+                ("Quick Effect".into(), Preference::Choice("Fire".into())),
+                ("Animation frame rate".into(), Preference::Number(20)),
+            ]);
+            let program = panel.quick_frame(|k| prefs.get(k)).unwrap();
+            assert_eq!(program.frame_interval(), Duration::from_millis(50));
+            assert!(program.frame_quick_startup_safe(Output::Product(model)));
+            assert!(panel.supports(&program));
+            let fire = Program::Preset(Light {
+                effect: 8,
+                ..Default::default()
+            });
+            assert!(panel.supports(&fire), "Studio Fire on {pid:04X}");
+            prefs.insert(
+                "Quick Effect".into(),
+                Preference::Choice("Spectrum Cycling".into()),
+            );
+            assert!(panel.quick_frame(|k| prefs.get(k)).is_none());
+            prefs.insert("Quick Effect".into(), Preference::Choice("Wave".into()));
+            assert!(panel.quick_frame(|k| prefs.get(k)).is_none());
+            prefs.insert("Quick Effect".into(), Preference::Choice("Tidal".into()));
+            assert!(panel.quick_frame(|k| prefs.get(k)).is_some());
+            panel.map.as_mut().unwrap().frames = Err(FrameIssue::NoCustomFrame);
+            assert!(panel.quick_frame(|k| prefs.get(k)).is_none());
+            assert!(!panel.supports(&fire));
+        }
     }
 
     // A parameter change must not perform any USB transactions, open a
@@ -2949,7 +3031,7 @@ mod frame_quick_tests {
                 .collect(),
             map: Some(matrix::Map {
                 id: 0,
-                frames: Ok(()),
+                frames: Ok(matrix::Coverage::Full),
                 ports: None,
             }),
             wiring: None,
@@ -3013,6 +3095,7 @@ mod frame_quick_tests {
             nommo: None,
             kraken: None,
             unread: None,
+            elite: None,
             game: None,
         };
         let mut bank = Bank::default();
@@ -3063,7 +3146,7 @@ mod frame_quick_tests {
             zones: [(5, Region::new(0x3f, 5, 0x10b))].into(),
             map: Some(matrix::Map {
                 id: 0,
-                frames: Ok(()),
+                frames: Ok(matrix::Coverage::Full),
                 ports: None,
             }),
             wiring: None,

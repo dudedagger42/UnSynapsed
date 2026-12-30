@@ -7,6 +7,7 @@ use std::{
     io::{Read, Write},
     path::{Path, PathBuf},
 };
+pub mod animation;
 mod chroma;
 const LIMIT: u64 = 16 * 1024 * 1024;
 const PREVIEW: &str = " supports offline preview only in Studio.";
@@ -26,6 +27,14 @@ pub struct Backup {
     timelines: BTreeMap<String, Timeline>,
 }
 impl Backup {
+    pub fn supports_version(version: u64) -> bool {
+        matches!(version, 1..=3)
+    }
+    fn has_key_toggles(timelines: &BTreeMap<String, Timeline>) -> bool {
+        timelines
+            .values()
+            .any(|t| t.layers.iter().any(|l| l.motion.toggle_on_keys))
+    }
     pub fn new(timelines: BTreeMap<String, Timeline>) -> Result<Self> {
         ensure!(
             (1..=256).contains(&timelines.len()),
@@ -39,7 +48,7 @@ impl Backup {
         // format when importing as v1 would silently lose part of the scene.
         // 0.6.0 keeps only the first device of a layer that covers several.
         let several = |t: &Timeline| t.layers.iter().any(|l| !l.parts.is_empty());
-        let version = if timelines.values().any(several) {
+        let version = if Self::has_key_toggles(&timelines) || timelines.values().any(several) {
             3
         } else if timelines.values().any(Timeline::has_ambient_settings) {
             2
@@ -51,7 +60,8 @@ impl Backup {
 
     pub fn into_timelines(self) -> Result<BTreeMap<String, Timeline>> {
         ensure!(
-            matches!(self.version, 1..=3),
+            Self::supports_version(self.version.into())
+                && (self.version >= 3 || !Self::has_key_toggles(&self.timelines)),
             "Unsupported lighting backup version."
         );
         ensure!(
@@ -167,6 +177,11 @@ pub struct Review {
     pub sources: BTreeMap<usize, String>,
 }
 
+/// A display label only. Keep the actual path separate for file I/O.
+pub fn file_label(path: &Path) -> String {
+    clean_label(&path.file_name().unwrap_or_default().to_string_lossy(), 128)
+}
+
 pub fn review(paths: &[PathBuf]) -> Result<Review> {
     ensure!((1..=MAX_FILES).contains(&paths.len()), BATCH_LIMIT);
     ensure!(
@@ -199,7 +214,7 @@ pub fn review(paths: &[PathBuf]) -> Result<Review> {
         let parsed = parse(&bytes, native, &mut xml_left);
         if paths.len() > 1 {
             let file = path.file_name().unwrap_or_default().to_string_lossy();
-            let label = clean_label(&file, 128);
+            let label = file_label(path);
             out.sources.insert(out.entries.len(), label);
             match parsed {
                 Ok(mut rows) => {

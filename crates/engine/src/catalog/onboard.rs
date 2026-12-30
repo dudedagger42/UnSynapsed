@@ -327,16 +327,18 @@ fn accepts_mode_only(l: &Link, tx: u8, purpose: ModeRead) -> bool {
         ModeRead::Lighting => matches!(s.protocol, "rz25" | "oled"),
         ModeRead::Inputs => false,
         ModeRead::Buttons => matches!((l.pid, tx, s.protocol), (0x0228 | 0x0295, 0, "rz25")),
-        // Restrict short profile replies to wired-only keyboards. Dual-link
-        // models can use a separate handler even on a cable.
+        // Reclusa Mini 65% (#70) also returned a single mode on the cable.
+        // Scope this exception to the profile operation and that connection.
+        // Its original receiver and Bluetooth use different handlers.
         ModeRead::Profiles => {
             s.protocol == "rz25"
                 && tx == 0
                 && p.variant == "Main"
                 && l.io.paired_receiver().is_none()
-                && !PRODUCTS
-                    .values()
-                    .any(|other| other.model == p.model && other.variant == "Receiver")
+                && (l.pid == 0x02f4
+                    || !PRODUCTS
+                        .values()
+                        .any(|other| other.model == p.model && other.variant == "Receiver"))
         }
     }
 }
@@ -709,7 +711,10 @@ impl Review {
     }
     pub fn includes_key(&self, input: &crate::product::Input, shift: bool) -> bool {
         let p = &PRODUCTS[&self.source.pid];
-        inputs::route(p, input).is_none() && !self.bank.is_some_and(|f| f.hidden(p, input, shift))
+        self.source.layers[usize::from(shift)].contains_key(&input.id)
+            && inputs::route(p, input).is_none()
+            && !self.bank.is_some_and(|f| f.hidden(p, input, shift))
+            && self.keys.includes(input, shift)
     }
     pub fn key_count(&self) -> usize {
         self.keys.len()
@@ -735,7 +740,7 @@ impl Review {
             "Name the local profile first"
         );
         let bank = inputs::FunctionBank::read(l, &source)?;
-        let (stored, skipped) = inputs::partition(&PRODUCTS[&source.pid], &source.layers, bank);
+        let (stored, mut skipped) = inputs::partition(&PRODUCTS[&source.pid], &source.layers, bank);
         buttons::validate_stored(source.pid, &stored)?;
         let inventory = inspect(l)?;
         for a in stored
@@ -763,7 +768,7 @@ impl Review {
         };
         let address = keymap::Address::read(l, target)?;
         let (keys, tuning) = keymap::with_target(l, address, temporary, |l| {
-            let mut keys = buttons::review_stored(l, s.tx, target, &stored)?;
+            let mut keys = buttons::review_profile(l, s.tx, target, &stored, Some(&mut skipped))?;
             let tuning = source.tuning.review(l, target)?;
             tuning.expect_press(&mut keys)?;
             Ok((keys, tuning))

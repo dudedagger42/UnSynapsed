@@ -148,6 +148,15 @@ pub(super) fn motion(ui: &mut Ui, l: &mut Layer, center: &mut bool) {
 pub(super) fn playback(ui: &mut Ui, l: &mut Layer) {
     let k = l.kind;
     let spec = panel::spec(k);
+    if l.motion.toggle_on_keys || l.can_toggle_keys() {
+        ui.checkbox(
+            &mut l.motion.toggle_on_keys,
+            tr("Toggle layer on selected keys"),
+        )
+        .on_hover_text(tr(
+            "Starts off. Press any selected key to toggle the whole layer during playback.",
+        ));
+    }
     if spec.timed {
         if k == Kind::Wave {
             let mut pause = l.motion.pause as f32 / 1000.;

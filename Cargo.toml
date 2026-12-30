@@ -64,6 +64,17 @@ ureq = { version = "3.4.2", default-features = false, features = ["rustls"] }
 hidapi = { version = "2.6.7", default-features = false, features = ["linux-native-basic-udev"] }
 mach2 = "0.6.0"
 objc2 = "0.6.5"
+coreaudio-rs = { version = "=0.14.2", default-features = false, features = ["core_audio", "audio_toolbox"] }
+objc2-audio-toolbox = { version = "0.3.2", default-features = false, features = [
+    "std", "bitflags", "libc", "objc2-core-audio-types", "AUComponent",
+    "AudioComponent", "AudioOutputUnit", "AudioUnitProperties",
+] }
+objc2-core-audio = { version = "0.3.2", default-features = false, features = [
+    "std", "AudioHardware", "objc2", "objc2-foundation",
+] }
+objc2-core-audio-types = { version = "0.3.2", default-features = false, features = [
+    "std", "CoreAudioBaseTypes",
+] }
 block2 = "0.6"
 objc2-core-data = { version = "0.3.2", default-features = false, features = [
     "std", "block2", "NSAttributeDescription", "NSEntityDescription", "NSFetchRequest",
@@ -113,11 +124,13 @@ objc2-app-kit = { version = "0.3.2", default-features = false, features = [
     "NSMenu",
     "NSMenuItem",
     "NSResponder",
+    "NSRunningApplication",
     "NSStatusBar",
     "NSStatusBarButton",
     "NSStatusItem",
     "NSStringDrawing",
     "NSView",
+    "libc",
     "objc2-core-graphics",
 ] }
 objc2-core-graphics = { version = "0.3.2", default-features = false, features = [
@@ -145,8 +158,10 @@ windows = { version = "0.62.2", features = [
     "Win32_Storage_FileSystem",
     "Win32_UI_Shell_Common",
     "Win32_UI_Shell",
+    "Win32_Media_Audio",
     "Win32_Media_MediaFoundation",
     "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
     "Win32_System_Ole",
     "Win32_System_Variant",
     "Win32_System_WinRT",
@@ -189,6 +204,9 @@ cpal = "=0.18.2"
 libc = "0.2"
 rfd = { version = "=0.18.0", default-features = false, features = ["xdg-portal"] }
 futures-lite = "2.7"
+futures-util = { version = "0.3.34", default-features = false, features = ["sink"] }
+tokio-tungstenite = { version = "0.30.0", default-features = false, features = ["handshake"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12"] }
 rustix = { version = "1.1", features = ["event", "net", "process"] }
 wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "staging"] }
@@ -199,11 +217,11 @@ x11rb = { version = "0.13", features = ["dpms", "screensaver", "xtest", "randr",
 ksni = { version = "=0.3.9", features = ["blocking"] }
 kodecs-pipewire = "=0.2.0"
 pulseaudio = "=0.3.2"
-zbus = { version = "=5.19.0", default-features = false, features = ["blocking-api", "tokio"] }
+zbus = { version = "=5.19.1", default-features = false, features = ["blocking-api", "tokio"] }
 
 [package]
 name = "unsynapsed"
-version = "0.6.101"
+version = "0.7.100"
 edition.workspace = true
 license.workspace = true
 description = "Offline control panel for Razer devices"

@@ -1327,7 +1327,8 @@ fn table() -> Result<BTreeMap<u16, Product>> {
             name,
             variant,
             family,
-            bluetooth: variant == "BLE" || matches!(options, "kitty-ble" | "ble-accessory"),
+            bluetooth: matches!(variant, "Bluetooth" | "BLE")
+                || matches!(options, "kitty-ble" | "ble-accessory"),
             interface,
             controls,
         };
@@ -1965,22 +1966,8 @@ impl Control {
                 Value::Sleep(seconds)
             }
             Self::Timer(which, tx) => which.read(l, tx)?,
-            Self::Sleep(tx) => {
-                let seconds =
-                    u16::from_be_bytes(l.request(tx, 7, 0x83, 2, &[])?.as_slice().try_into()?);
-                ensure!(
-                    power::valid_timeout(l.pid, seconds),
-                    "Unsupported sleep timer"
-                );
-                Value::Sleep(seconds)
-            }
-            Self::Threshold(tx) => {
-                let (get, _) = power::threshold_transactions(l, tx)?;
-                match l.request(get, 7, 0x81, 1, &[])?.as_slice() {
-                    &[v] if power::readable_threshold(l.pid, v) => Value::Threshold(v),
-                    _ => bail!("Unsupported battery threshold"),
-                }
-            }
+            Self::Sleep(tx) => power::read_timeout(l, tx)?,
+            Self::Threshold(tx) => power::read_threshold(l, tx)?.1,
             Self::DischargeCurve if matches!(l.pid, 0xb8 | 0xe0) => {
                 let [index] = <[u8; 1]>::try_from(l.request(31, 7, 0x94, 1, &[])?.as_slice())?;
                 Value::Chemistry(
@@ -2257,10 +2244,18 @@ impl Control {
             return vibration::change(l, a, b);
         }
         // Stages must patch the current report and check it in the same step.
+        let mut threshold = None;
         if !matches!(self, Self::Stages { .. }) {
             *evidence = Some(WriteEvidence::NotSent);
+            let current = if let Self::Threshold(tx) = self {
+                let (route, value) = power::read_threshold(l, tx)?;
+                threshold = Some(route);
+                value
+            } else {
+                self.read_checked(l, Some(slot))?
+            };
             ensure!(
-                self.read_checked(l, Some(slot))? == old && self.edit_slot(l)? == slot,
+                current == old && self.edit_slot(l)? == slot,
                 "Device setting changed. Read controls again"
             );
             *evidence = None;
@@ -2334,14 +2329,14 @@ impl Control {
                 }
                 l.request(0x1f, 7, 3, 2, &seconds.to_be_bytes())?;
             }
-            (Self::Threshold(tx), Value::Threshold(level))
+            (Self::Threshold(_), Value::Threshold(level))
                 if power::writable_threshold(l.pid, level) =>
             {
-                let (_, set) = power::threshold_transactions(l, tx)?;
-                if let Err(error) = l.request(set, 7, 1, 1, &[level]) {
+                let route = threshold.context("Read controls first")?;
+                if let Err(error) = route.write(l, level) {
                     // The device can apply a SET even if its reply was lost.
                     // Verify the exact byte on the same handle, never resend.
-                    if settled_value(old, || self.read(l)).is_ok_and(|actual| actual == new) {
+                    if settled_value(old, || route.read(l)).is_ok_and(|actual| actual == new) {
                         return Ok(());
                     }
                     return Err(error.context("Could not verify the battery threshold"));
@@ -2419,11 +2414,14 @@ impl Control {
         // proves that the command completed, even if the GET then fails.
         *evidence = Some(WriteEvidence::Sent);
         let actual = match self {
+            Self::Threshold(_) => {
+                let route = threshold.context("Read controls first")?;
+                settled_value(old, || route.read(l))
+            }
             _ if self.keyboard_backlight(l.pid) => self.backlight_after_write(l, slot, old),
             Self::Polling(_)
             | Self::ProfilePolling(_)
             | Self::FastPolling { .. }
-            | Self::Threshold(_)
             | Self::Sleep(_)
             | Self::Brightness { extended: true, .. }
             | Self::Zone { .. } => settled_value(old, || self.read_checked(l, Some(slot))),
@@ -2569,6 +2567,7 @@ fn supported_region(pid: u16, tx: u8, zone: u8) -> bool {
         0xa7 | 0xa8 => tx == 0x1f && matches!(zone, 4 | 5),
         // Only the linker's own underglow. The mouse has another address.
         0xa4 => tx == 0xff && matches!(zone, 10 | 15),
+        strips::HDK if matches!(zone, 26..=29) => tx == 0x1f,
         0xf1f => tx == 0x3f && matches!(zone, 26..=31),
         // The wireless controller has three ports. Use only the
         // protocol 2.5 interface, never the separate frame interface.
@@ -3926,7 +3925,8 @@ mod tests {
     fn oled_settings_follow_physical_route_and_confirm_changes() -> Result<()> {
         use oled::Setting::*;
         for pid in [0x2b3, 0x2b4, 0x568] {
-            let sim = Simulated::default();
+            let mut sim = Simulated::default();
+            sim.values.insert((23, Saver.op(), 0, 0), vec![0, 1]);
             let writes = sim.writes.clone();
             let mut l = Link {
                 pid,
@@ -3947,16 +3947,20 @@ mod tests {
                     assert!(c.read(&mut l).is_err());
                     continue;
                 }
+                let before_read = writes.borrow().len();
                 let old = c.read(&mut l)?;
+                assert_eq!(writes.borrow().len(), before_read);
+                if s == Saver {
+                    assert_eq!(old, Value::Oled(Saver, 0));
+                }
                 let next = Value::Oled(s, v);
                 assert!(saved::compatible(pid, next, old, c));
-                let count = writes.borrow().len();
                 assert!(c.change(&mut l, old, Value::Oled(s, 144)).is_err());
                 c.change(&mut l, old, next)?;
                 assert_eq!(c.read(&mut l)?, next);
                 assert!(c.change(&mut l, old, next).is_err());
-                assert_eq!(writes.borrow().len(), count + 1);
-                let bytes = writes.borrow()[count].clone();
+                assert_eq!(writes.borrow().len(), before_read + 1);
+                let bytes = writes.borrow()[before_read].clone();
                 assert_eq!(&bytes[..3], &[31, 23, s.op()]);
                 match s {
                     Active if !rx => assert_eq!(&bytes[3..], &[3, 3]),
@@ -4286,6 +4290,133 @@ mod tests {
         settings.insert("effect-4".into(), Value::Effect(1, [255, 0, 0]));
         assert!(onboard_settings::review(&mut link, 2, &settings).is_err());
         assert!(writes.borrow().is_empty());
+    }
+
+    #[test]
+    fn basilisk_x_static_save_requires_a_reviewed_stable_echo_and_never_retries() -> Result<()> {
+        use super::quick_lighting::StaticColor;
+        use crate::link::Transport;
+
+        struct Mouse(Simulated, bool);
+        impl Transport for Mouse {
+            fn send(&mut self, b: &[u8; 90]) -> Result<()> {
+                self.0.send(b)?;
+                if self.1 && b[6..11] == [15, 2, 1, 1, 1] {
+                    bail!("Lost wheel acknowledgement")
+                }
+                Ok(())
+            }
+            fn recv(&mut self) -> Result<[u8; 90]> {
+                self.0.recv()
+            }
+        }
+        let pid = 0xb9;
+        let color = [1, 2, 3];
+        let request = StaticColor {
+            pid,
+            slot: crate::model::Slot::named(1, "Default"),
+            profile: "Local".into(),
+            color,
+        };
+        for scenario in [
+            "stored",
+            "ack",
+            "lost",
+            "live",
+            "slot",
+            "twin",
+            "wrong-zone",
+            "short",
+            "palette",
+            "stream",
+        ] {
+            let mut sim = Simulated::default();
+            let writes = sim.writes.clone();
+            let live = Value::Effect(1, color);
+            let control = Control::Effect {
+                tx: 0x1f,
+                zone: 1,
+                mask: 0x10b,
+            };
+            let report = match scenario {
+                "stored" => vec![1, 1, 3, 0, 0, 0],
+                "short" => vec![0, 1, 3],
+                "palette" => vec![0, 1, 1, 0, 0, 1],
+                "wrong-zone" => vec![0, 4, 3, 0, 0, 0],
+                "stream" => vec![0, 1, 8, 0, 0, 0],
+                "ack" => vec![0, 1, 3, 1, 40, 1, 10, 20, 30, 0, 0, 0],
+                _ => presets::data(0, 1, live)?,
+            };
+            sim.values.insert((0, 4, 0, 0), vec![0, 0]);
+            sim.values.insert((15, 0, 0, 0), vec![1, 1, 1, 1, 1]);
+            sim.values.insert((15, 2, 0, 1), presets::data(0, 1, live)?);
+            sim.values.insert((15, 2, 1, 1), report);
+            let allowed = vec![
+                (Control::Zone { tx: 0x1f, zone: 1 }, Value::Brightness(127)),
+                (control, live),
+            ];
+            let mut session = Session::from_controls(
+                Link {
+                    pid,
+                    io: Box::new(Mouse(sim, scenario == "lost")),
+                },
+                allowed,
+                None,
+            );
+            let review = session.review_static_color(request.clone());
+            assert!(writes.borrow().is_empty());
+            if matches!(scenario, "wrong-zone" | "short" | "palette" | "stream") {
+                assert!(review.is_err(), "{scenario}");
+                continue;
+            }
+            let mut plan = review.with_context(|| scenario)?;
+            let unverified = scenario != "stored";
+            assert_eq!(plan.write_only(), unverified);
+            assert_eq!(
+                plan.confirmation()
+                    .contains("cannot read, verify or restore"),
+                unverified
+            );
+            assert!(plan.live_edits().is_empty() && plan.observed_edits().is_empty());
+            assert!(plan.matches_preferences(None, Some(live)));
+            assert!(!plan.matches_preferences(None, Some(Value::Effect(1, [4; 3]))));
+            // No amount of successful probing authorizes the write.
+            assert!(session.apply_quick_lighting(plan).is_err());
+            assert!(writes.borrow().is_empty());
+            plan = session.review_static_color(request.clone())?;
+            plan.approve_storage();
+            if matches!(scenario, "live" | "slot") {
+                let (l, _) = session.0.as_mut().unwrap();
+                let selector = u8::from(scenario == "slot");
+                l.request(0x1f, 15, 2, 6, &[selector, 1, 3, 0, 0, 0])?;
+                writes.borrow_mut().clear();
+            }
+            let mut evidence = None;
+            let run = || session.apply_quick_lighting_observed(plan, &mut evidence);
+            let result = if scenario == "twin" {
+                units::Scope::Device(units::Unit::new(pid, b"twin", 1)).run(run)
+            } else {
+                run()
+            };
+            if matches!(scenario, "twin" | "live" | "slot") {
+                assert!(result.is_err() && writes.borrow().is_empty(), "{scenario}");
+                assert!(matches!(evidence, Some(WriteEvidence::NotSent)));
+                continue;
+            }
+            if scenario == "lost" {
+                assert!(result.is_err() && evidence.is_none());
+            } else {
+                result?;
+                if unverified {
+                    assert!(matches!(evidence, Some(WriteEvidence::Sent)));
+                }
+            }
+            assert_eq!(
+                *writes.borrow(),
+                [vec![0x1f, 15, 2, 1, 1, 1, 0, 0, 1, 1, 2, 3]]
+            );
+        }
+        Ok(())
     }
 
     #[test]
@@ -7402,6 +7533,28 @@ mod tests {
         for id in [0x1403, 0x1404, 0x1408] {
             assert!(display::port(id).is_none() && !PRODUCTS.contains_key(&id));
         }
+    }
+
+    #[test]
+    fn classic_bluetooth_ids_have_no_inherited_usb_or_radio_commands() {
+        for (pid, model) in [(0x14, 0x13), (0x56, 0x48), (0x49, 0x49), (0x206, 0x206)] {
+            let p = &PRODUCTS[&pid];
+            assert_eq!(p.model, model);
+            assert!(p.bluetooth && p.connection_id() == format!("Bluetooth {pid:04X}"));
+            assert!(p.interface.is_none() && p.controls.is_empty());
+            assert!(!p.has_controls() && !p.can_assign() && !p.can_write());
+            // The generic local Snap Tap panel is available on all keyboards.
+            if p.family == "Keyboard" {
+                assert_eq!(p.tabs(), ["Customize", "Overview"]);
+                assert!(crate::game_keys::software_snap_tap(p));
+            } else {
+                assert_eq!(p.tabs(), ["Overview"]);
+            }
+            assert!(onboard::spec(pid).is_none() && !onboard::bluetooth(pid));
+        }
+        assert!(PRODUCTS[&0x48].can_write());
+        assert!(PRODUCTS[&0x13].can_assign());
+        assert!(!PRODUCTS[&0x4a].bluetooth);
     }
 
     #[test]

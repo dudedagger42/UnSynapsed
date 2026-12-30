@@ -555,6 +555,7 @@ fn render_pattern(pattern: &Pattern, fields: Vec<&str>, depth: u8) -> String {
         || matches!(
             pattern.key,
             "The pad now reports {0}."
+                | "Game lighting stopped. {0}"
                 | "Could not read the current setting ({0})."
                 | "Advanced Shortcut Control input release: {0}; restoration: {1}"
                 | "Advanced Shortcut Control input: {0}; restore: {1}"
@@ -619,6 +620,27 @@ fn translate(text: &str, depth: u8) -> String {
         && let Some(location) = assignment(text, depth)
     {
         return location;
+    }
+    // Static color reviews have no previous value on an acknowledgement-only
+    // connection. Match a known zone and a complete RGB value in either form.
+    if !text.contains('\n')
+        && let Some((zone, changes)) = text.split_once(" · ")
+        && zone.ends_with(" effect")
+        && let Some(label) = Language::current().translation(zone)
+    {
+        let (before, after) = changes
+            .split_once(" → ")
+            .map_or((None, changes), |(a, b)| (Some(a), b));
+        if let Some(rgb) = after.strip_prefix("Static #")
+            && rgb.len() == 6
+            && rgb.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            let after = translate(after, depth + 1);
+            return match before {
+                Some(value) => format!("{label} · {} → {after}", translate(value, depth + 1)),
+                None => format!("{label} · {after}"),
+            };
+        }
     }
     // Automatic and PWM fan reports put the mode before a numeric reading.
     if let Some((mode, reading)) = text.split_once(" · ")
@@ -718,10 +740,50 @@ mod tests {
     use crate::i18n::trf;
 
     #[test]
-    fn lighting_failures_keep_each_device_and_its_readback_separate() {
-        let levels = "[22, 15, 36]";
+    fn game_lighting_and_audio_messages_keep_codes_and_filenames_intact() {
         for &lang in Language::ALL {
             lang.activate();
+            for label in [
+                "This app or its output changed. Refresh the app list.",
+                "Windows did not confirm the app output. Check Volume Mixer.",
+                "The previous default audio output could not be restored.",
+                "Choose a stereo playback output.",
+                "The animation library changed. Reload it and try again.",
+                "WebSocket is unavailable. Check port 13337.",
+                "Chroma animation exceeds 16 MiB.",
+            ] {
+                assert_eq!(notice(label), tr(label), "{lang:?}");
+                if lang != Language::English {
+                    assert_ne!(tr(label), label, "{lang:?}");
+                }
+            }
+            assert_eq!(
+                notice(
+                    "Could not tap the selected playback stream (-50). Allow system audio recording in Privacy & Security."
+                ),
+                trf!(
+                    "Could not tap the selected playback stream ({0}). Allow system audio recording in Privacy & Security.",
+                    "-50"
+                ),
+                "{lang:?}"
+            );
+            let path = "C:/Games/雪_ON.chroma";
+            assert!(trf!("Saved to {0}", path).contains(path));
+            assert!(trf!("Source channels · {0}", 8).contains('8'));
+        }
+        Language::English.activate();
+    }
+
+    #[test]
+    fn lighting_failures_keep_each_device_and_its_readback_separate() {
+        let levels = "[22, 15, 36]";
+        let port = "Access to local port 54235 was denied. Close other Chroma servers and check for a reserved port before restarting game lighting. Ambient works independently.";
+        for &lang in Language::ALL {
+            lang.activate();
+            assert_eq!(
+                notice(format!("Game lighting stopped. {port}")),
+                trf!("Game lighting stopped. {0}", tr(port))
+            );
             assert_eq!(
                 notice(format!(
                     "Could not confirm lighting restoration.\n\nShared ARGB discovery failed: Inactive ARGB port\nStored wheel, logo and underglow brightness differ: {levels}\nTimeout"
@@ -737,6 +799,51 @@ mod tests {
                     ),
                     tr("Timeout"),
                 )
+            );
+        }
+        Language::English.activate();
+    }
+
+    #[test]
+    fn wheel_save_warning_keeps_the_slot_device_and_rgb_value() {
+        let warning = "This mouse only acknowledges the command. UnSynapsed cannot read, verify or restore the stored color. To undo this change, select the old color and save it again.";
+        let device = "Basilisk V3 X HyperSpeed (1532:00B9)";
+        for &lang in Language::ALL {
+            lang.activate();
+            let text = notice(format!(
+                "Save the static color from “Studio” to {device}, onboard slot 1 (Default)?\n\nWheel effect · Static #123ABC\n\n{warning}"
+            ));
+            assert!(
+                text.starts_with(&trf!(
+                    "Save the static color from “{0}” to {1}, onboard slot {2} ({3})?",
+                    "Studio",
+                    device,
+                    1,
+                    "Default"
+                )),
+                "{text}"
+            );
+            assert!(
+                text.contains(&format!(
+                    "{} · {}",
+                    tr("Wheel effect"),
+                    trf!("Static #{0}", "123ABC")
+                )),
+                "{text}"
+            );
+            assert!(text.ends_with(&tr(warning)), "{text}");
+            assert_eq!(
+                notice("Logo effect · Static #FFFFFF → Static #123ABC"),
+                format!(
+                    "{} · {} → {}",
+                    tr("Logo effect"),
+                    trf!("Static #{0}", "FFFFFF"),
+                    trf!("Static #{0}", "123ABC")
+                )
+            );
+            assert_eq!(
+                notice("My effect · Static #123ABC"),
+                "My effect · Static #123ABC"
             );
         }
         Language::English.activate();

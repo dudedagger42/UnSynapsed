@@ -20,7 +20,7 @@ The number identifies a connection in the current session. UnSynapsed groups the
 
 USB presence is checked about every 2 seconds. A full inventory refresh runs about every 20 seconds or when the list changes. For the active dedicated mouse, battery checks run about every 5 seconds. Dock contact is checked about once per second and a change prompts a fresh charging read. **Rescan USB** requests an immediate update. For the Wireless Control Pod, use **Read controls** to refresh the level manually.
 
-The [catalog](../devices/catalog.tsv) lists **663 connection IDs**. One product can have several IDs for different connections, functions or editions. The December 2026 Synapse dashboard accounts for 336 models. The catalog also includes older products, separate USB functions and display inputs. Four shared or generic IDs do not identify a unique model. Product 02A8 has no confirmed name or layout. See [device compatibility](catalog-audit.md) for the breakdown.
+The [catalog](../devices/catalog.tsv) lists **667 connection IDs**. One product can have several IDs for different connections, functions or editions. The December 2026 Synapse dashboard accounts for 336 models. The catalog also includes older products, separate USB functions and display inputs. Four shared or generic IDs do not identify a unique model. Product 02A8 has no confirmed name or layout. See [device compatibility](catalog-audit.md) for the breakdown.
 
 For older hardware, check [local assignments](legacy-usb.md), [USB audio](usb-audio.md), [controller tests](controller-input.md) or [case lighting](case-lighting.md). **Identification only** means you can look up the ID but the app cannot change its settings.
 
@@ -202,7 +202,7 @@ Quick Effects uses the device’s built-in effects when available. If a device a
 
 Under **Lighting → Quick Effects**, supported **Breathing** and **Starlight** effects can use two colors. Clear **Random color** and select **Color 2**. Choose the colored square to open the picker, or use **Tab** to focus the hex value and **Enter** to open the swatches. Type a six-digit hex color and choose **Set** to apply it.
 
-When both the cable and receiver support a mouse’s low battery threshold or sleep timer, changing that setting updates both entries in the local profile. Wired and wireless polling rates stay separate. If a power setting or polling rate differs after a refresh, use **Apply saved** to send just that value to the current connection.
+When both the cable and receiver support a mouse’s low battery threshold or sleep timer, changing that setting updates both entries in the local profile. Wired and wireless polling rates stay separate. On older mice, an existing sleep timer can include seconds. The editor displays the exact time until you choose a new whole-minute setting. If a power setting or polling rate differs after a refresh, use **Apply saved** to send just that value to the current connection.
 
 On supported high-speed connections, open **Performance**, read the current desktop rate, choose a different full-screen rate and confirm **Start switching**. This rule covers all full-screen apps. A confirmed rule can resume for the same device and profile when the app restarts or the device reconnects. **Stop switching** clears the rule. On normal exit UnSynapsed tries to restore the desktop rate only if the current rate still matches its temporary override. Check the live rate after an interrupted connection.
 
@@ -256,12 +256,14 @@ The **Import Razer profiles** buttons in Settings and on device pages use a dete
 1. Back up settings you care about before changing controllers. Synapse can replace the mouse's onboard macros and live settings when it starts or switches profiles.
 2. Pair the mouse to the dock ahead of time, or use the mouse's cable or bundled receiver. Wake the mouse. Exit other apps that control it before making changes.
 3. Launch **UnSynapsed**. The dashboard and selectors show each saved profile name while the editors read current settings from the hardware. Choosing a linked profile can switch the mouse to its stored slot. Choose **Preview without switching** to inspect it first. The **Refresh** arrow on the dashboard, or **F5** on any page, checks devices and current settings while keeping unsaved edits. A dock must report exactly one connected mouse matching a supported model before the app can configure it.
-4. Select **Naga V3 Pro → Customize** and choose a plate. Opening Customize reads assignments for both layers. Use the button left of **Standard** to refresh them. Select a key or label and choose an action. **Save** updates the selected button and any named profile you are editing. A local preview leaves the mouse unchanged. When editing the active linked profile, Save also updates its onboard button assignment. The primary left click stays available. The six-button rows read 6/1, 5/2 and 4/3 from top to bottom. On the two-button plate, Mouse Button 5 sits above Mouse Button 4. **Saved setting** restores a button from the active onboard slot.
+4. Select **Naga V3 Pro → Customize** and choose a plate. Opening Customize reads assignments for both layers. Use the button left of **Standard** to refresh them. Select a key or label and choose an action. **Save** updates the selected button and any named profile you are editing. A local preview leaves the mouse unchanged. When editing the active linked profile, Save also updates its onboard button assignment. Standard left click stays available even with the side plate removed. When a Synapse profile assigns a macro to that button, import keeps the other supported settings and puts the macro in the library if it can be read. Assign it to a different button in Customize. The six-button rows read 6/1, 5/2 and 4/3 from top to bottom. On the two-button plate, Mouse Button 5 sits above Mouse Button 4. **Saved setting** restores a button from the active onboard slot.
 5. Under **… > Device options**, choose **Save local profile** to name and save your edits locally. Loading a profile populates the editor. Before applying a full profile, UnSynapsed checks the selected connection, onboard slot, stored and live lighting requirements, sensor settings, polling, wheel, power and requested assignments. These checks run before the first macro allocation or setting change. Hardware commands run in order. A disconnect or a later failed check can still leave earlier changes in place.
 
 On the Naga V3 Pro, the [lockable ring finger button](https://www.razer.com/gaming-mice/razer-naga-v3-pro) sits beside right-click. Unlock the physical switch, then choose **Customize → top view** and select the fourth label on the right. HyperShift is the default action.
 
 ### Storing profiles on the device
+
+If a mouse returns the same layer number for Standard and HyperShift, UnSynapsed checks the two assignments independently. A button whose layers stay indistinguishable appears under **Kept locally** in the review. Both layers of that button stay untouched. You can still confirm other verified changes. If a reply changes during the check, the save stops.
 
 Open a supported device and choose the memory chip beside its profile menu to see the active slot. Select a linked profile to switch to that slot. Selecting an unlinked profile loads its local settings and activates compatible live controls. A one-slot model can remember a configuration but cannot cycle.
 
@@ -332,6 +334,10 @@ On Windows, start with **Customize > [Check Windows support](#windows-input-supp
 **Tartarus Pro and Tartarus V2** · Open **Customize → Local playback → Assign a control…** and choose **Key 01**. Select **Keyboard Function**, choose a key such as **F** and select **Save locally**. Wait for **Local playback · On**. In a text editor, check that Key 01 types just the assigned letter and that the number row on your regular keyboard still works normally.
 
 For a second layer in the same keymap, select **Standard**. Assign a key you can hold, such as **Key 20**, to **Hypershift** and choose **Save locally**. Select **Hypershift** under the diagram, edit another key or thumbstick direction and save it locally. Hold Key 20 to use the second assignment. Unchanged controls keep their Standard actions. To switch to a different keymap instead, use **Switch Keymap** on Standard.
+
+To hold the layer from a mouse, connect the keypad and save its **Hypershift** assignments locally. On the mouse, select a button you can hold and choose **Inter-Device > your keypad · Hold Hypershift**. Save the assignment and keep UnSynapsed running. Release the button to return to Standard. You can also set an unmodified function key under **App Shortcuts**. On Wayland, approve the shortcut when prompted.
+
+The shortcut is shared by any device that sends the same function key. An existing onboard Hypershift button changes only its own device unless you reassign it. Local playback must be active on the keypad. The same access requirements apply as for other keypad assignments.
 
 Keep UnSynapsed running. On Windows the keypad still needs a compatible input filter for local replacement. A saved assignment alone doesn’t confirm that playback is active. Check **Local playback** before testing. After importing a profile, save the assignments you want to enable.
 
@@ -468,7 +474,7 @@ UnSynapsed checks the device, connection, profile and active slot before startin
 
 For the USB Chroma Addressable RGB Controller, **Lighting > Quick Effects** also offers **Play on … when UnSynapsed opens**. This starts the approved local profile's saved per-port effects after checking the connected LED layout, without opening the device page. It replaces any startup Studio timeline for that controller. **Stop live effect** stops playback for the current session. Clear the checkbox to prevent playback on future launches.
 
-Start **Audio Meter** and **Reactive** manually. Startup playback never opens an audio or key listener or shares your screen.
+Start **Audio Meter**, **Reactive** and timelines with key toggles manually. Startup playback never opens an audio or key listener or shares your screen.
 
 ## Linked Games
 
@@ -623,7 +629,7 @@ If a macro contains only a press or a chord with no release, **Hold until releas
 - To record in a linked game, pick the game, up to 16 keys and a free function key. Click **Arm**, focus the game and press the function key to start or stop. Capture includes mouse buttons. Switching windows ends the take. Enable **Record wheel in game** to include discrete wheel turns. They still reach the game. On X11, wheel recording requires XInput 2.1.
 - **Wayland** · Use the exact game executable in Linked Games and [enable focus detection](#wayland-input-setup). Pick the USB keyboard or keypad for the selected keys and a USB mouse if you want its buttons or wheel. You can also select a supported dock or receiver. Devices on that receiver can send the same keys. The app requires an unambiguous pointer for mouse buttons and wheel turns. Approve the recording key in the Global Shortcuts prompt or [choose a USB source](#wayland-shortcut-source). The take needs read access to the selected input nodes. It does not block input or require a virtual device. To include cursor positions, use Hyprland or enable the [pointer helper](../integrations/wayland/README.md#optional-pointer-support) on GNOME or Plasma. Losing focus, locking the session or disconnecting a selected device ends the take.
 - Each Standard macro remembers its recording delay mode. Choose recorded, fixed, randomized or no delays. The duration and random range are shared. These choices affect future recordings. Random ranges vary on each local playback. The timer shows the full range, including loops. **Freeze** samples each selected range once for a fixed timeline you can upload.
-- For pointer movement, **Screen** uses absolute positions. **Scale window to screen** maps the editor to the full display. **Foreground** scales to the active window and **Start Point** measures from the initial pointer position. Those last two require local playback.
+- For pointer movement, **Screen** uses absolute positions. **Scale window to screen** maps the editor to the full display. **Foreground** scales to the active window and **Start Point** measures from the initial pointer position. All three use local playback. On a mouse with compatible onboard macro storage, add **Cursor Position** and choose **Use mouse delta** to send signed X and Y counts instead. Each step moves from the current position. For example, X 2000 and Y 0 requests horizontal movement. The angle depends on the game and sensitivity. Test in a permitted setting before relying on it. You can bind separate macros in different onboard slots and switch slots on the mouse. Use JSON to preserve these steps when exporting.
 
 **Edit the timeline**
 
@@ -702,11 +708,15 @@ Use one RGB controller per device. To leave a device to OpenRGB, [turn off light
 
 If your mouse returns to Spectrum Cycling, refresh **Lighting**. Where available, **Restore saved static color** reapplies just the saved color. **Review static color for onboard slot** checks whether you can save it to the active slot. Confirm only after checking the slot and color. Refreshing alone never changes the lights.
 
+On some Basilisk V3 X HyperSpeed receivers (USB ID `00B9`), the wheel reports its live color when asked for slot 1. In this case the review warns that the previous stored color is unavailable. Make a note of the old color before confirming. The mouse can acknowledge the save, but UnSynapsed cannot verify or undo it. Exit UnSynapsed, then turn the mouse off and on to check what it kept. To change it back, select the old color and save it again.
+
 Under **Lighting → Open Studio**, select the keyboard and click a key. If you see only **Backlight**, check the message above the canvas and choose **Check lighting again**. The keyboard must report a recognized layout, matching LED dimensions and custom frame support. **Offline preview** lets you edit individual keys locally while live control is unavailable.
 
 Add **Reactive** and hover over a key on the canvas to preview its fade. Fast, Medium and Slow last 0.5, 1.5 and 2 seconds. For the device’s own Reactive effect, use one visible layer at full opacity for the entire timeline, a fixed color and all the lights in a supported zone.
 
-Individual keys, random colors and layered fades use live frames on compatible keyboards and keypads. While the scene runs, UnSynapsed samples the selected keys without recording text or blocking input. A very short tap between frames can be missed. Windows and macOS combine keyboard state, so the same key on another keyboard can trigger the effect. macOS needs Input Monitoring. Linux uses the selected USB device and needs read access to its keyboard input or a matching local X11 device.
+To have a Wave or another effect switch on and off with Caps Lock, select just that key on the canvas and enable **Toggle layer on selected keys**. Start playback manually. The layer starts off and restarts on each new activation. If you select more than one key, any of them toggles the entire selection. It follows key presses during playback, so it can differ from the OS Caps Lock state. Studio imports this combination of selected-key start and toggle end from compatible Synapse effects. Imported Synapse timelines start at 35% brightness. Adjust the level before playing.
+
+Individual keys, random colors, key toggles and layered fades use live frames on compatible keyboards and keypads. While the scene runs, UnSynapsed samples the selected keys without recording text or blocking input. A very short tap between frames can be missed. Windows and macOS combine keyboard state, so the same key on another keyboard can trigger the effect. macOS needs Input Monitoring. Linux uses the selected USB device and needs read access to its keyboard input or a matching local X11 device.
 
 The keyboard of the 2023 Blade 16 (USB ID `029F`) plays Studio scenes and linked quick effects as temporary live frames, on the whole keyboard or on individual keys. It cannot report its colors. After you stop, it keeps the last ones, and sleep can reset them. Brightness and stored lighting stay unchanged, and the logo on the lid is left alone. A game can only take over the keyboard while a Studio scene is playing on it. On the **Devices** page, a **Static** color for its backlight goes to the whole keyboard once you confirm it. If that color is already selected, use **Send keyboard color…**.
 
@@ -744,11 +754,15 @@ Open the **Studio** tab in the top bar, then choose **Studio**, **Quick Effects*
 
 If a device falls asleep before it gets its previous lighting back, UnSynapsed keeps trying for up to 30 minutes. After that, it restores the lighting when you next start a scene or change the lighting on that device in the app. It leaves the device alone if another app has set a different effect. An app that sends its own live frames looks the same as a Studio scene to UnSynapsed, so a retry can replace those frames.
 
-In **Quick Effects**, pick an effect and choose **Play** on one device or **Play in sync** for all compatible devices. Use **Lighting scenes** to edit a saved scene. From there, **Sync lighting** stages the scene in a device profile and **Quick Effects** returns to your temporary draft.
+In **Quick Effects**, pick an effect and choose **Play** on one device or **Play in sync** for all compatible devices. The device card shows the running effect until you play a different one or stop it. An effect is dimmed if none of the checked devices can play it. A verified LED layout lets Studio render Wave, Dual breathing, Fire, Tidal and, where supported, Audio Meter while the app runs. Reactive uses the device’s own effect when available or follows key presses on supported per-key layouts. Battery Level needs a compatible live battery source.
+
+Use **Lighting scenes** to edit a saved scene. From there, **Sync lighting** stages the scene in a device profile and **Quick Effects** returns to your temporary draft.
 
 Manage **Startup lighting** under **Settings > Lighting**. Add and open **Wi-Fi lights** under **Modules**. Existing app shortcuts still open the corresponding controls.
 
 ### Import Studio lighting
+
+For an individual `.chroma` animation, choose **Chroma animation (.chroma)** in the Studio file dialog. Select a matching layout and review the import. See [game lighting](game-lighting.md#use-your-own-animations) for file limits and event playback.
 
 1. In **Chroma Studio > Studio**, open **☰** next to the timeline name, choose **Import**, then select the original `.ChromaEffects` file. Leave Synapse 3 packs zipped. To review several packs together, drop them on the app or the import window. Each file has its own heading. A batch starts with nothing selected and shares the 16 MiB file and XML limits, with up to 32 files and 256 timelines in all. Studio reads advanced lighting profiles from XML files at the top level of each pack. It also accepts Synapse 4 JSON exports and local `.unsynapsed-lighting` backups.
 2. Choose **Review**. Expand the layer count to see groups, effects, devices, opacity and LED counts or zone IDs. Check the warnings for skipped lights and effects. If a scene exceeds 32 layers, Studio separates it by device and splits larger groups into numbered timelines. Each timeline plays separately.
@@ -847,19 +861,23 @@ For a Naga V3 Pro paired to a Mouse Dock V2 Pro, set the rule on the mouse and t
 
 Open a supported device’s **Lighting → Switch Off Lighting** card and enable **Sleep or Shutdown**. Leave UnSynapsed running. On Linux systems with logind, the app asks for a short delay to turn off live lighting before sleep or shutdown. It skips this step during receiver pairing. When you wake the computer or cancel shutdown, brightness returns unless another rule still dims the device or another controller changed the level. This setting is off by default and leaves onboard profiles unchanged.
 
+If a charging mouse has already gone dark with the display, UnSynapsed checks its live brightness again before sleep. If the charger has restored the original brightness, the sleep rule can turn it back down. Once the USB connection suspends, the device firmware controls any charging lights.
+
 The dedicated mouse and dock editors remember confirmed changes separately on this computer. In editors with **Start saved rules**, reconnect the device and read its controls before starting rules edited offline. Use **Stop rules** to stop those rules for that device. Devices that disconnect during sleep use the usual [reconnect checks](#what-happens-on-reconnect).
 
 ### Game lighting
 
 1. Open **Settings > Lighting**. Leave **Manage device lighting** on for the app and the desired devices. Under **Chroma**, enable **Allow Chroma game lighting**. The option starts off. Close other Chroma servers first.
-2. Launch a game or app that uses the [Chroma REST API](https://assets.razerzone.com/dev_portal/REST/html/index.html). Keep UnSynapsed running, including in the tray. Settings shows connected apps and whether they are sending colors.
+2. Launch a game that supports a [local lighting connection](game-lighting.md). Keep UnSynapsed running, including in the tray. Settings shows connected apps and the device types receiving colors.
 3. Exit the game or turn off **Allow Chroma game lighting** to resume your previous lighting where the device permits it. A stalled game session expires after 15 seconds without a valid request. If another controller has changed a zone, UnSynapsed leaves that change alone.
 
-Games have priority over background lighting apps. Among clients of the same type, the newest session sending colors to a device takes priority. Editing lighting yourself takes that device back from the current game. Automatic brightness rules can also take precedence.
+Ambient screen lighting works without **Allow Chroma game lighting**. If Windows denies access to local port 54235 (error 10013), close other Chroma servers and check whether Windows has reserved the port. Turn game lighting off and back on to retry. Leave it off if you only use Ambient.
+
+Use **Pause**, **Priority** or **Allowed devices** to manage each app. User priority comes first, followed by reported focus, game category and registration order. Editing lighting yourself takes that device back from the current game. Automatic brightness rules can also take precedence.
 
 Support depends on a live lighting route for each device. Keyboard, mouse, headset, mouse mat, keypad and Chroma Link effects use the available LEDs or zones. A connected game can send colors even if no device can display them. Game colors never go into onboard profiles. The lighting service does not capture keyboard or mouse input.
 
-Games that require Razer’s native SDK libraries or its secure WebSocket service need a different integration. This build handles local HTTP REST clients in the app itself. It does not install a driver or library for game lighting.
+The [game lighting guide](game-lighting.md) covers REST, WebSocket, optional TLS, the developer kit and games that require Razer’s signed runtime. Under **Chroma animations**, [create, import and edit animations](game-lighting.md#use-your-own-animations) and assign event names for compatible games. Active Hue Entertainment, supported Wi-Fi streams and the Seiren Emote display can follow Chroma Link when you opt in.
 
 ### Windows Dynamic Lighting
 
@@ -875,7 +893,7 @@ The switch appears only on supported Windows builds when the connection exposes 
 
 ### Wallpaper Engine
 
-[Wallpaper Engine’s iCUE & Chroma SDK plugin](https://help.wallpaperengine.io/en/functionality/rgb.html) uses the vendor software. For its synchronized Corsair and Razer effects, keep iCUE and the required Razer Chroma Connect setup. Turn off **Settings > Lighting > Device lighting > Manage device lighting** to avoid competing for control. **Allow Chroma game lighting** covers local REST clients and cannot replace that plugin’s SDKs.
+[Wallpaper Engine’s iCUE & Chroma SDK plugin](https://help.wallpaperengine.io/en/functionality/rgb.html) uses the vendor software. For its synchronized Corsair and Razer effects, keep iCUE and the required Razer Chroma Connect setup. Turn off **Settings > Lighting > Device lighting > Manage device lighting** to avoid competing for control. **Allow Chroma game lighting** supports compatible local clients and cannot replace that plugin’s SDKs.
 
 On supported devices, [Ambient in Chroma Studio](#ambient-in-chroma-studio) can follow visible areas of the selected Windows display. This includes any windows covering the wallpaper. Ambient does not receive Wallpaper Engine’s LED effects or synchronize Corsair devices.
 
@@ -897,7 +915,7 @@ For catalog devices that expose a verified native effect list, **Reset Lighting*
 
 Use **Settings > General** for sign-in launch, tray startup, language, accent color and notices. Sign-in launch defaults to off and applies to the current account and executable. Turn it off before moving the executable. If a tray is unavailable, the window stays open.
 
-**Devices** includes connection diagnostics, device permissions and manual firmware checks. **Profiles** contains profile management, migration and portable backup. **Integrations** contains the optional read-only Local API. **About** includes the license, credits, app updates and changelog.
+**Devices** includes connection diagnostics, device permissions and manual firmware checks. **Audio** opens [system audio and virtual 7.1](system-audio.md). **Profiles** contains profile management, migration and portable backup. **Integrations** contains the optional read-only Local API. **About** includes the license, credits, app updates and changelog.
 
 **App Shortcuts** assigns Ctrl+1 through Ctrl+9 (Command on macOS) to pages. These shortcuts work in the focused window outside menus, text fields and recordings. Alt+Left and Alt+Right, or the back and forward buttons of your mouse, move through the history, even when app shortcuts are off. Global shortcuts are configured separately and can run while the window is hidden. Back up `desktop.json` with your library to keep preferences, shortcuts and lighting scenes.
 
@@ -919,7 +937,7 @@ The optional [local API](local-api.md) lets a client on this computer read cache
 
 UnSynapsed has no telemetry, account, automatic update checks, cloud sync or web view. It uses local system fonts with a bundled fallback and local HID interfaces. Manual app update checks and approved downloads contact GitHub. Manual firmware checks contact Razer. Device configuration works offline.
 
-Enabling [game lighting](#game-lighting) starts a local HTTP listener at `http://localhost:54235/razer/chromasdk` and a temporary loopback port per registered client. Other programs on this computer can send lighting requests without a password. App names come from the clients. The service rejects browser-origin requests and accepts no LAN connections. Turn the option off to close the listener and clear the sessions.
+Enabling [game lighting](game-lighting.md#local-endpoints-for-developers) starts local REST on port 54235, a temporary loopback port per REST registration and a WebSocket listener on port 13337 when available. Optional TLS adds HTTPS on 54236 and secure WebSocket on 13339. Both WebSocket ports can serve clients together. Programs on this computer can send lighting requests without a password. App names come from clients. LAN access is unavailable. Browser access requires an explicitly allowed HTTPS origin and TLS. Turn off game lighting to close these ports and clear the sessions.
 
 Bluetooth and LAN discovery require an explicit action. Hue uses an authenticated local bridge session on TCP port 443. Entertainment streaming also uses DTLS on UDP port 2100. The Wi-Fi dialog has no automatic discovery or reconnection. Explicit discovery uses mDNS for `_wled._tcp.local.` and commands use TCP port 10003. The Key Light's isolated setup address `128.168.1.1` is only used with a matching /24 setup interface, a bound socket and a one-hop limit. Device identifiers are self-reported. The passphrase field clears its undo history and the app clears its passphrase buffer. This cannot guarantee erasure of temporary OS or input-method copies. The local `lights.json` contains the product number, hardware address and IPv4 address of each added light. Building from source normally downloads Rust dependencies once. A built executable needs no internet connection. The app does not configure the operating system firewall.
 
@@ -999,7 +1017,9 @@ UnSynapsed reads the system management controller without elevated access. It di
 
 ### Run the AppImage
 
-Starting with 0.6.0, Linux x64 releases also include `UnSynapsed-Linux-x64.AppImage`. It bundles the XKB keyboard libraries and uses your system’s graphics drivers. Keep the image in a writable folder and run it directly. For a release, [verify the file](#verify-a-download) first. Test builds from GitHub Actions are unsigned.
+On Ubuntu 22.04, use version 0.7.1 or later. Earlier Linux builds can fail at startup because they require a newer version of glibc. If this prevents you from opening the app to update it, download the [latest release](https://github.com/remesis/UnSynapsed/releases/latest) and replace the old file.
+
+Linux x64 releases include `UnSynapsed-Linux-x64.AppImage`. It bundles the XKB keyboard libraries and uses your system’s graphics drivers. Keep the image in a writable folder and run it directly. For a release, [verify the file](#verify-a-download) first. Test builds from GitHub Actions are unsigned.
 
 ```sh
 chmod +x UnSynapsed-Linux-x64.AppImage
@@ -1094,7 +1114,7 @@ Choose the archive or AppImage for your operating system and processor from the 
 
 ```sh
 python -m pip install "cryptography>=41"
-python tools/verify-release.py --version 0.6.0 ../downloads/UnSynapsed-Windows-x64.zip
+python tools/verify-release.py --version 0.7.1 ../downloads/UnSynapsed-Windows-x64.zip
 ```
 
 The verifier checks both Ed25519 signatures and matches the file name, size and SHA-256 checksum to the signed release. It also accepts standalone executables with their signatures. Stop if any check fails. Extract a verified archive before running it. For an [AppImage](#run-the-appimage), keep the original name. For a standalone executable, rename it to `UnSynapsed.exe` on Windows or `UnSynapsed` on Linux and macOS. On Unix, use `chmod +x UnSynapsed` if needed.
@@ -1143,7 +1163,7 @@ When a mouse profile fails to activate, **Activation step** can identify the che
 
 Review the English report, then choose **Copy report** to put exactly that text on the clipboard. Save details shown above the report stay local. Opening or copying the report uses the current session’s information. It sends no hardware commands, runs no diagnostics and uploads nothing. To update a reading, close the preview, select **Read controls** or **Rescan USB**, then reopen the report.
 
-The report includes the build, OS family and inventory result. Where available it also includes the catalog model and connection IDs, route, active slot number, last matching operation, read counts and a numeric device status. An `unknown` field means the app could not verify it. The report omits serials, paths, usernames, profile names, macros, assignments, tokens, screen contents, raw error text and device replies.
+The report includes the build, OS family and inventory result. Where available it also includes the catalog model and connection IDs, route, active slot number, last matching operation, read counts, up to four unavailable control names and a numeric device status. The first unavailable control stays separate so the status of one read cannot be mistaken for another. An `unknown` field means the app could not verify it. The report omits serials, paths, usernames, profile names, macros, assignments, tokens, screen contents, raw error text and device replies.
 
 #### Trace lighting playback
 

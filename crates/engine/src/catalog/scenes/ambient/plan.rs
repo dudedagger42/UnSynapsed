@@ -257,8 +257,8 @@ pub fn configured_plan(
                 !selected
                     .layers
                     .iter()
-                    .any(|l| l.enabled() && matches!(l.kind, Kind::Audio | Kind::Reactive)),
-                "Turn off Audio Meter and Reactive layers before adding Ambient."
+                    .any(|l| l.enabled() && (l.kind == Kind::Audio || l.uses_keys())),
+                "Turn off Audio Meter and key-triggered layers before adding Ambient."
             );
             selected
         } else {
@@ -334,7 +334,9 @@ mod tests {
             wiring: None,
             map: Some(matrix::Map {
                 id,
-                frames: frames.then_some(()).ok_or(FrameIssue::ZonesOnly),
+                frames: frames
+                    .then_some(matrix::Coverage::Full)
+                    .ok_or(FrameIssue::ZonesOnly),
                 ports: None,
             }),
             zones: [(

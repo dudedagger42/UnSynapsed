@@ -8,8 +8,8 @@ use serde::{
 };
 use std::{collections::HashSet, sync::LazyLock};
 
-// This fork numbers its builds after the upstream version it contains: 0.6.100,
-// 0.6.101 and so on for 0.6.0. Its own notes are always in the same file.
+// This fork numbers its builds after the upstream version it contains: 0.6.101
+// for 0.6.0, 0.7.100 for 0.7.1 and so on. Its own notes are always in the same file.
 pub const TAG: &str = concat!("v", env!("CARGO_PKG_VERSION"));
 const BUNDLED: &[u8] = include_bytes!("../../assets/changelog/ours.json");
 const MAX_BYTES: usize = 256 * 1024;
@@ -250,6 +250,7 @@ pub enum Capability {
     SnapTap,
     SoftwareSnapTap,
     StudioLighting,
+    GameLighting,
     AmbientLighting,
     SleepLighting,
     #[serde(alias = "chroma")]
@@ -427,6 +428,14 @@ mod tests {
             (
                 "v0.6.0",
                 include_bytes!("../../assets/changelog/v0.6.0.json").as_slice(),
+            ),
+            (
+                "v0.7.0",
+                include_bytes!("../../assets/changelog/v0.7.0.json").as_slice(),
+            ),
+            (
+                "v0.7.1",
+                include_bytes!("../../assets/changelog/v0.7.1.json").as_slice(),
             ),
         ] {
             let doc = Document::parse(previous, tag).unwrap();

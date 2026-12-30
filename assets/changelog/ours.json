@@ -1,16 +1,20 @@
 {
   "schema_version": 1,
-  "version": "0.6.101",
+  "version": "0.7.100",
   "published_at": "2026-12-29",
   "contributors": ["remesis", "dudedagger42"],
   "sections": [
     {
-      "id": "our-fixes",
-      "title": "Fixes",
-      "icon": "lighting",
+      "id": "official-070",
+      "title": "From the official 0.7.0 and 0.7.1",
+      "icon": "sparkles",
       "changes": [
-        {"text": "Applying a quick effect again always sends the full picture, even if the device lost it.", "type": "bug-fix", "targets": {"pids": ["0226", "00AB", "02D5", "02D7"]}},
-        {"text": "The guide and the readme link to the downloads of this build.", "type": "information"}
+        {"text": "Virtual 7.1 surround for any stereo headphones, with an equalizer. Open Settings > Audio.", "type": "new-feature"},
+        {"text": "Game lighting works with more Chroma games and devices. Settings > Lighting lists the connected apps and plays your own .chroma animations.", "type": "new-feature"},
+        {"text": "A Studio layer can turn on and off with the keys you select.", "type": "new-feature"},
+        {"text": "More Quick Effects play on devices with a verified LED layout.", "type": "improvement"},
+        {"text": "Settings cards share one layout, with their switch in front of the title.", "type": "improvement"},
+        {"text": "The app is available in Romanian.", "type": "new-feature"}
       ]
     }
   ]

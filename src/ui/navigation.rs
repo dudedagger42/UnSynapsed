@@ -30,6 +30,8 @@ pub(super) enum Screen {
     SyncLighting = 34,
     StartupLighting = 35,
     Modules = 36,
+    // Upstream uses 36. Saved shortcuts of this build already mean Modules.
+    AudioSettings = 37,
 }
 
 /// The active top-level tab. These groups are UI state, never persisted IDs.
@@ -68,6 +70,7 @@ impl Screen {
             | Self::Profiles
             | Self::General
             | Self::LightingSettings
+            | Self::AudioSettings
             | Self::Integrations
             | Self::AboutSettings => Workspace::Settings,
             Self::DockLighting | Self::Pairing => Workspace::Dock,

@@ -1064,13 +1064,14 @@ impl App {
                     && (crate::catalog::onboard::actuation::supported(p.pid)
                         || crate::game_keys::response::supported(p.pid))
                 {
-                    self.switch_panel(ui, p, false);
+                    self.switch_panel(ui, p, false, false);
                 } else if section == "Customize"
                     && (crate::catalog::onboard::actuation::behavior::zones(p.pid)
                         || crate::catalog::onboard::actuation::modtap::available(p.pid)
                         || crate::catalog::onboard::actuation::priority_on_customize(p.pid))
+                    && !self.inline_controller_switches(p)
                 {
-                    self.switch_panel(ui, p, true);
+                    self.switch_panel(ui, p, true, false);
                 }
                 self.setting_cards(ui, p, section, mapping);
                 return;
@@ -2183,10 +2184,18 @@ impl App {
                 &mut self.product.layer,
             );
         }
-        self.map_bar(ui, p);
-        self.controller_cards(ui, p);
-        if !oled_keyboard(p) && self.playback.contains_key(&p.pid) {
-            self.special_inputs(ui, p);
+        if crate::product::keymaps::supported(p.model)
+            || controller::available(p)
+            || (!oled_keyboard(p) && self.playback.contains_key(&p.pid))
+        {
+            let full = self.settings_page_width(p, "Customize", ui.available_width());
+            centered_card_grid(ui, full, |ui| {
+                self.map_bar(ui, p);
+                self.controller_connection_hint(ui, p);
+                if !oled_keyboard(p) && self.playback.contains_key(&p.pid) {
+                    self.special_inputs(ui, p);
+                }
+            });
         }
     }
 
@@ -3161,7 +3170,7 @@ impl App {
             } else {
                 action.encode().is_ok() && defaults::allows_extra(p, &input.id, layer == 1, action)
             };
-            let playback = sequence.map(|s| s.playable(&app.library.macros)).transpose();
+            let playback = sequence.map(|s| s.playable_on(p.pid, &app.library.macros)).transpose();
             let needs_trigger = input.requires_macro_shortcut(p);
             let inactive = if needs_trigger && app.load_error.is_none() {
                 app.shortcuts.unapproved_macro(action)
@@ -3545,7 +3554,7 @@ impl App {
                 .iter()
                 .find(|m| m.name == seq.name)
                 .is_some_and(|m| {
-                    m.playable(&self.library.macros)
+                    m.playable_on(p.pid, &self.library.macros)
                         .is_ok_and(|v| v.as_ref() == seq)
                 })
     }
