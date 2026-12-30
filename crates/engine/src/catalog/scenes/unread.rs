@@ -935,11 +935,9 @@ mod tests {
             serde_json::json!({"effect": "CHROMA_CUSTOM", "param": colors}),
         );
         let image = p.unread.as_ref().unwrap().game_image(&paint.frame)?;
-        // The right edge comes first, the left edge last and none stays dark.
-        let red: Vec<_> = image.iter().step_by(3).copied().collect();
-        assert!(red[..4].iter().all(|n| (1..=5).contains(n)), "{red:?}");
-        assert!(red[4..11].iter().all(|n| (6..=10).contains(n)), "{red:?}");
-        assert!(red[11..].iter().all(|n| (11..=15).contains(n)), "{red:?}");
+        // Clockwise from the top right, every light has its own color.
+        let red = image.iter().step_by(3).copied();
+        assert!(red.eq(1..=15), "{image:?}");
         Ok(())
     }
 }
