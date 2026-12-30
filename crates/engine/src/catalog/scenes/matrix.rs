@@ -1368,8 +1368,13 @@ mod tests {
         assert!(bank.owes_lighting());
         state.borrow_mut().silent = false;
         let panel = bank.probe(pid, &routes)?;
-        let mut scene = Timeline::default();
-        scene.layers[0].mask = [5].into();
+        let mut green = Layer::new(Kind::Static, 4000);
+        green.stops.insert(0, [0, 255, 0]);
+        green.mask = [5].into();
+        let scene = Timeline {
+            layers: vec![green],
+            ..Default::default()
+        };
         let group = Group {
             pid: 0,
             slot: 0,
