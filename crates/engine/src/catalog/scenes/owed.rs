@@ -27,7 +27,10 @@ impl Owed {
         // Only the restore point is needed now. Let go of the inputs.
         player.ambient.interrupt();
         player.meter = None;
-        player.game = None;
+        // Only the frames of a game can tell whose brightness this is.
+        if player.token != 0 {
+            player.game = None;
+        }
         if let Some(stream) = &mut player.stream {
             stream.stop_fast();
             stream.reactive = None;
@@ -65,7 +68,7 @@ impl Player {
     pub(super) fn recall(&mut self) -> Result<()> {
         with_device_target(self.link.pid, || {
             self.key.check(&mut self.link, true)?;
-            let follow = self.follows_frame_levels();
+            let follow = self.unowned_frame_levels();
             let mut seen = Vec::with_capacity(self.zones.len());
             for (&id, z) in &self.zones {
                 let now = z.region.read(&mut self.link)?;

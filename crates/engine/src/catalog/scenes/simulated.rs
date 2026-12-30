@@ -19,7 +19,7 @@ pub fn colors(
         map: Some(matrix::Map {
             id: edition,
             frames: if frames {
-                Ok(())
+                Ok(matrix::Coverage::Full)
             } else {
                 Err(FrameIssue::NoCustomFrame)
             },

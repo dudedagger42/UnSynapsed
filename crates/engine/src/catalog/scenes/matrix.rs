@@ -1089,6 +1089,7 @@ mod tests {
         levels: BTreeMap<u8, u8>,
         effects: BTreeMap<u8, Vec<u8>>,
         writes: Vec<Vec<u8>>,
+        silent: bool,
     }
     struct Simulator {
         request: [u8; 90],
@@ -1097,6 +1098,7 @@ mod tests {
     impl Transport for Simulator {
         fn send(&mut self, b: &[u8; 90]) -> Result<()> {
             assert_eq!(b[1], 31);
+            ensure!(!self.state.borrow().silent, "No response");
             self.request = *b;
             if b[7] >= 128 {
                 return Ok(());
@@ -1328,10 +1330,30 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn a_game_that_ends_on_a_silent_device_restores_it_later() -> Result<()> {
+        let state = Rc::new(RefCell::new(State::default()));
+        let (player, _) = start_game(&state)?;
+        let mut bank = Bank::default();
+        bank.0.insert(Output::Product(player.link.pid), player);
+        state.borrow_mut().silent = true;
+        assert!(bank.end_games(&Default::default()).is_err());
+        assert!(bank.owes_lighting());
+        // Its brightness changed on the device in the meantime.
+        state.borrow_mut().silent = false;
+        state.borrow_mut().levels.insert(5, 38);
+        bank.retry_owed(Instant::now() + owed::LONGEST);
+        assert!(!bank.owes_lighting());
+        let s = state.borrow();
+        assert_eq!(s.effects[&5], [0, 5, 1, 0, 0, 1, 255, 0, 0]);
+        assert_eq!(s.levels[&5], 38);
+        assert!(s.writes.iter().all(|w| w[1] != 4));
+        Ok(())
+    }
+    #[test]
     fn chroma_dimming_never_excuses_a_changed_layout_or_foreign_effect() -> Result<()> {
         for mismatch in [false, true] {
             let state = Rc::new(RefCell::new(State::default()));
-            let (player, _) = start_game(&state)?;
+            let (mut player, _) = start_game(&state)?;
             let writes = state.borrow().writes.len();
             state.borrow_mut().levels.insert(5, 38);
             state.borrow_mut().mismatch = mismatch;

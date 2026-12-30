@@ -30,7 +30,12 @@ const MAPS: &[&str] = &[
 ];
 const LISTS: &[&str] = &["global", "speaker_pairs", "mouse_settings"];
 // These only make sense as a whole. Shortcuts name a mixer preset.
-const WHOLE: &[&str] = &["mixer", "calibrations"];
+const WHOLE: &[&str] = &[
+    "mixer",
+    "calibrations",
+    "game_lighting_rules",
+    "system_audio",
+];
 
 /// Where a kept item goes once something newer is saved in its place. No
 /// version reads this key, and every version writes it back.

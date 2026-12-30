@@ -2130,6 +2130,44 @@ fn a_mouse_that_slept_through_the_restore_gets_its_lighting_back() -> Result<()>
 }
 
 #[test]
+fn a_game_over_a_scene_keeps_its_clock_and_restore_point() -> Result<()> {
+    let routes = radio::Routes::new();
+    let paint = crate::chroma::fixture(
+        crate::chroma::Kind::Keyboard,
+        serde_json::json!({"effect":"CHROMA_STATIC","param":{"color":0xff}}),
+    );
+    // Staged pictures, rows that need the mode again, and plain rows.
+    for pid in [0x021e, 0x0226, 0x026c] {
+        let (player, state) = whole_device(pid, true, Kind::Wave)?;
+        let start = player.start;
+        let mut bank = Bank::default();
+        bank.0.insert(target(pid), player);
+        bank.tick()?;
+        bank.game(pid, &paint, true, &routes)?;
+        bank.tick()?;
+        let written = state.borrow().writes.len();
+        bank.tick()?;
+        assert_eq!(
+            state.borrow().writes.len(),
+            written,
+            "{pid:04X} same picture"
+        );
+        bank.end_games(&Default::default())?;
+        assert!(state.borrow().writes[written..].iter().any(|w| w[1] == 3));
+        assert!(bank.clocks().eq([(target(pid), (1, start))]));
+        // The keyboard sleeps through the end of the scene.
+        state.borrow_mut().asleep = true;
+        assert!(bank.stop(None, None, None).is_err());
+        assert!(bank.owes_lighting());
+        state.borrow_mut().asleep = false;
+        retry(&mut bank);
+        assert!(!bank.owes_lighting(), "{pid:04X}");
+        assert_eq!(last_effect(&state, 5)[..5], [15, 2, 0, 5, 1], "{pid:04X}");
+    }
+    Ok(())
+}
+
+#[test]
 fn owed_lighting_never_replaces_what_somebody_else_chose() -> Result<()> {
     type Change = fn(&mut Bank, &Rc<RefCell<State>>) -> Result<()>;
     let changes: [Change; 4] = [
