@@ -47,7 +47,9 @@ impl Layer {
         else {
             return false;
         };
+        // The other devices of a shared layer have no keys to follow.
         self.quick.is_none()
+            && self.parts.is_empty()
             && !matches!(self.kind, Kind::Audio | Kind::Battery | Kind::Reactive)
             && crate::catalog::PRODUCTS
                 .get(&model)
@@ -150,6 +152,31 @@ mod tests {
         assert!(!t.reactive());
         assert_eq!(t.pixel_with_press(102, 5, map, a, 0., hit(0))?, [0, 0, 200]);
         Ok(())
+    }
+
+    #[test]
+    fn only_a_layer_on_one_keyboard_follows_its_keys() -> Result<()> {
+        use layout::Part;
+        let model = 0x226;
+        let map = layout::find(model, 1).unwrap();
+        let keys = Part::Lights(layout::Selection {
+            layout: 1,
+            cells: map.all(),
+        });
+        let mut t = Timeline::default();
+        t.layers[0].cover([(Output::Product(model), keys.clone())].into());
+        t.layers[0].motion.toggle_on_keys = true;
+        t.validate()?;
+        t.layers[0].cover(
+            [
+                (Output::Product(model), keys),
+                (Output::Mouse, Part::Zones([4].into())),
+            ]
+            .into(),
+        );
+        assert!(t.validate().is_err());
+        t.layers[0].motion.toggle_on_keys = false;
+        t.validate()
     }
 
     #[test]

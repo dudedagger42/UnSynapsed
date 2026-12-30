@@ -3681,6 +3681,46 @@ mod tests {
     }
 
     #[test]
+    fn settings_from_0_6_101_load_unchanged() -> Result<()> {
+        let scene = serde_json::to_value(crate::studio::Timeline::default())?;
+        // Scenes without the new option are still written as before.
+        assert!(!scene.to_string().contains("toggle_on_keys"));
+        let mut file = serde_json::json!({
+            "schema_version": 1,
+            "welcome_complete": true,
+            "show_changelog_after_updates": true,
+            "last_changelog_version": "0.6.101",
+            "language": "de",
+            "closed_tabs": ["Macros"],
+            "tab_order": ["Studio", "Games"],
+            "accent": [0, 200, 190],
+            "pages": [36, 13, 2, 10, 11, 12, 7, 1, 5],
+            "timelines": {"Evening": scene},
+            "color_swatches": [[1, 2, 3]],
+            "studio_auto_apply": true,
+            "studio_effects_height": 240,
+            "studio_timeline": true,
+        });
+        let old = Preferences::decode(Some(&serde_json::to_vec(&file)?))?;
+        assert!(old.kept.is_empty() && old.system_audio.is_none());
+        assert!(old.game_lighting_rules.is_empty());
+        assert_eq!(shortcut_screen(old.pages[0]), Some(Screen::Modules));
+        let saved = serde_json::to_value(&old)?;
+        for (key, value) in file.as_object().unwrap() {
+            assert_eq!(&saved[key], value, "{key}");
+        }
+        assert!(saved.get("system_audio").is_none());
+        assert!(saved.get("game_lighting_rules").is_none());
+        // An unreadable new section never takes the older settings down.
+        file["system_audio"] = "unknown".into();
+        file["game_lighting_rules"] = "unknown".into();
+        let kept = Preferences::decode(Some(&serde_json::to_vec(&file)?))?;
+        assert!(!kept.kept.is_empty() && kept.system_audio.is_none());
+        assert!(kept.timelines == old.timelines && kept.accent == old.accent);
+        Ok(())
+    }
+
+    #[test]
     fn system_audio_is_available_without_a_razer_device_or_playback_grant() {
         let ctx = Context::default();
         let mut app = App::workspace(&ctx);
