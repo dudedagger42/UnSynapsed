@@ -72,9 +72,10 @@ impl Picker {
                 };
                 self.clip.as_ref().is_none_or(|clip| clip.kind() == kind)
                     && timeline.is_none_or(|t| {
-                        t.layers.iter().any(|l| {
-                            l.enabled() && l.target.is_none_or(|o| o == Output::model(model))
-                        })
+                        let target = Output::model(model);
+                        t.layers
+                            .iter()
+                            .any(|l| l.enabled() && l.on(target).is_some())
                     })
             })
             .collect::<Vec<_>>();
@@ -133,7 +134,8 @@ impl Picker {
         let saved = timeline.and_then(|t| {
             t.layers
                 .iter()
-                .filter(|l| l.enabled() && l.target == Some(target))
+                .filter(|l| l.enabled())
+                .filter_map(|l| l.on(target))
                 .find_map(|l| l.pixels.as_ref().map(|p| p.layout))
         });
         let editions = design::variants(model)

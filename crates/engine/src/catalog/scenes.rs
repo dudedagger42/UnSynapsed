@@ -2298,6 +2298,9 @@ impl Bank {
             let attempt = (|| {
                 let owed = self.4.remove(&t).map(|o| o.player);
                 if let Some(mut old) = self.0.remove(&t).or(owed) {
+                    // prepare checked the layout with every zone. The game's
+                    // stream can't check it again with only the rest.
+                    old.game = None;
                     old.zones.retain(|id, _| !player.zones.contains_key(id));
                     if player.nommo.is_some() {
                         // prepare transferred the checked mode and release duty.

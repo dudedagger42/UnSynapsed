@@ -48,6 +48,35 @@ fn choose_only_matching_models_then_honor_the_timelines_saved_layout() {
     assert!(picker.ready(&prefs, true));
 }
 
+#[test]
+fn every_device_of_a_shared_layer_can_be_exported() {
+    use crate::studio::layout::{Part, Selection};
+    let mut picker = Picker::new(Some("Both".into()));
+    let mut timeline = Timeline::default();
+    let boards = [(0x0226, 1), (0x0227, 3)];
+    timeline.layers[0].cover(
+        boards
+            .map(|(model, layout)| {
+                let cells = design::find(model, layout).unwrap().all();
+                let lights = Part::Lights(Selection { layout, cells });
+                (Output::model(model), lights)
+            })
+            .into(),
+    );
+    let mut prefs = Preferences::default();
+    prefs.timelines.insert("Both".into(), timeline);
+    let models = picker.candidates(prefs.timelines.get("Both"));
+    assert_eq!(BTreeSet::from_iter(models), [0x0226, 0x0227].into());
+    for (model, layout) in boards {
+        picker.model = Some(model);
+        crate::ui::offscreen_frame(&Context::default(), RawInput::default(), |ui| {
+            picker.show(ui, &prefs, Path::new(""), true);
+        });
+        assert_eq!((picker.model, picker.edition), (Some(model), layout));
+        assert!(picker.ready(&prefs, true));
+    }
+}
+
 fn wait(transfer: &mut Transfer, ctx: &Context) {
     let start = Instant::now();
     while matches!(

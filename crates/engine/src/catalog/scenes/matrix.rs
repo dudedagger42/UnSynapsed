@@ -1350,6 +1350,48 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn a_scene_on_some_zones_starts_over_a_game_that_is_still_owed() -> Result<()> {
+        let state = Rc::new(RefCell::new(State {
+            second: true,
+            ..Default::default()
+        }));
+        let routes = radio::Routes::new();
+        let (mut player, _) = start_game(&state)?;
+        let pid = player.link.pid;
+        let output = Output::Product(pid);
+        let unit = Unit::new(pid, b"mat", 1);
+        player.arrival = Some(unit);
+        let mut bank = Bank::default();
+        bank.0.insert(output, player);
+        state.borrow_mut().silent = true;
+        assert!(bank.end_games(&Default::default()).is_err());
+        assert!(bank.owes_lighting());
+        state.borrow_mut().silent = false;
+        let panel = bank.probe(pid, &routes)?;
+        let mut scene = Timeline::default();
+        scene.layers[0].mask = [5].into();
+        let group = Group {
+            pid: 0,
+            slot: 0,
+            token: 5,
+            targets: [(output, Program::Layers(scene))].into(),
+            panels: [(pid, panel)].into(),
+            replacing: Default::default(),
+            start: Instant::now(),
+        };
+        crate::simulation::with_control_links(vec![simulated_link(&state)], || {
+            bank.start(&group, &routes, &[(pid, unit)].into())
+        })?;
+        assert!(bank.tokens().eq([(output, 5)]) && !bank.owes_lighting());
+        let original = |id| vec![0, id, 1, 0, 0, 1, 255, 0, 0];
+        assert_eq!(state.borrow().effects[&5], [0, 5, 1, 0, 0, 1, 0, 255, 0]);
+        assert_eq!(state.borrow().effects[&10], original(10));
+        bank.stop(Some(5), None, None)?;
+        assert_eq!(state.borrow().effects[&5], original(5));
+        assert_eq!(state.borrow().levels[&5], 131);
+        Ok(())
+    }
+    #[test]
     fn chroma_dimming_never_excuses_a_changed_layout_or_foreign_effect() -> Result<()> {
         for mismatch in [false, true] {
             let state = Rc::new(RefCell::new(State::default()));
