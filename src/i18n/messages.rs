@@ -1838,9 +1838,13 @@ mod tests {
             "Save — Ctrl+S or Enter · Rename layer — Ctrl+E",
             "Select S · Paint P · Fill B · Arrange M · Clear Selection C",
             "Fit — Ctrl+Shift+F · Actual size — Ctrl+F",
-            "Device names — Ctrl+L · Pan — Space + drag · Zoom — Ctrl + wheel",
+            "Pan — Space + drag · Zoom — Ctrl + wheel",
             "Select lights — drag or Ctrl-click · Shift-drag adds · Alt-drag removes",
-            "Move device — drag the handle",
+            "Move device — drag its body · Arrow keys nudge it in Arrange",
+            "M · Move devices to match your desk",
+            "Flow across devices",
+            "Use my desk",
+            "Not connected",
         ];
         for &language in Language::ALL {
             language.activate();
