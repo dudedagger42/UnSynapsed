@@ -44,8 +44,12 @@ impl Owed {
             writes: 0,
         }
     }
+    /// When to try again.
+    pub(super) fn next(&self) -> Instant {
+        self.next
+    }
     /// Returns whether it still has to be restored.
-    fn retry(&mut self, now: Instant) -> bool {
+    pub(super) fn retry(&mut self, now: Instant) -> bool {
         if !device_pid_allowed(self.player.link.pid) {
             return false;
         }
@@ -99,6 +103,15 @@ impl Bank {
     /// doesn't answer gets it later.
     pub(super) fn give_back(&mut self, target: Output, mut player: Player) -> Result<()> {
         let result = player.restore();
+        self.gave_back(target, player, result)
+    }
+    /// The same for a device whose own thread already tried.
+    pub(super) fn gave_back(
+        &mut self,
+        target: Output,
+        player: Player,
+        result: Result<()>,
+    ) -> Result<()> {
         if let Err(e) = &result {
             if displaced(e) {
                 self.3.remove(&target);

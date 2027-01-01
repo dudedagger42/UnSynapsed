@@ -899,7 +899,7 @@ impl std::fmt::Display for UnconfirmedRate {
 
 struct PollingTransport {
     inner: Box<dyn crate::link::Transport>,
-    written: std::rc::Rc<std::cell::Cell<bool>>,
+    written: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 impl crate::link::Transport for PollingTransport {
     fn mixer_effect(
@@ -913,7 +913,13 @@ impl crate::link::Transport for PollingTransport {
         self.inner.paired_receiver()
     }
     fn send(&mut self, data: &[u8; 90]) -> Result<()> {
-        self.inner.send_observed(data, &self.written)
+        let written = std::cell::Cell::new(false);
+        let sent = self.inner.send_observed(data, &written);
+        if written.get() {
+            self.written
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        sent
     }
     fn send_observed(&mut self, data: &[u8; 90], written: &std::cell::Cell<bool>) -> Result<()> {
         // A later manual edit on this editor needs its own write receipt.
@@ -927,9 +933,9 @@ impl crate::link::Transport for PollingTransport {
 impl Session {
     // Wrap a freshly read editor or a one-shot manual edit. Receiver
     // preflight can still reject a SET before sending it to the device.
-    fn observe_polling_writes(&mut self) -> Result<std::rc::Rc<std::cell::Cell<bool>>> {
+    fn observe_polling_writes(&mut self) -> Result<std::sync::Arc<std::sync::atomic::AtomicBool>> {
         let (mut link, allowed) = self.0.take().context("Read controls first")?;
-        let written = std::rc::Rc::new(std::cell::Cell::new(false));
+        let written = std::sync::Arc::<std::sync::atomic::AtomicBool>::default();
         link.io = Box::new(PollingTransport {
             inner: link.io,
             written: written.clone(),
@@ -977,7 +983,7 @@ impl Session {
         // including partial live/stored changes, without resending any report.
         let written = self.observe_polling_writes()?;
         let result = self.apply(change);
-        if written.get() {
+        if written.load(std::sync::atomic::Ordering::Relaxed) {
             result.context(UnconfirmedRate)
         } else {
             result
@@ -1393,7 +1399,10 @@ impl Guarded {
         let result = Self::activate(session, rule, full, restore_saved, expected);
         // A lost SET reply can precede a delayed change. Even a fresh
         // read of the old rate cannot reauthorize that writer in this case.
-        if result.is_err() && !written.get() && old.verify_handover(session).is_ok() {
+        if result.is_err()
+            && !written.load(std::sync::atomic::Ordering::Relaxed)
+            && old.verify_handover(session).is_ok()
+        {
             *previous = Some(old);
         }
         result

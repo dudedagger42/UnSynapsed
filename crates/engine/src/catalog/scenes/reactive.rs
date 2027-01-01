@@ -186,22 +186,24 @@ const SAMPLE: Duration = Duration::from_millis(16);
 
 impl Bank {
     pub fn sample_keys(&mut self) -> Option<Instant> {
-        self.0
-            .values_mut()
-            .filter(|player| player.game.is_none())
-            .filter_map(|player| {
-                let input = player.stream.as_mut()?.reactive.as_mut()?;
-                if input.failed.is_some() {
-                    return None;
-                }
-                if let Err(error) = input.sample() {
-                    // Let the normal frame path stop and restore this scene.
-                    input.failed = Some(error);
-                    return None;
-                }
-                Some(input.fades.now + SAMPLE)
-            })
-            .min()
+        self.0.values_mut().filter_map(Player::sample_keys).min()
+    }
+}
+impl Player {
+    pub(super) fn sample_keys(&mut self) -> Option<Instant> {
+        if self.game.is_some() {
+            return None;
+        }
+        let input = self.stream.as_mut()?.reactive.as_mut()?;
+        if input.failed.is_some() {
+            return None;
+        }
+        if let Err(error) = input.sample() {
+            // Let the normal frame path stop and restore this scene.
+            input.failed = Some(error);
+            return None;
+        }
+        Some(input.fades.now + SAMPLE)
     }
 }
 

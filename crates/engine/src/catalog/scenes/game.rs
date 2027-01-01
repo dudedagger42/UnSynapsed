@@ -11,6 +11,16 @@ pub(super) struct Layer {
     pub(super) stream: Option<matrix::Stream>,
 }
 
+impl Layer {
+    pub(super) fn owner(&self) -> u64 {
+        self.paint.owner
+    }
+    /// The next picture of the same game.
+    pub(super) fn show(&mut self, paint: Paint) {
+        self.paint = paint;
+    }
+}
+
 impl Zone {
     fn lit(&self) -> bool {
         !matches!(self.last.level, Value::Brightness(0))
@@ -199,7 +209,10 @@ impl Bank {
         if out == cooler::TARGET {
             return Some(self.1.as_ref()?.game.as_ref()?.owner);
         }
-        Some(self.0.get(&out)?.game.as_ref()?.paint.owner)
+        match self.0.get(&out) {
+            Some(p) => p.game.as_ref().map(Layer::owner),
+            None => self.5.game(out),
+        }
     }
 
     pub fn game(
@@ -250,6 +263,10 @@ impl Bank {
             }
             return Ok(());
         }
+        if self.paint_lent(key, pid, (arrival, receiver), paint) {
+            return Ok(());
+        }
+        self.fetch(|t, n| t == key || n.pid == pid);
         if let Some(p) = self.0.get_mut(&key) {
             ensure!(
                 p.link.pid == pid
@@ -316,6 +333,7 @@ impl Bank {
                 self.1 = None;
             }
         }
+        self.fetch_games(keep);
         let mut remove = Vec::new();
         for (&target, p) in &mut self.0 {
             if keep.contains(&target) || p.game.is_none() {

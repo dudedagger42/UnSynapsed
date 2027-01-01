@@ -15,6 +15,7 @@ mod device_management;
 pub mod dock;
 mod game;
 mod kraken;
+mod lines;
 pub(super) use device_management::frame_context;
 pub use device_management::{
     DeviceLighting, device_lighting_allowed, device_lighting_pending, device_lighting_routes,
@@ -22,6 +23,8 @@ pub use device_management::{
     with_device_target,
 };
 pub(crate) use device_management::{lighting_arrival, same_arrival, target as device_target};
+pub(crate) use lines::claim;
+pub use lines::turn_over;
 mod management;
 pub use management::{
     MANAGEMENT_DISABLED, require_management, with_management, with_recovery_deadline,
@@ -1480,6 +1483,18 @@ impl Player {
             FULL_CHECK
         }
     }
+    /// The levels that an edit can change without ending a live ARGB animation.
+    fn argb_live_levels(&self) -> Vec<Control> {
+        let live = self.link.pid == strips::USB
+            && self.shared_argb_ports.is_some()
+            && self.stream.is_some()
+            && self.game.is_none()
+            && self.scale == 100
+            && matches!(&self.program, Program::Layers(t)
+                if crate::studio::quick::argb_animation_fps(t).is_some());
+        let zones = self.zones.values().filter(|_| live);
+        zones.map(|z| z.region.level()).collect()
+    }
     /// The interval this player asks for, if its picture moves.
     fn interval(&self) -> Option<Duration> {
         if self.smooth() && (self.game.is_some() || !self.program.screen()) {
@@ -1552,12 +1567,12 @@ impl Player {
             self.ambient.interrupt();
             return self.game_frame(full);
         }
-        let peak = self
-            .meter
-            .as_mut()
-            .map(meter::Meter::peak)
-            .transpose()?
-            .unwrap_or(0.);
+        let peak = self.meter.as_mut().map(meter::Meter::peak).transpose()?;
+        let peak = match peak {
+            Some(peak) => peak,
+            None if self.program.audio() => lines::peak()?,
+            None => 0.,
+        };
         if self.scale == 0 {
             self.ambient.interrupt();
         }
@@ -1903,6 +1918,8 @@ pub struct Bank(
     std::collections::BTreeSet<Output>,
     /// Lighting that a device still has to get back.
     BTreeMap<Output, owed::Owed>,
+    /// The players that draw on threads of their own right now.
+    lines::Lines,
 );
 /// The devices a start left out, and why.
 pub type Failed = BTreeMap<Output, anyhow::Error>;
@@ -1915,6 +1932,8 @@ impl Bank {
     pub fn lose(&mut self, token: u64) {
         let own = self.0.iter().filter(|(_, p)| p.token == token);
         self.3.extend(own.map(|(&t, _)| t));
+        let lent = self.5.playing().filter(|(_, n)| n.token == token);
+        self.3.extend(lent.map(|(t, _)| t));
         if self.1.as_ref().is_some_and(|l| l.token == token) {
             self.3.insert(cooler::TARGET);
         }
@@ -1928,14 +1947,19 @@ impl Bank {
     // Only verified USB ARGB quick animations with unscaled hardware levels
     // can accept an in-place edit. Other scenes retain normal handoff rules.
     pub fn argb_live_levels(&self, edits: &[super::Change]) -> bool {
-        !edits.is_empty() && self.0.values().any(|p| {
-            p.link.pid == strips::USB && p.shared_argb_ports.is_some()
-                && p.stream.is_some() && p.game.is_none() && p.scale == 100
-                && matches!(&p.program, Program::Layers(t) if crate::studio::quick::argb_animation_fps(t).is_some())
-                && edits.iter().all(|e| e.pid == strips::USB
-                    && matches!((e.previous, e.next), (Value::Brightness(_), Value::Brightness(_)))
-                    && p.zones.values().any(|z| z.region.level() == e.control))
-        })
+        !edits.is_empty()
+            && edits.iter().all(|e| {
+                e.pid == strips::USB
+                    && matches!(
+                        (e.previous, e.next),
+                        (Value::Brightness(_), Value::Brightness(_))
+                    )
+            })
+            && (self.5.argb_live_levels(edits)
+                || self.0.values().any(|p| {
+                    let levels = p.argb_live_levels();
+                    edits.iter().all(|e| levels.contains(&e.control))
+                }))
     }
 
     pub fn change_argb_live_levels(
@@ -1948,6 +1972,7 @@ impl Bank {
             self.argb_live_levels(edits),
             "No matching live ARGB session"
         );
+        self.fetch_pid(strips::USB);
         let p = self
             .0
             .values_mut()
@@ -2007,6 +2032,7 @@ impl Bank {
         {
             return cooler.probe();
         }
+        self.fetch_pid(pid);
         if !self.0.values().any(|p| p.link.pid == pid) {
             self.recall(pid, routes)?;
         }
@@ -2048,6 +2074,9 @@ impl Bank {
     }
 
     pub fn relinquish(&mut self) {
+        // No frame of ours may follow what the next owner writes.
+        self.fetch_all();
+        self.5.clear_errors();
         for p in self
             .0
             .values()
@@ -2067,6 +2096,7 @@ impl Bank {
     /// Stop sampling before a game or dimmer is released. Either cleanup
     /// can fail before the player is removed, or render another frame.
     pub fn interrupt_ambient(&mut self, token: u64, only: Option<Output>) {
+        self.fetch_screen(Some(token), only);
         for (&target, p) in &mut self.0 {
             if p.token == token && only.is_none_or(|t| t == target) {
                 p.ambient.interrupt();
@@ -2074,6 +2104,7 @@ impl Bank {
         }
     }
     pub fn interrupt_all_ambient(&mut self) {
+        self.fetch_screen(None, None);
         for player in self.0.values_mut() {
             player.ambient.interrupt();
         }
@@ -2082,17 +2113,19 @@ impl Bank {
         self.0
             .values()
             .map(|p| p.link.pid)
+            .chain(self.5.playing().map(|(_, n)| n.pid))
             .chain(self.1.iter().map(|_| hanbo::PID))
     }
     /// A device still has to get its own lighting back.
     pub fn owes_lighting(&self) -> bool {
-        !self.4.is_empty()
+        !self.4.is_empty() || self.5.owes()
     }
     /// When the animation on every playing device started, with its token.
     pub fn clocks(&self) -> impl Iterator<Item = (Output, (u64, Instant))> + '_ {
         self.0
             .iter()
             .map(|(t, p)| (*t, (p.token, p.start)))
+            .chain(self.5.clocks())
             .chain(self.1.iter().map(|c| (cooler::TARGET, (c.token, c.start))))
             .filter(|(_, (token, _))| *token != 0)
     }
@@ -2100,6 +2133,7 @@ impl Bank {
         self.0
             .iter()
             .map(|(t, p)| (*t, p.token))
+            .chain(self.5.playing().map(|(t, n)| (t, n.token)))
             .chain(self.1.iter().map(|c| (cooler::TARGET, c.token)))
             .filter(|(_, token)| *token != 0)
     }
@@ -2143,9 +2177,10 @@ impl Bank {
         )
     }
     pub fn animated(&self) -> bool {
-        self.1.is_some() || self.0.values().any(Player::animated)
+        self.1.is_some() || self.5.animated() || self.0.values().any(Player::animated)
     }
     pub fn retain(&mut self, ids: &[u16]) {
+        self.fetch(|_, n| !ids.contains(&n.pid));
         self.0.retain(|_, p| {
             let keep = ids.contains(&p.link.pid);
             if !keep && frame_debug(p.link.pid) && p.stream.is_some() {
@@ -2164,7 +2199,8 @@ impl Bank {
             cooler.relinquish();
         }
     }
-    pub fn overlay(&self, pid: u16, session: &mut Session, rows: &mut Readings) {
+    pub fn overlay(&mut self, pid: u16, session: &mut Session, rows: &mut Readings) {
+        self.fetch_pid(pid);
         let Some(p) = self
             .0
             .values()
@@ -2294,6 +2330,8 @@ impl Bank {
             group.token != 0 && !group.targets.is_empty(),
             "No lighting destination"
         );
+        let pids: Vec<_> = group.panels.values().map(|p| p.pid).collect();
+        self.fetch(|t, n| group.targets.contains_key(&t) || pids.contains(&n.pid));
         // A single Quick Effects edit does not replace its owned frame
         // player. The group still carries the checked arrival and previous
         // token, and the normal frame tick retains its restore baseline.
@@ -2309,6 +2347,7 @@ impl Bank {
                 .context("Refresh the lighting device.")?;
             Scope::Device(unit)
                 .run(|| player.retune_frame_quick(target, panel, group, program.clone(), routes))?;
+            self.5.hurry(target);
             return Ok(failed);
         }
         let mut next = BTreeMap::new();
@@ -2337,6 +2376,7 @@ impl Bank {
         }
         for (t, mut player) in next {
             require_management()?;
+            self.5.forget(t);
             let attempt = (|| {
                 let owed = self.4.remove(&t).map(|o| o.player);
                 if let Some(mut old) = self.0.remove(&t).or(owed) {
@@ -2425,6 +2465,7 @@ impl Bank {
         target: Option<Output>,
         pid: Option<u16>,
     ) -> Result<()> {
+        self.fetch_ending(token, target, pid);
         let mut error = None;
         if target.is_none_or(|t| t == cooler::TARGET)
             && pid.is_none_or(|n| n == hanbo::PID)
@@ -2457,6 +2498,7 @@ impl Bank {
         self.tick_in(&mut AmbientBatch::default())
     }
     pub fn tick_in(&mut self, batch: &mut AmbientBatch) -> Result<()> {
+        self.lend();
         self.retry_owed(Instant::now());
         let mut error = None;
         let mut restore_failure = None;
@@ -2521,7 +2563,11 @@ impl Bank {
                 }
             }
         }
-        restore_failure.or(error).map_or(Ok(()), Err)
+        let here = restore_failure.or(error);
+        match (self.5.take_error(), here) {
+            (Some(a), Some(b)) => Err(anyhow::anyhow!("{b:#}\n{a:#}")),
+            (a, b) => a.or(b).map_or(Ok(()), Err),
+        }
     }
 }
 

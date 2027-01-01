@@ -1163,6 +1163,13 @@ impl Worker {
                 {
                     release(held);
                 }
+                // Nobody else may talk to a receiver while it pairs.
+                // Otherwise each device plays on its own from here.
+                if pairing.is_some() {
+                    state.panels.pause();
+                } else {
+                    state.managed_lighting(|s| s.panels.lend());
+                }
                 // A player may change between ticks. Reconsider the capture
                 // deadline without shortening the last transfer's quiet time.
                 let (frame, colors) =
@@ -1236,6 +1243,7 @@ impl Worker {
                 } else {
                     wake_at
                 };
+                scenes::turn_over();
                 let wait = wake_at.saturating_duration_since(Instant::now());
                 #[cfg(windows)]
                 let received =
@@ -2106,8 +2114,10 @@ impl Worker {
                         if let Some(scan) = state.background_scan() {
                             send(Reply::Products(scan.map_err(|e| e.to_string()), false));
                         }
+                        scenes::turn_over();
                         input_modes.forget_replaced_hybrid(|pid| state.arrival(pid));
                         state.tick_power(&send);
+                        scenes::turn_over();
                         state.extra.tick(
                             &hybrid_automatic_scope(&state.arrivals, &state.radios, &input_modes),
                             &send,
@@ -2136,6 +2146,7 @@ impl Worker {
                         if let Some(reply) = state.tick() {
                             send(reply)
                         }
+                        scenes::turn_over();
                         if enabled.load(std::sync::atomic::Ordering::Relaxed) {
                             if let Some(l) = &mut state.link
                                 && state.power.0.is_some()
@@ -2791,6 +2802,7 @@ impl Session {
             if let Ok(power) = self.extra.battery(pid, &radios) {
                 battery.insert(pid, power);
             }
+            scenes::turn_over();
         }
         let mut paired_routes = std::collections::BTreeSet::new();
         for r in ROUTES.iter().filter(|r| devices.contains(&r.pid)) {

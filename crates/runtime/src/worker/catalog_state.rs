@@ -10,6 +10,10 @@ use actuation::priority::{GamingGate, GateRequest, GateStatus};
 #[cfg(test)]
 mod power_tests;
 
+/// The first pause after a device did not say which profile is active.
+const SILENT: Duration = Duration::from_secs(2);
+const SILENT_LONGEST: Duration = Duration::from_secs(15);
+
 impl Session {
     pub(super) fn dispatch_editor(&mut self, job: Job, send: &impl Fn(Reply)) -> Dispatch {
         // The post-write panel opens a fresh connection. If it observes
@@ -120,6 +124,8 @@ pub(super) struct Devices {
     other: Editor,
     pub screens: BTreeMap<u16, system::screen::Service>,
     linked: BTreeMap<u16, Editor>,
+    /// Devices that did not say their profile, until the next try.
+    silent: BTreeMap<u16, (Instant, Duration)>,
     pub(super) local: BTreeMap<u16, side_buttons::Applied>,
     policies: BTreeMap<(u16, u8), Guarded>,
     turns: Vec<(Unit, turn::Switch)>,
@@ -914,6 +920,7 @@ impl Devices {
         self.presets.retain(connected);
         self.local.retain(|pid, _| connected.contains(pid));
         self.linked.retain(|pid, _| connected.contains(pid));
+        self.silent.retain(|pid, _| connected.contains(pid));
         self.gaming.retain(|pid, _| connected.contains(pid));
         self.hybrid_deferred
             .retain(|pid, _| connected.contains(pid));
@@ -1302,6 +1309,7 @@ impl Devices {
             if let Some(dpi) = controller.sample_dpi() {
                 send(Reply::ObservedDpi(dpi));
             }
+            scenes::turn_over();
         }
     }
     fn switched(&mut self, pid: u16, slot: u8, key: Option<Slot>, send: &impl Fn(Reply)) {
@@ -1327,14 +1335,28 @@ impl Devices {
         {
             send(Reply::ScreenStatus(pid, result.map(Box::new)));
         }
-        let switched: Vec<_> = self
-            .linked
-            .values_mut()
-            .filter_map(|session| {
-                let (pid, slot) = session.physical_switch()?;
-                Some((pid, slot, session.observed_control_key()))
-            })
-            .collect();
+        let mut switched = Vec::new();
+        for (&pid, session) in &mut self.linked {
+            let pause = self.silent.get(&pid).copied();
+            if pause.is_some_and(|(at, _)| Instant::now() < at) {
+                continue;
+            }
+            match session.read_physical_switch() {
+                Ok(found) => {
+                    self.silent.remove(&pid);
+                    if let Some((pid, slot)) = found {
+                        switched.push((pid, slot, session.observed_control_key()));
+                    }
+                }
+                // A sleeping mouse makes this wait for more than half a second.
+                Err(_) => {
+                    let wait = pause.map_or(SILENT, |(_, wait)| (wait * 2).min(SILENT_LONGEST));
+                    self.silent.insert(pid, (Instant::now() + wait, wait));
+                }
+            }
+            // The others can play on while the next one is asked.
+            scenes::turn_over();
+        }
         for (pid, slot, key) in switched {
             self.switched(pid, slot, key, send);
         }

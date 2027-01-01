@@ -7,7 +7,18 @@ pub(crate) mod macos;
 use crate::model::*;
 use anyhow::{Context, Result, bail, ensure};
 use std::{thread, time::Duration};
-pub trait Transport {
+/// Lighting plays on threads of its own, so every real transport must be able
+/// to move to one. Simulated transports and macOS devices stay where they are.
+#[cfg(not(any(test, feature = "test-support", target_os = "macos")))]
+pub trait Movable: Send {}
+#[cfg(not(any(test, feature = "test-support", target_os = "macos")))]
+impl<T: Send> Movable for T {}
+#[cfg(any(test, feature = "test-support", target_os = "macos"))]
+pub trait Movable {}
+#[cfg(any(test, feature = "test-support", target_os = "macos"))]
+impl<T> Movable for T {}
+
+pub trait Transport: Movable {
     fn mixer_effect(
         &mut self,
         _: crate::catalog::mixer::Effect,
@@ -402,6 +413,7 @@ impl Link {
     pub(crate) fn freyja_pulse(&mut self, zone: crate::catalog::freyja::Zone) -> Result<()> {
         let tx = crate::catalog::freyja::transaction(self.pid)?;
         let frame = zone.frame(self.pid)?;
+        crate::catalog::scenes::claim(self)?;
         self.io
             .send(&packet(tx, 0x16, 0x0e, frame.len() as u8, &frame)?)?;
         thread::sleep(Duration::from_millis(1));
@@ -420,6 +432,7 @@ impl Link {
         data[2] = row;
         data[4] = (rgb.len() / 3 - 1) as u8;
         data[5..len].copy_from_slice(rgb);
+        crate::catalog::scenes::claim(self)?;
         #[cfg(any(windows, test))]
         let _gate = hybrid_report_gate(self.pid)
             .map(|gate| {
@@ -444,6 +457,7 @@ impl Link {
         pace: Pace,
     ) -> Result<()> {
         let cmd = packet(tx, class, op, len, args)?;
+        crate::catalog::scenes::claim(self)?;
         crate::catalog::scenes::require_device_management(self.pid)?;
         self.io
             .send(&cmd)
@@ -483,6 +497,7 @@ impl Link {
     /// Select custom mode again after the rows of a changed frame. Like the
     /// rows, this is sent once and nobody waits for an acknowledgement.
     pub(crate) fn show_lighting_rows(&mut self, tx: u8, length: u8) -> Result<()> {
+        crate::catalog::scenes::claim(self)?;
         crate::catalog::scenes::require_device_management(self.pid)?;
         self.io.send(&packet(tx, 15, 2, length, &[0, 0, 8])?)?;
         thread::sleep(Duration::from_millis(5));
@@ -514,6 +529,7 @@ impl Link {
         written: Option<&std::cell::Cell<bool>>,
     ) -> Result<Vec<u8>> {
         let cmd = packet(tx, class, op, len, args)?;
+        crate::catalog::scenes::claim(self)?;
         #[cfg(any(windows, test))]
         let mut cmd = cmd;
         #[cfg(any(windows, test))]

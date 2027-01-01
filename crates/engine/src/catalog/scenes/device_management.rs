@@ -73,9 +73,16 @@ impl DeviceLighting {
 }
 
 #[derive(Default)]
-struct Context {
+pub(super) struct Context {
     policy: DeviceLighting,
-    routes: BTreeMap<u16, Unit>,
+    // Shared with the threads that play for this worker.
+    routes: Arc<RwLock<BTreeMap<u16, Unit>>>,
+}
+impl Context {
+    fn route(&self, pid: u16) -> Option<Unit> {
+        let routes = self.routes.read().unwrap_or_else(|e| e.into_inner());
+        routes.get(&pid).copied()
+    }
 }
 thread_local! {
     static CONTEXT: RefCell<Option<Context>> = const { RefCell::new(None) };
@@ -100,6 +107,20 @@ pub fn install_device_lighting(policy: DeviceLighting) -> DeviceLightingGuard {
     )
 }
 
+/// The same permissions and arrivals for a thread that plays for this worker.
+/// It sees every later change too.
+pub(super) fn share() -> Option<Context> {
+    CONTEXT.with_borrow(|context| {
+        context.as_ref().map(|c| Context {
+            policy: c.policy.clone(),
+            routes: c.routes.clone(),
+        })
+    })
+}
+pub(super) fn join(context: Context) -> DeviceLightingGuard {
+    DeviceLightingGuard(CONTEXT.replace(Some(context)), std::marker::PhantomData)
+}
+
 pub fn with_device_lighting<T>(policy: DeviceLighting, action: impl FnOnce() -> T) -> T {
     let _guard = install_device_lighting(policy);
     action()
@@ -108,7 +129,7 @@ pub fn with_device_lighting<T>(policy: DeviceLighting, action: impl FnOnce() -> 
 pub fn device_lighting_routes(routes: BTreeMap<u16, Unit>) {
     CONTEXT.with_borrow_mut(|context| {
         if let Some(context) = context {
-            context.routes = routes;
+            *context.routes.write().unwrap_or_else(|e| e.into_inner()) = routes;
         }
     });
 }
@@ -119,7 +140,7 @@ pub(crate) fn lighting_arrival(pid: u16) -> Option<Unit> {
     CONTEXT.with_borrow(|context| {
         context
             .as_ref()
-            .map_or_else(units::selected, |c| c.routes.get(&pid).copied())
+            .map_or_else(units::selected, |c| c.route(pid))
     })
 }
 
@@ -129,7 +150,7 @@ pub(crate) fn lighting_arrival(pid: u16) -> Option<Unit> {
 /// unscoped links retain their ordinary transport identity checks.
 pub(crate) fn same_arrival(pid: u16, expected: Option<Unit>) -> bool {
     CONTEXT.with_borrow(|context| match context {
-        Some(c) => expected.is_some_and(|u| !u.bluetooth && c.routes.get(&pid) == Some(&u)),
+        Some(c) => expected.is_some_and(|u| !u.bluetooth && c.route(pid) == Some(u)),
         None => units::selected().is_none_or(|u| !u.bluetooth && expected == Some(u)),
     })
 }
@@ -138,7 +159,7 @@ pub(crate) fn same_arrival(pid: u16, expected: Option<Unit>) -> bool {
 pub(in crate::catalog) fn frame_context(pid: u16) -> Option<(DeviceLighting, Unit)> {
     CONTEXT.with_borrow(|context| {
         let c = context.as_ref()?;
-        let unit = *c.routes.get(&pid)?;
+        let unit = c.route(pid)?;
         c.policy.allowed(unit).then(|| (c.policy.clone(), unit))
     })
 }
@@ -163,9 +184,7 @@ pub fn device_pid_allowed(pid: u16) -> bool {
     CONTEXT.with_borrow(|c| {
         c.as_ref().is_none_or(|c| {
             let unit = c
-                .routes
-                .get(&pid)
-                .copied()
+                .route(pid)
                 .or_else(|| units::selected().filter(|u| u.pid == pid));
             unit.map_or_else(|| c.policy.unrestricted(), |unit| c.policy.allowed(unit))
         })
@@ -231,6 +250,32 @@ mod tests {
             }
             device_lighting_routes(BTreeMap::new());
             assert!(!same_arrival(child, Some(receiver)));
+        });
+    }
+    #[test]
+    fn a_thread_that_plays_for_a_worker_follows_its_arrivals_and_permissions() {
+        let old = Unit::new(0x28d, b"keyboard", 1);
+        let new = Unit::new(0x28d, b"keyboard", 2);
+        let policy = DeviceLighting::default();
+        with_device_lighting(policy.clone(), || {
+            device_lighting_routes([(old.pid, old)].into());
+            let context = share();
+            let seen = |context: Option<Context>, unit: Unit| {
+                std::thread::spawn(move || {
+                    let _context = context.map(join);
+                    (
+                        same_arrival(unit.pid, Some(unit)),
+                        device_pid_allowed(unit.pid),
+                    )
+                })
+                .join()
+                .unwrap()
+            };
+            assert_eq!(seen(share(), old), (true, true));
+            device_lighting_routes([(new.pid, new)].into());
+            assert_eq!(seen(share(), old), (false, true));
+            policy.update(&[new.folder()].into());
+            assert_eq!(seen(context, new), (true, false));
         });
     }
     #[test]

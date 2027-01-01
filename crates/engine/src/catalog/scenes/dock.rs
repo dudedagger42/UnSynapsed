@@ -114,6 +114,7 @@ impl Bank {
                 self.2.insert(dock, reading);
             }
         }
+        self.fetch_battery();
         for player in self.0.values_mut() {
             if let Program::Catalog(profile) = &mut player.program
                 && let Some(watch) = &mut profile.battery
