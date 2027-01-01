@@ -41,7 +41,8 @@ foreach ($build in $plan) {
   foreach ($step in $build.steps) {
     [W]::SetCursorPos($step.x, $step.y) | Out-Null; Start-Sleep -Milliseconds 300
     [W]::mouse_event(2, 0, 0, 0, [UIntPtr]::Zero); Start-Sleep -Milliseconds 80; [W]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero)
-    Start-Sleep 3; Shot "$($build.name)-$n-$($step.name)"; $n++
+    if ($step.type) { Start-Sleep -Milliseconds 500; [Windows.Forms.SendKeys]::SendWait($step.type) }
+    Start-Sleep $(if ($step.quick) { 1 } else { 3 }); Shot "$($build.name)-$n-$($step.name)"; $n++
   }
   if (-not $p.HasExited) { Stop-Process -Id $p.Id -Force }; Start-Sleep 2
 }
