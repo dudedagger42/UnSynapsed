@@ -531,6 +531,40 @@ impl App {
         self.finish_jump(forward, origin);
         true
     }
+    fn refresh_button(&self, ui: &mut Ui, o: Pos2) -> bool {
+        self.artwork.symbol(ui, "refresh", o + vec2(98., 60.), 19.);
+        let label = tr("Refresh devices and live settings. Keeps unsaved edits.");
+        let refresh = hit(
+            ui,
+            rect(o, 83., 45., 30., 30.),
+            ("refresh", self.hardware.selected),
+        );
+        refresh.widget_info(|| WidgetInfo::labeled(WidgetType::Button, refresh.enabled(), label));
+        refresh
+            .on_hover_ui(|ui| {
+                ui.label(label);
+                if self.devices.current.is_none() {
+                    ui.weak(format!(
+                        "{} > {}",
+                        tr("Devices & Modules"),
+                        tr("Scan paired Bluetooth")
+                    ));
+                }
+            })
+            .clicked()
+    }
+    fn refresh_page(&mut self, ctx: &Context) {
+        match self.page {
+            Screen::Macro => self.refresh_macros(),
+            Screen::Games => self.refresh_game_discovery(ctx),
+            Screen::LinkedDevices => self.scan_games(ctx),
+            _ => {
+                if !self.refresh_light(ctx) {
+                    self.refresh_devices()
+                }
+            }
+        }
+    }
     pub(super) fn header(&mut self, ui: &mut Ui) {
         self.desk.game_toolbar_in_header = false;
         if self.onboard.is_none() {
@@ -625,41 +659,9 @@ impl App {
                     .line_segment([c + vec2(dx, dy), c - vec2(dx, 0.)], Stroke::new(2., col));
             }
         }
-        self.artwork.symbol(ui, "refresh", o + vec2(98., 60.), 19.);
-        let refresh = hit(
-            ui,
-            rect(o, 83., 45., 30., 30.),
-            ("refresh", self.page, self.hardware.selected),
-        );
-        let label = match self.page {
-            Screen::Macro => tr("Refresh the macro library"),
-            Screen::Games | Screen::LinkedDevices => tr("Scan for installed games"),
-            _ => tr("Refresh devices and live settings. Keeps unsaved edits."),
-        };
-        refresh.widget_info(|| WidgetInfo::labeled(WidgetType::Button, refresh.enabled(), label));
-        if refresh
-            .on_hover_ui(|ui| {
-                ui.label(label);
-                if self.page == Screen::Dashboard && self.devices.current.is_none() {
-                    ui.weak(format!(
-                        "{} > {}",
-                        tr("Devices & Modules"),
-                        tr("Scan paired Bluetooth")
-                    ));
-                }
-            })
-            .clicked()
-        {
-            match self.page {
-                Screen::Macro => self.refresh_macros(),
-                Screen::Games => self.refresh_game_discovery(ui.ctx()),
-                Screen::LinkedDevices => self.scan_games(ui.ctx()),
-                _ => {
-                    if !self.refresh_light(ui.ctx()) {
-                        self.refresh_devices()
-                    }
-                }
-            }
+        // Every other page leaves this space empty.
+        if self.page == Screen::Dashboard && self.refresh_button(ui, o) {
+            self.refresh_page(ui.ctx());
         }
         // A tab click may have selected a new connection this frame.
         let active = self
@@ -2604,6 +2606,50 @@ mod tests {
         assert_eq!(device_pids(&browser).len(), 2);
         assert_eq!(Screen::dedicated(0xe9), None);
         assert_eq!(Screen::dedicated(DONGLE), Some(Screen::Customize));
+    }
+
+    #[test]
+    fn refresh_is_only_in_the_dashboard_header() {
+        let ctx = Context::default();
+        ctx.global_style_mut(|s| s.interaction.tooltip_delay = 0.);
+        let mut app = App::workspace(&ctx);
+        let label = tr("Refresh devices and live settings. Keeps unsaved edits.");
+        for (page, shown) in [
+            (Screen::Dashboard, true),
+            (Screen::Macro, false),
+            (Screen::Games, false),
+            (Screen::Settings, false),
+            (Screen::Dashboard, true),
+        ] {
+            app.go(page);
+            let mut frame = |events| {
+                crate::ui::offscreen_frame(
+                    &ctx,
+                    RawInput {
+                        screen_rect: Some(rect(Pos2::ZERO, 0., 0., 1280., 600.)),
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| {
+                        let r = ui.max_rect();
+                        app.header(&mut child(ui, r.with_max_y(r.top() + 126.), "header"));
+                    },
+                )
+            };
+            let hover = vec![Event::PointerMoved(pos2(98., 60.))];
+            frame(hover.clone());
+            frame(hover.clone());
+            let tip = frame(hover);
+            assert_eq!(
+                tip.shapes.iter().any(|s| matches!(
+                    &s.shape,
+                    Shape::Text(t) if t.galley.text() == label
+                )),
+                shown,
+                "{page:?}"
+            );
+            frame(vec![Event::PointerGone]);
+        }
     }
 
     #[test]
