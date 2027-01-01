@@ -24,6 +24,7 @@ struct Fake {
     wire: Arc<Wire>,
     wait: Mutex<Duration>,
     silent: AtomicBool,
+    panics: AtomicBool,
     receiver: AtomicU16,
     shown: AtomicUsize,
 }
@@ -34,6 +35,7 @@ impl Transport for Io {
         (id != 0).then_some((id, false))
     }
     fn send(&mut self, b: &[u8; 90]) -> Result<()> {
+        assert!(!self.1.panics.load(SeqCst), "Simulated panic");
         self.2 = *b;
         let wire = &self.1.wire;
         if wire.asked.lock().unwrap().replace(self.0).is_some() {
@@ -232,6 +234,50 @@ fn devices_behind_one_receiver_take_turns_with_each_other_and_the_worker() -> Re
     bank.stop(None, None, None)?;
     assert_eq!(wire.mixed.load(SeqCst), 0);
     Ok(())
+}
+
+#[test]
+fn a_frame_that_panics_ends_only_its_own_device() -> Result<()> {
+    let (keyboard, mat) = (Arc::<Fake>::default(), Arc::<Fake>::default());
+    let mut bank = bank(&[(KEYBOARD, &keyboard), (MAT, &mat)])?;
+    for fake in [&keyboard, &mat] {
+        fake.receiver.store(RECEIVER, SeqCst);
+    }
+    bank.tick()?;
+    keyboard.panics.store(true, SeqCst);
+    let mut error = None;
+    assert!(until(LONG, || {
+        error = bank.tick().err();
+        error.is_some()
+    }));
+    let error = format!("{:#}", error.unwrap());
+    assert!(
+        error.contains(Output::Product(KEYBOARD).name()) && !error.contains('\n'),
+        "{error}"
+    );
+    let shown = mat.shown.load(SeqCst);
+    assert!(until(LONG, || mat.shown.load(SeqCst) > shown + 3));
+    assert!(bank.lent(Output::Product(MAT)));
+    Ok(())
+}
+
+#[test]
+fn nobody_waits_twice_for_the_same_stuck_frame() {
+    let line = Line::default();
+    {
+        let mut state = line.lock();
+        state.drawing = true;
+        state.stuck = true;
+    }
+    let start = Instant::now();
+    for _ in 0..10 {
+        assert!(!line.hold());
+    }
+    assert!(start.elapsed() < PATIENCE);
+    assert!(!line.lock().held);
+    line.lock().drawing = false;
+    assert!(line.hold());
+    assert!(line.lock().held && !line.lock().stuck);
 }
 
 #[test]

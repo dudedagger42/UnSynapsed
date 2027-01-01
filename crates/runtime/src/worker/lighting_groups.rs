@@ -595,7 +595,7 @@ impl Session {
             return Ok(());
         }
         let left =
-            |out: &Output| !failed.contains_key(out) && !(asleep.is_some() && own.contains(out));
+            |out: &Output| !failed.contains_key(out) && (asleep.is_none() || !own.contains(out));
         let left: BTreeSet<_> = all.into_iter().filter(left).collect();
         let products = failed.iter().map(|(&t, e)| (t, format!("{e:#}"))).collect();
         let nothing = left.is_empty();

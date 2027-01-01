@@ -1152,7 +1152,7 @@ const SMOOTH_FRAME: Duration = Duration::from_millis(33);
 const PROFILE_CHECK: Duration = Duration::from_millis(500);
 const FULL_CHECK: Duration = Duration::from_secs(1);
 /// The full check is long enough to see as a pause in a smooth animation.
-/// These models also look at a zone before every changed picture, so another
+/// These models also look at a zone every [`matrix::ZONE_CHECK`], so another
 /// controller is still noticed in between.
 const SMOOTH_FULL_CHECK: Duration = Duration::from_secs(10);
 
@@ -1551,7 +1551,7 @@ impl Player {
         })
     }
     /// Only connections that were seen to keep up get smooth frames. They
-    /// also look at a zone right before they repeat custom mode.
+    /// also look at a zone now and then before they repeat custom mode.
     fn smooth(&self) -> bool {
         let game = self.game.as_ref().and_then(|g| g.stream.as_ref());
         let mut streams = self.stream.iter().chain(game);
@@ -1632,7 +1632,19 @@ impl Player {
                     self.link.pid
                 );
             }
-            result?;
+            let game = self.game.as_mut().and_then(|g| g.stream.as_mut());
+            let link = &self.link;
+            let mut streams = self.stream.iter_mut().chain(game);
+            let stream = streams.find(|s| s.smooth(link));
+            match (result, stream) {
+                (Ok(()), Some(stream)) => stream.check_read(),
+                (Ok(()), None) => {}
+                // No picture without this check, but the next frame tries again.
+                (Err(e), Some(stream)) if !crate::live_effects::displaced(&e) => {
+                    return stream.check_lost(e);
+                }
+                (Err(e), _) => return Err(e),
+            }
             self.checked = Some(Instant::now());
         }
         let result = self.draw(batch, full);

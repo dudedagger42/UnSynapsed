@@ -246,7 +246,7 @@ fn rgb_row(row: u8, rgb: &[u8]) -> Result<([u8; 80], usize)> {
 }
 /// A lighting report that did not reach the device or was refused.
 #[derive(Debug)]
-pub(crate) struct Undelivered(String);
+pub(crate) struct Undelivered(pub(crate) String);
 impl std::fmt::Display for Undelivered {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.0)

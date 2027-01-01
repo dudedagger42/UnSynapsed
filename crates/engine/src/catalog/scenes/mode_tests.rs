@@ -21,6 +21,9 @@ pub(super) struct State {
     lose_ack: bool,
     pub(super) fail_lighting: Option<(u8, u8)>,
     pub(super) writes: Vec<Vec<u8>>,
+    pub(super) reads: Vec<(u8, u8)>,
+    /// This read gets no reply.
+    pub(super) deaf: Option<(u8, u8)>,
     /// The mouse shows its firmware Wave until something is written.
     wave: bool,
     asleep: bool,
@@ -44,6 +47,10 @@ impl Transport for Device {
         {
             let mut s = self.state.borrow_mut();
             let mut failed = false;
+            if b[7] >= 128 {
+                s.reads.push((b[6], b[7]));
+            }
+            ensure!(s.deaf != Some((b[6], b[7])), "No response");
             if b[6] == 15
                 && let Some((op, remaining)) = &mut s.fail_lighting
                 && b[7] == *op
@@ -200,6 +207,8 @@ pub(super) fn device(pid: u16, mode: &[u8]) -> (Link, Rc<RefCell<State>>) {
         lose_ack: false,
         fail_lighting: None,
         writes: Vec::new(),
+        reads: Vec::new(),
+        deaf: None,
         wave: false,
         asleep: false,
         dozes: false,

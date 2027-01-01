@@ -16,6 +16,7 @@ use crate::{chroma::Paint, model::ROUTES};
 use std::{
     cell::RefCell,
     collections::BTreeSet,
+    panic::{AssertUnwindSafe, catch_unwind},
     sync::{Arc, Condvar, Mutex, MutexGuard, atomic::AtomicBool},
     thread,
 };
@@ -29,6 +30,10 @@ const PATIENCE: Duration = Duration::from_secs(10);
 /// The pause after a frame on models without a confirmed faster pace.
 const QUIET: Duration = Duration::from_millis(80);
 const SMOOTH_QUIET: Duration = Duration::from_millis(5);
+/// A wait on Windows ends up to one timer tick late, which shows as uneven
+/// motion. The last part is slept in steps that end on time.
+const LATE: Duration = Duration::from_millis(16);
+const STEP: Duration = Duration::from_millis(1);
 /// How often a scene without any motion is checked.
 const IDLE: Duration = Duration::from_secs(1);
 const BUSY: &str = "The device is still busy with its lighting. Try again in a moment.";
@@ -123,6 +128,9 @@ struct Ended {
 struct State {
     seats: BTreeMap<Output, Seat>,
     drawing: bool,
+    /// The worker already waited in vain for this frame. Until it ends, nobody
+    /// waits for it again.
+    stuck: bool,
     /// The worker has the port.
     held: bool,
     quit: bool,
@@ -142,6 +150,9 @@ impl Line {
     }
     /// Take the port once the current frame ends. `false` if it never does.
     fn pause<'a>(&'a self, mut state: MutexGuard<'a, State>) -> (MutexGuard<'a, State>, bool) {
+        if state.drawing && state.stuck {
+            return (state, false);
+        }
         // Set first, so that no other frame starts in between.
         let held = std::mem::replace(&mut state.held, true);
         let (mut state, _) = self
@@ -149,6 +160,7 @@ impl Line {
             .wait_timeout_while(state, PATIENCE, |s| s.drawing)
             .unwrap_or_else(|e| e.into_inner());
         let quiet = !state.drawing;
+        state.stuck = !quiet;
         state.held = held;
         (state, quiet)
     }
@@ -259,7 +271,7 @@ impl Drop for Lines {
             let wait = until.saturating_duration_since(Instant::now());
             drop(
                 line.moved
-                    .wait_timeout_while(line.lock(), wait, |s| !s.gone),
+                    .wait_timeout_while(line.lock(), wait, |s| !s.gone && (!s.drawing || !s.stuck)),
             );
         }
         let _ = PORTS.try_with(|ports| {
@@ -588,6 +600,7 @@ impl Drop for Exit<'_> {
         let seats = std::mem::take(&mut state.seats);
         state.gone = true;
         state.drawing = false;
+        state.stuck = false;
         self.0.moved.notify_all();
         drop(state);
         drop(seats);
@@ -619,11 +632,18 @@ fn run(line: &Line, screen: &Arc<Mutex<AmbientBatch>>) {
             let wake = wake.into_iter().chain(next.map(|n| n.1)).min();
             state = match wake {
                 Some(at) => {
-                    let wait = at.saturating_duration_since(now);
-                    line.moved
-                        .wait_timeout(state, wait.max(Duration::from_millis(1)))
-                        .unwrap_or_else(|e| e.into_inner())
-                        .0
+                    let left = at.saturating_duration_since(now);
+                    if left > LATE {
+                        line.moved
+                            .wait_timeout(state, left - LATE)
+                            .unwrap_or_else(|e| e.into_inner())
+                            .0
+                    } else {
+                        // Without the lock, so the worker gets the port at once.
+                        drop(state);
+                        thread::sleep(if left.is_zero() { STEP } else { left.min(STEP) });
+                        line.lock()
+                    }
                 }
                 None => line.moved.wait(state).unwrap_or_else(|e| e.into_inner()),
             };
@@ -640,13 +660,16 @@ fn run(line: &Line, screen: &Arc<Mutex<AmbientBatch>>) {
         drop(state);
         let mut batch = AmbientBatch::shared(screen.clone());
         let frame = || draw(lent, paint, &mut batch);
-        let drawn = match &lease {
+        let drawn = catch_unwind(AssertUnwindSafe(|| match &lease {
             // An outdated permission ends the scene like any other failure.
             Some(lease) => with_management(lease, frame),
             None => frame(),
-        };
+        }))
+        // Only this player is lost. `collect` reports that its seat is gone.
+        .unwrap_or(Drawn::Done);
         state = line.lock();
         state.drawing = false;
+        state.stuck = false;
         #[cfg(target_os = "linux")]
         let drawn = match drawn {
             Drawn::Again(Lent(Work::Play(mut player)), due) => {
