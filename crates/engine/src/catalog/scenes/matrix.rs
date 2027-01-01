@@ -1009,7 +1009,7 @@ impl Stream {
         let turn = self.turn % zones.len().max(1);
         if let Some((id, z)) = zones.iter().nth(turn) {
             let once = wired_load(l);
-            let read = || z.region.color().read_at(l, 0);
+            let mut read = || z.region.color().read_at(l, 0);
             let color = self
                 .load
                 .time(|| {

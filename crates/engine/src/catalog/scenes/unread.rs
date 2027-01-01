@@ -98,14 +98,14 @@ fn send(l: &mut Link, load: &mut load::Load, image: &[u8], moving: bool) -> Resu
         args.extend_from_slice(colors);
         // Its length covers three more bytes than the 15 colors need.
         let len = if f.rows == 1 { 0x32 } else { args.len() as u8 };
-        let report = || l.lighting_report(f.tx, (3, op), len, &args, pace);
+        let mut report = || l.lighting_report(f.tx, (3, op), len, &args, pace);
         if moving {
             load.time(report)?;
         } else {
             report()?;
         }
     }
-    let commit = || l.lighting_report(f.tx, (3, 10), 2, &[5, 0], last);
+    let mut commit = || l.lighting_report(f.tx, (3, 10), 2, &[5, 0], last);
     let shown = if moving {
         load.time(commit)?
     } else {
