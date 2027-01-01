@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "version": "0.7.101",
+  "version": "0.7.102",
   "published_at": "2027-01-01",
   "contributors": [
     "remesis",
@@ -8,58 +8,16 @@
   ],
   "sections": [
     {
-      "id": "our-studio",
-      "title": "Studio",
-      "icon": "lighting",
-      "changes": [
-        {
-          "text": "All devices stand on one desk again, in their real sizes. Drag them where they stand on yours.",
-          "type": "bug-fix"
-        },
-        {
-          "text": "The Studio draws light strips and keys as on the device, instead of large blocks.",
-          "type": "bug-fix"
-        },
-        {
-          "text": "Flow across devices is back. One press of Delete removes one layer.",
-          "type": "bug-fix"
-        }
-      ]
-    },
-    {
       "id": "our-playback",
-      "title": "Smooth lighting",
+      "title": "Wireless mice",
       "icon": "lighting",
       "changes": [
         {
-          "text": "Every device plays at its own pace, so a slow one no longer holds up the others.",
+          "text": "The app asks a wireless mouse that didn't answer again after seconds, so the Studio can use it sooner.",
           "type": "bug-fix"
         },
         {
-          "text": "Apply plays on all devices that answer and names the ones that don't. A short dropout no longer ends an effect.",
-          "type": "bug-fix"
-        },
-        {
-          "text": "Apply also replaces lighting that another app left on a device.",
-          "type": "improvement"
-        }
-      ]
-    },
-    {
-      "id": "our-app",
-      "title": "Settings and tabs",
-      "icon": "polling",
-      "changes": [
-        {
-          "text": "The app reopens your last tab and keeps unsaved Studio lighting.",
-          "type": "bug-fix"
-        },
-        {
-          "text": "Device tabs show the last values at once while the device is read.",
-          "type": "bug-fix"
-        },
-        {
-          "text": "Fan settings show what runs and what is saved. Changing one fan leaves the other alone.",
+          "text": "Lighting that already plays continues while the mouse is briefly silent.",
           "type": "bug-fix"
         }
       ]
