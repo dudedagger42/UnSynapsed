@@ -89,7 +89,67 @@ impl Preferences {
         Ok(name)
     }
 }
+/// Unsaved lighting for the next start. See `preferences/draft.rs`.
+#[derive(Serialize, Deserialize)]
+pub(in super::super) struct Draft {
+    name: String,
+    #[serde(default)]
+    loaded: Option<String>,
+    #[serde(default)]
+    origin: Option<Output>,
+    #[serde(default)]
+    selected: usize,
+    timeline: Timeline,
+}
+impl Draft {
+    pub(in super::super) fn read(saved: &serde_json::Value) -> Option<Self> {
+        let draft = Self::deserialize(saved).ok()?;
+        draft.timeline.validate().is_ok().then_some(draft)
+    }
+}
 impl Editor {
+    /// Update the copy for the next start. Only unsaved lighting needs one.
+    /// True when it changed.
+    pub(in super::super) fn keep(&self, p: &Preferences, kept: &mut Option<Draft>) -> bool {
+        if !self.changed(p) {
+            return kept.take().is_some();
+        }
+        if kept.as_ref().is_some_and(|d| {
+            d.name == self.name
+                && d.loaded == self.loaded
+                && d.origin == self.origin
+                && d.selected == self.selected
+                && d.timeline == self.draft
+        }) || self.draft.validate().is_err()
+        {
+            return false;
+        }
+        *kept = Some(Draft {
+            name: self.name.clone(),
+            loaded: self.loaded.clone(),
+            origin: self.origin,
+            selected: self.selected,
+            timeline: self.draft.clone(),
+        });
+        true
+    }
+    /// Never replaces lighting that is already open.
+    pub(in super::super) fn recover(&mut self, p: &Preferences, d: &Draft) -> bool {
+        if self.loaded.is_some() || self.changed(p) {
+            return false;
+        }
+        self.load(&d.name, d.timeline.clone());
+        self.loaded = d
+            .loaded
+            .clone()
+            .filter(|name| p.timelines.contains_key(name));
+        self.origin = d.origin;
+        self.selected = d.selected.min(self.draft.layers.len() - 1);
+        true
+    }
+    pub(in super::super) fn ambient(&self) -> Option<crate::studio::ambient::Preset> {
+        self.draft.ambient
+    }
     fn changed(&self, p: &Preferences) -> bool {
         if let Some(old) = self.loaded.as_deref() {
             return old != self.name.trim() || p.timelines.get(old) != Some(&self.draft);
@@ -295,6 +355,7 @@ impl App {
                 }
             }
             Intent::Exit => {
+                self.discard_draft();
                 self.desk.prefs.studio.leave = true;
             }
         }
