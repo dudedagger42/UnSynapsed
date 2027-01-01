@@ -1,5 +1,6 @@
 //! Performance presets are per source. A click edits only its own
 //! property. Applying the two complete banks is always a reviewed action.
+//! Filled choices are in use on the laptop, outlined ones are only saved.
 use super::*;
 use crate::catalog::{
     Change, Control, Value,
@@ -8,7 +9,7 @@ use crate::catalog::{
         cooling::{
             self, Limits, Mode, Setting, hyperboost,
             profile::{self, Control as Fan, Plan, Tuning},
-            session::{Policy, Request},
+            session::{Policy, Request, Status},
         },
     },
 };
@@ -18,20 +19,38 @@ pub(super) fn panel(pid: u16, title: &str) -> bool {
     title == "Performance Modes" && !cooling::modes(pid).is_empty()
         || title == "Fan Control" && profile::graph(pid)
 }
+/// Why this mode or power source has no manual fan speed.
+fn automatic_only(pid: u16, m: &Mode, battery: bool) -> Option<String> {
+    if battery {
+        return Some(tr("Fans are automatic on battery.").into());
+    }
+    (!m.fixed).then(|| {
+        let manual = cooling::modes(pid)
+            .iter()
+            .filter(|mode| mode.fixed && !mode.pad && mode.shown(false))
+            .map(|mode| tr(mode.name))
+            .collect::<Vec<_>>();
+        trf!("Fixed fan speed works in {0}.", manual.join(", "))
+    })
+}
 fn presets(ui: &mut Ui, pid: u16, battery: bool, bank: &mut profile::Bank, live: Option<Setting>) {
     let choices = cooling::modes(pid)
         .iter()
         .filter(|m| m.shown(battery) && !m.pad)
         .collect::<Vec<_>>();
-    let labels = choices.iter().map(|m| tr(m.name)).collect::<Vec<_>>();
-    let selected = choices
-        .iter()
-        .position(|m| bank.mode == m.code(false))
-        .unwrap_or(choices.len());
     let warning = cooling::saver_warning(pid, live);
-    if let Some(i) = enabled_option_strip_click(ui, &labels, selected, |i| {
-        choices[i].code(false) != 3 || warning.is_none()
-    }) {
+    let items = choices
+        .iter()
+        .map(|m| Segment {
+            enabled: m.code(false) != 3 || warning.is_none(),
+            ..Segment::new(tr(m.name))
+        })
+        .collect::<Vec<_>>();
+    // A reading describes one power source. The other is only ever a plan.
+    let now = live.filter(|v| v.belongs_to(pid) && v.battery == battery);
+    let filled = now.and_then(|v| choices.iter().position(|m| v.code == m.code(battery)));
+    let outlined = choices.iter().position(|m| bank.mode == m.code(false));
+    if let Some(i) = state_strip(ui, &items, filled, outlined) {
         bank.mode = choices[i].code(false);
     }
     if battery && let Some(reason) = warning {
@@ -44,23 +63,52 @@ fn presets(ui: &mut Ui, pid: u16, battery: bool, bank: &mut profile::Bank, live:
         let mut tune = bank.tuning();
         // A reported High/High pair can be lowered, but must not be
         // copied into a new profile or misrepresented as Medium/Medium.
+        let reported = now
+            .filter(|v| v.code == m.code(battery))
+            .and_then(|v| v.levels);
         let before = tune
             .levels
-            .or_else(|| {
-                live.filter(|v| {
-                    v.belongs_to(pid) && v.battery == battery && v.code == m.code(battery)
-                })
-                .and_then(|v| v.levels)
-                .filter(|&pair| m.standard_levels(pair))
-            })
-            .unwrap_or([1, 1]);
-        let mut pair = before;
-        hardware::cooling::presets(ui, m, &mut pair);
-        if pair != before {
+            .or_else(|| reported.filter(|&pair| m.standard_levels(pair)));
+        let mut pair = before.unwrap_or([1, 1]);
+        if hardware::cooling::presets(ui, m, reported, tune.levels, &mut pair)
+            && before != Some(pair)
+        {
             tune.levels = Some(pair);
             bank.settings.insert(bank.mode, tune);
         }
     }
+}
+/// What the fans do now, for the filled segment.
+#[derive(Clone, Copy, PartialEq)]
+enum Running {
+    Unknown,
+    Fan(Fan),
+    Max { can_stop: bool },
+}
+impl Running {
+    fn new(live: Option<Setting>, following: Option<&Status>) -> Self {
+        let Some(v) = live else {
+            return Self::Unknown;
+        };
+        if v.max_fan_on() {
+            Self::Max {
+                can_stop: following.is_none() && v.stop_max_fan().is_some(),
+            }
+        } else if v.fan_warning().is_some() {
+            Self::Unknown
+        } else if following.is_some_and(|s| s.curve) {
+            Self::Fan(Fan::Curve)
+        } else if v.fixed() {
+            Self::Fan(Fan::Fixed)
+        } else {
+            Self::Fan(Fan::Auto)
+        }
+    }
+}
+enum Edit {
+    PointRemoved,
+    /// An action on the laptop. The saved choice stays as it is.
+    StopMaxFan,
 }
 fn fans(
     ui: &mut Ui,
@@ -68,46 +116,64 @@ fn fans(
     m: &Mode,
     battery: bool,
     limits: Option<Limits>,
+    running: Running,
     tune: &mut Tuning,
-) -> bool {
-    if battery || !m.fixed {
-        ui.label(tr("Auto (Default)"));
-        let manual = cooling::modes(pid)
-            .iter()
-            .filter(|mode| mode.fixed && !mode.pad && mode.shown(false))
-            .map(|mode| tr(mode.name))
-            .collect::<Vec<_>>();
-        caption(
-            ui,
-            trf!(
-                "Select Plugged In for manual fan speed. Available modes are {0}.",
-                manual.join(", ")
-            ),
-        );
-        return false;
+) -> Option<Edit> {
+    let reason = automatic_only(pid, m, battery);
+    let factory = profile::factory(pid, m.code(false)).filter(|_| reason.is_none());
+    let can_stop = running == Running::Max { can_stop: true };
+    let mut kinds = vec![Some(Fan::Auto), Some(Fan::Fixed)];
+    let mut items = vec![
+        Segment {
+            tip: can_stop.then(|| tr("Turn off Max fan…")),
+            ..Segment::new(tr("Auto"))
+        },
+        Segment {
+            enabled: reason.is_none(),
+            tip: reason.as_deref(),
+            ..Segment::new(tr("Fixed"))
+        },
+    ];
+    if factory.is_some() || running == Running::Fan(Fan::Curve) {
+        kinds.push(Some(Fan::Curve));
+        items.push(Segment {
+            enabled: factory.is_some(),
+            ..Segment::new(tr("Curve"))
+        });
     }
-    let bounds = limits.unwrap_or(m.reference);
-    let factory = profile::factory(pid, m.code(false));
-    let items: &[&str] = if factory.is_some() {
-        &["Auto (Default)", "Fixed Fan Speed", "Manual Fan Curve"]
-    } else {
-        &["Auto (Default)", "Fixed Fan Speed"]
+    if matches!(running, Running::Max { .. }) {
+        kinds.push(None);
+        items.push(Segment {
+            enabled: false,
+            ..Segment::new(tr("Max"))
+        });
+    }
+    let find = |kind| kinds.iter().position(|k| *k == kind);
+    let filled = match running {
+        Running::Unknown => None,
+        Running::Fan(kind) => find(Some(kind)),
+        Running::Max { .. } => find(None),
     };
-    let available = [Fan::Auto, Fan::Fixed, Fan::Curve];
-    let labels = items.iter().map(|name| tr(name)).collect::<Vec<_>>();
-    let selected = available[..items.len()]
-        .iter()
-        .position(|kind| tune.control == *kind)
-        .unwrap_or(items.len());
-    if let Some(i) = enabled_option_strip_click(ui, &labels, selected, |_| true) {
-        let kind = available[i];
-        tune.control = kind;
-        if kind == Fan::Fixed {
-            tune.fixed.get_or_insert(u16::from(bounds.default) * 100);
+    let bounds = limits.unwrap_or(m.reference);
+    let mut stop = None;
+    if let Some(i) = state_strip(ui, &items, filled, find(Some(tune.control))) {
+        match kinds[i] {
+            Some(Fan::Auto) if can_stop => stop = Some(Edit::StopMaxFan),
+            Some(kind) => {
+                tune.control = kind;
+                if kind == Fan::Fixed {
+                    tune.fixed.get_or_insert(u16::from(bounds.default) * 100);
+                }
+                if kind == Fan::Curve && tune.curve.is_none() {
+                    tune.curve = factory.cloned();
+                }
+            }
+            None => (),
         }
-        if kind == Fan::Curve && tune.curve.is_none() {
-            tune.curve = factory.cloned();
-        }
+    }
+    if let Some(reason) = reason {
+        caption(ui, reason);
+        return stop;
     }
     match tune.control {
         Fan::Auto => {
@@ -173,7 +239,7 @@ fn fans(
                         "Curve editing is available offline. Live monitoring requires Windows or Linux.",
                     ),
                 );
-                return removed;
+                return removed.then_some(Edit::PointRemoved).or(stop);
             }
         }
     }
@@ -185,7 +251,7 @@ fn fans(
             ),
         );
     }
-    false
+    stop
 }
 
 fn one(pid: u16, previous: Setting, battery: bool, before: &Plan, after: &Plan) -> Option<Change> {
@@ -496,7 +562,7 @@ impl App {
                 );
             }
         }
-        let mut removed = false;
+        let mut edited = None;
         if !full || !profile::graph(pid) {
             if full {
                 ui.add_space(12.);
@@ -506,10 +572,12 @@ impl App {
                 let limits = value
                     .filter(|v| v.battery == battery && v.code == m.code(battery))
                     .and_then(|v| v.limits);
+                let running =
+                    Running::new(value.filter(|v| v.battery == battery), controller.as_ref());
                 let mut tune = bank.tuning();
-                removed = ui
+                edited = ui
                     .push_id(("tuning", m.code(false), battery), |ui| {
-                        fans(ui, pid, m, battery, limits, &mut tune)
+                        fans(ui, pid, m, battery, limits, running, &mut tune)
                     })
                     .inner;
                 if tune != bank.tuning() {
@@ -541,7 +609,7 @@ impl App {
             return;
         }
         let completed = hardware::completed_edit(ui, edit, before, (plan.clone(), value));
-        if removed || completed.is_some() {
+        if matches!(edited, Some(Edit::PointRemoved)) || completed.is_some() {
             form.set(key.clone(), Preference::Cooling(Box::new(plan.clone())));
             if self.save_completed_preferences(p, form, std::slice::from_ref(&key))
                 && let Some((old, _)) = completed
@@ -552,6 +620,15 @@ impl App {
             {
                 self.confirmation = Some(Job::Change(change));
             }
+        }
+        if matches!(edited, Some(Edit::StopMaxFan))
+            && let Some(v) = live
+            && let Some(next) = v.stop_max_fan()
+            && self.pending.is_none()
+            && !self.hardware.pending_read(pid)
+            && self.confirmation.is_none()
+        {
+            self.confirmation = Some(Job::Change(change(pid, v, next)));
         }
         if controller.is_none()
             && let Some(v) = live
@@ -781,7 +858,7 @@ fn a_cancelled_fixed_speed_cannot_be_saved_by_the_next_fan_mode() {
         ]);
         draw(vec![key(Key::Escape)]);
         draw(vec![button(at, PointerButton::Primary, false)]);
-        super::tests::click_label(&mut draw, "Auto (Default)");
+        super::tests::click_label(&mut draw, "Auto");
         let book = &app.library.products[&p.model];
         plan.plugged.settings.get_mut(&0).unwrap().control = Fan::Auto;
         assert_eq!(
@@ -1062,5 +1139,163 @@ fn blade_cooling_cards_explain_blocked_edits_and_review_each_live_change() {
             assert!(app.pending.is_none() && app.confirmation.is_none());
             assert!(!app.hardware.pending_read(PID));
         }
+    }
+}
+
+#[test]
+fn manual_speed_hint_names_the_reason_that_applies() {
+    for pid in [0x29f, 0x2c5] {
+        for m in cooling::modes(pid).iter().filter(|m| !m.pad) {
+            let plugged = automatic_only(pid, m, false);
+            assert_eq!(plugged.is_none(), m.fixed, "{pid:04X} {}", m.name);
+            if let Some(text) = plugged.filter(|_| m.shown(false)) {
+                assert!(text.starts_with("Fixed fan speed works in Balanced"));
+            }
+            assert_eq!(
+                automatic_only(pid, m, true).unwrap(),
+                "Fans are automatic on battery."
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+fn blade_16(code: u8, levels: Option<[u8; 2]>, max_fan: bool) -> Setting {
+    serde_json::from_value(serde_json::json!({
+        "pid": 0x29f, "battery": false, "adapter": [18, 14], "code": code,
+        "fans": [{"id":1,"target":0},{"id":2,"target":0},{"id":0,"target":0},{"id":0,"target":0}],
+        "limits": {"min":22,"default":35,"max":53}, "levels": levels, "max_fan": max_fan
+    }))
+    .unwrap()
+}
+
+/// The fill and the outline around a label.
+#[cfg(test)]
+fn states(frame: &FullOutput, label: &str) -> Vec<(bool, bool)> {
+    let mut found = Vec::new();
+    for s in &frame.shapes {
+        let Shape::Text(t) = &s.shape else { continue };
+        if t.galley.text() != label {
+            continue;
+        }
+        let at = t.visual_bounding_rect().center();
+        let boxes = frame.shapes.iter().filter_map(|s| match &s.shape {
+            Shape::Rect(r) if r.rect.height() < 36. && r.rect.contains(at) => Some(r),
+            _ => None,
+        });
+        let (mut filled, mut outlined) = (false, false);
+        for r in boxes {
+            filled |= r.fill == GREEN;
+            outlined |= r.stroke.color == GREEN && r.stroke.width > 0.;
+        }
+        found.push((filled, outlined));
+    }
+    found
+}
+
+#[test]
+fn a_strip_shows_the_live_choice_and_the_saved_one() {
+    let ctx = Context::default();
+    let live = blade_16(4, Some([0, 2]), false);
+    let mut bank = profile::Bank {
+        mode: 4,
+        ..Default::default()
+    };
+    bank.settings.entry(4).or_default().levels = Some([1, 2]);
+    let mut draw = |bank: &mut profile::Bank, battery, live, events| {
+        crate::ui::offscreen_frame(
+            &ctx,
+            RawInput {
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                ui.set_width(600.);
+                presets(ui, 0x29f, battery, bank, live);
+            },
+        )
+    };
+    let frame = draw(&mut bank, false, Some(live), vec![]);
+    assert_eq!(states(&frame, "Custom"), [(true, false)]);
+    assert_eq!(states(&frame, "Low"), [(true, false), (false, false)]);
+    assert_eq!(states(&frame, "Medium"), [(false, true), (false, false)]);
+    assert_eq!(states(&frame, "High"), [(false, false), (true, false)]);
+    // The live choice can be clicked to take the saved one back.
+    super::tests::click_label(
+        &mut |events| draw(&mut bank, false, Some(live), events),
+        "Low",
+    );
+    assert_eq!(bank.tuning().levels, Some([0, 2]));
+    // Without a reading nothing claims to be in use.
+    let frame = draw(&mut bank, false, None, vec![]);
+    assert_eq!(states(&frame, "Custom"), [(false, true)]);
+    // A reading on AC says nothing about the battery settings.
+    bank.mode = 0;
+    let frame = draw(&mut bank, true, Some(blade_16(0, None, false)), vec![]);
+    assert_eq!(states(&frame, "Balanced"), [(false, true)]);
+}
+
+#[test]
+fn max_fan_is_shown_on_the_strip_and_auto_only_reviews_turning_it_off() {
+    use crate::catalog::system::banks::Supply;
+    use std::time::Instant;
+    const PID: u16 = 0x029f;
+    for (code, can_stop) in [(4, true), (0, false)] {
+        let ctx = Context::default();
+        let mut app = App::workspace(&ctx);
+        let p = &PRODUCTS[&PID];
+        app.hardware.selected = Some(PID);
+        app.hardware.connected = vec![PID];
+        let cards = groups(&app, p, "Performance");
+        let group = cards
+            .iter()
+            .find(|g| g.name == "Performance Modes")
+            .unwrap();
+        let live = blade_16(code, None, true);
+        app.hardware.readings = vec![(
+            Control::PerformanceMode,
+            Ok(Value::PerformanceMode(live)),
+            None,
+        )];
+        let mut form = Form::default();
+        let mut draw = |app: &mut App, events| {
+            crate::ui::offscreen_frame(
+                &ctx,
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(500., 2000.))),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    ui.data_mut(|d| {
+                        d.insert_temp(
+                            Id::new("current system supply"),
+                            (
+                                Instant::now(),
+                                Supply {
+                                    source: Some(Source::Plugged),
+                                    percent: None,
+                                },
+                            ),
+                        )
+                    });
+                    ui.set_width(360.);
+                    app.cooling_card(ui, p, group, &mut form);
+                },
+            )
+        };
+        let frame = draw(&mut app, vec![]);
+        assert_eq!(states(&frame, tr("Max")), [(true, false)]);
+        super::tests::click_label(&mut |events| draw(&mut app, events), tr("Auto"));
+        assert!(app.pending.is_none());
+        match app.confirmation {
+            Some(Job::Change(edit)) if can_stop => {
+                let next = live.stop_max_fan().unwrap();
+                assert_eq!(edit.next, Value::PerformanceMode(next));
+            }
+            None if !can_stop => {}
+            _ => panic!("unexpected review in mode {code}"),
+        }
+        assert!(form.draft.is_empty());
     }
 }
