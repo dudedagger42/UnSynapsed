@@ -732,20 +732,34 @@ enum TargetPage {
     Tab(tabs::Command),
 }
 
+/// The mouse's back and forward buttons work beside a focused control and
+/// with the app shortcuts turned off.
 fn navigation(ui: &Ui, prefs: &Preferences) -> Option<TargetPage> {
     if !ui.is_enabled()
-        || !prefs.shortcuts
         || keyboard::listening(ui.ctx())
         || Popup::is_any_open(ui.ctx())
-        || ui.memory(|m| m.focused().is_some() || m.top_modal_layer().is_some())
+        || ui.memory(|m| m.top_modal_layer().is_some())
     {
         return None;
     }
+    let keys = prefs.shortcuts && ui.memory(|m| m.focused().is_none());
     ui.input_mut(|i| {
         if edit_cancelled(i) {
             return None;
         }
         let (index, page) = i.events.iter().enumerate().find_map(|(index, e)| {
+            if let Event::PointerButton {
+                button,
+                pressed: true,
+                ..
+            } = e
+            {
+                return match button {
+                    PointerButton::Extra1 => Some((index, TargetPage::Previous)),
+                    PointerButton::Extra2 => Some((index, TargetPage::Next)),
+                    _ => None,
+                };
+            }
             let Event::Key {
                 key,
                 pressed: true,
@@ -756,6 +770,9 @@ fn navigation(ui: &Ui, prefs: &Preferences) -> Option<TargetPage> {
             else {
                 return None;
             };
+            if !keys {
+                return None;
+            }
             let action = if *key == Key::Tab
                 && (modifiers.matches_exact(Modifiers::CTRL)
                     || modifiers.matches_exact(Modifiers::CTRL | Modifiers::SHIFT))
@@ -1044,6 +1061,47 @@ impl App {
         self.has_profile_target(target).then_some(page)
     }
 
+    /// A take, a panel or a field on the page is using the keys or mouse buttons.
+    fn page_input_busy(&self, ctx: &Context) -> bool {
+        self.editor.armed.is_some()
+            || self.editor.record_at.is_some()
+            || self.editor.loading
+            || self.macro_waits_for_input(ctx)
+            || self.desk.games_open
+            || self.desk.more
+            || self.desk.assignment
+    }
+
+    /// F5 works like the Refresh button. A text field, menu, dialog or key
+    /// capture keeps the key, and so does a recording shortcut on F5.
+    pub(super) fn refresh_key(&self, ui: &Ui) -> bool {
+        const F5: crate::hotkeys::Chord = crate::hotkeys::Chord { usage: 62, mods: 0 };
+        ui.is_enabled()
+            && !self.modal_input_blocked()
+            && self.desk.guide.is_none()
+            && !self.page_input_busy(ui.ctx())
+            && !(self.page == Screen::Macro && self.editor.record.shortcut == Some(F5))
+            && !keyboard::listening(ui.ctx())
+            && !Popup::is_any_open(ui.ctx())
+            && !ui.ctx().text_edit_focused()
+            && ui.memory(|m| m.top_modal_layer().is_none())
+            && ui.input_mut(|i| {
+                let pressed = i.events.iter().any(|e| {
+                    matches!(
+                        e,
+                        Event::Key {
+                            key: Key::F5,
+                            pressed: true,
+                            repeat: false,
+                            modifiers: Modifiers::NONE,
+                            ..
+                        }
+                    )
+                });
+                pressed && !edit_cancelled(i) && i.consume_key(Modifiers::NONE, Key::F5)
+            })
+    }
+
     pub(super) fn desktop_input(&mut self, ui: &Ui) {
         if self.modal_input_blocked() || self.desk.guide.is_some() {
             return;
@@ -1051,13 +1109,7 @@ impl App {
         if self.page != Screen::Settings {
             self.desk.prefs.launch = None;
         }
-        if self.editor.armed.is_some()
-            || self.editor.record_at.is_some()
-            || self.editor.loading
-            || self.desk.games_open
-            || self.desk.more
-            || self.desk.assignment
-        {
+        if self.page_input_busy(ui.ctx()) {
             return;
         }
         match navigation(ui, &self.desk.prefs.data) {
@@ -4908,6 +4960,129 @@ mod tests {
             assert_eq!(matched, focused && enabled && !interrupted);
         }
     }
+    #[test]
+    fn mouse_history_buttons_ignore_focus_and_shortcut_preference_but_not_captures() {
+        let button = |button, pressed| Event::PointerButton {
+            pos: pos2(500., 100.),
+            button,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        for (focused, shortcuts) in [(false, true), (true, true), (false, false)] {
+            let ctx = Context::default();
+            let mut app = App::workspace(&ctx);
+            app.desk.prefs.data.shortcuts = shortcuts;
+            app.go(Screen::Settings);
+            let mut text = String::new();
+            let mut press = |app: &mut App, events| {
+                let input = RawInput {
+                    events,
+                    ..Default::default()
+                };
+                crate::ui::offscreen_frame(&ctx, input, |ui| {
+                    app.desktop_input(ui);
+                    let field = ui.text_edit_singleline(&mut text);
+                    if focused {
+                        field.request_focus();
+                    }
+                });
+            };
+            press(&mut app, vec![]);
+            let back = || {
+                vec![
+                    button(PointerButton::Extra1, true),
+                    button(PointerButton::Extra1, false),
+                ]
+            };
+            // A field waiting for a key keeps the page open.
+            app.editor.listening = true;
+            press(&mut app, back());
+            assert_eq!(app.page, Screen::Settings);
+            app.editor.listening = false;
+            // So does a drag with the main button.
+            press(&mut app, vec![button(PointerButton::Primary, true)]);
+            press(&mut app, back());
+            assert_eq!(app.page, Screen::Settings);
+            press(&mut app, vec![button(PointerButton::Primary, false)]);
+            press(&mut app, vec![]);
+
+            press(&mut app, back());
+            assert_eq!(app.page, Screen::Dashboard);
+            press(
+                &mut app,
+                vec![
+                    button(PointerButton::Extra2, true),
+                    button(PointerButton::Extra2, false),
+                ],
+            );
+            assert_eq!(app.page, Screen::Settings);
+        }
+    }
+
+    #[test]
+    fn f5_refreshes_unless_text_or_a_recording_shortcut_needs_it() {
+        let f5 = |pressed, modifiers| Event::Key {
+            key: Key::F5,
+            physical_key: Some(Key::F5),
+            pressed,
+            repeat: false,
+            modifiers,
+        };
+        let own = Some(crate::hotkeys::Chord { usage: 62, mods: 0 });
+        for (page, field, listening, shortcut, modifiers, expected) in [
+            (Screen::Dashboard, None, false, None, Modifiers::NONE, true),
+            (Screen::Settings, None, false, None, Modifiers::NONE, true),
+            (
+                Screen::Settings,
+                Some(false),
+                false,
+                None,
+                Modifiers::NONE,
+                true,
+            ),
+            (
+                Screen::Settings,
+                Some(true),
+                false,
+                None,
+                Modifiers::NONE,
+                false,
+            ),
+            (Screen::Settings, None, false, None, Modifiers::CTRL, false),
+            (Screen::Macro, None, false, None, Modifiers::NONE, true),
+            (Screen::Macro, None, true, None, Modifiers::NONE, false),
+            (Screen::Macro, None, false, own, Modifiers::NONE, false),
+            (Screen::Settings, None, false, own, Modifiers::NONE, true),
+        ] {
+            let ctx = Context::default();
+            let mut app = App::workspace(&ctx);
+            app.page = page;
+            app.editor.listening = listening;
+            app.editor.record.shortcut = shortcut;
+            let mut text = String::new();
+            let mut frame = |events| {
+                let mut refresh = false;
+                let input = RawInput {
+                    events,
+                    ..Default::default()
+                };
+                crate::ui::offscreen_frame(&ctx, input, |ui| {
+                    refresh |= app.refresh_key(ui);
+                    match field {
+                        Some(true) => ui.text_edit_singleline(&mut text).request_focus(),
+                        Some(false) => ui.button("Button").request_focus(),
+                        None => (),
+                    }
+                });
+                refresh
+            };
+            frame(vec![]);
+            assert!(!frame(vec![]));
+            assert_eq!(frame(vec![f5(true, modifiers)]), expected, "{field:?}");
+            assert!(!frame(vec![f5(false, modifiers)]));
+        }
+    }
+
     #[test]
     fn fullscreen_exceptions_are_available_in_device_settings_without_hardware() {
         for width in [390., 1200.] {

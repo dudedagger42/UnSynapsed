@@ -626,6 +626,7 @@ impl App {
             }
         }
         self.artwork.symbol(ui, "refresh", o + vec2(98., 60.), 19.);
+        let refresh_key = self.refresh_key(ui);
         let refresh = hit(
             ui,
             rect(o, 83., 45., 30., 30.),
@@ -639,7 +640,7 @@ impl App {
         refresh.widget_info(|| WidgetInfo::labeled(WidgetType::Button, refresh.enabled(), label));
         if refresh
             .on_hover_ui(|ui| {
-                ui.label(label);
+                ui.label(format!("{label} · F5"));
                 if self.page == Screen::Dashboard && self.devices.current.is_none() {
                     ui.weak(format!(
                         "{} > {}",
@@ -649,6 +650,7 @@ impl App {
                 }
             })
             .clicked()
+            || refresh_key
         {
             match self.page {
                 Screen::Macro => self.refresh_macros(),
