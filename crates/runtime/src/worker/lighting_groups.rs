@@ -968,7 +968,46 @@ impl Session {
     pub(super) fn scan_lighting_owners(&mut self, usb: &[u16], retained: &[u16]) -> Vec<u16> {
         self.update_owners(retained, dynamic_lighting::scan(usb, &self.arrivals))
     }
+    /// The regular check while lighting plays. A mouse that sleeps or misses
+    /// one question is no other controller, so its scene goes on. New lighting
+    /// and edits still wait for an answer.
+    pub(super) fn scan_playing_owners(&mut self, usb: &[u16], retained: &[u16]) -> Vec<u16> {
+        let (observed, silent) = dynamic_lighting::scan_silent(usb, &self.arrivals);
+        self.update_playing_owners(retained, observed, &silent)
+    }
+    fn update_playing_owners(
+        &mut self,
+        retained: &[u16],
+        observed: dynamic_lighting::Owners,
+        silent: &std::collections::BTreeSet<u16>,
+    ) -> Vec<u16> {
+        let mut known = std::mem::take(&mut self.silent_owners);
+        let app = self.owners.iter().filter(|(_, o)| **o == Owner::App);
+        known.extend(app.map(|(&pid, _)| pid));
+        self.update_owners(retained, observed);
+        known.retain(|pid| silent.contains(pid) && retained.contains(pid));
+        self.silent_owners = known;
+        self.unverified_scans = if self.owners.values().any(|o| *o == Owner::Unverified) {
+            self.unverified_scans.saturating_add(1)
+        } else {
+            0
+        };
+        let plays =
+            |id: &u16| self.silent_owners.contains(id) || self.require_app_lighting(*id).is_ok();
+        retained
+            .iter()
+            .copied()
+            .filter(|pid| plays(pid) && self.radios.get(pid).is_none_or(plays))
+            .collect()
+    }
+    /// A device without an answer is asked again soon, then less often.
+    pub(super) fn owner_pause(&self) -> Option<Duration> {
+        let waits = self.owners.values().any(|o| *o == Owner::Unverified);
+        let pause = PRESENCE_INTERVAL * 2_u32.pow(self.unverified_scans.saturating_sub(1).min(4));
+        waits.then_some(pause)
+    }
     fn update_owners(&mut self, retained: &[u16], observed: dynamic_lighting::Owners) -> Vec<u16> {
+        self.silent_owners.clear();
         // Missing readings must not turn into implicit permission. Only
         // remember a verified route for the same physical arrival.
         self.owners.retain(|pid, owner| {
@@ -1021,6 +1060,8 @@ impl Session {
     fn record_handoff(&mut self, pid: u16, result: &Result<Owner>) {
         let owner = result.as_ref().copied().unwrap_or(Owner::Unverified);
         self.owners.insert(pid, owner);
+        self.silent_owners.remove(&pid);
+        self.unverified_scans = 0;
         if owner != Owner::App {
             let others: Vec<_> = self
                 .usb
@@ -1863,6 +1904,62 @@ mod tests {
         // A new arrival inherits neither an old handoff nor a failed check.
         session.update_owners(&[legacy], Default::default());
         assert!(session.owners.is_empty());
+    }
+    #[cfg(windows)]
+    #[test]
+    fn a_sleeping_mouse_keeps_its_scene_and_is_asked_again_soon() {
+        let (mouse, other) = (0x00ab, 0x025a);
+        let both = [mouse, other];
+        let mut session = Session {
+            last_scan: Instant::now().checked_sub(PRESENCE_INTERVAL + Duration::from_secs(1)),
+            ..Default::default()
+        };
+        session.usb.extend(both);
+        let app = || [(mouse, Owner::App), (other, Owner::App)].into();
+        let lost = || [(mouse, Owner::Unverified), (other, Owner::App)].into();
+        let silent = [mouse].into();
+        // Without an earlier answer, silence permits nothing.
+        assert_eq!(
+            session.update_playing_owners(&both, lost(), &silent),
+            [other]
+        );
+        assert!(session.last_scan.is_some() && session.needs_scan(&both));
+        assert_eq!(
+            session.update_playing_owners(&both, app(), &[].into()),
+            both
+        );
+        assert!(session.owner_pause().is_none() && !session.needs_scan(&both));
+        for scan in 0..8 {
+            let kept = session.update_playing_owners(&both, lost(), &silent);
+            assert_eq!(kept, both, "scan {scan}");
+            assert!(session.require_app_lighting(mouse).is_err());
+            assert_eq!(
+                session.owner_pause(),
+                Some(PRESENCE_INTERVAL * 2_u32.pow(scan.min(4)))
+            );
+        }
+        // A different arrival, another owner or an unclear connection ends it.
+        for (kept, answer, quiet) in [
+            (&[other][..], Owner::Unverified, true),
+            (&both[..], Owner::Windows, false),
+            (&both[..], Owner::Unverified, false),
+        ] {
+            session.update_playing_owners(&both, app(), &[].into());
+            session.update_playing_owners(&both, lost(), &silent);
+            let observed = [(mouse, answer), (other, Owner::App)].into();
+            let quiet = if quiet { [mouse].into() } else { [].into() };
+            let left = session.update_playing_owners(kept, observed, &quiet);
+            assert_eq!(left, [other]);
+            let left = session.update_playing_owners(&both, lost(), &silent);
+            assert_eq!(left, [other]);
+        }
+        // After a wake-up of the computer, only an answer counts.
+        session.update_playing_owners(&both, app(), &[].into());
+        assert_eq!(session.update_owners(&both, lost()), [other]);
+        assert_eq!(
+            session.update_playing_owners(&both, lost(), &silent),
+            [other]
+        );
     }
     #[test]
     fn a_replugged_receiver_invalidates_the_entire_queued_scene() {

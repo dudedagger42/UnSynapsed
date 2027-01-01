@@ -301,10 +301,10 @@ pub fn observe_edit<T>(edit: impl FnOnce() -> T) -> (T, EditWrite) {
 /// that can also contain paths, profile names or other user data.
 #[derive(Clone, Copy, Debug)]
 pub struct DeviceStatus {
-    pid: u16,
-    class: u8,
-    op: u8,
-    code: u8,
+    pub(crate) pid: u16,
+    pub(crate) class: u8,
+    pub(crate) op: u8,
+    pub(crate) code: u8,
 }
 impl DeviceStatus {
     pub fn code_for(self, pid: u16) -> Option<u8> {

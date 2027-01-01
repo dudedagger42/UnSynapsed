@@ -389,19 +389,52 @@ pub fn diagnostic(pid: u16) -> Option<&'static str> {
 }
 #[cfg(windows)]
 pub fn scan(usb: &[u16], arrivals: &BTreeMap<u16, Unit>) -> Owners {
+    scan_silent(usb, arrivals).0
+}
+/// Also names the devices that gave no answer at all, for example because they
+/// sleep. That says nothing about another controller.
+#[cfg(windows)]
+pub fn scan_silent(
+    usb: &[u16],
+    arrivals: &BTreeMap<u16, Unit>,
+) -> (Owners, std::collections::BTreeSet<u16>) {
     let mut out = Owners::default();
+    let mut quiet = std::collections::BTreeSet::new();
     if crate::TEST_SUPPORT || !supported() || !usb.iter().any(|&pid| address(pid).is_some()) {
-        return out;
+        return (out, quiet);
     }
-    let Ok(devices) = lamps() else { return out };
+    let Ok(devices) = lamps() else {
+        return (out, quiet);
+    };
     for &pid in usb {
         if let Some(owner) = observe(pid, arrivals.get(&pid).copied(), &devices, |tx, confirm| {
-            operate(pid, tx, confirm, None, || Ok(()))
+            let read = || operate(pid, tx, confirm, None, || Ok(()));
+            let result = read().or_else(|e| if unsettled(&e) { read() } else { Err(e) });
+            if result.as_ref().is_err_and(|e| silent(pid, e)) {
+                quiet.insert(pid);
+            }
+            result
         }) {
             out.insert(pid, owner);
         }
     }
-    out
+    (out, quiet)
+}
+/// The device answered, but its two readings did not match up. Over the air
+/// one of them gets lost now and then, so both are worth another try.
+#[cfg(any(windows, test))]
+fn unsettled(e: &anyhow::Error) -> bool {
+    matches!(
+        e.downcast_ref::<Check>(),
+        Some(Check::Confirm | Check::Changed)
+    )
+}
+/// Not one reply. A receiver reports a mouse that is out of reach as status 4.
+#[cfg(any(windows, test))]
+fn silent(pid: u16, e: &anyhow::Error) -> bool {
+    matches!(e.downcast_ref::<Check>(), Some(Check::Read))
+        && e.downcast_ref::<crate::link::DeviceStatus>()
+            .is_none_or(|status| status.code_for(pid) == Some(4))
 }
 // A known product with a USB LampArray can already be Windows-owned
 // on its first appearance. A failed first read cannot grant permission.
@@ -733,6 +766,36 @@ mod tests {
         for pid in [0xaa, 0x25a, 0x56d] {
             assert!(read(pid, false, vec![(2, vec![1, 0])]).0.is_err());
         }
+    }
+
+    #[test]
+    fn only_a_missing_answer_counts_as_silence() {
+        let pid = 0xab;
+        let status = |code| {
+            anyhow::Error::from(crate::link::DeviceStatus {
+                pid,
+                class: 15,
+                op: 0x90,
+                code,
+            })
+        };
+        let none = || anyhow::anyhow!("No response");
+        assert!(silent(pid, &none().context(Check::Read)));
+        assert!(silent(pid, &status(4).context(Check::Read)));
+        for e in [
+            none(),
+            status(5).context(Check::Read),
+            status(3).context(Check::Read),
+            none().context(Check::Confirm),
+            Check::Changed.into(),
+            Check::Invalid.into(),
+        ] {
+            assert!(!silent(pid, &e), "{e:#}");
+        }
+        assert!(unsettled(&none().context(Check::Confirm)));
+        assert!(unsettled(&Check::Changed.into()));
+        assert!(!unsettled(&none().context(Check::Read)));
+        assert!(!unsettled(&Check::Invalid.into()));
     }
 
     struct Mock {
