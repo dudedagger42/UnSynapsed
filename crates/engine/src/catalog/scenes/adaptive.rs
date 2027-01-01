@@ -526,6 +526,7 @@ impl Rule {
         }
     }
     fn interrupt_ambient(&self, scenes: &mut Bank) {
+        scenes.fetch_pid(self.link.pid);
         for player in scenes.0.values_mut() {
             if player.link.pid == self.link.pid && player.key == self.profile {
                 player.ambient.interrupt();
@@ -542,6 +543,7 @@ impl Rule {
             self.interrupt_ambient(scenes);
         }
         self.verify_route()?;
+        scenes.fetch_pid(self.link.pid);
         let scene = scenes.0.values_mut().find(|p| p.link.pid == self.link.pid);
         if let Some(s) = scene.as_ref() {
             ensure!(
@@ -617,6 +619,7 @@ impl Rule {
         Ok(())
     }
     fn restore(&mut self, scenes: &mut Bank) -> Result<()> {
+        scenes.fetch_pid(self.link.pid);
         for p in scenes
             .0
             .values_mut()
@@ -818,6 +821,7 @@ impl Rules {
             }
             return hanbo::Levels::open()?.adjust(memory, scope);
         }
+        scenes.fetch_pid(pid);
         if let Some(player) = scenes.0.values_mut().find(|p| p.link.pid == pid) {
             // A failed check of the player's own device ends capture. A
             // stale gesture for a different slot must leave it alone.
@@ -969,6 +973,7 @@ impl Rules {
         token: u64,
         target: Option<Output>,
     ) -> Result<()> {
+        scenes.fetch_ending(Some(token), target, None);
         let ids: Vec<_> = scenes
             .0
             .iter()
@@ -1181,6 +1186,7 @@ impl Rules {
                 if let Err(e) = rule.apply(scenes, 0) {
                     error = Some(e);
                 } else {
+                    scenes.fetch_pid(id);
                     scenes.0.retain(|_, player| player.link.pid != id);
                 }
             }
@@ -1199,6 +1205,7 @@ impl Rules {
                 if let Err(e) = rule.apply(scenes, 0) {
                     error = Some(e);
                 } else {
+                    scenes.fetch_pid(id);
                     scenes.0.retain(|_, player| player.link.pid != id);
                 }
             }
@@ -1256,7 +1263,7 @@ impl Rules {
             let safe = (|| -> Result<bool> {
                 if Profile::current(&mut rule.link)? != rule.profile
                     || !rule.same_route()?
-                    || scenes.0.values().any(|p| p.link.pid == rule.link.pid)
+                    || scenes.active_pids().any(|pid| pid == rule.link.pid)
                 {
                     return Ok(false);
                 }

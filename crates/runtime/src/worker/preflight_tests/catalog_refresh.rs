@@ -247,6 +247,47 @@ fn a_transient_bank_cannot_confirm_a_keyboard_edit() -> Result<()> {
 }
 
 #[test]
+fn a_silent_device_is_not_asked_for_its_profile_every_second() -> Result<()> {
+    struct Sleepy {
+        io: Box<dyn Transport>,
+        asleep: Rc<std::cell::Cell<bool>>,
+        asked: Rc<std::cell::Cell<usize>>,
+    }
+    impl Transport for Sleepy {
+        fn send(&mut self, d: &[u8; 90]) -> Result<()> {
+            self.asked.set(self.asked.get() + 1);
+            anyhow::ensure!(!self.asleep.get(), "No response");
+            self.io.send(d)
+        }
+        fn recv(&mut self) -> Result<[u8; 90]> {
+            self.io.recv()
+        }
+    }
+    let asleep = Rc::new(std::cell::Cell::new(false));
+    let asked = Rc::new(std::cell::Cell::new(0));
+    let mut link = keyboard(1, 127, |_| {});
+    let pid = link.pid;
+    link.io = Box::new(Sleepy {
+        io: link.io,
+        asleep: asleep.clone(),
+        asked: asked.clone(),
+    });
+    let mut state = Session::default();
+    with_control_links(vec![link], || state.dispatch(Job::Inspect(pid)))?;
+    let mut tick = || {
+        asked.set(0);
+        state.extra.tick(&|_| (None, None), &|_| {});
+        asked.get()
+    };
+    assert!(tick() > 0);
+    assert!(tick() > 0);
+    asleep.set(true);
+    assert!(tick() > 0);
+    assert_eq!((tick(), tick()), (0, 0));
+    Ok(())
+}
+
+#[test]
 fn a_partial_inspection_keeps_only_the_first_unavailable_controls_typed_status() -> Result<()> {
     struct RejectBacklight(Box<dyn Transport>, bool);
     impl Transport for RejectBacklight {

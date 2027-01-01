@@ -15,6 +15,7 @@ mod device_management;
 pub mod dock;
 mod game;
 mod kraken;
+mod lines;
 pub(super) use device_management::frame_context;
 pub use device_management::{
     DeviceLighting, device_lighting_allowed, device_lighting_pending, device_lighting_routes,
@@ -22,6 +23,8 @@ pub use device_management::{
     with_device_target,
 };
 pub(crate) use device_management::{lighting_arrival, same_arrival, target as device_target};
+pub(crate) use lines::claim;
+pub use lines::turn_over;
 mod management;
 pub use management::{
     MANAGEMENT_DISABLED, require_management, with_management, with_recovery_deadline,
@@ -165,6 +168,11 @@ impl Region {
             self.id
         );
         Ok(Frame { level, color })
+    }
+    /// The effect kept in an onboard profile. Never a guess or a default.
+    fn stored(self, l: &mut Link, slot: Option<u8>) -> Option<Value> {
+        let color = self.color().read_at(l, slot?).ok()?;
+        (color != matrix::CUSTOM && super::presets::supported(self.mask, color)).then_some(color)
     }
 }
 
@@ -331,6 +339,26 @@ pub struct Panel {
     zones: BTreeMap<u8, Region>,
     map: Option<matrix::Map>,
     wiring: Option<Box<strips::Wiring>>,
+    foreign: Option<Foreign>,
+}
+/// Zones in custom mode that none of our scenes put there. Another app, or
+/// whatever it left behind, can't be read back. So only a pressed Apply takes
+/// its place.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Foreign {
+    /// The effect saved in the active profile, if it can be read. It comes back
+    /// on Stop. Without one the last picture stays.
+    stored: BTreeMap<u8, Option<Value>>,
+    allowed: bool,
+}
+/// What to do about such zones while reading a device.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Custom {
+    Refuse,
+    /// Say so in the panel.
+    Note,
+    /// The user resets this lighting right now.
+    Ignore,
 }
 fn addresses(pid: u16) -> impl Iterator<Item = u8> {
     PRODUCTS
@@ -389,7 +417,7 @@ pub fn reset_static(pid: u16, routes: &radio::Routes) -> Result<()> {
 }
 
 fn reset_static_on(l: &mut Link, routes: &radio::Routes) -> Result<()> {
-    let (panel, key, original) = Panel::capture_playing(l, routes, None, false, true)?;
+    let (panel, key, original) = Panel::capture_playing(l, routes, None, false, Custom::Ignore)?;
     let static_color = Value::Effect(1, [255; 3]);
     ensure!(
         panel
@@ -508,6 +536,7 @@ impl Panel {
             zones: [(id, region)].into(),
             map: None,
             wiring: None,
+            foreign: None,
         }
     }
     #[cfg(feature = "test-support")]
@@ -569,25 +598,37 @@ impl Panel {
         if keeps_colors(pid) {
             return unread::probe(&mut l, routes);
         }
-        Ok(Self::capture(&mut l, routes)?.0)
+        Ok(Self::capture_playing(&mut l, routes, None, false, Custom::Note)?.0)
     }
+    /// It shows another app's lighting, which only a pressed Apply replaces.
+    pub fn foreign(&self) -> bool {
+        self.foreign.is_some()
+    }
+    /// The user pressed Apply for this device.
+    pub fn allow_takeover(&mut self) {
+        if let Some(foreign) = &mut self.foreign {
+            foreign.allowed = true;
+        }
+    }
+    #[cfg(test)]
     fn capture(
         l: &mut Link,
         routes: &radio::Routes,
     ) -> Result<(Self, Profile, BTreeMap<u8, Frame>)> {
-        Self::capture_playing(l, routes, None, false, false)
+        Self::capture_playing(l, routes, None, false, Custom::Refuse)
     }
     fn capture_playing(
         l: &mut Link,
         routes: &radio::Routes,
         prior: Option<&BTreeMap<u8, Zone>>,
         follow_levels: bool,
-        recovery: bool,
+        custom: Custom,
     ) -> Result<(Self, Profile, BTreeMap<u8, Frame>)> {
         let pid = l.pid;
         let key = Profile::current(l)?;
         let mut zones = BTreeMap::new();
         let mut original = BTreeMap::new();
+        let mut foreign = BTreeMap::new();
         for tx in addresses(pid) {
             let (found, legacy_size) = if let Some(spec) = super::legacy_matrix::find(pid) {
                 let (control, size) = spec.region(l, tx)?;
@@ -644,16 +685,21 @@ impl Panel {
                         "Shared ARGB effect changed during inspection"
                     );
                 }
-                ensure!(
-                    frame.color != matrix::CUSTOM
-                        || recovery
-                        || prior
-                            .and_then(|zones| zones.get(&zone))
-                            .is_some_and(|z| z.region == r
-                                && (z.last == frame
-                                    || (follow_levels && z.unowned_level_matches(frame)))),
-                    "Stop the other lighting controller before using Studio"
-                );
+                let ours = || {
+                    prior.and_then(|zones| zones.get(&zone)).is_some_and(|z| {
+                        !z.foreign
+                            && z.region == r
+                            && (z.last == frame
+                                || (follow_levels && z.unowned_level_matches(frame)))
+                    })
+                };
+                if frame.color == matrix::CUSTOM && custom != Custom::Ignore && !ours() {
+                    ensure!(
+                        custom == Custom::Note && !r.shared_argb && r.legacy_size.is_none(),
+                        "Stop the other lighting controller before using Studio"
+                    );
+                    foreign.insert(zone, r.stored(l, key.id()));
+                }
                 original.insert(zone, frame);
             }
         }
@@ -679,6 +725,10 @@ impl Panel {
                 slot: key.slot().cloned(),
                 map,
                 wiring: None,
+                foreign: (!foreign.is_empty()).then_some(Foreign {
+                    stored: foreign,
+                    allowed: false,
+                }),
                 zones,
             },
             key,
@@ -921,6 +971,11 @@ struct Zone {
     /// Sent, but the device didn't answer whether it took it. It counts as our
     /// own lighting until the next complete read.
     pending: Option<Frame>,
+    /// Still another app's custom lighting. Our first confirmed write ends
+    /// this, so a start that is broken off never replaces it.
+    foreign: bool,
+    /// Nobody knows an effect to go back to. Stop leaves the last picture.
+    lost: bool,
 }
 impl Zone {
     // Unscaled Quick Effects and game-only streams own the custom mode.
@@ -1011,6 +1066,7 @@ impl Zone {
                 Ok(current) if current == expected => {
                     self.last = expected;
                     self.pending = None;
+                    self.foreign &= control != r.color();
                 }
                 reply => {
                     ack?;
@@ -1070,7 +1126,10 @@ struct Player {
     token: u64,
     program: Program,
     start: Instant,
+    /// When the last full check ended.
     verified: Instant,
+    /// When the active profile was last confirmed.
+    checked: Option<Instant>,
     scale: u8,
     meter: Option<meter::Meter>,
     ambient: ambient::Ambient,
@@ -1086,6 +1145,16 @@ struct Player {
 // for its own animated Quick Effects. Keep scene/game/capture rates and
 // the worker's existing post-transfer quiet period policy unchanged.
 const ARGB_QUICK_FRAME: Duration = Duration::from_millis(40);
+
+/// The confirmed pace of models that show each picture with an own command.
+const SMOOTH_FRAME: Duration = Duration::from_millis(33);
+/// How often a smooth scene checks that its onboard profile is still active.
+const PROFILE_CHECK: Duration = Duration::from_millis(500);
+const FULL_CHECK: Duration = Duration::from_secs(1);
+/// The full check is long enough to see as a pause in a smooth animation.
+/// These models also look at a zone every [`matrix::ZONE_CHECK`], so another
+/// controller is still noticed in between.
+const SMOOTH_FULL_CHECK: Duration = Duration::from_secs(10);
 
 fn argb_quick_interval(pid: u16, shared_stream: bool, program: &Program) -> Duration {
     if pid == strips::USB
@@ -1247,7 +1316,7 @@ impl Player {
         }
         self.program = program;
         self.token = group.token;
-        self.verified = Instant::now() - Duration::from_secs(1);
+        self.verified = Instant::now() - self.full_check();
         Ok(())
     }
 
@@ -1294,6 +1363,12 @@ impl Player {
             same_arrival(link.pid, arrival) && prior.is_none_or(|p| p.arrival == arrival),
             "Lighting connection changed"
         );
+        // A game can't ask, so it never takes over either.
+        let takeover = group.token != 0 && panel.foreign.as_ref().is_some_and(|f| f.allowed);
+        ensure!(
+            takeover || prior.is_some() || !panel.foreign(),
+            "The current lighting cannot be restored. Press Apply in Studio first."
+        );
         let mut unread = None;
         let (mut fresh, key, original, nommo, kraken) = if link.pid == kraken::HUB {
             let (panel, stream) = kraken::prepare(&mut link, routes, prior)?;
@@ -1311,7 +1386,11 @@ impl Player {
                 routes,
                 prior.map(|p| &p.zones),
                 prior.is_some_and(Self::follows_frame_levels),
-                false,
+                if takeover {
+                    Custom::Note
+                } else {
+                    Custom::Refuse
+                },
             )?;
             (panel, key, original, None, None)
         };
@@ -1322,8 +1401,17 @@ impl Player {
         // Game frames may use a confirmed custom stream even on devices
         // without the static preset. Token zero cannot come from Studio.
         let custom_game = group.token == 0 && matches!(fresh.lighting_map(), Some((_, true)));
+        let foreign = fresh.foreign.take().map(|f| f.stored).unwrap_or_default();
         ensure!(
-            panel == &fresh,
+            foreign.is_empty() || panel.foreign.as_ref().is_some_and(|f| f.stored == foreign),
+            "The other app’s lighting or the saved effect changed. Check the device again."
+        );
+        let reviewed = Panel {
+            foreign: None,
+            ..panel.clone()
+        };
+        ensure!(
+            reviewed == fresh,
             "Lighting capabilities changed. Check the device again."
         );
         // Rebuild the same live program the picker checked, this time from
@@ -1414,9 +1502,16 @@ impl Player {
                 continue;
             }
             let last = original[&id];
-            let mut saved = prior
-                .and_then(|p| p.zones.get(&id))
-                .map_or(last, |z| z.saved);
+            let known = foreign.get(&id).copied();
+            let before = prior.and_then(|p| p.zones.get(&id)).filter(|z| !z.foreign);
+            let lost = before.map_or(known == Some(None), |z| z.lost);
+            let mut saved = before.map_or(
+                Frame {
+                    color: known.flatten().unwrap_or(last.color),
+                    ..last
+                },
+                |z| z.saved,
+            );
             if prior.is_some_and(Self::follows_frame_levels) {
                 saved.level = last.level;
             }
@@ -1427,6 +1522,8 @@ impl Player {
                     saved,
                     last,
                     pending: None,
+                    foreign: known.is_some(),
+                    lost,
                 },
             );
         }
@@ -1449,8 +1546,71 @@ impl Player {
             elite: None,
             game: None,
             verified: Instant::now(),
+            checked: None,
             scale: 100,
         })
+    }
+    /// Only connections that were seen to keep up get smooth frames. They
+    /// also look at a zone now and then before they repeat custom mode.
+    fn smooth(&self) -> bool {
+        let game = self.game.as_ref().and_then(|g| g.stream.as_ref());
+        let mut streams = self.stream.iter().chain(game);
+        streams.any(|s| s.smooth(&self.link))
+    }
+    fn full_check(&self) -> Duration {
+        if self.smooth() {
+            SMOOTH_FULL_CHECK
+        } else {
+            FULL_CHECK
+        }
+    }
+    /// The levels that an edit can change without ending a live ARGB animation.
+    fn argb_live_levels(&self) -> Vec<Control> {
+        let live = self.link.pid == strips::USB
+            && self.shared_argb_ports.is_some()
+            && self.stream.is_some()
+            && self.game.is_none()
+            && self.scale == 100
+            && matches!(&self.program, Program::Layers(t)
+                if crate::studio::quick::argb_animation_fps(t).is_some());
+        let zones = self.zones.values().filter(|_| live);
+        zones.map(|z| z.region.level()).collect()
+    }
+    /// The interval this player asks for, if its picture moves.
+    fn interval(&self) -> Option<Duration> {
+        if self.smooth() && (self.game.is_some() || !self.program.screen()) {
+            Some(SMOOTH_FRAME.min(self.program.frame_interval()))
+        } else if self.game.is_some() {
+            // A matrix stream can itself be the Ambient player.
+            // Only a game override replaces its timeline.
+            Some(crate::live_effects::FRAME)
+        } else if self.unread.is_some() {
+            Some(unread::Stream::interval(&self.program))
+        } else if self.animated() {
+            #[cfg(windows)]
+            if self
+                .stream
+                .as_ref()
+                .is_some_and(matrix::Stream::fast_active)
+            {
+                return None;
+            }
+            Some(argb_quick_interval(
+                self.link.pid,
+                self.shared_argb_ports.is_some() && self.stream.is_some(),
+                &self.program,
+            ))
+        } else {
+            None
+        }
+    }
+    fn animated(&self) -> bool {
+        self.game.is_some()
+            || self.nommo.is_some()
+            || self.kraken.is_some()
+            || self.unread.is_some()
+            || self.stream.is_some()
+            || matches!(&self.program, Program::Layers(t) if !t.reactive())
     }
     fn frame(&mut self) -> Result<()> {
         self.frame_in(&mut ambient::Batch::default())
@@ -1461,29 +1621,51 @@ impl Player {
     fn frame_managed(&mut self, batch: &mut ambient::Batch) -> Result<()> {
         require_management()?;
         self.check_arrival()?;
-        let full = self.verified.elapsed() >= Duration::from_secs(1);
-        let debug = frame_debug(self.link.pid) && self.stream.is_some();
-        let result = self.key.check(&mut self.link, full);
-        if debug && let Err(e) = &result {
-            eprintln!(
-                "[FRAME {:04X}] profile check full={full} FAILED: {e:#}",
-                self.link.pid
-            );
+        let full = self.verified.elapsed() >= self.full_check();
+        // Smooth frames come more often than the profile needs to be read.
+        if full || !self.smooth() || self.checked.is_none_or(|t| t.elapsed() >= PROFILE_CHECK) {
+            let debug = frame_debug(self.link.pid) && self.stream.is_some();
+            let result = self.key.check(&mut self.link, full);
+            if debug && let Err(e) = &result {
+                eprintln!(
+                    "[FRAME {:04X}] profile check full={full} FAILED: {e:#}",
+                    self.link.pid
+                );
+            }
+            let game = self.game.as_mut().and_then(|g| g.stream.as_mut());
+            let link = &self.link;
+            let mut streams = self.stream.iter_mut().chain(game);
+            let stream = streams.find(|s| s.smooth(link));
+            match (result, stream) {
+                (Ok(()), Some(stream)) => stream.check_read(),
+                (Ok(()), None) => {}
+                // No picture without this check, but the next frame tries again.
+                (Err(e), Some(stream)) if !crate::live_effects::displaced(&e) => {
+                    return stream.check_lost(e);
+                }
+                (Err(e), _) => return Err(e),
+            }
+            self.checked = Some(Instant::now());
         }
-        result?;
+        let result = self.draw(batch, full);
+        // Count from the end. A check that takes as long as its own interval
+        // would otherwise make every frame a full one.
         if full {
             self.verified = Instant::now();
         }
+        result
+    }
+    fn draw(&mut self, batch: &mut ambient::Batch, full: bool) -> Result<()> {
         if self.game.is_some() {
             self.ambient.interrupt();
             return self.game_frame(full);
         }
-        let peak = self
-            .meter
-            .as_mut()
-            .map(meter::Meter::peak)
-            .transpose()?
-            .unwrap_or(0.);
+        let peak = self.meter.as_mut().map(meter::Meter::peak).transpose()?;
+        let peak = match peak {
+            Some(peak) => peak,
+            None if self.program.audio() => lines::peak()?,
+            None => 0.,
+        };
         if self.scale == 0 {
             self.ambient.interrupt();
         }
@@ -1623,6 +1805,12 @@ impl Player {
         // a missing profile, an uncertain write or another owner's change.
         for zone in self.zones.values_mut() {
             let r = zone.region;
+            // Another app's picture can't be sent again. Only the brightness
+            // goes back.
+            if zone.foreign || zone.lost {
+                zone.saved.color = zone.last.color;
+                continue;
+            }
             let native = if r.shared_argb {
                 shared_argb_restorable(r.mask, zone.saved.color)
             } else {
@@ -1829,7 +2017,12 @@ pub struct Bank(
     std::collections::BTreeSet<Output>,
     /// Lighting that a device still has to get back.
     BTreeMap<Output, owed::Owed>,
+    /// The players that draw on threads of their own right now.
+    lines::Lines,
 );
+/// A device whose lighting stopped by itself, and the reason. Some notices
+/// belong to no device.
+pub type Stopped = (Option<u16>, String);
 /// The devices a start left out, and why.
 pub type Failed = BTreeMap<Output, anyhow::Error>;
 impl Bank {
@@ -1837,10 +2030,16 @@ impl Bank {
     pub fn take_lost(&mut self) -> std::collections::BTreeSet<Output> {
         std::mem::take(&mut self.3)
     }
+    /// Every device that the last failed tick stopped. Its error names one.
+    pub fn take_stopped(&mut self) -> Vec<Stopped> {
+        std::mem::take(&mut self.5.stopped)
+    }
     /// This scene ends everywhere because another of its devices failed.
     pub fn lose(&mut self, token: u64) {
         let own = self.0.iter().filter(|(_, p)| p.token == token);
         self.3.extend(own.map(|(&t, _)| t));
+        let lent = self.5.playing().filter(|(_, n)| n.token == token);
+        self.3.extend(lent.map(|(t, _)| t));
         if self.1.as_ref().is_some_and(|l| l.token == token) {
             self.3.insert(cooler::TARGET);
         }
@@ -1854,14 +2053,19 @@ impl Bank {
     // Only verified USB ARGB quick animations with unscaled hardware levels
     // can accept an in-place edit. Other scenes retain normal handoff rules.
     pub fn argb_live_levels(&self, edits: &[super::Change]) -> bool {
-        !edits.is_empty() && self.0.values().any(|p| {
-            p.link.pid == strips::USB && p.shared_argb_ports.is_some()
-                && p.stream.is_some() && p.game.is_none() && p.scale == 100
-                && matches!(&p.program, Program::Layers(t) if crate::studio::quick::argb_animation_fps(t).is_some())
-                && edits.iter().all(|e| e.pid == strips::USB
-                    && matches!((e.previous, e.next), (Value::Brightness(_), Value::Brightness(_)))
-                    && p.zones.values().any(|z| z.region.level() == e.control))
-        })
+        !edits.is_empty()
+            && edits.iter().all(|e| {
+                e.pid == strips::USB
+                    && matches!(
+                        (e.previous, e.next),
+                        (Value::Brightness(_), Value::Brightness(_))
+                    )
+            })
+            && (self.5.argb_live_levels(edits)
+                || self.0.values().any(|p| {
+                    let levels = p.argb_live_levels();
+                    edits.iter().all(|e| levels.contains(&e.control))
+                }))
     }
 
     pub fn change_argb_live_levels(
@@ -1874,6 +2078,7 @@ impl Bank {
             self.argb_live_levels(edits),
             "No matching live ARGB session"
         );
+        self.fetch_pid(strips::USB);
         let p = self
             .0
             .values_mut()
@@ -1933,6 +2138,7 @@ impl Bank {
         {
             return cooler.probe();
         }
+        self.fetch_pid(pid);
         if !self.0.values().any(|p| p.link.pid == pid) {
             self.recall(pid, routes)?;
         }
@@ -1962,7 +2168,7 @@ impl Bank {
             routes,
             Some(&player.zones),
             follow_levels,
-            false,
+            Custom::Refuse,
         )?;
         player.check_previous(&panel, &key, &frames)?;
         if follow_levels {
@@ -1974,6 +2180,9 @@ impl Bank {
     }
 
     pub fn relinquish(&mut self) {
+        // No frame of ours may follow what the next owner writes.
+        self.fetch_all();
+        self.5.clear_errors();
         for p in self
             .0
             .values()
@@ -1993,6 +2202,7 @@ impl Bank {
     /// Stop sampling before a game or dimmer is released. Either cleanup
     /// can fail before the player is removed, or render another frame.
     pub fn interrupt_ambient(&mut self, token: u64, only: Option<Output>) {
+        self.fetch_screen(Some(token), only);
         for (&target, p) in &mut self.0 {
             if p.token == token && only.is_none_or(|t| t == target) {
                 p.ambient.interrupt();
@@ -2000,6 +2210,7 @@ impl Bank {
         }
     }
     pub fn interrupt_all_ambient(&mut self) {
+        self.fetch_screen(None, None);
         for player in self.0.values_mut() {
             player.ambient.interrupt();
         }
@@ -2008,17 +2219,19 @@ impl Bank {
         self.0
             .values()
             .map(|p| p.link.pid)
+            .chain(self.5.playing().map(|(_, n)| n.pid))
             .chain(self.1.iter().map(|_| hanbo::PID))
     }
     /// A device still has to get its own lighting back.
     pub fn owes_lighting(&self) -> bool {
-        !self.4.is_empty()
+        !self.4.is_empty() || self.5.owes()
     }
     /// When the animation on every playing device started, with its token.
     pub fn clocks(&self) -> impl Iterator<Item = (Output, (u64, Instant))> + '_ {
         self.0
             .iter()
             .map(|(t, p)| (*t, (p.token, p.start)))
+            .chain(self.5.clocks())
             .chain(self.1.iter().map(|c| (cooler::TARGET, (c.token, c.start))))
             .filter(|(_, (token, _))| *token != 0)
     }
@@ -2026,6 +2239,7 @@ impl Bank {
         self.0
             .iter()
             .map(|(t, p)| (*t, p.token))
+            .chain(self.5.playing().map(|(t, n)| (t, n.token)))
             .chain(self.1.iter().map(|c| (cooler::TARGET, c.token)))
             .filter(|(_, token)| *token != 0)
     }
@@ -2040,31 +2254,7 @@ impl Bank {
                 c.program.frame_interval()
             }
         });
-        let players = self.0.values().filter_map(|p| {
-            // A matrix stream can itself be the Ambient player.
-            // Only a game override replaces its timeline.
-            if p.game.is_some() {
-                Some(crate::live_effects::FRAME)
-            } else if p.unread.is_some() {
-                Some(unread::Stream::interval(&p.program))
-            } else if p.nommo.is_some()
-                || p.kraken.is_some()
-                || p.stream.is_some()
-                || matches!(&p.program, Program::Layers(t) if !t.reactive())
-            {
-                #[cfg(windows)]
-                if p.stream.as_ref().is_some_and(matrix::Stream::fast_active) {
-                    return None;
-                }
-                Some(argb_quick_interval(
-                    p.link.pid,
-                    p.shared_argb_ports.is_some() && p.stream.is_some(),
-                    &p.program,
-                ))
-            } else {
-                None
-            }
-        });
+        let players = self.0.values().filter_map(Player::interval);
         FrameDeadline::interval(cooler.into_iter().chain(players))
     }
 
@@ -2093,17 +2283,10 @@ impl Bank {
         )
     }
     pub fn animated(&self) -> bool {
-        self.1.is_some()
-            || self.0.values().any(|p| {
-                p.game.is_some()
-                    || p.nommo.is_some()
-                    || p.kraken.is_some()
-                    || p.unread.is_some()
-                    || p.stream.is_some()
-                    || matches!(&p.program, Program::Layers(t) if !t.reactive())
-            })
+        self.1.is_some() || self.5.animated() || self.0.values().any(Player::animated)
     }
     pub fn retain(&mut self, ids: &[u16]) {
+        self.fetch(|_, n| !ids.contains(&n.pid));
         self.0.retain(|_, p| {
             let keep = ids.contains(&p.link.pid);
             if !keep && frame_debug(p.link.pid) && p.stream.is_some() {
@@ -2122,7 +2305,8 @@ impl Bank {
             cooler.relinquish();
         }
     }
-    pub fn overlay(&self, pid: u16, session: &mut Session, rows: &mut Readings) {
+    pub fn overlay(&mut self, pid: u16, session: &mut Session, rows: &mut Readings) {
+        self.fetch_pid(pid);
         let Some(p) = self
             .0
             .values()
@@ -2252,6 +2436,8 @@ impl Bank {
             group.token != 0 && !group.targets.is_empty(),
             "No lighting destination"
         );
+        let pids: Vec<_> = group.panels.values().map(|p| p.pid).collect();
+        self.fetch(|t, n| group.targets.contains_key(&t) || pids.contains(&n.pid));
         // A single Quick Effects edit does not replace its owned frame
         // player. The group still carries the checked arrival and previous
         // token, and the normal frame tick retains its restore baseline.
@@ -2267,6 +2453,7 @@ impl Bank {
                 .context("Refresh the lighting device.")?;
             Scope::Device(unit)
                 .run(|| player.retune_frame_quick(target, panel, group, program.clone(), routes))?;
+            self.5.hurry(target);
             return Ok(failed);
         }
         let mut next = BTreeMap::new();
@@ -2295,6 +2482,7 @@ impl Bank {
         }
         for (t, mut player) in next {
             require_management()?;
+            self.5.forget(t);
             let attempt = (|| {
                 let owed = self.4.remove(&t).map(|o| o.player);
                 if let Some(mut old) = self.0.remove(&t).or(owed) {
@@ -2383,6 +2571,7 @@ impl Bank {
         target: Option<Output>,
         pid: Option<u16>,
     ) -> Result<()> {
+        self.fetch_ending(token, target, pid);
         let mut error = None;
         if target.is_none_or(|t| t == cooler::TARGET)
             && pid.is_none_or(|n| n == hanbo::PID)
@@ -2415,17 +2604,25 @@ impl Bank {
         self.tick_in(&mut AmbientBatch::default())
     }
     pub fn tick_in(&mut self, batch: &mut AmbientBatch) -> Result<()> {
+        self.lend();
         self.retry_owed(Instant::now());
         let mut error = None;
         let mut restore_failure = None;
+        let mut stopped = BTreeMap::<Output, Stopped>::new();
         if let Some(l) = self.1.as_mut()
             && let Err(e) = l.frame()
         {
             if !crate::live_effects::displaced(&e) {
                 self.3.insert(cooler::TARGET);
             }
-            error = Some(e.context("Stopped cooler lighting"));
+            let e = e.context("Stopped cooler lighting");
+            stopped.insert(cooler::TARGET, (Some(hanbo::PID), format!("{e:#}")));
+            error = Some(e);
             restore_failure = l.stop().err();
+            if let Some(e) = &restore_failure {
+                let e = format!("{}: {e:#}", cooler::TARGET.name());
+                stopped.insert(cooler::TARGET, (Some(hanbo::PID), e));
+            }
             if restore_failure
                 .as_ref()
                 .is_some_and(crate::live_effects::displaced)
@@ -2439,6 +2636,9 @@ impl Bank {
                 #[cfg(target_os = "linux")]
                 if error.is_none() {
                     error = p.ambient.take_warning();
+                    if let Some(e) = &error {
+                        stopped.insert(*t, (None, format!("{e:#}")));
+                    }
                 }
                 false
             }
@@ -2454,7 +2654,9 @@ impl Bank {
                 if !crate::live_effects::displaced(&e) {
                     self.3.insert(*t);
                 }
-                error = Some(e.context(format!("Stopped lighting for {}", t.name())));
+                let e = e.context(format!("Stopped lighting for {}", t.name()));
+                stopped.insert(*t, (Some(p.link.pid), format!("{e:#}")));
+                error = Some(e);
                 true
             }
         });
@@ -2473,18 +2675,27 @@ impl Bank {
                         eprintln!("[FRAME {pid:04X}] token={token} RESTORE FAILED: {e:#}");
                     }
                     if !self.4.contains_key(&t) {
-                        restore_failure =
-                            Some(e.context("Check device lighting before playing again"));
+                        let e = e.context("Check device lighting before playing again");
+                        stopped.insert(t, (Some(pid), format!("{}: {e:#}", t.name())));
+                        restore_failure = Some(e);
                     }
                 }
             }
         }
-        restore_failure.or(error).map_or(Ok(()), Err)
+        let here = restore_failure.or(error);
+        let lent = self.5.take_error();
+        self.5.stopped.extend(stopped.into_values());
+        match (lent, here) {
+            (Some(a), Some(b)) => Err(anyhow::anyhow!("{b:#}\n{a:#}")),
+            (a, b) => a.or(b).map_or(Ok(()), Err),
+        }
     }
 }
 
 #[cfg(test)]
 mod mode_tests;
+#[cfg(test)]
+mod takeover;
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2572,6 +2783,8 @@ mod tests {
             last: saved,
             saved,
             pending: None,
+            foreign: false,
+            lost: false,
         };
         z.put(&mut l, &profile, Frame::from_light(Light::default()))?;
         assert_ne!(saved, r.read(&mut l)?);
@@ -2798,6 +3011,8 @@ mod tests {
                     saved,
                     last: saved,
                     pending: None,
+                    foreign: false,
+                    lost: false,
                 },
             );
         }
@@ -2853,6 +3068,7 @@ mod tests {
             program: Program::Preset(Light::default()),
             start: Instant::now(),
             verified: Instant::now(),
+            checked: None,
             scale: 100,
             meter: None,
             ambient: Default::default(),
@@ -2979,6 +3195,7 @@ mod frame_quick_tests {
                     ports: None,
                 }),
                 wiring: None,
+                foreign: None,
             };
             let mut prefs = Preferences::from([
                 ("Quick Effect".into(), Preference::Choice("Fire".into())),
@@ -3038,6 +3255,7 @@ mod frame_quick_tests {
                 ports: None,
             }),
             wiring: None,
+            foreign: None,
         };
         let choice = Preference::Choice("Starlight".into());
         let make = |rgb| {
@@ -3072,6 +3290,8 @@ mod frame_quick_tests {
                         saved,
                         last,
                         pending: None,
+                        foreign: false,
+                        lost: false,
                     },
                 )
             })
@@ -3090,6 +3310,7 @@ mod frame_quick_tests {
             program: previous,
             start,
             verified: Instant::now(),
+            checked: None,
             scale: 100,
             meter: None,
             ambient: Default::default(),
@@ -3153,6 +3374,7 @@ mod frame_quick_tests {
                 ports: None,
             }),
             wiring: None,
+            foreign: None,
         };
         let choice = Preference::Choice("Starlight".into());
         let color = Preference::Color([20, 80, 200]);

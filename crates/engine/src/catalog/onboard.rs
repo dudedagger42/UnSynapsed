@@ -1019,14 +1019,24 @@ impl super::Session {
         }
     }
     pub fn physical_switch(&mut self) -> Option<(u16, u8)> {
-        let (pid, slot) = self.observed()?;
-        let current = active(&mut self.0.as_mut()?.0).ok()?;
+        self.read_physical_switch().ok().flatten()
+    }
+    /// The same, but says when the device did not answer. Such a read takes
+    /// long enough that the caller should not repeat it every second.
+    pub fn read_physical_switch(&mut self) -> Result<Option<(u16, u8)>> {
+        let Some((pid, slot)) = self.observed() else {
+            return Ok(None);
+        };
+        let Some((link, _)) = &mut self.0 else {
+            return Ok(None);
+        };
+        let current = active(link)?;
         if slot == current {
-            return None;
+            return Ok(None);
         }
         self.invalidate_controls();
         self.2 = Some(current);
-        Some((pid, current))
+        Ok(Some((pid, current)))
     }
     /// Keep monitoring the profile while discarding authorizations for
     /// rows that no longer belong to the panel shown by the editor.

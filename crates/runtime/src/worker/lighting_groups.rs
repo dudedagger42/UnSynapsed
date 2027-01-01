@@ -105,6 +105,16 @@ pub(super) fn temporary_device_lighting(
     }
 }
 
+/// The mouse and its dock share one connection and so its failure.
+fn fail_all(failed: &mut scenes::Failed, outputs: &BTreeSet<Output>, e: anyhow::Error) {
+    let reason = format!("{e:#}");
+    let mut first = Some(e);
+    for &out in outputs {
+        let e = first.take().unwrap_or_else(|| anyhow::anyhow!("{reason}"));
+        failed.insert(out, e);
+    }
+}
+
 impl Session {
     pub(super) fn lighting_unit(&self, pid: u16) -> Option<Unit> {
         let pid = ROUTES.iter().find(|r| r.id == pid).map_or(pid, |r| r.pid);
@@ -229,7 +239,12 @@ impl Session {
     pub(super) fn tick_panels(&mut self, batch: &mut scenes::AmbientBatch, send: &impl Fn(Reply)) {
         if let Some(Err(e)) = self.managed_lighting(|s| s.panels.tick_in(batch)) {
             self.games.interrupted(&self.live, &self.panels);
-            send(Reply::Error(format!("{e:#}")));
+            let stopped = self.panels.take_stopped();
+            if stopped.is_empty() {
+                send(Reply::Error(format!("{e:#}")));
+            } else {
+                self.check_unplugged(Instant::now(), stopped);
+            }
         }
     }
     // Unlike a timer tick, a request must always complete its pending reply.
@@ -490,6 +505,29 @@ impl Session {
     ) -> Result<()> {
         self.play_group_in(group, arrivals, &mut AmbientBatch::default())
     }
+    /// The mouse and its dock can take their part of this scene.
+    fn check_dedicated(&self, r: &crate::studio::Request) -> Result<()> {
+        anyhow::ensure!(
+            self.link.as_ref().is_some_and(|l| l.pid == r.pid)
+                && self.observed_slot == Some(r.slot),
+            "Refresh the device before starting a scene."
+        );
+        anyhow::ensure!(
+            !r.targets.keys().any(|&t| self.lighting.overriding(t)),
+            "A lighting rule is dimming the device. Wake it first."
+        );
+        self.live
+            .check_preview(self.link.as_ref().context("Connect the device first.")?, r)
+    }
+    /// End what else controls the lighting of this device.
+    fn free_lighting(&mut self, pid: u16) -> Result<()> {
+        #[cfg(windows)]
+        self.require_app_lighting(pid)?;
+        self.extra.stop_power(pid)?;
+        self.adaptive.release(pid, &mut self.panels)
+    }
+    /// A device that can't take the scene is left out and named with its
+    /// reason. The others play. It's an error when none is left.
     fn play_group_in(
         &mut self,
         mut group: Group,
@@ -498,36 +536,43 @@ impl Session {
     ) -> Result<()> {
         group.route()?;
         self.check_screen_group(&group, arrivals)?;
-        let request = group.dedicated();
-        if let Some(r) = &request {
-            anyhow::ensure!(
-                self.link.as_ref().is_some_and(|l| l.pid == r.pid)
-                    && self.observed_slot == Some(r.slot),
-                "Refresh the device before starting a scene."
-            );
-            anyhow::ensure!(
-                !r.targets.keys().any(|&t| self.lighting.overriding(t)),
-                "A lighting rule is dimming the device. Wake it first."
-            );
-            self.live
-                .check_preview(self.link.as_ref().context("Connect the device first.")?, r)?;
-        }
-        #[cfg(windows)]
-        for panel in group.panels.values() {
-            self.require_app_lighting(panel.pid)?;
-        }
-        for panel in group.panels.values() {
-            self.extra.stop_power(panel.pid)?;
-            self.adaptive.release(panel.pid, &mut self.panels)?;
-        }
         let automatic = self.automatic == Some(group.token);
-        let mut failed = if automatic {
-            self.panels
-                .start_each(&group, &self.radios, arrivals, batch)?
-        } else {
-            self.panels
-                .start_in(&group, &self.radios, arrivals, batch)?
-        };
+        let all: BTreeSet<_> = group.targets.keys().copied().collect();
+        let own: BTreeSet<_> = all
+            .iter()
+            .copied()
+            .filter(|out| out.dedicated().is_some())
+            .collect();
+        let mut failed = scenes::Failed::new();
+        // Without a press, `leave_held` has already sorted out who can play.
+        let mut request = group.dedicated();
+        if let Some(r) = &request
+            && let Err(e) = self.check_dedicated(r)
+        {
+            if automatic {
+                return Err(e);
+            }
+            fail_all(&mut failed, &own, e);
+            request = None;
+        }
+        let pids: Vec<_> = group.panels.iter().map(|(&m, p)| (m, p.pid)).collect();
+        for (model, pid) in pids {
+            if let Err(e) = self.free_lighting(pid) {
+                scenes::require_management()?;
+                if automatic {
+                    return Err(e);
+                }
+                failed.insert(Output::Product(model), e);
+            }
+        }
+        group.targets.retain(|out, _| !failed.contains_key(out));
+        if !group.targets.is_empty() {
+            failed.extend(
+                self.panels
+                    .start_each(&group, &self.radios, arrivals, batch)?,
+            );
+        }
+        let mut asleep = None;
         if let Some(r) = request {
             let result = self
                 .link
@@ -535,42 +580,31 @@ impl Session {
                 .context("Connect the device first.")
                 .and_then(|l| self.live.preview_in(l, r, self.power.0, batch));
             if let Err(e) = result {
+                scenes::require_management()?;
                 if automatic {
-                    // The other devices keep playing.
-                    let own: BTreeSet<_> = group
-                        .targets
-                        .keys()
-                        .copied()
-                        .filter(|out| out.dedicated().is_some())
-                        .collect();
-                    let products = failed.iter().map(|(&t, e)| (t, format!("{e:#}"))).collect();
-                    let left = |out: &Output| !own.contains(out) && !failed.contains_key(out);
-                    let left: BTreeSet<_> = group.targets.keys().copied().filter(left).collect();
-                    let nothing = left.is_empty();
-                    self.reached = Some(Reply::SceneOutputs(group.token, left, products));
+                    // They get it once they answer again.
                     self.held_lights.extend(&own);
-                    self.asleep.extend(own);
-                    return if nothing { Err(e) } else { Ok(()) };
+                    self.asleep.extend(&own);
+                    asleep = Some(e);
+                } else {
+                    fail_all(&mut failed, &own, e);
                 }
-                self.panels.interrupt_ambient(group.token, None);
-                self.panels.lose(group.token);
-                if let Err(failure) = self.panels.stop(Some(group.token), None, None) {
-                    return Err(e).context(format!("Could not restore all lights. {failure:#}"));
-                }
-                return Err(e);
             }
         }
-        if !failed.is_empty() {
-            let left = group.targets.keys().copied();
-            let left: BTreeSet<_> = left.filter(|out| !failed.contains_key(out)).collect();
-            let products = failed.iter().map(|(&t, e)| (t, format!("{e:#}"))).collect();
-            let nothing = left.is_empty();
-            self.reached = Some(Reply::SceneOutputs(group.token, left, products));
-            if nothing && let Some((_, e)) = failed.pop_first() {
-                return Err(e);
-            }
+        if failed.is_empty() && asleep.is_none() {
+            return Ok(());
         }
-        Ok(())
+        let left =
+            |out: &Output| !failed.contains_key(out) && (asleep.is_none() || !own.contains(out));
+        let left: BTreeSet<_> = all.into_iter().filter(left).collect();
+        let products = failed.iter().map(|(&t, e)| (t, format!("{e:#}"))).collect();
+        let nothing = left.is_empty();
+        self.reached = Some(Reply::SceneOutputs(group.token, left, products));
+        let first = asleep.or_else(|| failed.pop_first().map(|(_, e)| e));
+        match first {
+            Some(e) if nothing => Err(e),
+            _ => Ok(()),
+        }
     }
     fn in_game(&self, out: Output) -> bool {
         self.games.owns(out)
@@ -1366,7 +1400,6 @@ mod tests {
         let pid = Backlight::PID;
         let keys = Backlight::default();
         let out = Output::Product(pid);
-        let before = keys.rgb();
         let panel = with_control_links(vec![keys.link()], || {
             scenes::Panel::probe(pid, &Default::default())
         })?;
@@ -1479,14 +1512,24 @@ mod tests {
         play(&mut session, next)?;
         assert_eq!((session.scene_tokens(), keys.rgb()), (all(7), [7; 3]));
 
-        // A press that fails halfway ends the scene on every device, but
-        // nobody stopped it.
+        // A press also plays on every device that answers, and names the rest.
         let press = Job::Scene(group(&session, 8), session.arrivals.clone());
         asleep.set(true);
-        assert!(play(&mut session, press).is_err());
-        assert!(!session.scene_tokens().contains_key(&out));
-        assert_eq!(session.lost_scenes(), [out].into());
-        assert_eq!(keys.rgb(), before);
+        play(&mut session, press)?;
+        let own = BTreeSet::from([Output::Mouse, Output::Dock]);
+        assert_eq!(told.take(), Some(([out].into(), own)));
+        assert_eq!((session.scene_tokens()[&out], keys.rgb()), (8, [8; 3]));
+        session.lost_scenes();
+
+        // Nothing plays when the keyboard doesn't answer either.
+        let press = Job::Scene(group(&session, 10), session.arrivals.clone());
+        let mut link = keys.link();
+        link.io = Box::new(Sleepy(link.io, Rc::new(Cell::new(true))));
+        assert!(play_on(&mut session, press, link).is_err());
+        let all_three = BTreeSet::from([Output::Mouse, Output::Dock, out]);
+        assert_eq!(told.take(), Some((BTreeSet::new(), all_three)));
+        assert_eq!(session.scene_tokens()[&out], 8, "it still has the last one");
+        session.lost_scenes();
         let next = edit(&mut session, 9);
         play(&mut session, next)?;
         assert_eq!((session.scene_tokens()[&out], keys.rgb()), (9, [9; 3]));

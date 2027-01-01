@@ -17,7 +17,7 @@ pub use monitors::{Monitor, monitors};
 pub use plan::{Options, configured_plan, plan};
 use std::{
     collections::BTreeMap,
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 pub use view::ScreenPreview;
@@ -85,7 +85,11 @@ pub struct Batch {
     native: BTreeMap<(u64, Area, Option<Monitor>), NativeSample>,
     #[cfg(target_os = "linux")]
     wayland: crate::screencast::StartTicket,
+    /// Devices that play on their own threads meet here for their samples.
+    shared: Option<Arc<Mutex<Batch>>>,
 }
+/// How long devices that play on their own threads share one sample.
+const SHARE: Duration = Duration::from_millis(15);
 impl Default for Batch {
     fn default() -> Self {
         Self {
@@ -94,10 +98,18 @@ impl Default for Batch {
             native: BTreeMap::new(),
             #[cfg(target_os = "linux")]
             wayland: Default::default(),
+            shared: None,
         }
     }
 }
 impl Batch {
+    /// Only sampling waits for the others, never a transfer to a device.
+    pub(super) fn shared(all: Arc<Mutex<Self>>) -> Self {
+        Self {
+            shared: Some(all),
+            ..Default::default()
+        }
+    }
     #[cfg(test)]
     pub(crate) fn prior_sample(token: u64, area: Area, grid: Grid) -> Self {
         // Make the next frame due without sleeping or touching a display.
@@ -346,6 +358,13 @@ impl Ambient {
                 "Ambient screen capture failed. The desktop closed the session."
             );
             return Ok(true);
+        }
+        if let Some(all) = batch.shared.take() {
+            let mut all = all.lock().unwrap_or_else(|e| e.into_inner());
+            if all.now.elapsed() >= SHARE {
+                *all = Batch::default();
+            }
+            return self.refresh(p, token, &mut all);
         }
         // Each unlinked port can choose its own screen region and clock.
         ensure!(t.layers.len() <= 32, "Invalid lighting scene");

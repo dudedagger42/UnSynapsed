@@ -3,6 +3,7 @@
 //! ownership of every region, and a validated device-specific layout.
 use super::*;
 use crate::catalog::legacy_matrix;
+use crate::link::Undelivered;
 use crate::studio::{
     Timeline,
     layout::{self, Cell, Layout},
@@ -404,6 +405,18 @@ fn show_report(l: &Link, tx: u8) -> Option<(u8, u8)> {
     }
 }
 
+/// How often a smooth scene looks for another controller before it selects
+/// custom mode again. Each look takes several milliseconds of a frame.
+pub(super) const ZONE_CHECK: Duration = Duration::from_millis(250);
+/// A lost reply, unless it says that something else changed.
+fn unread(e: anyhow::Error) -> anyhow::Error {
+    if crate::live_effects::displaced(&e) {
+        return e;
+    }
+    Undelivered(format!("{e:#}")).into()
+}
+/// How many frames in a row may get lost before the scene ends.
+const FAILURES: u8 = 15;
 pub(super) struct Stream {
     tx: u8,
     coverage: Coverage,
@@ -415,9 +428,14 @@ pub(super) struct Stream {
     /// One color per zone, as without live frames.
     by_zone: bool,
     last: Vec<u8>,
-    refresh: Option<Instant>,
+    pub(super) refresh: Option<Instant>,
     /// Which zone to look at before the next repeated custom mode.
     turn: usize,
+    looked: Option<Instant>,
+    /// Frames that failed in a row. `None` until the first one was shown.
+    failed: Option<u8>,
+    /// Profile checks without a reply in a row.
+    unchecked: u8,
     #[cfg(windows)]
     fast: Option<port::Animation>,
 }
@@ -499,6 +517,9 @@ impl Stream {
             last: Vec::new(),
             refresh: None,
             turn: 0,
+            looked: None,
+            failed: None,
+            unchecked: 0,
             #[cfg(windows)]
             fast: None,
         })
@@ -563,7 +584,7 @@ impl Stream {
         zones: &mut BTreeMap<u8, Zone>,
         staged: Option<&[u8]>,
     ) -> Result<()> {
-        if staged.is_none() && zones.values().all(|z| z.last.color == CUSTOM) {
+        if staged.is_none() && zones.values().all(|z| z.last.color == CUSTOM && !z.foreign) {
             return Ok(());
         }
         key.check(l, true)?;
@@ -590,12 +611,16 @@ impl Stream {
         }
         let mut all = true;
         for z in zones.values_mut() {
-            if z.region
-                .read(l)
-                .is_ok_and(|actual| z.pending == Some(actual))
+            // Another app's custom mode reads the same before and after. Only
+            // the reply to our own request shows that it was taken over.
+            if (!z.foreign || ack.is_ok())
+                && z.region
+                    .read(l)
+                    .is_ok_and(|actual| z.pending == Some(actual))
             {
                 z.last.color = CUSTOM;
                 z.pending = None;
+                z.foreign = false;
             } else {
                 all = false
             }
@@ -629,6 +654,27 @@ impl Stream {
         }
         legacy_matrix::stage(l, self.tx, image)?;
         self.request_custom(l)?;
+        Ok(())
+    }
+    /// Does this connection show each changed picture with an own command?
+    pub(super) fn smooth(&self, l: &Link) -> bool {
+        show_report(l, self.tx).is_some()
+    }
+    /// Look at the first zone before the next changed picture.
+    #[cfg(test)]
+    fn look_again(&mut self) {
+        self.looked = None;
+        self.turn = 0;
+    }
+    pub(super) fn check_read(&mut self) {
+        self.unchecked = 0;
+    }
+    /// A short gap in the connection doesn't end a scene that already plays.
+    pub(super) fn check_lost(&mut self, e: anyhow::Error) -> Result<()> {
+        if self.failed.is_none() || self.unchecked + 1 >= FAILURES {
+            return Err(e.context("The device no longer takes lighting frames"));
+        }
+        self.unchecked += 1;
         Ok(())
     }
     /// The next frame sends every row, also when nothing changed.
@@ -776,10 +822,12 @@ impl Stream {
     ) -> Result<()> {
         self.stop_fast();
         let staged = legacy_matrix::staged(l.pid).map(|_| image.as_slice());
-        let refresh = full
-            || self
-                .refresh
-                .is_none_or(|t| t.elapsed() >= Duration::from_secs(1));
+        let every = if self.smooth(l) {
+            SMOOTH_FULL_CHECK
+        } else {
+            FULL_CHECK
+        };
+        let refresh = full || self.refresh.is_none_or(|t| t.elapsed() >= every);
         if refresh {
             self.verify_layout(l, zones)?;
         }
@@ -803,7 +851,8 @@ impl Stream {
         // Some models need one additional mode command for each changed
         // picture. A periodic ownership check alone is not a new picture.
         let latch = show_report(l, self.tx);
-        let entering = latch.is_some() && zones.values().any(|z| z.last.color != CUSTOM);
+        let entering =
+            latch.is_some() && zones.values().any(|z| z.last.color != CUSTOM || z.foreign);
         if staged.is_none() || refresh {
             self.activate(l, key, zones, staged)?;
         }
@@ -852,9 +901,46 @@ impl Stream {
             }
             return Ok(());
         }
+        let resend = if latch.is_some() { entering } else { refresh };
+        match self.send(l, key, zones, &image, resend) {
+            Ok(changed) => {
+                if changed || self.failed.is_none() {
+                    self.failed = Some(0);
+                }
+            }
+            // A short gap in the connection costs single frames, not the
+            // scene. `last` is empty now, so the next one is sent completely.
+            Err(e) if latch.is_some() && e.is::<Undelivered>() => {
+                let failed = self.failed.as_mut();
+                return match failed.filter(|n| **n + 1 < FAILURES) {
+                    Some(n) => {
+                        *n += 1;
+                        Ok(())
+                    }
+                    None => Err(e.context("The device no longer takes lighting frames")),
+                };
+            }
+            Err(e) => return Err(e),
+        }
+        self.last = image;
+        if refresh {
+            self.refresh = Some(Instant::now())
+        }
+        Ok(())
+    }
+    /// Send the rows that differ from what the device shows, and show them.
+    /// Returns whether there were any.
+    fn send(
+        &mut self,
+        l: &mut Link,
+        key: &Profile,
+        zones: &BTreeMap<u8, Zone>,
+        image: &[u8],
+        resend: bool,
+    ) -> Result<bool> {
+        let latch = show_report(l, self.tx);
         let stride = self.layout.cols as usize * 3;
         let mut guard = Instant::now();
-        let resend = if latch.is_some() { entering } else { refresh };
         let mut changed = false;
         // After an interrupted picture, the next one starts over.
         let last = std::mem::take(&mut self.last);
@@ -868,10 +954,14 @@ impl Stream {
                 continue;
             }
             if guard.elapsed() >= Duration::from_millis(60) {
-                key.check(l, false)?;
+                key.check(l, false).map_err(unread)?;
                 guard = Instant::now();
             }
-            let result = l.lighting_row(self.tx, i as u8, row);
+            let result = if latch.is_some() {
+                l.lighting_row_read(self.tx, i as u8, row)
+            } else {
+                l.lighting_row(self.tx, i as u8, row)
+            };
             if frame_debug(l.pid)
                 && let Err(e) = &result
             {
@@ -882,26 +972,20 @@ impl Stream {
         }
         if changed && let Some((tx, length)) = latch {
             // Repeating the mode could take the lighting back from another
-            // controller, so look right before every repeat. Reading every
-            // zone of a wireless mouse would slow the animation, so take turns.
-            let turn = self.turn % zones.len().max(1);
-            if let Some((id, z)) = zones.iter().nth(turn) {
-                ensure!(
-                    z.region.color().read_at(l, 0)? == CUSTOM,
-                    "Zone {id} changed in another controller"
-                );
+            // controller, so look first. Zones take turns, and the profile has
+            // its own regular check.
+            if self.looked.is_none_or(|t| t.elapsed() >= ZONE_CHECK) {
+                let turn = self.turn % zones.len().max(1);
+                if let Some((id, z)) = zones.iter().nth(turn) {
+                    let color = z.region.color().read_at(l, 0).map_err(unread)?;
+                    ensure!(color == CUSTOM, "Zone {id} changed in another controller");
+                }
+                self.turn = self.turn.wrapping_add(1);
+                self.looked = Some(Instant::now());
             }
-            if turn == 0 {
-                key.check(l, false)?;
-            }
-            self.turn = self.turn.wrapping_add(1);
             l.show_lighting_rows(tx, length)?;
         }
-        self.last = image;
-        if refresh {
-            self.refresh = Some(Instant::now())
-        }
-        Ok(())
+        Ok(changed)
     }
 }
 
@@ -945,6 +1029,7 @@ mod tests {
         }
         // Another controller changed the zone since the last full check.
         state.borrow_mut().custom_echo = Some(vec![0, 5, 1, 0, 0, 1, 10, 11, 12]);
+        player.stream.as_mut().unwrap().look_again();
         let before = state.borrow().writes.len();
         edit(&mut player, [4, 5, 6]);
         assert!(player.frame().is_err());
@@ -967,7 +1052,7 @@ mod tests {
             player.frame()?;
             let before = state.borrow().writes.len();
             // Simulate both periodic layout checks, without a wall-clock sleep.
-            let elapsed = Instant::now() - Duration::from_secs(2);
+            let elapsed = Instant::now() - Duration::from_secs(11);
             player.verified = elapsed;
             player.stream.as_mut().unwrap().refresh = Some(elapsed);
             player.frame()?;
@@ -983,6 +1068,152 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn smooth_models_skip_lost_frames_but_not_another_controller() -> Result<()> {
+        for (pid, rows, cols, address, lost) in [
+            (0x02d5, 6, 22, 0x62, 3),
+            (0x02d7, 6, 22, 0x62, 3),
+            (0x0226, 12, 23, 0x62, 3),
+            (0x00ab, 0, 0, 0, 0),
+        ] {
+            let start = || super::super::mode_tests::keyboard_player(pid, rows, cols, address);
+            let edit = |player: &mut Player, rgb| {
+                let Program::Layers(t) = &mut player.program else {
+                    unreachable!()
+                };
+                t.layers[0].stops.insert(0, rgb);
+            };
+            // Without a first frame the scene never started.
+            let (mut player, state) = start()?;
+            state.borrow_mut().drop_row = Some(0);
+            assert!(player.frame().is_err(), "{pid:04X}");
+
+            let (mut player, state) = start()?;
+            player.frame()?;
+            for color in [[1, 2, 3], [4, 5, 6]] {
+                edit(&mut player, color);
+                state.borrow_mut().drop_row = Some(lost);
+                for _ in 1..FAILURES {
+                    player.frame()?;
+                }
+                // One that arrives starts the count again.
+                state.borrow_mut().drop_row = None;
+                let before = state.borrow().writes.len();
+                player.frame()?;
+                let all = if pid == 0x00ab { 1 } else { rows.min(9) };
+                assert_eq!(state.borrow().writes.len(), before + usize::from(all) + 1);
+            }
+            edit(&mut player, [7, 8, 9]);
+            state.borrow_mut().drop_row = Some(lost);
+            for _ in 1..FAILURES {
+                player.frame()?;
+            }
+            let error = player.frame().unwrap_err();
+            assert!(!crate::live_effects::displaced(&error), "{error:#}");
+
+            // Somebody else's lighting ends the scene at once.
+            let (mut player, state) = start()?;
+            player.frame()?;
+            edit(&mut player, [1, 2, 3]);
+            let zone = if pid == 0x00ab { 1 } else { 5 };
+            state.borrow_mut().custom_echo = Some(vec![0, zone, 1, 0, 0, 1, 10, 11, 12]);
+            player.stream.as_mut().unwrap().look_again();
+            let error = player.frame().unwrap_err();
+            assert!(crate::live_effects::displaced(&error), "{error:#}");
+        }
+        Ok(())
+    }
+    #[test]
+    fn smooth_frames_read_only_what_is_due_and_survive_lost_replies() -> Result<()> {
+        fn edit(player: &mut Player, rgb: [u8; 3]) {
+            let Program::Layers(t) = &mut player.program else {
+                unreachable!()
+            };
+            t.layers[0].stops.insert(0, rgb);
+        }
+        // No regular check comes due by itself, however slow the machine is.
+        fn rest(player: &mut Player) {
+            let later = Instant::now() + Duration::from_secs(3600);
+            player.verified = later;
+            player.checked = Some(later);
+            let stream = player.stream.as_mut().unwrap();
+            stream.refresh = Some(later);
+            stream.looked = Some(later);
+        }
+        for (pid, rows, cols, address) in [
+            (0x0226, 12, 23, 0x62),
+            (0x00ab, 0, 0, 0),
+            (0x02d5, 6, 22, 0x62),
+            (0x02d7, 6, 22, 0x62),
+        ] {
+            let (mut player, state) =
+                super::super::mode_tests::keyboard_player(pid, rows, cols, address)?;
+            player.frame()?;
+            for color in 1..=10 {
+                rest(&mut player);
+                edit(&mut player, [color, 2, 3]);
+                state.borrow_mut().reads.clear();
+                let before = state.borrow().writes.len();
+                player.frame()?;
+                assert_eq!(state.borrow().writes.len(), before + 2, "{pid:04X}");
+                assert!(state.borrow().reads.is_empty(), "{pid:04X}");
+            }
+            player.stream.as_mut().unwrap().look_again();
+            edit(&mut player, [20, 2, 3]);
+            player.frame()?;
+            assert_eq!(state.borrow().reads, [(15, 0x82)], "{pid:04X}");
+
+            // Nothing is shown while the zone can't be read.
+            let shown = || {
+                let state = state.borrow();
+                state.writes.iter().filter(|w| w[1] == 2).count()
+            };
+            for ends in [false, true] {
+                rest(&mut player);
+                player.stream.as_mut().unwrap().look_again();
+                edit(&mut player, [30, 2, u8::from(ends)]);
+                state.borrow_mut().deaf = Some((15, 0x82));
+                let before = shown();
+                for _ in 1..FAILURES {
+                    player.frame()?;
+                }
+                if ends {
+                    let error = player.frame().unwrap_err();
+                    assert!(!crate::live_effects::displaced(&error), "{error:#}");
+                }
+                assert_eq!(shown(), before, "{pid:04X}");
+                state.borrow_mut().deaf = None;
+                if !ends {
+                    player.frame()?;
+                    assert_eq!(shown(), before + 1, "{pid:04X}");
+                }
+            }
+        }
+        // The same for the check of the onboard profile.
+        let (mut player, state) = super::super::mode_tests::keyboard_player(0x02d7, 6, 22, 0x62)?;
+        player.frame()?;
+        for ends in [false, true] {
+            rest(&mut player);
+            player.checked = None;
+            edit(&mut player, [40, 2, u8::from(ends)]);
+            state.borrow_mut().deaf = Some((0, 0x84));
+            let before = state.borrow().writes.len();
+            for _ in 1..FAILURES {
+                player.frame()?;
+            }
+            if ends {
+                let error = player.frame().unwrap_err();
+                assert!(!crate::live_effects::displaced(&error), "{error:#}");
+            }
+            assert_eq!(state.borrow().writes.len(), before);
+            state.borrow_mut().deaf = None;
+            if !ends {
+                player.frame()?;
+                assert_eq!(state.borrow().writes.len(), before + 2);
+            }
+        }
+        Ok(())
+    }
     #[test]
     fn blackwidow_v4_tkl_restores_its_effect_after_repeated_frames() -> Result<()> {
         let (mut player, state) = super::super::mode_tests::keyboard_player(0x02d7, 6, 22, 0x62)?;
@@ -1054,6 +1285,7 @@ mod tests {
             // Another controller changed the lighting since the last check.
             let zone = if pid == 0x00ab { 1 } else { 5 };
             state.borrow_mut().custom_echo = Some(vec![0, zone, 1, 0, 0, 1, 10, 11, 12]);
+            player.stream.as_mut().unwrap().look_again();
             let before = state.borrow().writes.len();
             edit(&mut player, [4, 5, 6]);
             assert!(player.frame().is_err());
@@ -1314,7 +1546,7 @@ mod tests {
         }));
         let (mut player, _) = start_game(&state)?;
         state.borrow_mut().levels.insert(5, 38);
-        player.verified = Instant::now() - Duration::from_secs(2);
+        player.verified = Instant::now() - Duration::from_secs(11);
         player.frame()?;
         assert_eq!(player.zones[&5].saved.level, Value::Brightness(38));
         assert_eq!(player.zones[&5].last.level, Value::Brightness(38));
@@ -1437,7 +1669,7 @@ mod tests {
             bank.tick()?;
             let writes = state.borrow().writes.len();
             state.borrow_mut().levels.insert(5, 38);
-            bank.0.get_mut(&output).unwrap().verified = Instant::now() - Duration::from_secs(2);
+            bank.0.get_mut(&output).unwrap().verified = Instant::now() - Duration::from_secs(11);
             if quick && scale == 100 {
                 bank.tick()?;
                 bank.end_games(&Default::default())?;
@@ -1471,7 +1703,7 @@ mod tests {
         assert_eq!(bank.game_owner(out), Some(paint.owner));
         let writes = state.borrow().writes.len();
         state.borrow_mut().external = true;
-        bank.0.get_mut(&out).unwrap().verified = Instant::now() - Duration::from_secs(2);
+        bank.0.get_mut(&out).unwrap().verified = Instant::now() - Duration::from_secs(11);
         assert!(bank.tick().is_err());
         assert!(bank.take_lost().is_empty(), "another app took the lights");
         assert!(bank.game_owner(out).is_none());
@@ -1528,7 +1760,7 @@ mod tests {
         player.frame()?;
         assert!(player.follows_frame_levels());
         state.borrow_mut().levels.insert(5, 38);
-        player.verified = Instant::now() - Duration::from_secs(2);
+        player.verified = Instant::now() - Duration::from_secs(11);
         player.frame()?;
         assert_eq!(player.zones[&5].saved.level, Value::Brightness(38));
         assert_eq!(player.zones[&5].last.level, Value::Brightness(38));
@@ -1540,7 +1772,7 @@ mod tests {
             &radio::Routes::new(),
             Some(&player.zones),
             true,
-            false,
+            Custom::Refuse,
         )?;
         player.check_previous(&panel, &key, &frames)?;
         assert!(Panel::capture(&mut player.link, &radio::Routes::new()).is_err());
@@ -1600,7 +1832,7 @@ mod tests {
             } else {
                 state.borrow_mut().external = true;
             }
-            player.verified = Instant::now() - Duration::from_secs(2);
+            player.verified = Instant::now() - Duration::from_secs(11);
             assert!(player.frame().is_err());
             assert!(player.restore().is_err());
             assert_eq!(state.borrow().writes.len(), count);

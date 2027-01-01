@@ -188,6 +188,7 @@ mod tests {
             zones: [(5, Region::new(0x1f, 5, 2))].into(),
             map: None,
             wiring: None,
+            foreign: None,
         };
         let mut set = Profiles::default();
         let quick = preference_key("Lighting", "Effects", "Quick Effect");
@@ -252,6 +253,7 @@ mod tests {
             zones: [(5, Region::new(0x1f, 5, 2))].into(),
             map: None,
             wiring: None,
+            foreign: None,
         };
         let add = |set: &mut Profiles, pid, control, level| {
             set.settings

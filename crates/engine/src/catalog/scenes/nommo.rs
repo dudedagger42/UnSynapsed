@@ -115,6 +115,7 @@ fn inspect(l: &mut Link, routes: &radio::Routes) -> Result<(Panel, u8)> {
             ports: None,
         }),
         wiring: None,
+        foreign: None,
     };
     Ok((panel, brightness(l)?))
 }

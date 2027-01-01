@@ -16,6 +16,7 @@ pub fn colors(
         receiver: None,
         slot: None,
         wiring: None,
+        foreign: None,
         map: Some(matrix::Map {
             id: edition,
             frames: if frames {

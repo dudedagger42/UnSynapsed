@@ -816,6 +816,8 @@ impl Drop for Worker {
 const PAIR_POLL: Duration = Duration::from_millis(40);
 const TICK: Duration = Duration::from_secs(1);
 const PRESENCE_INTERVAL: Duration = Duration::from_secs(2);
+/// The system needs a moment to drop an unplugged device from its list.
+const UNPLUG: Duration = Duration::from_millis(300);
 const POWER_INTERVAL: Duration = Duration::from_secs(5);
 const INVENTORY_INTERVAL: Duration = Duration::from_secs(20);
 
@@ -1163,6 +1165,13 @@ impl Worker {
                 {
                     release(held);
                 }
+                // Nobody else may talk to a receiver while it pairs.
+                // Otherwise each device plays on its own from here.
+                if pairing.is_some() {
+                    state.panels.pause();
+                } else {
+                    state.managed_lighting(|s| s.panels.lend());
+                }
                 // A player may change between ticks. Reconsider the capture
                 // deadline without shortening the last transfer's quiet time.
                 let (frame, colors) =
@@ -1236,6 +1245,7 @@ impl Worker {
                 } else {
                     wake_at
                 };
+                scenes::turn_over();
                 let wait = wake_at.saturating_duration_since(Instant::now());
                 #[cfg(windows)]
                 let received =
@@ -2055,6 +2065,9 @@ impl Worker {
                         if now >= colors || !state.panels.animated() {
                             let start = Instant::now();
                             state.tick_panels(&mut batch, &send);
+                            if state.stopped.is_some() {
+                                tick = tick.min(now + UNPLUG);
+                            }
                             let interval = state.panels.frame_interval();
                             let quiet = Duration::from_millis(80).min(interval * 4 / 5);
                             colors_floor = next_frame(start, Instant::now(), interval, quiet);
@@ -2106,8 +2119,13 @@ impl Worker {
                         if let Some(scan) = state.background_scan() {
                             send(Reply::Products(scan.map_err(|e| e.to_string()), false));
                         }
+                        if let Some(e) = state.stopped_lighting() {
+                            send(Reply::Error(e));
+                        }
+                        scenes::turn_over();
                         input_modes.forget_replaced_hybrid(|pid| state.arrival(pid));
                         state.tick_power(&send);
+                        scenes::turn_over();
                         state.extra.tick(
                             &hybrid_automatic_scope(&state.arrivals, &state.radios, &input_modes),
                             &send,
@@ -2136,6 +2154,7 @@ impl Worker {
                         if let Some(reply) = state.tick() {
                             send(reply)
                         }
+                        scenes::turn_over();
                         if enabled.load(std::sync::atomic::Ordering::Relaxed) {
                             if let Some(l) = &mut state.link
                                 && state.power.0.is_some()
@@ -2314,6 +2333,10 @@ struct Session {
     global: crate::brightness::Memory,
     last_scan: Option<Instant>,
     last_presence: Option<Instant>,
+    /// A device scan on its own thread, so playing effects never wait for it.
+    presence: Option<Receiver<Result<crate::catalog::units::Discovery>>>,
+    /// Lighting that stopped, until a scan shows whether it was unplugged.
+    stopped: Option<(Instant, Vec<scenes::Stopped>)>,
     units: Vec<crate::catalog::units::Unit>,
     arrivals: BTreeMap<u16, crate::catalog::units::Unit>,
     usb: Vec<u16>,
@@ -2609,18 +2632,74 @@ impl Session {
             crate::catalog::ble::scan_for(Some(unit.pid))?;
         }
         self.last_presence = Some(Instant::now());
+        // An answer from before this scan would be out of date.
+        self.presence = None;
         let found = crate::catalog::units::discover()?;
         Ok(self.scan_usb(found))
+    }
+
+    /// Lighting stopped. Look soon whether the device is still there.
+    fn check_unplugged(&mut self, now: Instant, stopped: Vec<scenes::Stopped>) {
+        if let Some((_, waiting)) = &mut self.stopped {
+            waiting.extend(stopped);
+        } else {
+            self.stopped = Some((now, stopped));
+        }
+        if self.last_presence.is_some() {
+            // A scan that already runs can still list the device.
+            self.presence = None;
+            self.last_presence = (now + UNPLUG).checked_sub(PRESENCE_INTERVAL);
+        }
+    }
+    /// Why lighting stopped on devices that are still connected. An unplugged
+    /// one only leaves the device list.
+    fn stopped_lighting(&mut self) -> Option<String> {
+        let (at, _) = self.stopped.as_ref()?;
+        let scanned = self.presence.is_none() && self.last_presence.is_some_and(|t| t > *at);
+        if !scanned && at.elapsed() < PRESENCE_INTERVAL * 2 {
+            return None;
+        }
+        let (_, mut stopped) = self.stopped.take()?;
+        stopped.retain(|(pid, _)| {
+            pid.is_none_or(|pid| self.usb.contains(&pid) || self.radios.contains_key(&pid))
+        });
+        let reasons: Vec<_> = stopped.into_iter().map(|(_, e)| e).collect();
+        (!reasons.is_empty()).then(|| reasons.join("\n"))
     }
 
     // Check USB presence without reading settings or invalidating an in-flight
     // edit. Keep heavier plate and receiver discovery on its own schedule.
     fn background_scan(&mut self) -> Option<Result<Inventory>> {
-        if self.last_presence?.elapsed() < PRESENCE_INTERVAL {
-            return None;
-        }
-        self.last_presence = Some(Instant::now());
-        let found = match crate::catalog::units::discover() {
+        let found = if let Some(answer) = &self.presence {
+            let found = match answer.try_recv() {
+                Err(TryRecvError::Empty) => return None,
+                Err(TryRecvError::Disconnected) => {
+                    Err(anyhow::anyhow!("USB inventory unavailable"))
+                }
+                Ok(found) => found,
+            };
+            self.presence = None;
+            found
+        } else {
+            if self.last_presence?.elapsed() < PRESENCE_INTERVAL {
+                return None;
+            }
+            self.last_presence = Some(Instant::now());
+            // macOS keeps its device list on the thread that opened it.
+            if cfg!(not(target_os = "macos")) && (self.panels.animated() || self.live.animated()) {
+                let (send, answer) = channel();
+                let scan = crate::catalog::units::scoped(crate::catalog::units::discover);
+                let thread = thread::Builder::new()
+                    .name("Device scan".into())
+                    .spawn(move || drop(send.send(scan())));
+                if thread.is_ok() {
+                    self.presence = Some(answer);
+                    return None;
+                }
+            }
+            crate::catalog::units::discover()
+        };
+        let found = match found {
             Ok(usb) => usb,
             Err(e) => {
                 self.last_scan = None;
@@ -2791,6 +2870,7 @@ impl Session {
             if let Ok(power) = self.extra.battery(pid, &radios) {
                 battery.insert(pid, power);
             }
+            scenes::turn_over();
         }
         let mut paired_routes = std::collections::BTreeSet::new();
         for r in ROUTES.iter().filter(|r| devices.contains(&r.pid)) {
@@ -4307,6 +4387,28 @@ impl Session {
 #[cfg(test)]
 mod delivery_tests {
     use super::*;
+    #[test]
+    fn unplugged_devices_leave_without_an_error_and_others_say_why() {
+        let mut s = Session {
+            last_presence: Some(Instant::now()),
+            usb: vec![0x02d5],
+            ..Default::default()
+        };
+        let now = Instant::now();
+        let stopped = |pid| vec![(Some(pid), format!("Stopped {pid:04x}"))];
+        // The cable is gone from the list, the receiver is not.
+        s.check_unplugged(now, stopped(0x02d7));
+        s.check_unplugged(now, stopped(0x02d5));
+        assert!(s.last_presence.unwrap() < now, "the next scan comes early");
+        assert_eq!(s.stopped_lighting(), None, "nothing is said before it");
+        s.last_presence = Some(Instant::now() + Duration::from_millis(1));
+        assert_eq!(s.stopped_lighting().unwrap(), "Stopped 02d5");
+        assert_eq!(s.stopped_lighting(), None);
+        s.check_unplugged(Instant::now(), stopped(0x02d7));
+        s.last_presence = Some(Instant::now() + Duration::from_millis(1));
+        assert_eq!(s.stopped_lighting(), None);
+        assert!(s.stopped.is_none());
+    }
     #[test]
     fn inspection_cannot_open_a_replacement_between_inventory_scans() {
         use crate::catalog::units::{self, Scope, Unit};

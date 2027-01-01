@@ -150,6 +150,8 @@ pub(super) fn offline_only(t: &crate::studio::Timeline) -> bool {
     t.layers.iter().filter(|l| l.enabled()).all(offline_layer)
 }
 
+/// The user can only give this lighting up, so nothing else replaces it.
+const OTHER_LIGHTING: &str = "Another app’s lighting is on this device. Apply in Chroma Studio replaces it. Stop then shows the effect saved on the device, or keeps the last colors if none can be read.";
 /// Who started a scene.
 #[derive(Clone, Copy, Default, PartialEq)]
 enum Origin {
@@ -250,6 +252,9 @@ pub(super) struct State {
     ambient: ambient::Controls,
     battery: battery::Resume,
     panels: BTreeMap<u16, (Unit, Result<Panel, String>)>,
+    /// Apply was pressed just now. Nothing else may replace another app's
+    /// lighting, which nobody can bring back.
+    takeover: bool,
     probing: Option<(u16, Unit)>,
     /// When a panel was last read without success, and how often in a row.
     unread: BTreeMap<u16, (Instant, u32)>,
@@ -518,7 +523,7 @@ impl State {
     }
     /// A device that couldn't be read may have been asleep.
     fn read_again(&self, pid: u16, held: bool) -> bool {
-        matches!(self.panels.get(&pid), Some((_, Err(_))))
+        (self.foreign(pid) || matches!(self.panels.get(&pid), Some((_, Err(_)))))
             && self.unread.get(&pid).is_some_and(|&(at, failures)| {
                 let pause = PROBE_PAUSE * 2_u32.pow(failures.saturating_sub(1).min(4));
                 at.elapsed() >= if held { HELD_PAUSE } else { pause }
@@ -534,9 +539,18 @@ impl State {
             self.refresh_panel(pid);
         }
     }
+    /// The device shows another app's lighting, and none of our scenes.
+    fn foreign(&self, pid: u16) -> bool {
+        let playing = PRODUCTS
+            .get(&pid)
+            .is_some_and(|p| self.running(Output::Product(p.model)).is_some());
+        !playing && matches!(self.panels.get(&pid), Some((_, Ok(panel))) if panel.foreign())
+    }
     pub(super) fn show_panel_error(&mut self, ui: &mut Ui, pid: u16) -> bool {
-        let Some((_, Err(reason))) = self.panels.get(&pid) else {
-            return false;
+        let reason = match self.panels.get(&pid) {
+            Some((_, Err(reason))) => reason.as_str(),
+            _ if self.foreign(pid) => OTHER_LIGHTING,
+            _ => return false,
         };
         caption(ui, notice(reason));
         if command(ui, tr("Check lighting again")).clicked() {
@@ -546,11 +560,24 @@ impl State {
     }
     pub(super) fn retry(&mut self) {
         self.panels.retain(|_, (_, p)| p.is_ok());
+        self.forget_foreign();
+    }
+    /// Read the devices again that showed another app's lighting, except where
+    /// our own scene took its place.
+    fn forget_foreign(&mut self) {
+        let current = &self.current;
+        self.panels.retain(|pid, (_, p)| {
+            !p.as_ref().is_ok_and(Panel::foreign)
+                || PRODUCTS.get(pid).is_some_and(|p| {
+                    let out = Output::Product(p.model);
+                    current.values().any(|run| run.targets.contains_key(&out))
+                })
+        });
     }
     // A manual preview can replace an unreadable startup effect. Clear
     // only its failed probe. A fresh read still has to verify every zone.
     pub(super) fn preview_succeeded(&mut self, pid: u16) {
-        if matches!(self.panels.get(&pid), Some((_, Err(_)))) {
+        if self.foreign(pid) || matches!(self.panels.get(&pid), Some((_, Err(_)))) {
             self.panels.remove(&pid);
         }
     }
@@ -698,7 +725,8 @@ impl App {
             && self.hardware.arrival(pid) == Some(unit)
             && self.hardware.connected.contains(&pid)
         {
-            if r.is_ok() {
+            // The other app may end soon. Look again like after an error.
+            if r.as_ref().is_ok_and(|panel| !panel.foreign()) {
                 self.studio.unread.remove(&pid);
             } else {
                 let last = self.studio.unread.get(&pid).map_or(0, |&(_, n)| n);
@@ -870,8 +898,10 @@ impl App {
                 .retain(|t, run| run.origin == Origin::Other || !leaving.contains(t));
         }
         self.studio.leaving = leaving;
+        self.studio.takeover = !by_itself;
         if targets.is_empty() {
             self.stop_next_scene();
+            self.studio.takeover = false;
             return;
         }
         self.play_scene(Run {
@@ -887,6 +917,7 @@ impl App {
             game: false,
             start: Instant::now(),
         });
+        self.studio.takeover = false;
         if self.studio.pending.is_none() {
             self.studio.leaving.clear();
         }
@@ -1032,13 +1063,17 @@ impl App {
         }
         let mut panels = BTreeMap::new();
         for (&target, p) in &run.targets {
-            if !self.can_play_target(target) || !self.scene_supported(p, target) {
+            let takeover = self.studio.takeover && self.needs_takeover(target);
+            if !(takeover || self.can_play_target(target)) || !self.scene_supported(p, target) {
                 return;
             }
             if let Output::Product(model) = target {
-                let Some(panel) = self.prepared_panel(model) else {
+                let Some(mut panel) = self.prepared_panel(model) else {
                     return;
                 };
+                if takeover {
+                    panel.allow_takeover();
+                }
                 panels.insert(model, panel);
             }
             let Some(route) = self.scene_route(target) else {
@@ -1165,6 +1200,7 @@ impl App {
             // available until success or a confirmed change of worker tokens.
             Pending::Restart(token, target, scope, mut run) if result.is_ok() => {
                 self.studio.stopped(token, Some(target));
+                self.studio.forget_foreign();
                 if run.targets.contains_key(&target)
                     && self.scene_scope(target) == scope
                     && run.routes.get(&target).copied() == self.scene_route(target)
@@ -1192,6 +1228,7 @@ impl App {
                     .filter(|_| stopper == Stopper::Game)
                     .and_then(|t| Some((t, self.studio.held.remove(&t)?)));
                 self.studio.stopped(token, only);
+                self.studio.forget_foreign();
                 self.studio.held.extend(next);
                 if let (Some(target), Some(previous)) = (only, resume)
                     && let Some(&route) = previous.routes.get(&target)
@@ -1399,8 +1436,18 @@ impl App {
                     && route(self.pid).paired().is_some()
                     && !self.hardware.lighting_opted_out(route(self.pid).pid)
             }
-            Output::Product(model) => self.panel(model).is_some(),
+            Output::Product(model) => self.panel(model).is_some() && !self.needs_takeover(t),
         }
+    }
+    /// Only a pressed Apply lights this device.
+    fn needs_takeover(&self, t: Output) -> bool {
+        let Output::Product(model) = t else {
+            return false;
+        };
+        !self.hardware.lighting_disabled
+            && self
+                .panel(model)
+                .is_some_and(|panel| self.studio.foreign(panel.pid))
     }
     // Check each live connection, including its verified layout and cable
     // map. Keep offline scene authoring available. The worker always checks
@@ -1615,10 +1662,14 @@ impl App {
 
     /// Connected devices that can play this now.
     fn playable_outputs(&self, program: &Program) -> Vec<Output> {
+        self.outputs_for(program, false)
+    }
+    /// With `press` also those that show another app's lighting.
+    fn outputs_for(&self, program: &Program, press: bool) -> Vec<Output> {
         self.scene_outputs()
             .into_iter()
             .filter(|&t| {
-                self.can_play_target(t)
+                (self.can_play_target(t) || press && self.needs_takeover(t))
                     && self.scene_route(t).is_some()
                     && self.scene_supported(program, t)
             })
@@ -1769,6 +1820,8 @@ impl App {
                 list.insert(t, DeviceState::Refused(why.clone()));
             } else if live {
                 list.insert(t, DeviceState::Live);
+            } else if self.needs_takeover(t) {
+                list.insert(t, DeviceState::Blocked(OTHER_LIGHTING.into()));
             } else if ready {
                 list.insert(t, DeviceState::Ready);
             } else if matches!(t, Output::Product(_)) {
@@ -1813,7 +1866,7 @@ impl App {
     /// Read the devices again that couldn't be read.
     pub(super) fn retry_panels(&mut self) {
         self.studio.refused.clear();
-        self.studio.panels.retain(|_, (_, panel)| panel.is_ok());
+        self.studio.retry();
     }
 
     /// The Studio's Apply button. A press is bound to the devices that were
@@ -1824,7 +1877,7 @@ impl App {
         program: Option<&Program>,
         leaving: BTreeSet<Output>,
     ) -> ApplyButton {
-        let targets = program.map_or_else(Vec::new, |p| self.playable_outputs(p));
+        let targets = program.map_or_else(Vec::new, |p| self.outputs_for(p, true));
         let blocked = if self.hardware.lighting_disabled {
             Some(
                 "Scenes are saved locally. Enable Manage device lighting in Settings to play them on devices.",

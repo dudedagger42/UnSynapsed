@@ -14,13 +14,16 @@ pub(super) struct State {
     frames: bool,
     pub(super) custom_echo: Option<Vec<u8>>,
     pub(super) paired: bool,
-    drop_row: Option<u8>,
+    pub(super) drop_row: Option<u8>,
     slot: u8,
     pub(super) identity: u8,
     reject_default_name: bool,
     lose_ack: bool,
     pub(super) fail_lighting: Option<(u8, u8)>,
     pub(super) writes: Vec<Vec<u8>>,
+    pub(super) reads: Vec<(u8, u8)>,
+    /// This read gets no reply.
+    pub(super) deaf: Option<(u8, u8)>,
     /// The mouse shows its firmware Wave until something is written.
     wave: bool,
     asleep: bool,
@@ -44,6 +47,10 @@ impl Transport for Device {
         {
             let mut s = self.state.borrow_mut();
             let mut failed = false;
+            if b[7] >= 128 {
+                s.reads.push((b[6], b[7]));
+            }
+            ensure!(s.deaf != Some((b[6], b[7])), "No response");
             if b[6] == 15
                 && let Some((op, remaining)) = &mut s.fail_lighting
                 && b[7] == *op
@@ -130,6 +137,7 @@ impl Transport for Device {
             }
             (0, 0x86) => vec![s.edition, s.variant, 0],
             (15, 0x80) => s.regions.clone(),
+            (15, 3) => b[8..8 + usize::from(b[5])].to_vec(),
             (15, 2) if s.wave && b[9] == 0 => b[8..8 + usize::from(b[5])].to_vec(),
             (15, 0x81) if s.wave => vec![zone, 0, 1, 2, 3, 5, 8],
             (15, 0x82)
@@ -199,6 +207,8 @@ pub(super) fn device(pid: u16, mode: &[u8]) -> (Link, Rc<RefCell<State>>) {
         lose_ack: false,
         fail_lighting: None,
         writes: Vec::new(),
+        reads: Vec::new(),
+        deaf: None,
         wave: false,
         asleep: false,
         dozes: false,
@@ -699,7 +709,7 @@ fn applying_the_same_quick_effect_sends_the_full_picture_once() -> Result<()> {
 
         // The regular check afterwards sends nothing.
         let sent = state.borrow().writes.len();
-        player.verified = Instant::now() - Duration::from_secs(2);
+        player.verified = Instant::now() - Duration::from_secs(11);
         player.frame()?;
         assert_eq!(state.borrow().writes.len(), sent, "{pid:04X}");
     }
@@ -717,7 +727,7 @@ fn an_interrupted_picture_is_sent_again_in_full() -> Result<()> {
     t.layers[0].stops.insert(0, [1, 2, 3]);
     // Its row arrives, but the command that shows it does not.
     state.borrow_mut().fail_lighting = Some((2, 1));
-    assert!(player.frame().is_err());
+    player.frame()?;
     // The device still holds that row when the old picture comes back.
     player.program = first;
     let before = state.borrow().writes.len();
@@ -1013,7 +1023,7 @@ fn live_key_frames_yield_on_disconnect_opt_out_or_another_controller() -> Result
         for reason in ["disconnect", "opt-out", "controller"] {
             let (mut player, state) = keyboard_player(pid, rows, cols, key)?;
             player.frame()?;
-            player.verified -= Duration::from_secs(2);
+            player.verified -= Duration::from_secs(11);
             let original = state.borrow().writes.clone();
             let mut bank = Bank::default();
             bank.0.insert(Output::Product(pid), player);
@@ -1599,6 +1609,8 @@ fn huntsman_studio_uses_the_connected_edition_only_for_identical_led_maps() -> R
             saved: original[&5],
             last: original[&5],
             pending: None,
+            foreign: false,
+            lost: false,
         };
         let mut zones = BTreeMap::from([(5, zone)]);
         let error = stream
@@ -1756,6 +1768,8 @@ fn invalid_mode_and_stale_slot_or_identity_block_live_writes() -> Result<()> {
         saved: frames[&5],
         last: frames[&5],
         pending: None,
+        foreign: false,
+        lost: false,
     };
     // Even a valid short reply cannot replace the long reply captured
     // above. A fresh lighting session has to observe the same shape twice.
@@ -2048,7 +2062,7 @@ fn a_lost_reply_is_no_takeover() -> Result<()> {
     for (lost, taken) in [(true, false), (true, true), (false, false)] {
         let (mut player, state) = whole_device(0x026c, true, Kind::Wave)?;
         player.frame()?;
-        player.verified -= Duration::from_secs(1);
+        player.verified -= Duration::from_secs(11);
         if lost {
             state.borrow_mut().fail_lighting = Some((0x80, 1));
         } else {
@@ -2076,7 +2090,7 @@ fn asleep(pid: u16, wave: bool, dozes: bool) -> Result<(Bank, Rc<RefCell<State>>
     player.frame()?;
     if dozes {
         // It answers until the layout is read again.
-        player.verified -= Duration::from_secs(1);
+        player.verified -= Duration::from_secs(11);
         state.borrow_mut().fail_lighting = Some((0x80, 1));
         state.borrow_mut().dozes = true;
     } else {
@@ -2084,7 +2098,12 @@ fn asleep(pid: u16, wave: bool, dozes: bool) -> Result<(Bank, Rc<RefCell<State>>
     }
     let mut bank = Bank::default();
     bank.0.insert(target(pid), player);
-    assert!(bank.tick().is_err());
+    // A mouse with smooth frames may miss a few of them first.
+    let start = Instant::now();
+    while bank.tick().is_ok() {
+        assert!(start.elapsed() < Duration::from_secs(60));
+        std::thread::sleep(Duration::from_millis(2));
+    }
     assert!(state.borrow().asleep);
     assert!(bank.tokens().next().is_none() && bank.owes_lighting());
     assert_eq!(bank.take_lost(), [target(pid)].into());
@@ -2365,7 +2384,7 @@ fn staged_keyboards_run_the_full_checks_once_a_second() -> Result<()> {
         assert_eq!(writes.len(), 7, "{pid:04X}");
         assert!(writes[..6].iter().all(|w| w[1] == 3));
         assert_eq!(writes[6], [15, 2, 0, 0, 8, 0, 0, 0]);
-        player.verified -= Duration::from_secs(1);
+        player.verified -= Duration::from_secs(11);
         let (result, writes) = next(&mut player);
         assert!(result.is_err() && writes.is_empty());
         // Another controller is noticed before the very next picture.

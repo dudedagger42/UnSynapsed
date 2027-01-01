@@ -7,7 +7,18 @@ pub(crate) mod macos;
 use crate::model::*;
 use anyhow::{Context, Result, bail, ensure};
 use std::{thread, time::Duration};
-pub trait Transport {
+/// Lighting plays on threads of its own, so every real transport must be able
+/// to move to one. Simulated transports and macOS devices stay where they are.
+#[cfg(not(any(test, feature = "test-support", target_os = "macos")))]
+pub trait Movable: Send {}
+#[cfg(not(any(test, feature = "test-support", target_os = "macos")))]
+impl<T: Send> Movable for T {}
+#[cfg(any(test, feature = "test-support", target_os = "macos"))]
+pub trait Movable {}
+#[cfg(any(test, feature = "test-support", target_os = "macos"))]
+impl<T> Movable for T {}
+
+pub trait Transport: Movable {
     fn mixer_effect(
         &mut self,
         _: crate::catalog::mixer::Effect,
@@ -220,9 +231,22 @@ impl Pace {
         }
     }
 }
+/// The arguments of one row for all regions, and their length.
+fn rgb_row(row: u8, rgb: &[u8]) -> Result<([u8; 80], usize)> {
+    ensure!(
+        row < 16 && (3..=75).contains(&rgb.len()) && rgb.len().is_multiple_of(3),
+        "Invalid RGB row"
+    );
+    let mut data = [0; 80];
+    let len = 5 + rgb.len();
+    data[2] = row;
+    data[4] = (rgb.len() / 3 - 1) as u8;
+    data[5..len].copy_from_slice(rgb);
+    Ok((data, len))
+}
 /// A lighting report that did not reach the device or was refused.
 #[derive(Debug)]
-pub(crate) struct Undelivered(String);
+pub(crate) struct Undelivered(pub(crate) String);
 impl std::fmt::Display for Undelivered {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.0)
@@ -402,6 +426,7 @@ impl Link {
     pub(crate) fn freyja_pulse(&mut self, zone: crate::catalog::freyja::Zone) -> Result<()> {
         let tx = crate::catalog::freyja::transaction(self.pid)?;
         let frame = zone.frame(self.pid)?;
+        crate::catalog::scenes::claim(self)?;
         self.io
             .send(&packet(tx, 0x16, 0x0e, frame.len() as u8, &frame)?)?;
         thread::sleep(Duration::from_millis(1));
@@ -411,15 +436,8 @@ impl Link {
     /// One complete RGB row, volatile profile and all regions only. Razer
     /// does not read an acknowledgement between these reports.
     pub(crate) fn lighting_row(&mut self, tx: u8, row: u8, rgb: &[u8]) -> Result<()> {
-        ensure!(
-            row < 16 && (3..=75).contains(&rgb.len()) && rgb.len().is_multiple_of(3),
-            "Invalid RGB row"
-        );
-        let mut data = [0; 80];
-        let len = 5 + rgb.len();
-        data[2] = row;
-        data[4] = (rgb.len() / 3 - 1) as u8;
-        data[5..len].copy_from_slice(rgb);
+        let (data, len) = rgb_row(row, rgb)?;
+        crate::catalog::scenes::claim(self)?;
         #[cfg(any(windows, test))]
         let _gate = hybrid_report_gate(self.pid)
             .map(|gate| {
@@ -431,6 +449,12 @@ impl Link {
         self.io.send(&packet(tx, 15, 3, len as u8, &data[..len])?)?;
         thread::sleep(Duration::from_millis(1));
         Ok(())
+    }
+    /// The same row on models that are confirmed to show one frame after
+    /// another. Its reply tells a refused row from one that was shown.
+    pub(crate) fn lighting_row_read(&mut self, tx: u8, row: u8, rgb: &[u8]) -> Result<()> {
+        let (data, len) = rgb_row(row, rgb)?;
+        self.lighting_report(tx, (15, 3), len as u8, &data[..len], Pace::Row)
     }
     /// Send one volatile lighting report and look for its reply. Never send
     /// it again. A refusal and a transport error are [`Undelivered`]. Some
@@ -444,12 +468,17 @@ impl Link {
         pace: Pace,
     ) -> Result<()> {
         let cmd = packet(tx, class, op, len, args)?;
+        crate::catalog::scenes::claim(self)?;
         crate::catalog::scenes::require_device_management(self.pid)?;
         self.io
             .send(&cmd)
             .map_err(|e| Undelivered(format!("{e:#}")))?;
         // Rows echo their number. A different one answers an older row.
-        let row = ((class, op) == (3, 11)).then_some(1);
+        let row = match (class, op) {
+            (3, 11) => Some(1),
+            (15, 3) => Some(2),
+            _ => None,
+        };
         for wait in pace.waits() {
             thread::sleep(Duration::from_millis(wait));
             let b = self.io.recv().map_err(|e| Undelivered(format!("{e:#}")))?;
@@ -483,8 +512,12 @@ impl Link {
     /// Select custom mode again after the rows of a changed frame. Like the
     /// rows, this is sent once and nobody waits for an acknowledgement.
     pub(crate) fn show_lighting_rows(&mut self, tx: u8, length: u8) -> Result<()> {
+        crate::catalog::scenes::claim(self)?;
         crate::catalog::scenes::require_device_management(self.pid)?;
-        self.io.send(&packet(tx, 15, 2, length, &[0, 0, 8])?)?;
+        let cmd = packet(tx, 15, 2, length, &[0, 0, 8])?;
+        self.io
+            .send(&cmd)
+            .map_err(|e| Undelivered(format!("{e:#}")))?;
         thread::sleep(Duration::from_millis(5));
         Ok(())
     }
@@ -514,6 +547,7 @@ impl Link {
         written: Option<&std::cell::Cell<bool>>,
     ) -> Result<Vec<u8>> {
         let cmd = packet(tx, class, op, len, args)?;
+        crate::catalog::scenes::claim(self)?;
         #[cfg(any(windows, test))]
         let mut cmd = cmd;
         #[cfg(any(windows, test))]
