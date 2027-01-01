@@ -231,6 +231,19 @@ impl Pace {
         }
     }
 }
+/// The arguments of one row for all regions, and their length.
+fn rgb_row(row: u8, rgb: &[u8]) -> Result<([u8; 80], usize)> {
+    ensure!(
+        row < 16 && (3..=75).contains(&rgb.len()) && rgb.len().is_multiple_of(3),
+        "Invalid RGB row"
+    );
+    let mut data = [0; 80];
+    let len = 5 + rgb.len();
+    data[2] = row;
+    data[4] = (rgb.len() / 3 - 1) as u8;
+    data[5..len].copy_from_slice(rgb);
+    Ok((data, len))
+}
 /// A lighting report that did not reach the device or was refused.
 #[derive(Debug)]
 pub(crate) struct Undelivered(String);
@@ -423,15 +436,7 @@ impl Link {
     /// One complete RGB row, volatile profile and all regions only. Razer
     /// does not read an acknowledgement between these reports.
     pub(crate) fn lighting_row(&mut self, tx: u8, row: u8, rgb: &[u8]) -> Result<()> {
-        ensure!(
-            row < 16 && (3..=75).contains(&rgb.len()) && rgb.len().is_multiple_of(3),
-            "Invalid RGB row"
-        );
-        let mut data = [0; 80];
-        let len = 5 + rgb.len();
-        data[2] = row;
-        data[4] = (rgb.len() / 3 - 1) as u8;
-        data[5..len].copy_from_slice(rgb);
+        let (data, len) = rgb_row(row, rgb)?;
         crate::catalog::scenes::claim(self)?;
         #[cfg(any(windows, test))]
         let _gate = hybrid_report_gate(self.pid)
@@ -444,6 +449,12 @@ impl Link {
         self.io.send(&packet(tx, 15, 3, len as u8, &data[..len])?)?;
         thread::sleep(Duration::from_millis(1));
         Ok(())
+    }
+    /// The same row on models that are confirmed to show one frame after
+    /// another. Its reply tells a refused row from one that was shown.
+    pub(crate) fn lighting_row_read(&mut self, tx: u8, row: u8, rgb: &[u8]) -> Result<()> {
+        let (data, len) = rgb_row(row, rgb)?;
+        self.lighting_report(tx, (15, 3), len as u8, &data[..len], Pace::Row)
     }
     /// Send one volatile lighting report and look for its reply. Never send
     /// it again. A refusal and a transport error are [`Undelivered`]. Some
@@ -463,7 +474,11 @@ impl Link {
             .send(&cmd)
             .map_err(|e| Undelivered(format!("{e:#}")))?;
         // Rows echo their number. A different one answers an older row.
-        let row = ((class, op) == (3, 11)).then_some(1);
+        let row = match (class, op) {
+            (3, 11) => Some(1),
+            (15, 3) => Some(2),
+            _ => None,
+        };
         for wait in pace.waits() {
             thread::sleep(Duration::from_millis(wait));
             let b = self.io.recv().map_err(|e| Undelivered(format!("{e:#}")))?;
@@ -499,7 +514,10 @@ impl Link {
     pub(crate) fn show_lighting_rows(&mut self, tx: u8, length: u8) -> Result<()> {
         crate::catalog::scenes::claim(self)?;
         crate::catalog::scenes::require_device_management(self.pid)?;
-        self.io.send(&packet(tx, 15, 2, length, &[0, 0, 8])?)?;
+        let cmd = packet(tx, 15, 2, length, &[0, 0, 8])?;
+        self.io
+            .send(&cmd)
+            .map_err(|e| Undelivered(format!("{e:#}")))?;
         thread::sleep(Duration::from_millis(5));
         Ok(())
     }

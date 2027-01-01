@@ -130,6 +130,7 @@ impl Transport for Device {
             }
             (0, 0x86) => vec![s.edition, s.variant, 0],
             (15, 0x80) => s.regions.clone(),
+            (15, 3) => b[8..8 + usize::from(b[5])].to_vec(),
             (15, 2) if s.wave && b[9] == 0 => b[8..8 + usize::from(b[5])].to_vec(),
             (15, 0x81) if s.wave => vec![zone, 0, 1, 2, 3, 5, 8],
             (15, 0x82)
@@ -717,7 +718,7 @@ fn an_interrupted_picture_is_sent_again_in_full() -> Result<()> {
     t.layers[0].stops.insert(0, [1, 2, 3]);
     // Its row arrives, but the command that shows it does not.
     state.borrow_mut().fail_lighting = Some((2, 1));
-    assert!(player.frame().is_err());
+    player.frame()?;
     // The device still holds that row when the old picture comes back.
     player.program = first;
     let before = state.borrow().writes.len();
@@ -2084,7 +2085,12 @@ fn asleep(pid: u16, wave: bool, dozes: bool) -> Result<(Bank, Rc<RefCell<State>>
     }
     let mut bank = Bank::default();
     bank.0.insert(target(pid), player);
-    assert!(bank.tick().is_err());
+    // A mouse with smooth frames may miss a few of them first.
+    let start = Instant::now();
+    while bank.tick().is_ok() {
+        assert!(start.elapsed() < Duration::from_secs(60));
+        std::thread::sleep(Duration::from_millis(2));
+    }
     assert!(state.borrow().asleep);
     assert!(bank.tokens().next().is_none() && bank.owes_lighting());
     assert_eq!(bank.take_lost(), [target(pid)].into());

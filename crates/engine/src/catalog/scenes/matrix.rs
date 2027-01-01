@@ -3,6 +3,7 @@
 //! ownership of every region, and a validated device-specific layout.
 use super::*;
 use crate::catalog::legacy_matrix;
+use crate::link::Undelivered;
 use crate::studio::{
     Timeline,
     layout::{self, Cell, Layout},
@@ -404,6 +405,8 @@ fn show_report(l: &Link, tx: u8) -> Option<(u8, u8)> {
     }
 }
 
+/// How many frames in a row may get lost before the scene ends.
+const FAILURES: u8 = 15;
 pub(super) struct Stream {
     tx: u8,
     coverage: Coverage,
@@ -418,6 +421,8 @@ pub(super) struct Stream {
     refresh: Option<Instant>,
     /// Which zone to look at before the next repeated custom mode.
     turn: usize,
+    /// Frames that failed in a row. `None` until the first one was shown.
+    failed: Option<u8>,
     #[cfg(windows)]
     fast: Option<port::Animation>,
 }
@@ -499,6 +504,7 @@ impl Stream {
             last: Vec::new(),
             refresh: None,
             turn: 0,
+            failed: None,
             #[cfg(windows)]
             fast: None,
         })
@@ -858,9 +864,46 @@ impl Stream {
             }
             return Ok(());
         }
+        let resend = if latch.is_some() { entering } else { refresh };
+        match self.send(l, key, zones, &image, resend) {
+            Ok(changed) => {
+                if changed || self.failed.is_none() {
+                    self.failed = Some(0);
+                }
+            }
+            // A short gap in the connection costs single frames, not the
+            // scene. `last` is empty now, so the next one is sent completely.
+            Err(e) if latch.is_some() && e.is::<Undelivered>() => {
+                let failed = self.failed.as_mut();
+                return match failed.filter(|n| **n + 1 < FAILURES) {
+                    Some(n) => {
+                        *n += 1;
+                        Ok(())
+                    }
+                    None => Err(e.context("The device no longer takes lighting frames")),
+                };
+            }
+            Err(e) => return Err(e),
+        }
+        self.last = image;
+        if refresh {
+            self.refresh = Some(Instant::now())
+        }
+        Ok(())
+    }
+    /// Send the rows that differ from what the device shows, and show them.
+    /// Returns whether there were any.
+    fn send(
+        &mut self,
+        l: &mut Link,
+        key: &Profile,
+        zones: &BTreeMap<u8, Zone>,
+        image: &[u8],
+        resend: bool,
+    ) -> Result<bool> {
+        let latch = show_report(l, self.tx);
         let stride = self.layout.cols as usize * 3;
         let mut guard = Instant::now();
-        let resend = if latch.is_some() { entering } else { refresh };
         let mut changed = false;
         // After an interrupted picture, the next one starts over.
         let last = std::mem::take(&mut self.last);
@@ -877,7 +920,11 @@ impl Stream {
                 key.check(l, false)?;
                 guard = Instant::now();
             }
-            let result = l.lighting_row(self.tx, i as u8, row);
+            let result = if latch.is_some() {
+                l.lighting_row_read(self.tx, i as u8, row)
+            } else {
+                l.lighting_row(self.tx, i as u8, row)
+            };
             if frame_debug(l.pid)
                 && let Err(e) = &result
             {
@@ -903,11 +950,7 @@ impl Stream {
             self.turn = self.turn.wrapping_add(1);
             l.show_lighting_rows(tx, length)?;
         }
-        self.last = image;
-        if refresh {
-            self.refresh = Some(Instant::now())
-        }
-        Ok(())
+        Ok(changed)
     }
 }
 
@@ -989,6 +1032,60 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn smooth_models_skip_lost_frames_but_not_another_controller() -> Result<()> {
+        for (pid, rows, cols, address, lost) in [
+            (0x02d5, 6, 22, 0x62, 3),
+            (0x02d7, 6, 22, 0x62, 3),
+            (0x0226, 12, 23, 0x62, 3),
+            (0x00ab, 0, 0, 0, 0),
+        ] {
+            let start = || super::super::mode_tests::keyboard_player(pid, rows, cols, address);
+            let edit = |player: &mut Player, rgb| {
+                let Program::Layers(t) = &mut player.program else {
+                    unreachable!()
+                };
+                t.layers[0].stops.insert(0, rgb);
+            };
+            // Without a first frame the scene never started.
+            let (mut player, state) = start()?;
+            state.borrow_mut().drop_row = Some(0);
+            assert!(player.frame().is_err(), "{pid:04X}");
+
+            let (mut player, state) = start()?;
+            player.frame()?;
+            for color in [[1, 2, 3], [4, 5, 6]] {
+                edit(&mut player, color);
+                state.borrow_mut().drop_row = Some(lost);
+                for _ in 1..FAILURES {
+                    player.frame()?;
+                }
+                // One that arrives starts the count again.
+                state.borrow_mut().drop_row = None;
+                let before = state.borrow().writes.len();
+                player.frame()?;
+                let all = if pid == 0x00ab { 1 } else { rows.min(9) };
+                assert_eq!(state.borrow().writes.len(), before + usize::from(all) + 1);
+            }
+            edit(&mut player, [7, 8, 9]);
+            state.borrow_mut().drop_row = Some(lost);
+            for _ in 1..FAILURES {
+                player.frame()?;
+            }
+            let error = player.frame().unwrap_err();
+            assert!(!crate::live_effects::displaced(&error), "{error:#}");
+
+            // Somebody else's lighting ends the scene at once.
+            let (mut player, state) = start()?;
+            player.frame()?;
+            edit(&mut player, [1, 2, 3]);
+            let zone = if pid == 0x00ab { 1 } else { 5 };
+            state.borrow_mut().custom_echo = Some(vec![0, zone, 1, 0, 0, 1, 10, 11, 12]);
+            let error = player.frame().unwrap_err();
+            assert!(crate::live_effects::displaced(&error), "{error:#}");
+        }
+        Ok(())
+    }
     #[test]
     fn blackwidow_v4_tkl_restores_its_effect_after_repeated_frames() -> Result<()> {
         let (mut player, state) = super::super::mode_tests::keyboard_player(0x02d7, 6, 22, 0x62)?;
