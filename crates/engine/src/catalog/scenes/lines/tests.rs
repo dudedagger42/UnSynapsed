@@ -334,12 +334,12 @@ fn only_smooth_models_get_fast_frames_and_the_others_keep_their_pace() -> Result
 }
 
 /// Reading the layout takes as long as the pause between two full checks.
-struct Slow(Box<dyn Transport>, std::rc::Rc<std::cell::Cell<usize>>);
+struct Slow(Box<dyn Transport>, std::rc::Rc<std::cell::Cell<Instant>>);
 impl Transport for Slow {
     fn send(&mut self, b: &[u8; 90]) -> Result<()> {
         if b[6..8] == [15, 0x80] {
-            self.1.set(self.1.get() + 1);
             thread::sleep(Duration::from_millis(1200));
+            self.1.set(Instant::now());
         }
         self.0.send(b)
     }
@@ -350,16 +350,24 @@ impl Transport for Slow {
 #[test]
 fn a_slow_full_check_does_not_turn_every_frame_into_one() -> Result<()> {
     let (mut player, _) = super::mode_tests::keyboard_player(0x0298, 6, 17, 0x61)?;
-    let reads = std::rc::Rc::new(std::cell::Cell::new(0));
+    let start = Instant::now();
+    let read = std::rc::Rc::new(std::cell::Cell::new(start));
     let io = std::mem::replace(
         &mut player.link.io,
         Box::new(Io(0, Arc::default(), [0; 90])),
     );
-    player.link.io = Box::new(Slow(io, reads.clone()));
+    player.link.io = Box::new(Slow(io, read.clone()));
     player.verified -= FULL_CHECK;
-    for _ in 0..4 {
+    player.frame()?;
+    // The pause counts from the end of the check, not from its start.
+    assert!(read.get() > start);
+    assert!(player.verified >= read.get());
+    assert!(player.stream.as_ref().unwrap().refresh.unwrap() >= read.get());
+    let (first, before) = (player.verified, read.get());
+    for _ in 0..3 {
         player.frame()?;
     }
-    assert_eq!(reads.get(), 1);
+    // Only a machine that stalls here may reach the next check.
+    assert!(read.get() == before || first.elapsed() >= FULL_CHECK);
     Ok(())
 }

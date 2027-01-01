@@ -428,7 +428,7 @@ pub(super) struct Stream {
     /// One color per zone, as without live frames.
     by_zone: bool,
     last: Vec<u8>,
-    refresh: Option<Instant>,
+    pub(super) refresh: Option<Instant>,
     /// Which zone to look at before the next repeated custom mode.
     turn: usize,
     looked: Option<Instant>,
@@ -659,6 +659,12 @@ impl Stream {
     /// Does this connection show each changed picture with an own command?
     pub(super) fn smooth(&self, l: &Link) -> bool {
         show_report(l, self.tx).is_some()
+    }
+    /// Look at the first zone before the next changed picture.
+    #[cfg(test)]
+    fn look_again(&mut self) {
+        self.looked = None;
+        self.turn = 0;
     }
     pub(super) fn check_read(&mut self) {
         self.unchecked = 0;
@@ -1023,7 +1029,7 @@ mod tests {
         }
         // Another controller changed the zone since the last full check.
         state.borrow_mut().custom_echo = Some(vec![0, 5, 1, 0, 0, 1, 10, 11, 12]);
-        player.stream.as_mut().unwrap().looked = None;
+        player.stream.as_mut().unwrap().look_again();
         let before = state.borrow().writes.len();
         edit(&mut player, [4, 5, 6]);
         assert!(player.frame().is_err());
@@ -1111,7 +1117,7 @@ mod tests {
             edit(&mut player, [1, 2, 3]);
             let zone = if pid == 0x00ab { 1 } else { 5 };
             state.borrow_mut().custom_echo = Some(vec![0, zone, 1, 0, 0, 1, 10, 11, 12]);
-            player.stream.as_mut().unwrap().looked = None;
+            player.stream.as_mut().unwrap().look_again();
             let error = player.frame().unwrap_err();
             assert!(crate::live_effects::displaced(&error), "{error:#}");
         }
@@ -1152,7 +1158,7 @@ mod tests {
                 assert_eq!(state.borrow().writes.len(), before + 2, "{pid:04X}");
                 assert!(state.borrow().reads.is_empty(), "{pid:04X}");
             }
-            player.stream.as_mut().unwrap().looked = None;
+            player.stream.as_mut().unwrap().look_again();
             edit(&mut player, [20, 2, 3]);
             player.frame()?;
             assert_eq!(state.borrow().reads, [(15, 0x82)], "{pid:04X}");
@@ -1164,7 +1170,7 @@ mod tests {
             };
             for ends in [false, true] {
                 rest(&mut player);
-                player.stream.as_mut().unwrap().looked = None;
+                player.stream.as_mut().unwrap().look_again();
                 edit(&mut player, [30, 2, u8::from(ends)]);
                 state.borrow_mut().deaf = Some((15, 0x82));
                 let before = shown();
@@ -1279,7 +1285,7 @@ mod tests {
             // Another controller changed the lighting since the last check.
             let zone = if pid == 0x00ab { 1 } else { 5 };
             state.borrow_mut().custom_echo = Some(vec![0, zone, 1, 0, 0, 1, 10, 11, 12]);
-            player.stream.as_mut().unwrap().looked = None;
+            player.stream.as_mut().unwrap().look_again();
             let before = state.borrow().writes.len();
             edit(&mut player, [4, 5, 6]);
             assert!(player.frame().is_err());
