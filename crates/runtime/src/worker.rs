@@ -2308,6 +2308,12 @@ struct Session {
     held_map: Option<keymaps::Temporary>,
     #[cfg(windows)]
     owners: crate::catalog::dynamic_lighting::Owners,
+    /// Devices that belonged to this app and then stopped answering.
+    #[cfg(windows)]
+    silent_owners: std::collections::BTreeSet<u16>,
+    /// Scans in a row that left an owner open.
+    #[cfg(windows)]
+    unverified_scans: u32,
     browser: Option<crate::wheel::Browser>,
     // The UI can revoke this permission mid-frame. The worker only
     // installs a fresh one after processing the queued enable message.
@@ -2717,8 +2723,14 @@ impl Session {
         if self.raptors.lost_stand() {
             return true;
         }
+        #[cfg(windows)]
+        let pause = self.owner_pause().unwrap_or(INVENTORY_INTERVAL);
+        #[cfg(not(windows))]
+        let pause = INVENTORY_INTERVAL;
         self.usb != usb
-            || self.last_scan.is_none_or(|t| t.elapsed() >= INVENTORY_INTERVAL)
+            || self
+                .last_scan
+                .is_none_or(|t| t.elapsed() >= pause.min(INVENTORY_INTERVAL))
             // An asleep mouse may wake behind a receiver without a USB event.
             || (self.link.is_none() && ROUTES.iter().any(|r| usb.contains(&r.pid)))
     }
@@ -2798,7 +2810,7 @@ impl Session {
         self.extra.forget_removed(&retained);
         // Do not restore a prior frame over another lighting controller.
         #[cfg(windows)]
-        let light_ids = self.scan_lighting_owners(&usb, &retained);
+        let light_ids = self.scan_playing_owners(&usb, &retained);
         #[cfg(not(windows))]
         let light_ids = &retained;
         if previous
