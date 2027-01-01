@@ -670,8 +670,8 @@ mod tests {
         frame(vec![]);
         for label in [
             crate::APP_NAME.to_owned(),
-            tr("MACRO").to_owned(),
-            trf!("Close {0}", tr("MACRO")),
+            tr("STUDIO").to_owned(),
+            trf!("Close {0}", tr("STUDIO")),
         ] {
             let key = |pressed| Event::Key {
                 key: Key::Tab,
