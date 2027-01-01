@@ -1355,6 +1355,94 @@ impl App {
         stop
     }
 
+    /// Connected devices that can play this now.
+    fn playable_outputs(&self, program: &Program) -> Vec<Output> {
+        self.scene_outputs()
+            .into_iter()
+            .filter(|&t| {
+                self.can_play_target(t)
+                    && self.scene_route(t).is_some()
+                    && self.scene_supported(program, t)
+            })
+            .collect()
+    }
+
+    /// Eligible devices and anything still playing, which stays stoppable
+    /// even if the new draft is incompatible.
+    fn displayed_outputs(&self, targets: &[Output]) -> BTreeSet<Output> {
+        let running = self.studio.current.values();
+        targets
+            .iter()
+            .copied()
+            .chain(running.flat_map(|run| run.targets.keys().copied()))
+            .collect()
+    }
+    /// The displayed list can include devices we can only stop. Bind a
+    /// press to the eligible set as well as the visible connections.
+    fn play_scope(
+        &self,
+        name: &str,
+        targets: &[Output],
+        displayed: &BTreeSet<Output>,
+        buttons: &buttons::Plan,
+    ) -> Id {
+        self.scene_command_scope(displayed.iter().copied())
+            .with((name, targets, buttons))
+    }
+
+    /// The Studio's Apply button. A press is bound to the devices that were
+    /// shown, so a device replaced in between never gets the lighting.
+    pub(super) fn studio_apply(
+        &self,
+        ctx: &Context,
+        name: &str,
+        program: Option<&Program>,
+    ) -> ApplyButton {
+        let targets = program.map_or_else(Vec::new, |p| self.playable_outputs(p));
+        let buttons = program.map_or_else(Default::default, |p| {
+            buttons::Plan::resolve(self, p, &targets)
+        });
+        let displayed = self.displayed_outputs(&targets);
+        let scope = self.play_scope(name, &targets, &displayed, &buttons);
+        // Linked keys and mouse buttons keep their confirmation under Devices.
+        let approved = program.is_some_and(|p| self.buttons_approved(ctx, scope, p));
+        let confirmed = targets.iter().all(|&t| buttons.enabled(t, approved));
+        let blocked = if self.hardware.lighting_disabled {
+            Some(
+                "Scenes are saved locally. Enable Manage device lighting in Settings to play them on devices.",
+            )
+        } else if program.is_some() && targets.is_empty() {
+            Some("No compatible lighting zones")
+        } else if !confirmed {
+            Some(crate::studio::trigger::INPUT_REVIEW)
+        } else {
+            None
+        };
+        ApplyButton {
+            scope: scope.with("studio-apply"),
+            ready: self.scene_ready() && !targets.is_empty() && confirmed,
+            blocked,
+            targets,
+            buttons,
+            approved,
+        }
+    }
+    pub(super) fn apply_studio(
+        &mut self,
+        ctx: &Context,
+        name: &str,
+        program: &Program,
+        apply: ApplyButton,
+    ) {
+        let ApplyButton {
+            targets,
+            buttons,
+            approved,
+            ..
+        } = apply;
+        buttons.start(self, ctx, name, program, targets, approved);
+    }
+
     pub(super) fn scene_play_controls(
         &mut self,
         ui: &mut Ui,
@@ -1371,37 +1459,15 @@ impl App {
             );
             return;
         }
-        let targets: Vec<_> = self
-            .scene_outputs()
-            .into_iter()
-            .filter(|&t| {
-                self.can_play_target(t)
-                    && self.scene_route(t).is_some()
-                    && self.scene_supported(program, t)
-            })
-            .collect();
-        // Live targets remain stoppable even if the new draft is incompatible.
-        let displayed: BTreeSet<_> = targets
-            .iter()
-            .copied()
-            .chain(
-                self.studio
-                    .current
-                    .values()
-                    .flat_map(|run| run.targets.keys().copied()),
-            )
-            .collect();
+        let targets = self.playable_outputs(program);
+        let displayed = self.displayed_outputs(&targets);
         let mut launch = None;
         let mut stop = None;
         let ready = self.scene_ready();
         let buttons = buttons::Plan::resolve(self, program, &targets);
         let mut approved = false;
         let mut save_first = None;
-        // The displayed list can include devices we can only stop. Bind a
-        // press to the eligible set as well as the visible connections.
-        let scope = self
-            .scene_command_scope(displayed.iter().copied())
-            .with((name, &targets, &buttons));
+        let scope = self.play_scope(name, &targets, &displayed, &buttons);
         compact_card(ui, |ui| {
             approved = buttons.confirm(self, ui, scope, program);
             let all_ready = ready && targets.iter().all(|&t| buttons.enabled(t, approved));
@@ -1559,6 +1625,28 @@ impl App {
         {
             buttons.start(self, ui.ctx(), name, program, targets, approved);
         }
+    }
+}
+
+/// What one press of Apply would play, resolved before it's drawn.
+pub(super) struct ApplyButton {
+    scope: Id,
+    ready: bool,
+    blocked: Option<&'static str>,
+    targets: Vec<Output>,
+    buttons: buttons::Plan,
+    approved: bool,
+}
+impl ApplyButton {
+    pub(super) fn show(&self, ui: &mut Ui) -> bool {
+        ui.push_id(self.scope, |ui| {
+            let button = ui.scope(|ui| primary(ui, tr("Apply"), self.ready));
+            if let Some(reason) = self.blocked {
+                button.response.on_hover_text(tr(reason));
+            }
+            button.inner
+        })
+        .inner
     }
 }
 
