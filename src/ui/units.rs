@@ -271,6 +271,7 @@ impl App {
         std::mem::swap(&mut self.temperatures, &mut other.temperatures);
         std::mem::swap(&mut self.updates, &mut other.updates);
         std::mem::swap(&mut self.desk.tabs, &mut other.desk.tabs);
+        std::mem::swap(&mut self.desk.places, &mut other.desk.places);
     }
 }
 
@@ -928,7 +929,7 @@ impl eframe::App for Window {
         } else {
             None
         };
-        let (next, lighting, tabs, order, language, request) = self.foreground(|a| {
+        let (next, lighting, tabs, order, places, language, request) = self.foreground(|a| {
             if let Some(rules) = rules {
                 a.game_lights.rules = rules;
             }
@@ -949,6 +950,7 @@ impl eframe::App for Window {
                 a.devices.lighting_request.take(),
                 a.desk.tabs.take_changes(),
                 a.desk.tabs.take_order(),
+                a.desk.places.take_changes(),
                 a.devices.language_request.take(),
                 a.devices.window_request.take(),
             )
@@ -998,6 +1000,14 @@ impl eframe::App for Window {
             if !self.primary.run(|| self.main.save_tab_order(order)) && self.active.is_some() {
                 self.foreground(|app| {
                     app.info("Could not save the tab order for the next launch.")
+                });
+            }
+            root.ctx().request_repaint();
+        }
+        if let Some(desk) = places {
+            if !self.primary.run(|| self.main.save_desk(desk)) && self.active.is_some() {
+                self.foreground(|app| {
+                    app.info("Could not save the desk layout for the next launch.")
                 });
             }
             root.ctx().request_repaint();

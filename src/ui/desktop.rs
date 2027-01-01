@@ -16,6 +16,7 @@ mod tabs;
 #[derive(Default)]
 pub(super) struct Desktop {
     pub(super) tabs: tabs::Visibility,
+    pub(super) places: preferences::Places,
     // Offered in the header only during the first launch. Settings keeps
     // the permanent selector.
     language_prompt: bool,

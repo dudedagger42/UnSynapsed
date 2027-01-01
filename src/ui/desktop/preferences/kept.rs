@@ -35,6 +35,7 @@ const WHOLE: &[&str] = &[
     "calibrations",
     "game_lighting_rules",
     "system_audio",
+    "desk",
 ];
 
 /// Where a kept item goes once something newer is saved in its place. No

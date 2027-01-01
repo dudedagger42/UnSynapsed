@@ -468,7 +468,7 @@ impl Editor {
         self.selected = at;
     }
     fn place_on_selection(&mut self, kind: Kind, at: usize, folder: Option<Folder>) {
-        let cover = self.canvas.picks.as_ref().map(|p| p.cover().clone());
+        let cover = self.canvas.cover().cloned();
         self.place(kind, at, folder, cover.as_ref());
     }
     fn act(&mut self, item: Entry, action: Action) {
@@ -804,11 +804,7 @@ impl Editor {
             // A new effect lands on the selected lights.
             let current = &self.draft.layers[self.selected];
             let folder = current.folder.clone();
-            let cover = match &self.canvas.picks {
-                Some(picks) => picks.cover(),
-                None => current,
-            }
-            .clone();
+            let cover = self.canvas.cover().unwrap_or(current).clone();
             self.place(kind, self.selected, folder, Some(&cover));
         }
     }

@@ -114,6 +114,25 @@ fn scenes_for_lights_this_version_lacks_wait_without_taking_the_rest_down() -> R
 }
 
 #[test]
+fn a_desk_this_version_cannot_read_waits_without_taking_the_rest_down() -> Result<()> {
+    let mut file = saved();
+    assert_eq!(decode(&file)?.desk.len(), 1);
+    for desk in [
+        json!({"Mouse": [9000, 0]}),
+        json!({"Mouse": [1, 2], "Something else": [0, 0]}),
+    ] {
+        file["desk"] = desk.clone();
+        let mut prefs = decode(&file)?;
+        assert!(prefs.desk.is_empty() && prefs.timelines.contains_key("Mouse"));
+        assert_eq!(prefs.file()?["desk"], desk);
+        // Arranging again replaces it.
+        prefs.desk.insert(Output::Mouse, [5, 6]);
+        assert_eq!(prefs.file()?["desk"], json!({"Mouse": [5, 6]}));
+    }
+    Ok(())
+}
+
+#[test]
 fn scenes_for_single_keys_of_the_2023_blade_16_play_again() -> Result<()> {
     let mut file = saved();
     let keys = layer(

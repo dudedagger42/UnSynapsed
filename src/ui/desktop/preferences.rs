@@ -13,6 +13,8 @@ use serde::{Deserialize, Serialize};
 #[cfg(any(not(windows), test))]
 use std::fs;
 use std::{collections::BTreeMap, io, path::Path};
+pub(in crate::ui) use timeline::desk::Places;
+use timeline::desk::{self, Desk};
 
 // The first nine entries also define the default keyboard shortcuts.
 const DESTINATIONS: &[(Screen, &str)] = &[
@@ -129,6 +131,9 @@ struct Preferences {
     closed_tabs: std::collections::BTreeSet<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     tab_order: Vec<String>,
+    /// Where the devices stand in the Studio. One desk serves every effect.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    desk: Desk,
     #[serde(skip_serializing_if = "macros::RecordSettings::is_default")]
     record: macros::RecordSettings,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -241,6 +246,7 @@ impl Default for Preferences {
             system_audio: None,
             closed_tabs: Default::default(),
             tab_order: Vec::new(),
+            desk: Default::default(),
             record: Default::default(),
             tutorials: Vec::new(),
             start_in_tray: false,
@@ -417,6 +423,7 @@ impl Preferences {
             value.color_swatches.len() <= timeline::MAX_SWATCHES,
             "Too many color swatches"
         );
+        ensure!(desk::valid(&value.desk), "Invalid desk layout");
         Ok(value)
     }
     fn save(&self, path: &Path, previous: &Self) -> Result<()> {
@@ -830,6 +837,7 @@ impl App {
                     self.set_device_lighting(&data.lighting_excluded);
                     self.desk.tabs.closed.clone_from(&data.closed_tabs);
                     self.desk.tabs.order.clone_from(&data.tab_order);
+                    self.desk.places.desk.clone_from(&data.desk);
                 }
                 self.desk.hide_notices = data.hide_notices;
                 self.wifi.hue.presets = data.hue.clone();
@@ -919,6 +927,15 @@ impl App {
     pub(in crate::ui) fn save_tab_order(&mut self, order: Vec<String>) -> bool {
         let mut next = self.desk.prefs.data.clone();
         next.tab_order = order;
+        let previous = std::mem::take(&mut self.msg);
+        let saved = self.store_preferences(next);
+        self.msg = previous;
+        saved
+    }
+
+    pub(in crate::ui) fn save_desk(&mut self, desk: Desk) -> bool {
+        let mut next = self.desk.prefs.data.clone();
+        next.desk = desk;
         let previous = std::mem::take(&mut self.msg);
         let saved = self.store_preferences(next);
         self.msg = previous;
@@ -3625,6 +3642,8 @@ mod tests {
             std::collections::BTreeSet::from(["device-00c0", "module-10"].map(String::from))
         );
         assert_eq!(app.desk.tabs.order[..2], ["module-2", "module-12"]);
+        let desk = [(crate::studio::Output::Mouse, [12, -4])].into();
+        assert_eq!(app.desk.places.desk, desk);
         let mut order = app.desk.tabs.order.clone();
         order.swap(0, 1);
         assert!(app.save_tab_order(order.clone()));

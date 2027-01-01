@@ -126,15 +126,23 @@ fn field<T: eframe::egui::emath::Numeric>(
     .inner
 }
 
+impl Editor {
+    /// Set the part of the screen that each device shows with Ambient.
+    pub(in super::super) fn ambient_areas(&mut self, ui: &mut Ui, zones: &Zones, maps: &Maps) {
+        let original = self.now();
+        self.canvas.arrange(ui, &mut self.draft, zones, maps);
+        self.record_edit(original, ui.input(|i| i.pointer.primary_down()));
+    }
+}
 impl Canvas {
-    pub(super) fn arrange(&mut self, ui: &mut Ui, t: &mut Timeline, zones: &Zones, maps: &Maps) {
+    fn arrange(&mut self, ui: &mut Ui, t: &mut Timeline, zones: &Zones, maps: &Maps) {
         let mut origins = self.origins(t, zones);
         let Some(&first) = origins.keys().next() else {
             return;
         };
         let mut focus = self
             .placement
-            .or(self.current)
+            .or(self.focus)
             .filter(|id| origins.contains_key(id))
             .unwrap_or(first);
         ui.horizontal_wrapped(|ui| {
@@ -194,13 +202,12 @@ impl Canvas {
                 t.extents.remove(&focus);
             }
         });
-        ui.weak(tr("Drag devices to set the path of waves and ripples."));
         caption(
             ui,
             tr("Drag a device to move it. Drag its lower-right corner to resize its Ambient area."),
         );
         let width = ui.available_width().max(1.);
-        let height = self.display_height(ui);
+        let height = (width * 0.6).clamp(160., 420.);
         let (canvas, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
         let painter = ui.painter_at(canvas);
         painter.rect_filled(canvas, 8, FLOOR);
@@ -325,7 +332,6 @@ impl Canvas {
                 taken.push(bg);
             }
         }
-        self.drawn_preview_height = Some(height);
         self.placement = Some(next);
     }
 }

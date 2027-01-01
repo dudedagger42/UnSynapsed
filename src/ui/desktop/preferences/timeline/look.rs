@@ -2,7 +2,7 @@
 use super::*;
 use crate::ui::studio::{ApplyButton, DeviceState};
 
-const AMBER: Color32 = Color32::from_rgb(240, 180, 84);
+pub(super) const AMBER: Color32 = Color32::from_rgb(240, 180, 84);
 pub(super) const DESK: Color32 = Color32::from_gray(19);
 const SIDE: Color32 = Color32::from_gray(26);
 /// Space between the panels, wide enough to drag.
@@ -137,7 +137,7 @@ pub(super) struct Picked {
 pub(super) fn device_list(
     ui: &mut Ui,
     devices: &[(Output, DeviceState)],
-    chosen: Option<Output>,
+    chosen: &[Output],
 ) -> Picked {
     let mut out = Picked::default();
     section(ui, tr("DEVICES"));
@@ -156,7 +156,7 @@ pub(super) fn device_list(
         let size = vec2(ui.available_width(), if note.is_some() { 38. } else { 26. });
         let (r, hit) = ui.allocate_exact_size(size, Sense::click());
         let p = ui.painter();
-        let on = chosen == Some(*output);
+        let on = chosen.contains(output);
         let known = !matches!(
             state,
             DeviceState::Checking | DeviceState::Blocked(_) | DeviceState::Unusable(_)
@@ -228,7 +228,7 @@ impl Editor {
         ui: &mut Ui,
         p: &Preferences,
         mut power: Option<Power<'_>>,
-    ) -> (Asks, Timeline) {
+    ) -> (Asks, Edit) {
         // A tab/device change can interrupt a gesture while the Studio is
         // hidden. Commit that edit once, but never reorder on a later click.
         if !ui.input(|i| i.pointer.primary_down() || i.pointer.primary_released()) {
@@ -291,7 +291,7 @@ impl Editor {
             bottom = row.bottom() + GAP;
         }
         ui.advance_cursor_after_rect(all.with_max_y(bottom));
-        let original = original.unwrap_or_else(|| self.draft.clone());
+        let original = original.unwrap_or_else(|| self.now());
         (asks, original)
     }
     /// A moving canvas shows the same moment as the devices that play the
@@ -311,7 +311,7 @@ impl Editor {
             .collect();
         // The timeline has a single playhead. It belongs to the chosen device.
         let layer = self.draft.layers.get(self.selected);
-        let chosen = self.canvas.picked_device().into_iter();
+        let chosen = self.canvas.picked_devices();
         let shown = chosen
             .chain(layer.into_iter().flat_map(Layer::targets))
             .find_map(|t| self.moments.get(&t))
@@ -327,9 +327,9 @@ impl Editor {
         }
     }
     /// Undo, redo and brightness.
-    fn edit_bar(&mut self, ui: &mut Ui) -> Timeline {
+    fn edit_bar(&mut self, ui: &mut Ui) -> Edit {
         self.toolbar(ui);
-        let original = self.draft.clone();
+        let original = self.now();
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             ui.add_space(4.);
             ui.spacing_mut().slider_width = 135.;
@@ -435,7 +435,7 @@ mod tests {
                     events,
                     ..Default::default()
                 },
-                |ui| picked = device_list(ui, &devices, None),
+                |ui| picked = device_list(ui, &devices, &[]),
             );
             (shown, picked)
         };

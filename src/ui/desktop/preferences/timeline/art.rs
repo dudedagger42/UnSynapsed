@@ -7,6 +7,7 @@ type Path = Vec<Pos2>;
 #[derive(Default)]
 pub(super) struct Art {
     shell: Vec<Path>,
+    body: Vec<Area>,
     light: BTreeMap<u16, Area>,
     hits: BTreeMap<u16, Area>,
     pub bounds: Option<Rect>,
@@ -17,6 +18,17 @@ struct Area {
     strips: Vec<[Pos2; 4]>,
 }
 impl Area {
+    fn fill(&self, p: &Painter, v: View, color: Color32) {
+        let mut mesh = Mesh::default();
+        for strip in &self.strips {
+            let n = mesh.vertices.len() as u32;
+            for &q in strip {
+                mesh.colored_vertex(v.point(q), color);
+            }
+            mesh.indices.extend([n, n + 1, n + 2, n, n + 2, n + 3]);
+        }
+        p.add(Shape::mesh(mesh));
+    }
     fn contains(&self, p: Pos2) -> bool {
         self.rings
             .iter()
@@ -96,6 +108,20 @@ impl Art {
         if bounds.is_positive() {
             a.bounds = Some(bounds)
         }
+        // Closed paths that span the device make up its silhouette. The others
+        // are seams, buttons and logos drawn on top.
+        let body = a
+            .shell
+            .iter()
+            .filter(|path| {
+                let wide = |b: Rect| Rect::from_points(path).width() / b.width() > 0.6;
+                path.len() > 3
+                    && path[0].distance(path[path.len() - 1]) < 24.
+                    && a.bounds.is_some_and(wide)
+            })
+            .map(|path| Area::new(vec![path.clone()], true))
+            .collect();
+        a.body = body;
         a
     }
     pub fn hit(&self, id: u16, rect: Rect, at: Pos2, view: View) -> bool {
@@ -105,11 +131,37 @@ impl Art {
             rect.contains(at)
         }
     }
+    /// Fill the silhouette. False when the outline doesn't enclose the device.
+    pub fn fill(&self, p: &Painter, v: View, color: Color32) -> bool {
+        for area in &self.body {
+            area.fill(p, v, color);
+        }
+        !self.body.is_empty()
+    }
+    /// The light has its own contour instead of a plain rectangle.
+    pub fn shaped(&self, id: u16) -> bool {
+        self.light.contains_key(&id)
+    }
+    /// A soft edge along the contour of a light. Its bounding box would be a
+    /// large block on a device with curved strips.
+    pub fn glow(&self, p: &Painter, id: u16, v: View, color: Color32, spread: f32) -> bool {
+        let Some(shape) = self.light.get(&id) else {
+            return false;
+        };
+        for path in &shape.rings {
+            let points = path.iter().map(|&b| v.point(b)).collect::<Vec<_>>();
+            for (width, strength) in [(1., 0.1), (0.6, 0.14), (0.3, 0.2)] {
+                let pen = Stroke::new(spread * width, color.gamma_multiply(strength));
+                p.add(Shape::line(points.clone(), pen));
+            }
+        }
+        true
+    }
     pub fn outline(&self, p: &Painter, v: View) {
         for path in &self.shell {
             p.add(Shape::line(
                 path.iter().map(|&b| v.point(b)).collect(),
-                Stroke::new(1., Color32::from_gray(98)),
+                Stroke::new(1., Color32::from_gray(66)),
             ));
         }
     }
@@ -117,15 +169,7 @@ impl Art {
         let Some(shape) = self.light.get(&id) else {
             return false;
         };
-        let mut mesh = Mesh::default();
-        for strip in &shape.strips {
-            let n = mesh.vertices.len() as u32;
-            for &q in strip {
-                mesh.colored_vertex(v.point(q), color);
-            }
-            mesh.indices.extend([n, n + 1, n + 2, n, n + 2, n + 3]);
-        }
-        p.add(Shape::mesh(mesh));
+        shape.fill(p, v, color);
         let stroke = if stroke == Stroke::NONE {
             Stroke::new(0.68, color)
         } else {
@@ -146,8 +190,11 @@ pub(super) struct View {
     pub scale: f32,
 }
 impl View {
-    fn point(self, p: Pos2) -> Pos2 {
+    pub fn point(self, p: Pos2) -> Pos2 {
         self.origin + p.to_vec2() * self.scale
+    }
+    pub fn rect(self, r: Rect) -> Rect {
+        Rect::from_min_max(self.point(r.min), self.point(r.max))
     }
 }
 
@@ -163,7 +210,13 @@ static SETS: LazyLock<Bundle> = LazyLock::new(|| {
     }
     shapes
 });
+static BLANK: LazyLock<Art> = LazyLock::new(Art::default);
+/// The outline number of a drawing without one.
+pub(super) const NONE: usize = usize::MAX;
 pub(super) fn get(set: usize) -> &'static Art {
+    if set == NONE {
+        return &BLANK;
+    }
     let (raw, value) = &SETS[set];
     value.get_or_init(|| {
         let data = snap::raw::Decoder::new()
@@ -190,6 +243,16 @@ mod tests {
                 }
             }
         }
+    }
+    /// The mouse, the keyboard and a newer mat have an outline to fill. The
+    /// first Firefly has none and is drawn as a plain mat.
+    #[test]
+    fn a_device_is_filled_only_inside_its_own_outline() {
+        for (model, filled) in [(0x226, true), (0xaa, true), (0xc08, true), (0xc00, false)] {
+            let (_, map) = layout::variants(model).next().unwrap();
+            assert_eq!(!get(map.outline).body.is_empty(), filled, "{model:04X}");
+        }
+        assert!(get(NONE).body.is_empty() && get(NONE).bounds.is_none());
     }
     #[test]
     fn regional_enter_keys_leave_the_lower_left_corner_to_their_neighbor() {

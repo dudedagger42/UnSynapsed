@@ -1,4 +1,6 @@
-//! Editing is local to the draft. The device canvas never opens a transport.
+//! Every device together on one desk, at its real size. Editing is local to the
+//! draft, and the canvas never opens a transport.
+use super::desk::{Guides, free_spot, snap, to_canvas, to_desk};
 use super::*;
 use crate::catalog::scenes;
 #[cfg(test)]
@@ -7,9 +9,12 @@ use crate::studio::Detail;
 use crate::studio::layout::{self, Cell, GROUPS, Layout, Part, Selection};
 use crate::ui::studio::{StudioMap, frame_issue};
 use std::collections::BTreeSet;
+use std::sync::{LazyLock, Mutex};
 
 pub(super) type Maps = BTreeMap<Output, StudioMap>;
 type Set = BTreeSet<u16>;
+/// Lights on each device.
+type Picks = BTreeMap<Output, Set>;
 
 mod arrange;
 #[cfg(test)]
@@ -25,9 +30,9 @@ const SHORTCUTS: [&str; 10] = [
     "Save — Ctrl+S or Enter · Rename layer — Ctrl+E",
     "Select S · Paint P · Fill B · Arrange M · Clear Selection C",
     "Fit — Ctrl+Shift+F · Actual size — Ctrl+F",
-    "Device names — Ctrl+L · Pan — Space + drag · Zoom — Ctrl + wheel",
+    "Pan — Space + drag · Zoom — Ctrl + wheel",
     "Select lights — drag or Ctrl-click · Shift-drag adds · Alt-drag removes",
-    "Move device — drag the handle",
+    "Move device — drag its body · Arrow keys nudge it in Arrange",
 ];
 // These shortcuts are handled by egui's COMMAND modifier. Keep the
 // physical Ctrl legends on the keyboard drawings unchanged.
@@ -53,7 +58,8 @@ enum Tool {
     Select,
     Pen,
     Bucket,
-    Move,
+    /// Move whole devices. Lights can't be picked or changed.
+    Arrange,
     Clear,
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -128,56 +134,80 @@ impl Op {
             Self::Toggle => prior.symmetric_difference(hits).copied().collect(),
         }
     }
+    fn combine(self, prior: &Picks, hits: &Picks) -> Picks {
+        let none = Set::new();
+        prior
+            .keys()
+            .chain(hits.keys())
+            .map(|t| {
+                let on = |p: &Picks| p.get(t).unwrap_or(&none).clone();
+                (*t, self.apply(&on(prior), &on(hits)))
+            })
+            .filter(|(_, cells)| !cells.is_empty())
+            .collect()
+    }
 }
 
 struct StrokeState {
     origin: Pos2,
     last: Pos2,
-    hits: Set,
-    initial: Set,
+    hits: Picks,
+    initial: Picks,
     op: Op,
 }
-/// The selected lights. Selecting never changes an effect.
-#[derive(Clone)]
-pub(super) struct Picks {
+/// A device on the move. Nothing is stored until it is put down.
+struct Carry {
     target: Output,
-    layout: u8,
-    cells: Set,
-    /// A layer that covers exactly these lights.
-    cover: Layer,
-}
-impl Picks {
-    pub(super) fn apply(&self, l: &mut Layer) {
-        l.copy_selection(&self.cover);
-    }
-    pub(super) fn cover(&self) -> &Layer {
-        &self.cover
-    }
+    /// From the middle of the device to the pointer, in canvas points.
+    grab: Vec2,
+    at: Pos2,
+    /// Mice on the mat, and where they are from its middle.
+    riders: Vec<(Output, Vec2)>,
+    moved: bool,
 }
 #[derive(Default)]
 pub(super) struct Canvas {
-    pub(super) picks: Option<Picks>,
+    /// The selected lights. Selecting never changes an effect.
+    picks: Picks,
+    /// A layer that covers exactly these lights.
+    cover: Option<Layer>,
+    /// The layout each selection was made on.
+    editions: BTreeMap<Output, u8>,
     /// Delete or Backspace was pressed for the selection.
     clear: bool,
-    /// An effect was dropped here, for the lights of this layer.
-    dropped: Option<(Kind, Layer)>,
+    /// An effect was dropped here, for these lights. Empty means all of them.
+    dropped: Option<(Kind, Picks)>,
     // Preview only the canvas pointer. No keyboard input in the editor.
     pulse: Option<(Output, u16, Instant, Rgb)>,
     hover_key: Option<(Output, u16)>,
     tool: Tool,
-    pub(super) current: Option<Output>,
     search: String,
     variants: BTreeMap<Output, u8>,
     zoom: f32,
     pan: Vec2,
-    fit: f32,
+    fit: Option<(f32, Pos2)>,
+    /// What the fit was made for. Moving a device must not move the view.
+    framed: (Vec<(Output, u8)>, Vec2),
+    /// A double click fits the view to this device alone.
+    near: Option<Output>,
     pub(super) center: bool,
     drawing: Option<StrokeState>,
-    pub(super) no_names: bool,
+    carry: Option<Carry>,
+    /// The device that the arrow keys move.
+    focus: Option<Output>,
+    /// The desk changed and needs saving.
+    pub(super) moved: bool,
+    /// An arrow key is still down.
+    pub(super) nudging: bool,
+    /// Something else had the keyboard in the last frame. Escape leaves a text
+    /// field before the canvas can see that it was in use.
+    busy: bool,
+    /// A drag that began on the empty desk, so it moves the view.
+    sweep: bool,
+    /// The device under the right-click menu.
+    menu_at: Option<Output>,
     /// Add device in the toolbar chose this one.
     pub(super) added: Option<Output>,
-    single_preview: bool,
-    placement: Option<Output>,
     pub(super) rename: bool,
     clipboard: Vec<Layer>,
     pub(super) save: bool,
@@ -187,9 +217,10 @@ pub(super) struct Canvas {
     offline_keys: Option<Output>,
     /// The canvas has all the height, without a timeline below.
     pub(super) fill: bool,
-    /// A click among all devices: one light, or the whole device.
-    tapped: Option<(Output, Option<u16>, Op)>,
     notice: String,
+    // The Ambient areas have their own page.
+    placement: Option<Output>,
+    no_names: bool,
 }
 
 fn model(t: Output) -> u16 {
@@ -256,6 +287,40 @@ pub(super) fn offline_zones(target: Output) -> Option<Vec<(u8, &'static str)>> {
             })
             .collect(),
     )
+}
+/// A device without a drawing gets a plain body with one light for each zone.
+fn plain(zones: &[(u8, &str)]) -> &'static Layout {
+    static DRAWN: LazyLock<Mutex<BTreeMap<Vec<u8>, &'static Layout>>> =
+        LazyLock::new(Mutex::default);
+    let mut ids = zones.iter().map(|z| z.0).collect::<Vec<_>>();
+    if ids.is_empty() {
+        ids.push(0);
+    }
+    let mut drawn = DRAWN.lock().unwrap_or_else(|e| e.into_inner());
+    // There are only a few combinations of zones, so they can stay.
+    *drawn.entry(ids).or_insert_with_key(|ids| {
+        let n = ids.len() as u16;
+        let step = 4096 / n;
+        &*Box::leak(Box::new(Layout {
+            frames: false,
+            rows: 1,
+            cols: ids.len().min(255) as u8,
+            cells: (0..n)
+                .zip(ids)
+                .map(|(i, &region)| Cell {
+                    id: i,
+                    region,
+                    key: None,
+                    groups: 0,
+                    bounds: [step / 2 + i * step, 900, (step * 3 / 4).max(1), 260],
+                    leds: Vec::new(),
+                })
+                .collect(),
+            size: [4096, 1800],
+            outline: art::NONE,
+            design_size: 260,
+        }))
+    })
 }
 fn locale(id: u8) -> &'static str {
     match id {
@@ -329,29 +394,77 @@ fn bucket(c: &Cell, map: &Layout) -> Set {
 }
 
 impl Canvas {
+    /// Forget a drag that the page did not see the end of.
+    pub(super) fn let_go(&mut self) {
+        self.carry = None;
+        self.drawing = None;
+        self.sweep = false;
+    }
+    fn select(&mut self, picks: Picks, boards: &[Board<'_>]) {
+        self.cover = cover_of(&picks, boards);
+        self.picks = picks;
+    }
+    /// A layer that covers exactly the selected lights.
+    pub(super) fn cover(&self) -> Option<&Layer> {
+        self.cover.as_ref()
+    }
+    /// The devices with selected lights.
+    pub(super) fn picked_devices(&self) -> impl Iterator<Item = Output> + '_ {
+        self.picks.keys().copied()
+    }
+    /// Lights that are gone can't stay selected.
+    fn prune(&mut self, boards: &[Board<'_>]) {
+        let before = self.picks.len();
+        for b in boards {
+            if self
+                .editions
+                .insert(b.target, b.id)
+                .is_some_and(|id| id != b.id)
+            {
+                self.picks.remove(&b.target);
+            }
+        }
+        self.picks
+            .retain(|t, _| boards.iter().any(|b| b.target == *t));
+        if self.picks.len() != before {
+            self.cover = cover_of(&self.picks, boards);
+        }
+    }
+    fn pick(&mut self, tool: Tool) {
+        if self.tool == Tool::Arrange && tool != Tool::Arrange {
+            self.fit = None;
+        }
+        self.tool = tool;
+    }
     fn input(&mut self, ui: &mut Ui, t: &mut Timeline, active: &mut usize) {
         self.save = false;
         self.clear = false;
-        if !ui.is_enabled()
-            || ui.ctx().memory(|m| m.focused().is_some())
-            || ui.input(|i| i.pointer.any_down())
-        {
+        let typing = std::mem::replace(&mut self.busy, !keys_free(ui));
+        if !keys_free(ui) || ui.input(|i| i.pointer.any_down()) {
             return;
         }
         let ctrl = Modifiers::COMMAND;
         let both = ctrl | Modifiers::SHIFT;
+        // Holding the key must not remove one layer after another.
+        let fresh = ui.input(|i| {
+            i.events.iter().any(|e| {
+                matches!(
+                    e,
+                    Event::Key {
+                        key: Key::Delete | Key::Backspace,
+                        pressed: true,
+                        repeat: false,
+                        ..
+                    }
+                )
+            })
+        });
         let key = |m, k| ui.input_mut(|i| i.consume_key(m, k));
-        if self.tool == Tool::Move && key(Modifiers::NONE, Key::Escape) {
-            self.tool = Tool::Select;
-        }
         if key(both, Key::F) {
-            self.fit_all();
+            self.reset_view();
         } else if key(ctrl, Key::F) {
             self.reset_view();
             self.zoom = 1.;
-        }
-        if key(ctrl, Key::L) {
-            self.no_names = !self.no_names
         }
         if key(ctrl, Key::E) {
             self.rename = true;
@@ -362,26 +475,34 @@ impl Canvas {
         if key(ctrl, Key::D) && t.layers.len() < 32 {
             t.layers.insert(*active, t.layers[*active].clone());
         }
-        if self.picks.is_some() && self.tool != Tool::Move {
-            self.clear = key(Modifiers::NONE, Key::Delete) || key(Modifiers::NONE, Key::Backspace);
-            if !self.center && key(Modifiers::NONE, Key::Escape) {
-                self.picks = None;
+        let arranging = self.tool == Tool::Arrange;
+        if arranging {
+            if key(Modifiers::NONE, Key::Escape) {
+                self.pick(Tool::Select);
             }
-        } else if (key(Modifiers::NONE, Key::Delete) || key(Modifiers::NONE, Key::Backspace))
-            && t.layers.len() > 1
-        {
-            t.layers.remove(*active);
-            *active = (*active).min(t.layers.len() - 1);
+        } else {
+            let delete = key(Modifiers::NONE, Key::Delete);
+            let erase = key(Modifiers::NONE, Key::Backspace) || delete;
+            if !self.picks.is_empty() {
+                self.clear = erase;
+                if !typing && !self.center && key(Modifiers::NONE, Key::Escape) {
+                    self.picks.clear();
+                    self.cover = None;
+                }
+            } else if erase && fresh && t.layers.len() > 1 {
+                t.layers.remove(*active);
+                *active = (*active).min(t.layers.len() - 1);
+            }
         }
         for (k, tool) in [
             (Key::S, Tool::Select),
             (Key::P, Tool::Pen),
             (Key::B, Tool::Bucket),
-            (Key::M, Tool::Move),
+            (Key::M, Tool::Arrange),
             (Key::C, Tool::Clear),
         ] {
             if key(Modifiers::NONE, k) {
-                self.tool = tool;
+                self.pick(tool);
             }
         }
         if key(both, Key::C) {
@@ -419,8 +540,8 @@ impl Canvas {
             .cloned()
             .map(|mut l| {
                 l.folder.clone_from(&dst_folder);
-                if let Some(picks) = &self.picks {
-                    picks.apply(&mut l);
+                if let Some(cover) = &self.cover {
+                    l.copy_selection(cover);
                 } else if let Some(id) = target
                     && !destination.targets().any(|t| t == id)
                 {
@@ -438,63 +559,59 @@ impl Canvas {
         self.notice = "Pasted onto selection".into();
     }
 
+    /// Without a device under the menu, an action reaches the selection or
+    /// nothing.
     fn apply_action(
         &mut self,
         action: CanvasAction,
         t: &mut Timeline,
         active: usize,
-        b: &Board<'_>,
-        zones: &Zones,
+        at: Option<Output>,
+        boards: &[Board<'_>],
     ) {
         match action {
             CanvasAction::Copy => {
                 self.clipboard = vec![t.layers[active].clone()];
                 self.notice = "Copied effect".into();
             }
-            CanvasAction::Paste => self.paste(t, active, Some(b.target), false),
-            CanvasAction::Move => {
-                self.tool = Tool::Move;
-            }
+            CanvasAction::Paste => self.paste(t, active, at, false),
+            CanvasAction::Move => self.pick(Tool::Arrange),
             CanvasAction::Reset => {
                 t.layers[active].reset();
                 self.notice = "Reset effect".into();
             }
             CanvasAction::Clear => {
-                let layer = &mut t.layers[active];
-                if layer.on(b.target).is_some() {
-                    name_devices(layer, b.target, zones);
-                    b.set(layer, Set::new());
-                }
+                let hits = if self.picks.is_empty() {
+                    boards
+                        .iter()
+                        .filter(|b| Some(b.target) == at)
+                        .map(|b| (b.target, b.layout.all()))
+                        .collect()
+                } else {
+                    self.picks.clone()
+                };
+                relight(&mut t.layers[active], Op::Remove, &hits, boards);
             }
-            CanvasAction::Refresh => self.retry_lighting = Some(model(b.target)),
+            CanvasAction::Refresh => self.retry_lighting = at.map(model),
         }
     }
 
     pub(super) fn reset_view(&mut self) {
         self.zoom = 0.;
-        self.fit = 0.;
+        self.fit = None;
+        self.near = None;
         self.pan = Vec2::ZERO;
         self.drawing = None;
     }
 
+    /// The Studio was opened for this device.
     pub(super) fn focus_target(&mut self, target: Output) {
-        self.current = Some(target);
-        self.single_preview = true;
-        self.picks.take_if(|p| p.target != target);
+        self.focus = Some(target);
+        if self.picks.keys().any(|t| *t != target) {
+            self.picks.clear();
+            self.cover = None;
+        }
         self.reset_view();
-    }
-    pub(super) fn picked_device(&self) -> Option<Output> {
-        self.picks.as_ref().map(|p| p.target)
-    }
-    /// Show every device again.
-    fn show_all(&mut self) {
-        self.single_preview = false;
-    }
-
-    /// Fit the device, or all of them, to the canvas again.
-    fn fit_all(&mut self) {
-        self.reset_view();
-        self.show_all();
     }
 
     /// Limit the effect to one device. Lights has quicker buttons for that.
@@ -516,19 +633,13 @@ impl Canvas {
                     None => trf!("Devices: {0}", l.parts.len()),
                 })
                 .show_ui(ui, |ui| {
-                    if ui
-                        .selectable_value(&mut next, Some(None), tr("All devices"))
-                        .clicked()
-                    {
-                        self.show_all();
-                    }
+                    ui.selectable_value(&mut next, Some(None), tr("All devices"));
                     for &t in zones.keys() {
                         ui.selectable_value(&mut next, Some(Some(t)), output_name(t));
                     }
                 });
         });
         if let Some(target) = next.filter(|_| next != old) {
-            self.show_all();
             l.target = target;
             l.mask.clear();
             l.pixels = None;
@@ -574,55 +685,12 @@ impl Canvas {
         });
     }
 
-    /// Resolve which device the canvas shows without drawing anything, so the
-    /// page shell can offer the same quick selections above the columns.
-    fn locate(&mut self, l: &Layer, zones: &Zones) -> Option<Output> {
-        // Selecting lights and choosing a layer are independent. The other
-        // tools draw on the layer, so they show its own device.
-        if self.drawing.is_some()
-            && self.tool != Tool::Select
-            && self.current.is_some_and(|t| zones.contains_key(&t))
-        {
-            // Erasing the last light on a device can't end the stroke.
-            return self.current;
-        }
-        let viewed = self.current.filter(|v| {
-            self.single_preview
-                && self.tool == Tool::Select
-                && !self.center
-                && zones.len() > 1
-                && zones.contains_key(v)
-        });
-        let target = viewed
-            .or_else(|| self.current.filter(|t| l.parts.contains_key(t)))
-            .or_else(|| l.targets().next())
-            .or_else(|| self.current.filter(|v| zones.contains_key(v)))
-            .or_else(|| {
-                zones
-                    .keys()
-                    .find(|t| layout::variants(model(**t)).next().is_some())
-                    .copied()
-            });
-        if self.current != target {
-            self.current = target;
-            if !self.overview_visible(zones.len() > 1) {
-                self.picks.take_if(|p| Some(p.target) != target);
-            }
-            self.reset_view();
-        }
-        target
-    }
-
-    fn overview_visible(&self, all_devices: bool) -> bool {
-        all_devices && self.tool == Tool::Select && !self.single_preview
-    }
-
     pub(super) fn tools(&mut self, ui: &mut Ui, layer: &[Output], zones: &Zones) {
         let tools = [
             (
                 Tool::Select,
                 tr("Select"),
-                tr("S · Drag a box or Ctrl-click individual lights"),
+                tr("S · Drag a box across any devices. Shift adds, Alt removes, Ctrl toggles"),
             ),
             (
                 Tool::Pen,
@@ -635,9 +703,9 @@ impl Canvas {
                 tr("B · Fill the highlighted group"),
             ),
             (
-                Tool::Move,
+                Tool::Arrange,
                 tr("Arrange"),
-                tr("M · Arrange devices to direct traveling effects"),
+                tr("M · Move devices to match your desk"),
             ),
             (
                 Tool::Clear,
@@ -667,7 +735,7 @@ impl Canvas {
                     .on_hover_text(shortcut_label(tip))
                     .clicked()
                 {
-                    self.tool = tool;
+                    self.pick(tool);
                 }
             }
             if !self.notice.is_empty() {
@@ -699,30 +767,19 @@ impl Canvas {
 
     /// Add device, the zoom and Fit, in this order.
     fn view_bar(&mut self, ui: &mut Ui, order: [u8; 5], layer: &[Output], zones: &Zones) {
-        let all_devices = zones.len() > 1;
-        let overview = self.overview_visible(all_devices);
-        let zoomable = self.tool != Tool::Move;
-        let zoom = if overview || !zoomable {
-            1.
-        } else if self.zoom > 0. {
+        let zoom = if self.zoom > 0. {
             self.zoom
         } else {
-            self.fit.max(0.1)
+            self.fit.map_or(1., |f| f.0)
         };
-        let steps = [0.1, 0.25, 0.5, 1., 2., 3., 4.];
+        let steps = [0.1, 0.25, 0.5, 0.75, 1., 1.5, 2., 3., 4.];
         for item in order {
             match item {
                 0 => self.add_device(ui, layer, zones),
                 1 => {
-                    let less = ui.add_enabled(zoomable && !overview, Button::new("−"));
-                    if less.clicked() {
-                        // Out of one device, there are all of them.
-                        if all_devices && self.tool == Tool::Select && zoom <= self.fit + 0.001 {
-                            self.fit_all();
-                        } else {
-                            let mut steps = steps.into_iter().rev();
-                            self.zoom = steps.find(|&s| s < zoom - 0.001).unwrap_or(0.1);
-                        }
+                    if ui.button("−").clicked() {
+                        let mut steps = steps.into_iter().rev();
+                        self.zoom = steps.find(|&s| s < zoom - 0.001).unwrap_or(0.1);
                     }
                 }
                 2 => {
@@ -732,20 +789,15 @@ impl Canvas {
                     let actual = ui
                         .add(Label::new(text).sense(Sense::click()))
                         .on_hover_text(shortcut_label(tr("Actual size · Ctrl + F")));
-                    if actual.clicked() && zoomable && !overview {
+                    if actual.clicked() {
                         self.reset_view();
                         self.zoom = 1.;
                     }
                 }
                 3 => {
-                    if ui.add_enabled(zoomable, Button::new("+")).clicked() {
-                        match self.current.filter(|_| overview) {
-                            Some(target) => self.focus_target(target),
-                            None => {
-                                let mut steps = steps.into_iter();
-                                self.zoom = steps.find(|&s| s > zoom + 0.001).unwrap_or(4.);
-                            }
-                        }
+                    if ui.button("+").clicked() {
+                        let mut steps = steps.into_iter();
+                        self.zoom = steps.find(|&s| s > zoom + 0.001).unwrap_or(4.);
                     }
                 }
                 _ => {
@@ -754,348 +806,13 @@ impl Canvas {
                         .on_hover_text(shortcut_label(tr("Fit to canvas · Ctrl + Shift + F")))
                         .clicked()
                     {
-                        self.fit_all();
+                        self.reset_view();
                     }
                 }
             }
         }
     }
-}
-pub(super) struct Board<'a> {
-    pub(super) target: Output,
-    pub(super) id: u8,
-    pub(super) layout: &'a Layout,
-    pub(super) pixels: bool,
-    pub(super) zones: Vec<(u8, &'static str)>,
-    pub(super) detail: Detail,
-}
-/// The share of a layer for one device. None for a layer that lights nothing,
-/// and for a whole device whose zones are not known.
-fn part(l: &Layer, zones: &[(u8, &str)]) -> Option<Part> {
-    if l.selection_cleared() {
-        None
-    } else if let Some(s) = &l.pixels {
-        Some(Part::Lights(s.clone()))
-    } else if !l.mask.is_empty() {
-        Some(Part::Zones(l.mask.clone()))
-    } else {
-        (!zones.is_empty()).then(|| Part::Zones(zones.iter().map(|z| z.0).collect()))
-    }
-}
-impl Board<'_> {
-    fn initial(&self, l: &Layer) -> Set {
-        let Some(l) = l.on(self.target) else {
-            return Set::new();
-        };
-        if self.pixels {
-            l.pixels.as_ref().map_or_else(Set::new, |p| p.cells.clone())
-        } else {
-            self.layout
-                .visible()
-                .filter(|c| l.mask.contains(&zone(c, &self.zones)))
-                .map(|c| c.id)
-                .collect()
-        }
-    }
-    fn selection(&self, l: &Layer) -> Set {
-        let Some(l) = l.on(self.target) else {
-            return Set::new();
-        };
-        if l.selection_cleared() {
-            Set::new()
-        } else if l.mask.is_empty() && l.pixels.is_none() {
-            self.layout.all()
-        } else if !l.mask.is_empty() {
-            self.layout
-                .visible()
-                .filter(|c| l.mask.contains(&zone(c, &self.zones)))
-                .map(|c| c.id)
-                .collect()
-        } else {
-            self.initial(&l)
-        }
-    }
-    /// Light exactly these on this device. The effect stays as it is on others.
-    fn set(&self, l: &mut Layer, cells: Set) {
-        let mut parts = std::mem::take(&mut l.parts);
-        if parts.is_empty()
-            && let Some(other) = l.target.filter(|t| *t != self.target)
-            && let Some(rest) = part(l, &[])
-        {
-            parts.insert(other, rest);
-        }
-        self.set_alone(l, cells);
-        parts.remove(&self.target);
-        if parts.is_empty() {
-            return;
-        }
-        if !l.selection_cleared() {
-            let here = part(l, &self.zones).unwrap_or_else(|| {
-                Part::Lights(Selection {
-                    layout: self.id,
-                    cells: self.layout.all(),
-                })
-            });
-            parts.insert(self.target, here);
-        }
-        l.cover(parts);
-    }
-    fn set_alone(&self, l: &mut Layer, cells: Set) {
-        l.target = Some(self.target);
-        if cells.is_empty() || (!self.pixels && self.zones.is_empty()) {
-            l.clear_selection();
-            return;
-        }
-        l.select_all();
-        if self.pixels {
-            // Selecting All should restore the native reactive preset path.
-            if self.layout.preview_only() || l.kind != Kind::Reactive || cells != self.layout.all()
-            {
-                l.pixels = Some(Selection {
-                    layout: self.id,
-                    cells,
-                });
-            }
-        } else {
-            l.mask = self
-                .layout
-                .visible()
-                .filter(|c| cells.contains(&c.id))
-                .map(|c| zone(c, &self.zones))
-                .collect();
-            if l.mask.is_empty() {
-                l.clear_selection();
-            }
-        }
-    }
-    /// The selected lights on this device.
-    fn picked(&self, picks: &Option<Picks>) -> Set {
-        picks
-            .as_ref()
-            .filter(|p| p.target == self.target && p.layout == self.id)
-            .map_or_else(Set::new, |p| p.cells.clone())
-    }
-    /// Select these lights. A device without single lights selects whole zones.
-    fn pick(&self, mut cells: Set) -> Option<Picks> {
-        let all = self.layout.all();
-        if !self.pixels {
-            let zones = self
-                .layout
-                .visible()
-                .filter(|c| cells.contains(&c.id))
-                .map(|c| zone(c, &self.zones))
-                .collect::<BTreeSet<_>>();
-            cells = self
-                .layout
-                .visible()
-                .filter(|c| zones.contains(&zone(c, &self.zones)))
-                .map(|c| c.id)
-                .collect();
-        }
-        if cells.is_empty() {
-            return None;
-        }
-        let mut cover = Layer::new(Kind::Static, 1);
-        if cells == all && !self.layout.preview_only() {
-            // A whole device keeps its own version of the effect.
-            cover = whole_device(Some(self.target));
-        } else {
-            self.set(&mut cover, cells.clone());
-        }
-        Some(Picks {
-            target: self.target,
-            layout: self.id,
-            cells,
-            cover,
-        })
-    }
-    /// Turn the effect off on the selected lights.
-    fn remove(&self, l: &mut Layer, hits: &Set) {
-        let covered = self.selection(l);
-        if !covered.is_disjoint(hits) {
-            self.set(l, covered.difference(hits).copied().collect());
-        }
-    }
-    /// Select a named group of lights, all of them or the others.
-    fn groups(&self, ui: &mut Ui, picks: &mut Option<Picks>) {
-        let bits = self.layout.visible().fold(0, |bits, c| bits | c.groups);
-        let hits = self.picked(picks);
-        ui.menu_button(tr("Select group"), |ui| {
-            let all = self.layout.all();
-            ui.weak(trf!("{0} / {1} lights", hits.len(), all.len()));
-            if ui.button(tr("All")).clicked() {
-                *picks = self.pick(all.clone());
-                ui.close();
-            }
-            if ui.button(tr("Invert")).clicked() {
-                *picks = self.pick(all.difference(&hits).copied().collect());
-                ui.close();
-            }
-            for (i, &label) in GROUPS.iter().enumerate() {
-                if bits & (1 << i) != 0 && ui.button(tr(label)).clicked() {
-                    let group = self
-                        .layout
-                        .visible()
-                        .filter(|c| c.groups & (1 << i) != 0)
-                        .map(|c| c.id)
-                        .collect();
-                    let op = Op::from(ui.input(|i| i.modifiers), false);
-                    *picks = self.pick(op.apply(&hits, &group));
-                    ui.close();
-                }
-            }
-        });
-    }
-    fn color(
-        &self,
-        t: &Timeline,
-        cell: &Cell,
-        ms: u32,
-        battery: Option<u8>,
-        press: Option<crate::studio::Press>,
-    ) -> Option<Rgb> {
-        let z = zone(cell, &self.zones);
-        let peak = preview_level(ms, t.length);
-        if self.per_light(t) {
-            t.pixel_with_press(ms, z, self.layout, cell, peak, press)
-                .ok()
-        } else {
-            let rank = zone_rank(self.target, t, &self.zones, z);
-            t.sample(ms, z, rank, battery, peak).ok()
-        }
-    }
-    /// The lights of a zone can have different colors.
-    fn per_light(&self, t: &Timeline) -> bool {
-        t.reactive() || t.per_light(self.detail, self.zones.iter().map(|z| z.0))
-    }
-}
-/// What the canvas needs to draw for the active device, resolved without
-/// drawing so the page shell's quick selections see the same layout.
-pub(super) struct Snapshot<'a> {
-    target: Output,
-    dedicated: bool,
-    pid: u16,
-    saved: Option<u8>,
-    connected: Option<&'a StudioMap>,
-    live: Option<(u8, bool)>,
-    available: Vec<u8>,
-    id: u8,
-    items: Vec<(u8, &'static str)>,
-    away: bool,
-}
-pub(super) struct Ready<'a> {
-    pub(super) id: u8,
-    pub(super) map: &'a Layout,
-    pub(super) playable: bool,
-    pub(super) per_led: bool,
-}
-impl<'a> Snapshot<'a> {
-    fn map(&self, id: u8) -> Option<&'a Layout> {
-        self.connected
-            .and_then(|m| m.ports.as_ref().filter(|_| m.id == Some(id)))
-            .or_else(|| layout::design::find(self.pid, id))
-    }
-    fn ready(&self, id: u8) -> Option<Ready<'a>> {
-        let map = self.map(id)?;
-        Some(Ready {
-            id,
-            map,
-            playable: self.live.is_none_or(|(edition, frames)| {
-                frames && layout::same_frame_map(self.pid, id, edition)
-            }),
-            per_led: map.individual_lights() && !self.dedicated,
-        })
-    }
-    fn board(&self, id: u8, offline: Option<Output>) -> Option<Board<'a>> {
-        let ready = self.ready(id)?;
-        let pixels = ready.per_led
-            && (ready.playable || self.saved.is_some() || offline == Some(self.target));
-        Some(Board {
-            target: self.target,
-            id: ready.id,
-            layout: ready.map,
-            pixels,
-            zones: self.items.clone(),
-            detail: self.detail(ready.map, offline),
-        })
-    }
-    /// `offline` previews single lights although they couldn't be verified.
-    fn detail(&self, map: &Layout, offline: Option<Output>) -> Detail {
-        let away = self.away || offline == Some(self.target);
-        detail(self.target, map, self.connected, away)
-    }
-}
-fn snapshot<'a>(
-    c: &Canvas,
-    t: &Timeline,
-    zones: &'a Zones,
-    maps: &'a Maps,
-    target: Output,
-) -> Option<Snapshot<'a>> {
-    let dedicated = matches!(target, Output::Mouse | Output::Dock);
-    let pid = model(target);
-    let saved = saved_layout(t, target);
-    let connected = maps.get(&target);
-    let offline = if connected.is_none() && !zones.contains_key(&target) {
-        offline_zones(target)
-    } else {
-        None
-    };
-    let live = connected.and_then(|m| m.id.map(|id| (id, m.frames.is_ok())));
-    let available = layout::design::variants(pid)
-        .filter(|(_, m)| m.individual_lights())
-        .map(|p| p.0)
-        .collect::<Vec<_>>();
-    let id = saved
-        .or(live.map(|x| x.0))
-        .or_else(|| c.variants.get(&target).copied())
-        .or_else(|| available.first().copied())
-        .or_else(|| dedicated.then_some(0))
-        .or_else(|| offline.as_ref().and_then(|_| offline_zone_layout(pid)))?;
-    let items = zones
-        .get(&target)
-        .map(|x| x.as_slice())
-        .or(offline.as_deref())
-        .unwrap_or_else(|| match target {
-            Output::Mouse => crate::model::route(pid).model.zones,
-            Output::Dock => &[(crate::model::DOCK_ZONE, "Dock")],
-            _ => &[],
-        })
-        .to_vec();
-    Some(Snapshot {
-        target,
-        dedicated,
-        pid,
-        saved,
-        connected,
-        live,
-        available,
-        id,
-        items,
-        away: connected.is_none() && !zones.contains_key(&target),
-    })
-}
-fn whole_device(target: Option<Output>) -> Layer {
-    let mut l = Layer::new(Kind::Static, 1);
-    l.target = target;
-    l
-}
-fn chip(cell: &Cell, r: Rect, scale: f32) -> Rect {
-    let [x, y, w, h] = cell.bounds.map(f32::from);
-    Rect::from_center_size(
-        r.min + vec2(x, y) * scale,
-        vec2((w * scale).max(3.), (h * scale).max(3.)),
-    )
-}
 
-// Default positions span a normalized 2000-point field. Leave enough room
-// for both its edge insets and a gap between adjacent default cards.
-fn overview_half_extent(extent: f32, count: usize, cap: f32) -> f32 {
-    let n = count.max(1) as f32;
-    ((extent - 12. - n * 6.) / (2. * (n + 1.))).clamp(1., cap)
-}
-
-impl Canvas {
     pub(super) fn display_height(&self, ui: &Ui) -> f32 {
         // Reserve room for the divider, timeline ruler and at least one clip
         // inside the actual center panel, not the entire window.
@@ -1144,14 +861,101 @@ impl Canvas {
             .or_else(|| offline_zone_layout(pid))
             .and_then(|id| layout::design::find(pid, id))
     }
-    // The layout in an imported key selection belongs to the timeline.
-    // Move uses live geometry for Ambient. Preview never transfers that
-    // selection to different physical keys just because a device arrived.
-    fn overview_map<'a>(&self, target: Output, maps: &'a Maps, t: &Timeline) -> Option<&'a Layout> {
-        if let Some(id) = saved_layout(t, target) {
-            return layout::design::find(model(target), id);
+
+    /// This device as the canvas draws it, without a place on the desk yet.
+    fn board<'a>(
+        &self,
+        t: &Timeline,
+        target: Output,
+        zones: &'a Zones,
+        maps: &'a Maps,
+    ) -> Board<'a> {
+        let dedicated = matches!(target, Output::Mouse | Output::Dock);
+        let pid = model(target);
+        let saved = saved_layout(t, target);
+        let connected = maps.get(&target);
+        let away = connected.is_none() && !zones.contains_key(&target);
+        let live = connected.and_then(|m| m.id.map(|id| (id, m.frames.is_ok())));
+        let available = layout::design::variants(pid)
+            .filter(|(_, m)| m.individual_lights())
+            .map(|p| p.0)
+            .collect::<Vec<_>>();
+        let id = saved
+            .or(live.map(|x| x.0))
+            .or_else(|| self.variants.get(&target).copied())
+            .or_else(|| available.first().copied())
+            .or_else(|| dedicated.then_some(0))
+            .or_else(|| offline_zone_layout(pid))
+            .unwrap_or(0);
+        let mut items = match (zones.get(&target), target) {
+            (Some(items), _) => items.clone(),
+            (None, Output::Mouse) => crate::model::route(pid).model.zones.to_vec(),
+            (None, Output::Dock) => vec![(crate::model::DOCK_ZONE, "Dock")],
+            _ => offline_zones(target)
+                .filter(|_| connected.is_none())
+                .unwrap_or_default(),
+        };
+        let map = connected
+            .and_then(|m| m.ports.as_ref().filter(|_| m.id == Some(id)))
+            .or_else(|| layout::design::find(pid, id));
+        let per_led = map.is_some_and(Layout::individual_lights) && !dedicated;
+        // Regional editions can share one map of lights.
+        let playable =
+            live.is_none_or(|(edition, frames)| frames && layout::same_frame_map(pid, id, edition));
+        let offline = self.offline_keys == Some(target);
+        let pixels = per_led && (playable || saved.is_some() || offline);
+        // Some zones have no place in the drawing. Don't guess one.
+        let fits = |m: &&Layout| {
+            pixels
+                || items.len() < 2
+                || m.visible()
+                    .any(|cell| items.iter().any(|p| p.0 == cell.region))
+        };
+        let layout = map
+            .filter(fits)
+            .filter(|m| m.visible().next().is_some())
+            .unwrap_or_else(|| {
+                if items.is_empty() {
+                    // Its editions have different zones. Name all of them.
+                    let regions = layout::design::variants(pid)
+                        .flat_map(|(_, m)| m.visible())
+                        .map(|c| c.region)
+                        .collect::<BTreeSet<_>>();
+                    items = regions.into_iter().map(|id| (id, "Zone")).collect();
+                }
+                plain(&items)
+            });
+        let art = art::get(layout.outline);
+        let rect = Rect::from_min_size(
+            Pos2::ZERO,
+            vec2(f32::from(layout.size[0]), f32::from(layout.size[1])),
+        );
+        Board {
+            target,
+            id,
+            layout,
+            pixels,
+            zones: items,
+            detail: detail(target, layout, connected, away || offline),
+            ready: zones.contains_key(&target) && (!pixels || playable),
+            away,
+            saved: saved.is_some(),
+            dedicated,
+            per_led,
+            playable,
+            live,
+            issue: connected.and_then(|m| m.frames.err()),
+            available,
+            art,
+            bounds: art.bounds.map_or(rect, |r| r.union(rect)),
+            unit: f32::from(layout.design_size.max(1)) / 4096.,
+            thin: if art.bounds.is_none() {
+                edge_strips(layout)
+            } else {
+                BTreeMap::new()
+            },
+            center: Pos2::ZERO,
         }
-        self.arrangement_map(target, maps, t)
     }
     /// This device shows more than one color per zone.
     pub(super) fn per_light(
@@ -1161,680 +965,496 @@ impl Canvas {
         zones: &Zones,
         maps: &Maps,
     ) -> bool {
-        let selected = draft.selected(target);
-        let ids = zones.get(&target).into_iter().flatten().map(|z| z.0);
-        let detail = self
-            .overview_map(target, maps, draft)
-            .map_or(Detail::Zones, |map| {
-                let away = !maps.contains_key(&target) && !zones.contains_key(&target);
-                detail(target, map, maps.get(&target), away)
-            });
-        selected.per_light(detail, ids)
-    }
-    // Zone-only connections have colors to preview but no key geometry.
-    fn zone_overview(
-        &self,
-        painter: &Painter,
-        rect: Rect,
-        (target, selected): (Output, &Timeline),
-        items: &[(u8, &'static str)],
-        (position, battery): (u32, Option<u8>),
-    ) {
-        let peak = preview_level(position, selected.length);
-        let colors = items
-            .iter()
-            .filter(|(zone, _)| selected.uses(*zone))
-            .filter_map(|&(zone, _)| {
-                let rank = zone_rank(target, selected, items, zone);
-                selected.sample(position, zone, rank, battery, peak).ok()
-            })
-            .collect::<Vec<_>>();
-        let space = rect.height() - if self.no_names { 8. } else { 26. };
-        let step = ((rect.width() - 8.) / colors.len().max(1) as f32).min(32.);
-        if step < 2. || space < 2. {
-            return;
-        }
-        let center = rect.center() - vec2(0., if self.no_names { 0. } else { 9. });
-        let start = center.x - (colors.len() as f32 - 1.) * step / 2.;
-        for (i, rgb) in colors.into_iter().enumerate() {
-            let tile = Rect::from_center_size(
-                pos2(start + step * i as f32, center.y),
-                vec2(step * 0.9, space.min(24.)),
-            );
-            painter.rect_filled(
-                tile,
-                3.,
-                swatch(rgb).gamma_multiply(selected.level as f32 / 100.),
-            );
-        }
-    }
-    fn overview(
-        &mut self,
-        ui: &mut Ui,
-        t: &Timeline,
-        zones: &Zones,
-        maps: &Maps,
-        (position, battery): (u32, Option<u8>),
-        moments: &BTreeMap<Output, u32>,
-    ) {
-        let origins = self.origins(t, zones);
-        if origins.is_empty() {
-            return;
-        }
-        let n = origins.len();
-        let h = self.display_height(ui);
-        self.drawn_preview_height = Some(h);
-        let (r, room) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::hover());
-        ui.painter().rect_filled(r, 8, FLOOR);
-        let mut landing = None;
-        let cols = n.min(4);
-        let rows = n.div_ceil(cols);
-        let half = vec2(
-            overview_half_extent(r.width(), cols, 145.),
-            overview_half_extent(r.height(), rows, 90.),
-        );
-        let area = r.shrink2(half + vec2(6., 6.));
-        let unit = area.size().max(Vec2::splat(1.)) / 2000.;
-        for (&id, &xy) in &origins {
-            let position = moments.get(&id).copied().unwrap_or(position);
-            let at = area.center() + vec2(xy[0] as f32, xy[1] as f32) * unit;
-            let rect = Rect::from_center_size(at, half * 2.);
-            let handle = ui.interact(rect, ui.id().with(("overview", id)), Sense::click());
-            let effect = handle.dnd_hover_payload::<Kind>();
-            if effect.is_some() {
-                landing = Some(id);
-            }
-            let on = handle.hovered() || effect.is_some();
-            ui.painter()
-                .rect_filled(rect, 4, Color32::from_gray(if on { 42 } else { 30 }));
-            ui.painter().rect_stroke(
-                rect,
-                4,
-                Stroke::new(1., if on { accent() } else { SOFT }),
-                StrokeKind::Inside,
-            );
-            let painter = ui.painter_at(rect);
-            let selected = t.selected(id);
-            let mut light = None;
-            let picks = self.picks.clone().filter(|p| p.target == id);
-            let away = !maps.contains_key(&id) && !zones.contains_key(&id);
-            let offline = (!zones.contains_key(&id))
-                .then(|| offline_zones(id))
-                .flatten();
-            let items = zones
-                .get(&id)
-                .map(Vec::as_slice)
-                .or(offline.as_deref())
-                .unwrap_or_default();
-            if let Some(layout) = self.overview_map(id, maps, t) {
-                let art = art::get(layout.outline);
-                let logical = Rect::from_min_size(
-                    Pos2::ZERO,
-                    vec2(layout.size[0] as f32, layout.size[1] as f32),
-                );
-                let bounds = art.bounds.map_or(logical, |r| r.union(logical));
-                let size = bounds.size();
-                let k = ((rect.height() - if self.no_names { 10. } else { 27. }) / size.y)
-                    .min((rect.width() - 10.) / size.x)
-                    .max(0.);
-                if k > 0. {
-                    let b = Rect::from_center_size(
-                        at - vec2(0., if self.no_names { 0. } else { 9. }),
-                        size * k,
-                    )
-                    .translate(-bounds.min.to_vec2() * k);
-                    let view = art::View {
-                        origin: b.min,
-                        scale: k,
-                    };
-                    art.outline(&painter, view);
-                    let board = Board {
-                        target: id,
-                        id: saved_layout(t, id).unwrap_or(0),
-                        layout,
-                        pixels: layout.individual_lights(),
-                        zones: items.to_vec(),
-                        detail: detail(id, layout, maps.get(&id), away),
-                    };
-                    light = handle.hover_pos().and_then(|at| {
-                        layout
-                            .visible()
-                            .map(|c| (c, chip(c, b, k)))
-                            .filter(|(c, r)| art.hit(c.id, *r, at, view))
-                            .min_by(|a, b| a.1.area().total_cmp(&b.1.area()))
-                            .map(|(c, _)| c.id)
-                    });
-                    let per_cell = board.per_light(&selected);
-                    let mut zone_colors = BTreeMap::new();
-                    for c in layout.visible() {
-                        let evaluate = || {
-                            board
-                                .color(&selected, c, position, battery, None)
-                                .map(|rgb| swatch(rgb).gamma_multiply(selected.level as f32 / 100.))
-                                .unwrap_or(SOFT.gamma_multiply(0.4))
-                        };
-                        let color = if per_cell {
-                            evaluate()
-                        } else {
-                            *zone_colors
-                                .entry(zone(c, &board.zones))
-                                .or_insert_with(evaluate)
-                        };
-                        let picked = picks.as_ref().is_some_and(|p| p.cells.contains(&c.id));
-                        let border = if light == Some(c.id) {
-                            Stroke::new(1.5, Color32::WHITE)
-                        } else if picked {
-                            Stroke::new(1., accent())
-                        } else {
-                            Stroke::NONE
-                        };
-                        if !art.draw(&painter, c.id, view, color, border) {
-                            let r = chip(c, b, k);
-                            painter.rect_filled(r, 1, color);
-                            painter.rect_stroke(r, 1, border, StrokeKind::Inside);
-                        }
-                    }
-                }
-            } else if selected.matrix_layout().is_none() {
-                let preview = (position, battery);
-                self.zone_overview(&painter, rect, (id, &selected), items, preview);
-            }
-            if !self.no_names {
-                let label = input_line(ui, output_name(id), 12., (rect.width() - 8.).max(1.), INK);
-                painter.galley(
-                    rect.center_bottom() - vec2(label.size().x * 0.5, label.size().y + 5.),
-                    label,
-                    INK,
-                );
-            }
-            if picks.is_some() {
-                ui.painter()
-                    .rect_stroke(rect, 4, Stroke::new(1., accent()), StrokeKind::Inside);
-            }
-            if handle.double_clicked() {
-                self.focus_target(id);
-            } else if handle.clicked() {
-                let op = Op::from(ui.input(|i| i.modifiers), false);
-                self.tapped = Some((id, light, op));
-            }
-            handle.on_hover_text(output_name(id));
-        }
-        // An effect lands on the device under the pointer, or on all of them.
-        if room.dnd_hover_payload::<Kind>().is_some() {
-            if landing.is_none() {
-                ui.painter()
-                    .rect_stroke(r, 5, Stroke::new(2., accent()), StrokeKind::Inside);
-            }
-            if let Some(kind) = room.dnd_release_payload::<Kind>() {
-                self.dropped = Some((*kind, whole_device(landing)));
-            }
-        }
-    }
-
-    fn view(
-        &mut self,
-        ui: &mut Ui,
-        b: &Board<'_>,
-        t: &mut Timeline,
-        active: usize,
-        (ms, battery): (u32, Option<u8>),
-        zones: &Zones,
-    ) {
-        let art = art::get(b.layout.outline);
-        let rect = Rect::from_min_size(
-            Pos2::ZERO,
-            vec2(b.layout.size[0] as f32, b.layout.size[1] as f32),
-        );
-        let bounds = art.bounds.map_or(rect, |r| r.union(rect));
-        let size = bounds.size();
-        let w = ui.available_width();
-        let h = self.display_height(ui);
-        self.drawn_preview_height = Some(h);
-        let (frame, response) = ui.allocate_exact_size(vec2(w, h), Sense::click_and_drag());
-        let menu_action = canvas_menu(&response, !self.clipboard.is_empty());
-        let p = ui.painter_at(frame);
-        p.rect_filled(frame, 8, FLOOR);
-        let panning =
-            ui.input(|i| i.key_down(Key::Space)) && ui.ctx().memory(|m| m.focused().is_none());
-        let base = b.layout.design_size.max(1) as f32 / 4096.;
-        self.fit = (((w - 34.) / size.x).min((h - 30.) / size.y) / base).clamp(0.1, 4.);
-        let mut zoom = if self.zoom > 0. { self.zoom } else { self.fit };
-        if response.hovered() {
-            let delta = ui.input(|i| i.zoom_delta());
-            if (delta - 1.).abs() > 0.00001
-                && let Some(p) = response.hover_pos()
-            {
-                self.zoom = (zoom * delta).clamp(0.1, 4.);
-                let relative = p - frame.center();
-                self.pan = relative - (relative - self.pan) * (self.zoom / zoom);
-                zoom = self.zoom;
-            }
-        }
-        if panning && response.dragged() {
-            self.pan += response.drag_delta();
-            self.drawing = None;
-        }
-        let k = base * zoom;
-        let limit = ((size * k - frame.size()) * 0.5 + Vec2::splat(16.)).max(Vec2::ZERO);
-        if response.hovered() && ui.is_enabled() {
-            ui.input_mut(|i| {
-                if i.modifiers.command {
-                    return;
-                }
-                let mut delta = i.smooth_scroll_delta();
-                if i.modifiers.shift || (limit.y == 0. && limit.x > 0.) {
-                    delta = vec2(delta.x + delta.y, 0.);
-                }
-                let next = (self.pan + delta).clamp(-limit, limit);
-                if next != self.pan {
-                    self.pan = next;
-                    i.smooth_scroll_delta = Vec2::ZERO;
-                }
-            });
-        }
-        self.pan = self.pan.clamp(-limit, limit);
-        let map = Rect::from_center_size(frame.center() + self.pan, size * k)
-            .translate(-bounds.min.to_vec2() * k);
-        let view = art::View {
-            origin: map.min,
-            scale: k,
-        };
-        art.outline(&p, view);
-        let rects = b
-            .layout
-            .visible()
-            .map(|cell| (cell, chip(cell, map, k)))
-            .collect::<Vec<_>>();
-        let hit_at = |pt: Pos2| {
-            rects
-                .iter()
-                .filter(|(c, r)| art.hit(c.id, *r, pt, view))
-                .min_by(|a, b| a.1.area().total_cmp(&b.1.area()))
-                .map(|(c, _)| *c)
-        };
-        let pointer = ui.input(|i| i.pointer.interact_pos());
-        let hot = response.hover_pos().and_then(hit_at);
-        let centering =
-            self.center && t.layers[active].kind.has_center() && t.layers[active].pixels.is_some();
-        if !centering || ui.input(|i| i.key_pressed(Key::Escape)) {
-            self.center = false;
-        }
-        if centering && !panning {
-            if let Some(point) = response.interact_pointer_pos()
-                && (response.clicked() || response.dragged())
-            {
-                let offset = (point - map.min) / k;
-                t.layers[active].motion.center = std::array::from_fn(|i| {
-                    (offset[i] * 1000. / rect.size()[i])
-                        .round()
-                        .clamp(0., 1000.) as u16
-                });
-            }
-            if response.clicked() || response.drag_stopped() {
-                self.center = false;
-            }
-        }
-        let enabled = ui.is_enabled() && !panning && !centering;
-        let fill = |c: &Cell| {
-            if b.pixels {
-                bucket(c, b.layout)
-            } else {
-                b.layout
-                    .visible()
-                    .filter(|p| zone(c, &b.zones) == zone(p, &b.zones))
-                    .map(|v| v.id)
-                    .collect()
-            }
-        };
-        let mut hover = Set::new();
-        if enabled && let Some(c) = hot {
-            if self.tool == Tool::Bucket || !b.pixels {
-                hover = fill(c)
-            } else {
-                hover.insert(c.id);
-            }
-        }
-        if response.hovered() || response.dragged() {
-            ui.ctx().set_cursor_icon(if panning {
-                if response.dragged() {
-                    CursorIcon::Grabbing
-                } else {
-                    CursorIcon::Grab
-                }
-            } else {
-                CursorIcon::Crosshair
-            });
-        }
-        let start = response.drag_started_by(PointerButton::Primary)
-            || response.clicked_by(PointerButton::Primary);
-        let layer = &mut t.layers[active];
-        // Select changes only what is selected. The other tools change the
-        // effect.
-        let select = self.tool == Tool::Select;
-        if enabled
-            && start
-            && let Some(origin) = ui.input(|i| i.pointer.press_origin()).or(pointer)
-        {
-            let op = if self.tool == Tool::Clear {
-                Op::Remove
-            } else {
-                Op::from(ui.input(|i| i.modifiers), self.tool == Tool::Pen)
-            };
-            let initial = if select {
-                b.picked(&self.picks)
-            } else if op == Op::Remove {
-                b.selection(layer)
-            } else {
-                b.initial(layer)
-            };
-            self.drawing = Some(StrokeState {
-                origin,
-                last: origin,
-                initial,
-                hits: Set::new(),
-                op,
-            });
-        }
-        if enabled
-            && let Some(stroke) = &mut self.drawing
-            && let Some(pt) = pointer
-        {
-            match self.tool {
-                Tool::Select => {
-                    let marquee = Rect::from_two_pos(stroke.origin, pt);
-                    stroke.hits = if marquee.size().length() < 3. {
-                        hit_at(pt).map(|c| Set::from([c.id])).unwrap_or_default()
-                    } else {
-                        p.rect_filled(marquee, 0, Color32::from_rgba_unmultiplied(68, 215, 44, 40));
-                        p.rect_stroke(marquee, 0, Stroke::new(1., accent()), StrokeKind::Inside);
-                        rects
-                            .iter()
-                            .filter(|(_, r)| r.intersects(marquee))
-                            .map(|(c, _)| c.id)
-                            .collect()
-                    };
-                }
-                Tool::Pen | Tool::Clear => {
-                    let steps = ((pt - stroke.last).length() / 2.).ceil().clamp(1., 2048.) as usize;
-                    for i in 0..=steps {
-                        if let Some(cell) = hit_at(stroke.last.lerp(pt, i as f32 / steps as f32)) {
-                            stroke.hits.insert(cell.id);
-                        }
-                    }
-                }
-                Tool::Bucket => {
-                    if let Some(c) = hit_at(pt) {
-                        stroke.hits = fill(c);
-                    }
-                }
-                Tool::Move => {}
-            }
-            stroke.last = pt;
-            if select {
-                self.picks = b.pick(stroke.op.apply(&stroke.initial, &stroke.hits));
-            } else if !stroke.hits.is_empty() {
-                name_devices(layer, b.target, zones);
-                b.set(layer, stroke.op.apply(&stroke.initial, &stroke.hits));
-            }
-        }
-        if !ui.input(|i| i.pointer.primary_down()) {
-            self.drawing = None;
-        }
-        // The other tools show what the effect covers instead.
-        let (selected, explicit) = if select {
-            (b.picked(&self.picks), true)
-        } else {
-            (
-                b.selection(layer),
-                layer.selection_cleared()
-                    || layer.pixels.is_some()
-                    || !layer.mask.is_empty()
-                    || !layer.parts.is_empty(),
-            )
-        };
-        // An effect from the list lands on the selected lights, or on the whole
-        // device.
-        let mut onto_picks = false;
-        if response.dnd_hover_payload::<Kind>().is_some() {
-            onto_picks = pointer
-                .and_then(hit_at)
-                .is_some_and(|c| b.picked(&self.picks).contains(&c.id));
-            if !onto_picks {
-                p.rect_stroke(frame, 2, Stroke::new(2., accent()), StrokeKind::Inside);
-            }
-            if let Some(kind) = response.dnd_release_payload::<Kind>() {
-                let cover = match &self.picks {
-                    Some(picks) if onto_picks => picks.cover().clone(),
-                    _ => b
-                        .pick(b.layout.all())
-                        .map_or_else(|| whole_device(Some(b.target)), |all| all.cover),
-                };
-                self.dropped = Some((*kind, cover));
-            }
-        }
-        let scene = t.selected(b.target);
-        let next = hot
-            .filter(|_| enabled && scene.reactive())
-            .map(|c| (b.target, c.id));
-        if self.hover_key != next {
-            self.hover_key = next;
-            if let Some((target, id)) = next {
-                self.pulse = Some((
-                    target,
-                    id,
-                    Instant::now(),
-                    crate::studio::Press::random_color(),
-                ));
-            }
-        }
-        let pulse = self.pulse.and_then(|(target, id, start, color)| {
-            let age = start.elapsed().as_millis();
-            if target != b.target || age >= 2000 || !scene.reactive() {
-                return None;
-            }
-            ui.ctx().request_repaint_after(Duration::from_millis(25));
-            Some((
-                id,
-                crate::studio::Press {
-                    age_ms: age as u32,
-                    color,
-                },
-            ))
-        });
-        for (c, r) in rects {
-            if !r.intersects(frame) {
-                continue;
-            }
-            let press = pulse.filter(|(id, _)| *id == c.id).map(|(_, p)| p);
-            let color = swatch(b.color(&scene, c, ms, battery, press).unwrap_or_default())
-                .gamma_multiply(0.4 + scene.level as f32 * 0.006);
-            let active = hover.contains(&c.id);
-            let border = if active {
-                Stroke::new(2., Color32::WHITE)
-            } else if onto_picks && selected.contains(&c.id) {
-                Stroke::new(2.5, accent())
-            } else if explicit && selected.contains(&c.id) {
-                Stroke::new(1., accent())
-            } else {
-                Stroke::NONE
-            };
-            if !art.draw(&p, c.id, view, color, border) {
-                p.rect_filled(r, 2, color);
-                if border != Stroke::NONE {
-                    p.rect_stroke(r, 2, border, StrokeKind::Inside);
-                }
-            }
-            if r.height() > 12.
-                && let Some(key) = c.key
-            {
-                let name = crate::bindings::key_name(key);
-                let short = match key {
-                    41 => "Esc",
-                    42 => "Bk",
-                    43 => "Tab",
-                    40 | 88 => "Ent",
-                    44 => "—",
-                    57 => "Caps",
-                    70 => "Prt",
-                    71 => "Scr",
-                    72 => "Pau",
-                    73 => "Ins",
-                    74 => "Hm",
-                    75 => "Pg↑",
-                    76 => "Del",
-                    77 => "End",
-                    78 => "Pg↓",
-                    79 => "→",
-                    80 => "←",
-                    81 => "↓",
-                    82 => "↑",
-                    83 => "Num",
-                    84..=99 => name.strip_prefix("Pad ").unwrap_or(name),
-                    224 | 228 => "Ctrl",
-                    225 | 229 => "Sh",
-                    226 | 230 => "Alt",
-                    227 | 231 => "OS",
-                    101 => "App",
-                    _ => name,
-                };
-                let mut font = FontId::proportional((r.height() * 0.43).clamp(9., 14.));
-                let fits = |s: &str, f: &FontId| {
-                    p.layout_no_wrap(s.into(), f.clone(), Color32::WHITE)
-                        .size()
-                        .x
-                        <= r.width() - 3.
-                };
-                let label = if fits(name, &font) && !matches!(key,79..=82|89..=98) {
-                    name
-                } else {
-                    short
-                };
-                if !fits(label, &font) {
-                    font.size = 9.;
-                }
-                if label != "?" && fits(label, &font) {
-                    let lum =
-                        color.r() as u32 * 299 + color.g() as u32 * 587 + color.b() as u32 * 114;
-                    p.text(
-                        r.center(),
-                        Align2::CENTER_CENTER,
-                        label,
-                        font,
-                        if lum >= 118000 {
-                            Color32::BLACK
-                        } else {
-                            Color32::WHITE
-                        },
-                    );
-                }
-            }
-        }
-        if centering {
-            let [x, y] = t.layers[active].motion.center;
-            let center =
-                map.min + vec2(x as f32 * rect.width(), y as f32 * rect.height()) * (k / 1000.);
-            for (width, color) in [(3., Color32::BLACK), (1.5, Color32::WHITE)] {
-                let pen = Stroke::new(width, color);
-                p.circle_stroke(center, 9., pen);
-                p.hline(center.x - 14. ..=center.x + 14., center.y, pen);
-                p.vline(center.x, center.y - 14. ..=center.y + 14., pen);
-            }
-            if response.hovered() {
-                ui.ctx().set_cursor_icon(CursorIcon::Crosshair);
-            }
-        }
-        if let Some(c) = hot
-            && !centering
-        {
-            let label = c
-                .key
-                .map(crate::bindings::key_name)
-                .filter(|s| *s != "?")
-                .or_else(|| {
-                    b.zones
-                        .iter()
-                        .find(|p| p.0 == zone(c, &b.zones))
-                        .map(|p| tr(p.1))
-                })
-                .unwrap_or("LED");
-            response.on_hover_text(trf!(
-                "{0} · Row {1}, column {2}",
-                label,
-                1 + c.id / 256,
-                1 + c.id % 256
-            ));
-        }
-        if menu_action == Some(CanvasAction::Clear) && self.picks.is_some() {
-            self.clear = true;
-        } else if let Some(action) = menu_action {
-            self.apply_action(action, t, active, b, zones);
-        }
+        self.board(draft, target, zones, maps)
+            .per_light(&draft.selected(target))
     }
 }
+struct Board<'a> {
+    target: Output,
+    id: u8,
+    layout: &'a Layout,
+    /// Single lights can be chosen here. Otherwise a zone is the smallest part.
+    pixels: bool,
+    zones: Vec<(u8, &'static str)>,
+    detail: Detail,
+    /// Connected, and able to show this lighting.
+    ready: bool,
+    away: bool,
+    /// The lighting already names lights of this layout.
+    saved: bool,
+    dedicated: bool,
+    per_led: bool,
+    playable: bool,
+    live: Option<(u8, bool)>,
+    issue: Option<scenes::FrameIssue>,
+    available: Vec<u8>,
+    art: &'static art::Art,
+    /// Layout units, including any outline that extends past the lights.
+    bounds: Rect,
+    unit: f32,
+    /// Lights along the edge whose saved box is much larger than the light.
+    thin: BTreeMap<u16, Vec<Rect>>,
+    /// Middle of the device in canvas points at 100%.
+    center: Pos2,
+}
+/// A mat without contours names the whole corner of its light strip as one
+/// box. Follow the edge instead, as thin as the rest of the strip.
+fn edge_strips(layout: &Layout) -> BTreeMap<u16, Vec<Rect>> {
+    let mut strips = BTreeMap::new();
+    if layout.visible().any(|c| c.key.is_some()) {
+        return strips;
+    }
+    let sides = layout.visible().map(|c| c.bounds[2].min(c.bounds[3]));
+    let thick = f32::from(sides.min().unwrap_or(0));
+    let [w, h] = layout.size.map(f32::from);
+    for cell in layout.visible() {
+        let [x, y, cw, ch] = cell.bounds.map(f32::from);
+        if cw.min(ch) <= thick * 1.5 {
+            continue;
+        }
+        let r = Rect::from_center_size(pos2(x, y), vec2(cw, ch));
+        let near = thick * 0.75;
+        let mut edges = Vec::new();
+        if r.top() <= near {
+            edges.push(r.with_max_y(r.top() + thick));
+        }
+        if r.bottom() >= h - near {
+            edges.push(r.with_min_y(r.bottom() - thick));
+        }
+        if r.left() <= near {
+            edges.push(r.with_max_x(r.left() + thick));
+        }
+        if r.right() >= w - near {
+            edges.push(r.with_min_x(r.right() - thick));
+        }
+        // A light that reaches most edges is a panel, not a strip.
+        if matches!(edges.len(), 1 | 2) {
+            strips.insert(cell.id, edges);
+        }
+    }
+    strips
+}
+impl Board<'_> {
+    fn size(&self) -> Vec2 {
+        self.bounds.size() * self.unit
+    }
+    fn in_zones(&self, zones: &BTreeSet<u8>) -> Set {
+        self.layout
+            .visible()
+            .filter(|c| zones.contains(&zone(c, &self.zones)))
+            .map(|c| c.id)
+            .collect()
+    }
+    fn zones_of(&self, cells: &Set) -> BTreeSet<u8> {
+        self.layout
+            .visible()
+            .filter(|c| cells.contains(&c.id))
+            .map(|c| zone(c, &self.zones))
+            .collect()
+    }
+    /// A device without individual lights is painted a whole zone at a time.
+    fn whole_zones(&self, cells: Set) -> Set {
+        if self.pixels {
+            cells
+        } else {
+            self.in_zones(&self.zones_of(&cells))
+        }
+    }
+    fn fill(&self, c: &Cell) -> Set {
+        if self.pixels {
+            bucket(c, self.layout)
+        } else {
+            self.whole_zones([c.id].into())
+        }
+    }
+    /// A preview-only drawing of a device that isn't here always names its
+    /// lights, because nothing else tells which edition they belong to.
+    fn is_whole(&self, cells: &Set) -> bool {
+        let unnamed = self.layout.preview_only() && self.zones.is_empty();
+        !unnamed && *cells == self.layout.all()
+    }
+    /// The lights that the layer covers here.
+    fn selection(&self, l: &Layer) -> Set {
+        let Some(l) = l.on(self.target) else {
+            return Set::new();
+        };
+        if dark(&l) {
+            Set::new()
+        } else if let Some(p) = &l.pixels {
+            p.cells.clone()
+        } else if l.mask.is_empty() {
+            self.layout.all()
+        } else {
+            self.in_zones(&l.mask)
+        }
+    }
+    fn part(&self, cells: &Set) -> Part {
+        let whole = self.is_whole(cells) && !self.zones.is_empty();
+        if whole {
+            Part::Zones(self.zones.iter().map(|z| z.0).collect())
+        } else if self.pixels {
+            Part::Lights(Selection {
+                layout: self.id,
+                cells: cells.clone(),
+            })
+        } else {
+            Part::Zones(self.zones_of(cells))
+        }
+    }
+    fn view(&self, origin: Pos2, zoom: f32) -> art::View {
+        let scale = self.unit * zoom;
+        art::View {
+            origin: origin + self.center.to_vec2() * zoom - self.bounds.center().to_vec2() * scale,
+            scale,
+        }
+    }
+    /// Where a light shines. Usually one rectangle, or its contour's bounds.
+    fn rects(&self, cell: &Cell, v: art::View) -> Vec<Rect> {
+        match self.thin.get(&cell.id) {
+            Some(strips) => strips.iter().map(|r| v.rect(*r)).collect(),
+            None => vec![chip(cell, v)],
+        }
+    }
+    fn light_at(&self, at: Pos2, v: art::View) -> Option<&Cell> {
+        self.layout
+            .visible()
+            .map(|cell| (cell, chip(cell, v)))
+            .filter(|(cell, r)| match self.thin.get(&cell.id) {
+                Some(strips) => strips.iter().any(|s| v.rect(*s).expand(3.).contains(at)),
+                None => self.art.hit(cell.id, *r, at, v),
+            })
+            .min_by(|x, y| x.1.area().total_cmp(&y.1.area()))
+            .map(|(cell, _)| cell)
+    }
+    #[cfg(test)]
+    fn color(
+        &self,
+        t: &Timeline,
+        cell: &Cell,
+        ms: u32,
+        battery: Option<u8>,
+        press: Option<crate::studio::Press>,
+    ) -> Option<Rgb> {
+        self.shade(t, self.per_light(t), cell, (ms, battery), press)
+    }
+    /// The color that the device shows here. `single` comes from `per_light`.
+    fn shade(
+        &self,
+        t: &Timeline,
+        single: bool,
+        cell: &Cell,
+        (ms, battery): (u32, Option<u8>),
+        press: Option<crate::studio::Press>,
+    ) -> Option<Rgb> {
+        let z = zone(cell, &self.zones);
+        let peak = preview_level(ms, t.length);
+        if single {
+            t.pixel_with_press(ms, z, self.layout, cell, peak, press)
+                .ok()
+        } else {
+            let rank = zone_rank(self.target, t, &self.zones, z);
+            t.sample(ms, z, rank, battery, peak).ok()
+        }
+    }
+    /// The lights of a zone can have different colors.
+    fn per_light(&self, t: &Timeline) -> bool {
+        t.reactive() || t.per_light(self.detail, self.zones.iter().map(|z| z.0))
+    }
+}
+
 /// The effect lights nothing. Test builds of December 2026 named a zone that no
 /// device has instead of clearing the selection.
 fn dark(l: &Layer) -> bool {
     l.selection_cleared() || l.parts.is_empty() && l.mask == [u8::MAX].into()
 }
-/// Name the devices of an effect that plays everywhere, so that a change can
-/// stay on this one.
-fn name_devices(l: &mut Layer, target: Output, zones: &Zones) {
-    if l.target.is_some() || !l.parts.is_empty() || l.pixels.is_some() || dark(l) {
+/// Store the simplest form that covers these lights. A whole device is kept as
+/// the device, so it stays whole on another keyboard language.
+fn assign(l: &mut Layer, picks: &Picks, boards: &[Board<'_>]) {
+    let parts = boards
+        .iter()
+        .filter_map(|b| Some((b, picks.get(&b.target).filter(|c| !c.is_empty())?)))
+        .collect::<Vec<_>>();
+    if parts.is_empty() {
+        l.clear_selection();
         return;
     }
-    let parts: BTreeMap<_, _> = zones
-        .iter()
-        .filter_map(|(&t, zones)| {
-            let here: BTreeSet<_> = zones
-                .iter()
-                .map(|z| z.0)
-                .filter(|z| l.mask.is_empty() || l.mask.contains(z))
-                .collect();
-            (!here.is_empty()).then_some((t, Part::Zones(here)))
-        })
-        .collect();
-    if parts.keys().any(|t| *t != target) {
-        l.cover(parts);
+    let all = parts.len() == boards.len() && parts.iter().all(|(b, cells)| b.is_whole(cells));
+    if let [(b, cells)] = parts[..]
+        && b.is_whole(cells)
+    {
+        l.select_all();
+        l.target = Some(b.target);
+    } else if all {
+        l.select_all();
+        l.target = None;
+    } else {
+        l.target = None;
+        let parts = parts.into_iter();
+        l.cover(parts.map(|(b, cells)| (b.target, b.part(cells))).collect());
     }
 }
-/// The effect on every device but this one, as one layer for each.
-fn elsewhere(l: &Layer, target: Output, zones: &Zones) -> Vec<Layer> {
-    if dark(l) {
-        return Vec::new();
-    }
-    let mut targets: Vec<_> = l.targets().collect();
-    if targets.is_empty() {
-        targets.extend(zones.keys());
-    }
-    targets
-        .into_iter()
-        .filter(|t| *t != target)
-        .filter_map(|t| {
-            let mut l = l.on(t)?.into_owned();
-            l.target = Some(t);
-            Some(l)
-        })
+/// A layer that covers exactly these lights. None without any.
+fn cover_of(picks: &Picks, boards: &[Board<'_>]) -> Option<Layer> {
+    let mut l = Layer::new(Kind::Static, 1);
+    assign(&mut l, picks, boards);
+    (!l.selection_cleared()).then_some(l)
+}
+/// Every light the layer covers now.
+fn covered(l: &Layer, boards: &[Board<'_>]) -> Picks {
+    boards
+        .iter()
+        .map(|b| (b.target, b.selection(l)))
+        .filter(|(_, cells)| !cells.is_empty())
         .collect()
 }
-impl Editor {
-    /// The board the page shell's quick selections act on; `None` when the
-    /// active device has no resolvable layout.
-    pub(super) fn quick_board<'a>(
-        &mut self,
-        zones: &'a Zones,
-        maps: &'a Maps,
-    ) -> Option<Board<'a>> {
-        let layer = &self.draft.layers[self.selected];
-        let located = self.canvas.locate(layer, zones);
-        let target = self.canvas.picked_device().or(located)?;
-        if self.canvas.tool == Tool::Move {
-            return None;
-        }
-        self.board_at(target, zones, maps)
+/// Change which lights a layer covers. Without any it stays dark, and it keeps
+/// playing everywhere else.
+fn relight(l: &mut Layer, op: Op, hits: &Picks, boards: &[Board<'_>]) {
+    let old = covered(l, boards);
+    let next = op.combine(&old, hits);
+    if next != old {
+        assign(l, &next, boards);
     }
-    fn board_at<'a>(&self, target: Output, zones: &'a Zones, maps: &'a Maps) -> Option<Board<'a>> {
-        let snap = snapshot(&self.canvas, &self.draft, zones, maps, target)?;
-        snap.board(snap.id, self.canvas.offline_keys)
+}
+fn overlap(a: &Picks, b: &Picks) -> bool {
+    a.iter()
+        .any(|(t, cells)| b.get(t).is_some_and(|other| !cells.is_disjoint(other)))
+}
+
+fn chip(cell: &Cell, v: art::View) -> Rect {
+    let [x, y, w, h] = cell.bounds.map(f32::from);
+    Rect::from_center_size(
+        v.origin + vec2(x, y) * v.scale,
+        vec2((w * v.scale).max(3.), (h * v.scale).max(3.)),
+    )
+}
+/// The full name of a key and a short one for small caps.
+fn legend(key: u8) -> (&'static str, &'static str) {
+    let name = crate::bindings::key_name(key);
+    let short = match key {
+        41 => "Esc",
+        42 => "Bk",
+        43 => "Tab",
+        40 | 88 => "Ent",
+        44 => "—",
+        57 => "Caps",
+        70 => "Prt",
+        71 => "Scr",
+        72 => "Pau",
+        73 => "Ins",
+        74 => "Hm",
+        75 => "Pg↑",
+        76 => "Del",
+        77 => "End",
+        78 => "Pg↓",
+        79 => "→",
+        80 => "←",
+        81 => "↓",
+        82 => "↑",
+        83 => "Num",
+        84..=99 => name.strip_prefix("Pad ").unwrap_or(name),
+        224 | 228 => "Ctrl",
+        225 | 229 => "Sh",
+        226 | 230 => "Alt",
+        227 | 231 => "OS",
+        101 => "App",
+        _ => name,
+    };
+    (name, short)
+}
+
+/// Largest device in front and the others in rows behind it, like a desk seen
+/// from above. Laptops go to the back.
+fn arrange(sizes: &[(Vec2, bool)]) -> Vec<Pos2> {
+    const GAP: f32 = 46.;
+    let mut order = (0..sizes.len()).collect::<Vec<_>>();
+    let laptops = sizes.iter().map(|s| s.1).collect::<Vec<_>>();
+    let sizes = sizes.iter().map(|s| s.0).collect::<Vec<_>>();
+    order.sort_by(|&a, &b| {
+        let width = sizes[b].x.total_cmp(&sizes[a].x);
+        laptops[a].cmp(&laptops[b]).then(width)
+    });
+    let area = sizes.iter().map(|s| (s.x + GAP) * (s.y + GAP)).sum::<f32>();
+    let widest = sizes.iter().map(|s| s.x).fold(0., f32::max);
+    let limit = (area * 1.9).sqrt().max(widest);
+    let mut rows: Vec<(f32, Vec<usize>)> = Vec::new();
+    for i in order {
+        let w = sizes[i].x;
+        if let Some(row) = rows.iter_mut().find(|r| r.0 + GAP + w <= limit) {
+            row.0 += GAP + w;
+            row.1.push(i);
+        } else {
+            rows.push((w, vec![i]));
+        }
+    }
+    let mut out = vec![Pos2::ZERO; sizes.len()];
+    let mut bottom = 0.;
+    for (width, items) in rows {
+        let height = items.iter().map(|&i| sizes[i].y).fold(0., f32::max);
+        let mut x = -width * 0.5;
+        for i in items {
+            out[i] = pos2(x + sizes[i].x * 0.5, bottom - height * 0.5);
+            x += sizes[i].x + GAP;
+        }
+        bottom -= height + GAP;
+    }
+    let middle = (bottom + GAP) * 0.5;
+    for p in &mut out {
+        p.y -= middle;
+    }
+    out
+}
+fn body(b: &Board<'_>) -> Rect {
+    Rect::from_center_size(b.center, b.size())
+}
+fn family(t: Output) -> &'static str {
+    if t == Output::Mouse {
+        return "Mouse";
+    }
+    let product = crate::catalog::PRODUCTS.get(&model(t));
+    product.map_or("", |p| p.family)
+}
+/// The mice that lie on this device, if it is a mat. They move with it.
+fn riders(boards: &[Board<'_>], mat: usize) -> Vec<usize> {
+    if family(boards[mat].target) != "Mouse mat" {
+        return Vec::new();
+    }
+    let area = body(&boards[mat]);
+    let on = |b: &Board<'_>| family(b.target) == "Mouse" && area.contains(b.center);
+    (0..boards.len()).filter(|&i| on(&boards[i])).collect()
+}
+
+/// Where the devices are on screen right now.
+#[derive(Clone, Copy)]
+struct Scene<'s, 'a> {
+    boards: &'s [Board<'a>],
+    /// From the back to the front.
+    order: &'s [usize],
+    origin: Pos2,
+    zoom: f32,
+}
+impl<'s, 'a> Scene<'s, 'a> {
+    fn on_screen(self, i: usize) -> Rect {
+        let r = body(&self.boards[i]);
+        Rect::from_min_max(
+            self.origin + r.min.to_vec2() * self.zoom,
+            self.origin + r.max.to_vec2() * self.zoom,
+        )
+    }
+    /// The device in front here. The space around it counts when `near`.
+    fn under(self, at: Pos2, near: f32) -> Option<usize> {
+        let mut top = self.order.iter().rev().copied();
+        top.find(|&i| self.on_screen(i).contains(at)).or_else(|| {
+            let mut top = self.order.iter().rev().copied();
+            top.find(|&i| self.on_screen(i).expand(near).contains(at))
+        })
+    }
+    /// The light here. A device hides what lies beneath it.
+    fn light(self, at: Pos2) -> Option<(&'s Board<'a>, &'s Cell)> {
+        for &i in self.order.iter().rev() {
+            let b = &self.boards[i];
+            if let Some(cell) = b.light_at(at, b.view(self.origin, self.zoom)) {
+                return Some((b, cell));
+            }
+            if self.on_screen(i).contains(at) {
+                return None;
+            }
+        }
+        None
+    }
+}
+
+impl Editor {
+    /// Everything connected and everything the draft names, each in its place.
+    fn boards<'a>(&self, zones: &'a Zones, maps: &'a Maps) -> Vec<Board<'a>> {
+        let mut targets = zones.keys().copied().collect::<BTreeSet<_>>();
+        targets.extend(self.draft.layers.iter().flat_map(Layer::targets));
+        let mut boards = targets
+            .into_iter()
+            .map(|t| self.canvas.board(&self.draft, t, zones, maps))
+            .collect::<Vec<_>>();
+        let mut placed = Vec::new();
+        for b in &mut boards {
+            if let Some(&at) = self.desk.get(&b.target) {
+                b.center = to_canvas(at);
+                placed.push(body(b));
+            }
+        }
+        if placed.is_empty() {
+            let sizes = boards
+                .iter()
+                .map(|b| (b.size(), family(b.target) == "Laptop"))
+                .collect::<Vec<_>>();
+            for (b, at) in boards.iter_mut().zip(arrange(&sizes)) {
+                b.center = at;
+            }
+        } else {
+            for b in &mut boards {
+                if !self.desk.contains_key(&b.target) {
+                    b.center = free_spot(b.size(), &placed);
+                    placed.push(body(b));
+                }
+            }
+        }
+        boards
+    }
+    /// The effect flows across the saved desk, not an arrangement of its own.
+    fn follows_desk(&self) -> bool {
+        let t = &self.draft;
+        !t.positions.is_empty() && t.positions == desk::travel(&self.desk, &t.extents)
+    }
+    fn follow_desk(&mut self) {
+        let t = &mut self.draft;
+        // An Ambient area needs a place.
+        t.extents.retain(|target, _| self.desk.contains_key(target));
+        t.positions = desk::travel(&self.desk, &t.extents);
+    }
+    /// Keep what is on screen as the desk. Unplugged devices keep their place,
+    /// and lighting with its own arrangement keeps that.
+    fn keep_desk(&mut self, boards: &[Board<'_>]) {
+        let first = self.desk.is_empty() && self.loaded.is_none();
+        let follows = self.follows_desk() || first && self.draft.positions.is_empty();
+        self.desk
+            .extend(boards.iter().map(|b| (b.target, to_desk(b.center))));
+        if follows {
+            self.follow_desk();
+        }
+        self.canvas.moved = true;
+    }
+    /// Let a moving effect travel from one device to the next.
+    pub(super) fn flow(&mut self, ui: &mut Ui, zones: &Zones, maps: &Maps) {
+        let boards = self.boards(zones, maps);
+        if boards.len() < 2 {
+            return;
+        }
+        let mut on = !self.draft.positions.is_empty();
+        if ui
+            .checkbox(&mut on, tr("Flow across devices"))
+            .on_hover_text(tr(
+                "The effect travels from one device to the next, using your desk layout.",
+            ))
+            .changed()
+        {
+            if on {
+                self.keep_desk(&boards);
+                self.follow_desk();
+            } else {
+                // The Ambient areas are part of the same arrangement.
+                self.draft.positions.clear();
+                self.draft.extents.clear();
+            }
+        } else if on
+            && !self.desk.is_empty()
+            && !self.follows_desk()
+            && ui
+                .button(tr("Use my desk"))
+                .on_hover_text(tr(
+                    "This lighting has its own arrangement. Use yours instead.",
+                ))
+                .clicked()
+        {
+            self.follow_desk();
+        }
     }
     /// Select every light of a device.
     pub(super) fn aim_device(
@@ -1844,131 +1464,33 @@ impl Editor {
         zones: &Zones,
         maps: &Maps,
     ) {
-        if self.canvas.single_preview && zones.contains_key(&target) {
-            self.canvas.focus_target(target);
+        let boards = self.boards(zones, maps);
+        if let Some(b) = boards.iter().find(|b| b.target == target) {
+            let hits = [(target, b.layout.all())].into();
+            let c = &mut self.canvas;
+            let next = Op::from(modifiers, false).combine(&c.picks, &hits);
+            c.pick(Tool::Select);
+            c.select(next, &boards);
         }
-        self.aim(target, None, Op::from(modifiers, false), zones, maps);
-    }
-    fn aim(&mut self, target: Output, light: Option<u16>, op: Op, zones: &Zones, maps: &Maps) {
-        let picks = &self.canvas.picks;
-        let next = match self.board_at(target, zones, maps) {
-            Some(b) => {
-                let all = b.layout.all();
-                let hits = match light.filter(|c| all.contains(c)) {
-                    Some(c) => Set::from([c]),
-                    None => all,
-                };
-                b.pick(op.apply(&b.picked(picks), &hits))
-            }
-            // Without a drawing, the whole device is the only choice.
-            None => {
-                let on = picks.as_ref().is_some_and(|p| p.target == target);
-                (op != Op::Remove && !(on && op == Op::Toggle)).then(|| Picks {
-                    target,
-                    layout: 0,
-                    cells: Set::new(),
-                    cover: whole_device(Some(target)),
-                })
-            }
-        };
-        self.canvas.tool = Tool::Select;
-        self.canvas.picks = next;
     }
     /// An effect dropped on a device plays on all of its lights.
     pub(super) fn place_on(&mut self, kind: Kind, target: Output, zones: &Zones, maps: &Maps) {
-        let cover = self
-            .board_at(target, zones, maps)
-            .and_then(|b| b.pick(b.layout.all()))
-            .map_or_else(|| whole_device(Some(target)), |all| all.cover);
-        self.place(kind, 0, None, Some(&cover));
-    }
-    /// Turn the effect off on the selected lights. It keeps playing everywhere
-    /// else.
-    fn turn_off_here(&mut self, zones: &Zones, maps: &Maps) {
-        let Some(picks) = self.canvas.picks.clone() else {
-            return;
-        };
-        let at = self.selected;
-        let old = &self.draft.layers[at];
-        let Some(here) = old.on(picks.target).filter(|l| !l.selection_cleared()) else {
-            return;
-        };
-        let mut here = here.into_owned();
-        match self.board_at(picks.target, zones, maps) {
-            Some(b) => {
-                if b.selection(&here).is_disjoint(&picks.cells) {
-                    return;
-                }
-                b.remove(&mut here, &picks.cells);
-            }
-            None => {
-                here.target = Some(picks.target);
-                here.clear_selection();
-            }
-        }
-        let mut covers = elsewhere(old, picks.target, zones);
-        if !here.selection_cleared() || covers.is_empty() {
-            covers.insert(0, here);
-        }
-        self.spread(at, covers, zones);
-    }
-    /// Play the effect on the selected lights too.
-    fn add_here(&mut self, zones: &Zones, maps: &Maps) {
-        let Some(picks) = self.canvas.picks.clone() else {
-            return;
-        };
-        let at = self.selected;
-        let old = &self.draft.layers[at];
-        let mut covers = elsewhere(old, picks.target, zones);
-        let lit = old.on(picks.target).filter(|l| !l.selection_cleared());
-        let here = match (lit, self.board_at(picks.target, zones, maps)) {
-            (Some(l), Some(b)) => {
-                let mut l = l.into_owned();
-                let cells = b.selection(&l).union(&picks.cells).copied().collect();
-                b.set(&mut l, cells);
-                l
-            }
-            _ => {
-                let mut l = old.clone();
-                picks.apply(&mut l);
-                l
-            }
-        };
-        covers.insert(0, here);
-        self.spread(at, covers, zones);
-    }
-    /// Play one layer on exactly these devices, each with its own lights. Every
-    /// cover names one device.
-    fn spread(&mut self, at: usize, mut covers: Vec<Layer>, zones: &Zones) {
-        let parts: Option<BTreeMap<_, _>> = covers
+        let boards = self.boards(zones, maps);
+        let picks = boards
             .iter()
-            .map(|l| {
-                let target = l.target?;
-                let offline = offline_zones(target).unwrap_or_default();
-                let zones = zones.get(&target).unwrap_or(&offline);
-                Some((target, part(l, zones)?))
-            })
+            .filter(|b| b.target == target)
+            .map(|b| (target, b.layout.all()))
             .collect();
-        if covers.len() == 1 {
-            self.draft.layers[at] = covers.remove(0);
-        } else if let Some(parts) = parts {
-            self.draft.layers[at].cover(parts);
-        } else if self.draft.layers.len() + covers.len() <= 33 {
-            // The zones of a device that isn't here may be unknown. Keep it
-            // whole on a layer of its own.
-            self.draft.layers.splice(at..=at, covers);
-        }
+        let cover = cover_of(&picks, &boards);
+        self.place(kind, 0, None, cover.as_ref());
     }
     /// Where the effect plays. These buttons are the only way a selection
     /// reaches it.
     pub(super) fn coverage(&mut self, ui: &mut Ui, zones: &Zones, maps: &Maps) {
-        self.canvas.locate(&self.draft.layers[self.selected], zones);
+        let boards = self.boards(zones, maps);
+        self.canvas.prune(&boards);
         let l = &self.draft.layers[self.selected];
         let several = !l.parts.is_empty();
-        let own = l
-            .target
-            .filter(|_| !several)
-            .and_then(|t| self.board_at(t, zones, maps));
         let plain = !several && !l.selection_cleared() && l.mask.is_empty() && l.pixels.is_none();
         let whole = plain && (l.target.is_none() || zones.len() < 2);
         let place = l.target.map_or(tr("Everything"), output_name);
@@ -1980,74 +1502,75 @@ impl Editor {
             None => place.to_owned(),
         };
         ui.add(Label::new(RichText::new(text).size(14.).color(INK)).truncate());
-        let picks = self.canvas.picks.clone();
-        let board = picks
-            .as_ref()
-            .and_then(|p| self.board_at(p.target, zones, maps));
-        let (any, every) = match (&picks, &board) {
-            (Some(p), Some(b)) => {
-                let covered = b.selection(l);
-                (!covered.is_disjoint(&p.cells), p.cells.is_subset(&covered))
-            }
-            (Some(p), None) => {
-                let on = l.on(p.target).is_some_and(|l| !l.selection_cleared());
-                (on, on)
-            }
-            _ => (false, false),
-        };
+        let all = covered(l, &boards);
+        let hits = self.canvas.picks.clone();
+        let new = Op::Add.combine(&all, &hits) != all;
         // Preview-only drawings name every light instead of a whole device.
-        let drawn = own.filter(|b| b.layout.preview_only());
-        let full = drawn
-            .as_ref()
-            .is_some_and(|b| b.selection(l) == b.layout.all());
-        let groups = self.quick_board(zones, maps);
+        let drawn = boards
+            .iter()
+            .find(|b| !several && l.target == Some(b.target) && b.layout.preview_only());
+        let full = drawn.is_some_and(|b| b.selection(l) == b.layout.all());
+        let mut change = None;
+        let mut every = false;
         ui.horizontal_wrapped(|ui| {
             let mut button = |on: bool, label: &str, tip: &str| {
                 ui.add_enabled(on, Button::new(label))
                     .on_hover_text(tip)
                     .clicked()
             };
-            if button(
+            every = button(
                 !whole && !full,
                 tr("Everything"),
                 tr("Play this effect on every light"),
-            ) {
-                let l = &mut self.draft.layers[self.selected];
-                if let Some(b) = &drawn {
-                    b.set(l, b.layout.all());
-                } else {
-                    if several || zones.len() > 1 {
-                        l.target = None;
-                    }
-                    l.select_all();
+            );
+            for (on, label, tip, op) in [
+                (
+                    !hits.is_empty(),
+                    tr("Only here"),
+                    tr("Play this effect on the selected lights only"),
+                    Op::Set,
+                ),
+                (
+                    new,
+                    tr("Add here"),
+                    tr("Play this effect on the selected lights too"),
+                    Op::Add,
+                ),
+                (
+                    overlap(&all, &hits),
+                    tr("Clear selection"),
+                    tr("Turn this effect off on the selected lights. Delete or Backspace"),
+                    Op::Remove,
+                ),
+            ] {
+                if button(on, label, tip) {
+                    change = Some(op);
                 }
             }
-            if button(
-                picks.is_some(),
-                tr("Only here"),
-                tr("Play this effect on the selected lights only"),
-            ) && let Some(picks) = &picks
-            {
-                picks.apply(&mut self.draft.layers[self.selected]);
-            }
-            if button(
-                picks.is_some() && !every,
-                tr("Add here"),
-                tr("Play this effect on the selected lights too"),
-            ) {
-                self.add_here(zones, maps);
-            }
-            if button(
-                any,
-                tr("Clear selection"),
-                tr("Turn this effect off on the selected lights. Delete or Backspace"),
-            ) {
-                self.turn_off_here(zones, maps);
-            }
-            if let Some(b) = groups.filter(|b| b.pixels) {
-                b.groups(ui, &mut self.canvas.picks);
-            }
+            self.canvas.groups(ui, &boards);
         });
+        let layer = &mut self.draft.layers[self.selected];
+        if every {
+            if let Some(b) = drawn {
+                relight(
+                    layer,
+                    Op::Set,
+                    &[(b.target, b.layout.all())].into(),
+                    &boards,
+                );
+            } else {
+                if several || zones.len() > 1 {
+                    layer.target = None;
+                }
+                layer.select_all();
+            }
+        }
+        match change {
+            // The same lights can also be a whole device now.
+            Some(Op::Set) => assign(layer, &hits, &boards),
+            Some(op) => relight(layer, op, &hits, &boards),
+            None => (),
+        }
     }
     /// Try the selected effect on a device that isn't connected. Connected
     /// devices keep theirs.
@@ -2064,32 +1587,26 @@ impl Editor {
         } else {
             return;
         }
-        self.canvas.picks = None;
-        self.canvas.fit_all();
+        self.canvas.picks.clear();
+        self.canvas.cover = None;
+        self.canvas.reset_view();
     }
     pub(super) fn canvas(&mut self, ui: &mut Ui, zones: &Zones, maps: &Maps, battery: Option<u8>) {
-        self.stage(ui, zones, maps, battery);
-        if let Some((target, light, op)) = self.canvas.tapped.take() {
-            self.aim(target, light, op, zones, maps);
-        }
+        self.canvas.input(ui, &mut self.draft, &mut self.selected);
+        let mut boards = self.boards(zones, maps);
+        self.canvas.prune(&boards);
         if std::mem::take(&mut self.canvas.clear) {
-            self.turn_off_here(zones, maps);
+            let layer = &mut self.draft.layers[self.selected];
+            relight(layer, Op::Remove, &self.canvas.picks, &boards);
         }
-        if let Some((kind, cover)) = self.canvas.dropped.take() {
-            self.place(kind, 0, None, Some(&cover));
-        }
-    }
-    fn stage(&mut self, ui: &mut Ui, zones: &Zones, maps: &Maps, battery: Option<u8>) {
-        let c = &mut self.canvas;
-        c.input(ui, &mut self.draft, &mut self.selected);
-        let target = c.locate(&self.draft.layers[self.selected], zones);
-        c.drawn_preview_height = None;
-        if target.is_none() && zones.is_empty() {
-            let size = vec2(ui.available_width(), c.display_height(ui));
-            c.drawn_preview_height = Some(size.y);
-            let (frame, _) = ui.allocate_exact_size(size, Sense::hover());
-            let p = ui.painter_at(frame);
-            p.rect_filled(frame, 8, FLOOR);
+        self.nudge(ui, &mut boards);
+        let size = vec2(ui.available_width(), self.canvas.display_height(ui));
+        self.canvas.drawn_preview_height = Some(size.y);
+        let (frame, response) = ui.allocate_exact_size(size, Sense::click_and_drag());
+        let p = ui.painter_at(frame);
+        p.rect_filled(frame, 8, FLOOR);
+        if boards.is_empty() {
+            self.canvas.let_go();
             let text = p.layout(
                 tr("Connect a device, or use Add device to design without one.").into(),
                 FontId::proportional(15.),
@@ -2099,124 +1616,947 @@ impl Editor {
             p.galley(frame.center() - text.size() * 0.5, text, SOFT);
             return;
         }
-        let overview = c.overview_visible(zones.len() > 1);
-        if c.tool == Tool::Move {
-            c.arrange(ui, &mut self.draft, zones, maps);
-            return;
+        if self.stage(ui, &p, response, &mut boards, battery) {
+            self.keep_desk(&boards);
         }
-        if overview {
-            let preview = (self.position, battery);
-            c.overview(ui, &self.draft, zones, maps, preview, &self.moments);
-            return;
+        if let Some((kind, on)) = self.canvas.dropped.take() {
+            let cover = cover_of(&on, &boards);
+            self.place(kind, 0, None, cover.as_ref());
         }
-        let Some(target) = target else { return };
-        let Some(snap) = snapshot(c, &self.draft, zones, maps, target) else {
-            if maps.get(&target).is_none()
-                && !zones.contains_key(&target)
-                && offline_zones(target).is_some()
-            {
-                ui.weak(tr("Offline preview"));
+        self.notes(ui, frame, &boards);
+    }
+    fn nudge(&mut self, ui: &mut Ui, boards: &mut [Board<'_>]) {
+        let c = &mut self.canvas;
+        const ARROWS: [(Key, Vec2); 4] = [
+            (Key::ArrowLeft, vec2(-1., 0.)),
+            (Key::ArrowRight, vec2(1., 0.)),
+            (Key::ArrowUp, vec2(0., -1.)),
+            (Key::ArrowDown, vec2(0., 1.)),
+        ];
+        let free = c.tool == Tool::Arrange && c.carry.is_none() && keys_free(ui);
+        let mut by = Vec2::ZERO;
+        if free {
+            for (key, step) in ARROWS {
+                for (m, size) in [(Modifiers::SHIFT, 10.), (Modifiers::NONE, 1.)] {
+                    by += step * size * ui.input_mut(|i| i.count_and_consume_key(m, key)) as f32;
+                }
             }
+        }
+        if by != Vec2::ZERO
+            && let Some(i) = boards.iter().position(|b| Some(b.target) == c.focus)
+        {
+            for n in riders(boards, i).into_iter().chain([i]) {
+                boards[n].center += by * desk::SPACING;
+            }
+            c.nudging = true;
+            self.keep_desk(boards);
+        }
+        let down = ui.input(|i| ARROWS.iter().any(|(key, _)| i.key_down(*key)));
+        if !free || !down {
+            self.canvas.nudging = false;
+        }
+    }
+    /// What to know about a device that can't show this lighting, and which
+    /// layout it is drawn with.
+    fn notes(&mut self, ui: &mut Ui, frame: Rect, boards: &[Board<'_>]) {
+        let layer = &self.draft.layers[self.selected];
+        let named = layer.targets().collect::<BTreeSet<_>>();
+        let c = &mut self.canvas;
+        // It concerns what is selected, or else a connected device.
+        let Some(b) = [0, 1, 2].into_iter().find_map(|turn| {
+            boards.iter().find(|b| match turn {
+                0 => !b.quiet() && c.picks.contains_key(&b.target),
+                1 => !b.quiet() && named.contains(&b.target),
+                _ => !b.quiet() && !b.away,
+            })
+        }) else {
             return;
         };
-        let mut id = snap.id;
-        if snap.live.is_none() && !snap.dedicated {
-            ui.horizontal_wrapped(|ui| {
-                ui.weak(tr("Offline preview"));
-                if snap.available.len() > 1 {
-                    ui.add_enabled_ui(snap.saved.is_none(), |ui| {
-                        ComboBox::from_id_salt("layout")
-                            .selected_text(layout_name(id))
-                            .show_ui(ui, |ui| {
-                                for &n in &snap.available {
-                                    if ui.selectable_value(&mut id, n, layout_name(n)).clicked() {
-                                        c.variants.insert(target, n);
-                                        c.reset_view();
+        let space = Rect::from_min_max(frame.min + vec2(8., 8.), frame.max - vec2(8., 8.));
+        let mut ui = child(ui, space, "canvas-notes");
+        let plate = Frame::new()
+            .fill(Color32::from_black_alpha(170))
+            .corner_radius(6)
+            .inner_margin(6);
+        plate.show(&mut ui, |ui| {
+            let mut id = b.id;
+            if b.live.is_none() && !b.dedicated {
+                ui.horizontal_wrapped(|ui| {
+                    ui.weak(tr("Offline preview"));
+                    if b.available.len() > 1 {
+                        ui.add_enabled_ui(!b.saved, |ui| {
+                            ComboBox::from_id_salt("layout")
+                                .selected_text(layout_name(id))
+                                .show_ui(ui, |ui| {
+                                    for &n in &b.available {
+                                        if ui.selectable_value(&mut id, n, layout_name(n)).clicked()
+                                        {
+                                            c.variants.insert(b.target, n);
+                                        }
                                     }
-                                }
-                            });
-                    });
+                                });
+                        });
+                    }
+                });
+            }
+            if b.layout.preview_only() {
+                ui.weak(trf!(
+                    "{0} supports offline preview only in Studio.",
+                    output_name(b.target)
+                ));
+            }
+            if b.per_led
+                && let Some(issue) = b.issue
+            {
+                let mut offline = c.offline_keys == Some(b.target);
+                ui.horizontal_wrapped(|ui| {
+                    ui.weak(frame_issue(issue));
+                    if small(ui, tr("Check lighting again")).clicked() {
+                        c.retry_lighting = Some(model(b.target));
+                    }
+                    // An unverified connected keyboard can still be edited
+                    // locally. Keep whole-zone selection until the user chooses
+                    // preview.
+                    if !b.saved
+                        && b.live.is_some()
+                        && ui.checkbox(&mut offline, tr("Offline preview")).changed()
+                    {
+                        c.offline_keys = offline.then_some(b.target);
+                    }
+                });
+                if b.saved || offline {
+                    ui.colored_label(
+                        Color32::LIGHT_RED,
+                        tr("Preview only. Could not verify individual LED control."),
+                    );
+                }
+            }
+            if b.saved
+                && !b.playable
+                && let Some((edition, true)) = b.live
+            {
+                let message = trf!(
+                    "Preview only. This effect uses layout {0}. The device reports {1}.",
+                    layout_name(b.id),
+                    layout_name(edition)
+                );
+                ui.colored_label(Color32::LIGHT_RED, message);
+            }
+        });
+    }
+
+    /// True when a device was put down in a new place.
+    fn stage(
+        &mut self,
+        ui: &Ui,
+        p: &Painter,
+        response: Response,
+        boards: &mut [Board<'_>],
+        battery: Option<u8>,
+    ) -> bool {
+        let frame = response.rect;
+        let active = self.selected;
+        let c = &mut self.canvas;
+        let t = &mut self.draft;
+        let arranging = c.tool == Tool::Arrange;
+        // Hold the view still while devices move, and after they are put down.
+        let framed = (
+            boards.iter().map(|b| (b.target, b.id)).collect::<Vec<_>>(),
+            frame.size(),
+        );
+        if c.fit.is_none() || c.framed != framed {
+            c.framed = framed;
+            let near = boards.iter().find(|b| Some(b.target) == c.near).map(body);
+            let most = if near.is_some() { 4. } else { 1.6 };
+            let all =
+                near.unwrap_or_else(|| boards.iter().fold(Rect::NOTHING, |r, b| r.union(body(b))));
+            let space = (frame.size() - vec2(72., 60.)).max(Vec2::splat(40.));
+            let zoom = (space.x / all.width()).min(space.y / all.height());
+            c.fit = Some((zoom.clamp(0.1, most), all.center()));
+        }
+        let (fit, middle) = c.fit.unwrap_or((1., Pos2::ZERO));
+        let mut zoom = if c.zoom > 0. { c.zoom } else { fit };
+        if response.hovered() && ui.is_enabled() {
+            let delta = ui.input(|i| i.zoom_delta());
+            if (delta - 1.).abs() > 0.00001
+                && let Some(at) = response.hover_pos()
+            {
+                c.zoom = (zoom * delta).clamp(0.1, 4.);
+                let relative = at - frame.center();
+                c.pan = relative - (relative - c.pan) * (c.zoom / zoom);
+                zoom = c.zoom;
+            } else {
+                c.pan += ui.input_mut(|i| {
+                    let delta = i.smooth_scroll_delta();
+                    i.smooth_scroll_delta = Vec2::ZERO;
+                    delta
+                });
+            }
+        }
+        let space = ui.input(|i| i.key_down(Key::Space)) && keys_free(ui);
+        let press = ui.input(|i| i.pointer.press_origin());
+        let empty = arranging
+            && c.carry.is_none()
+            && response.dragged_by(PointerButton::Primary)
+            && c.sweep;
+        let panning = space || empty || response.dragged_by(PointerButton::Middle);
+        if panning && response.dragged() {
+            c.pan += response.drag_delta();
+            c.drawing = None;
+        }
+        c.pan = c.pan.clamp(-frame.size(), frame.size());
+        let origin = frame.center() + c.pan - middle.to_vec2() * zoom;
+        let world = |at: Pos2| ((at - origin) / zoom).to_pos2();
+        dots(p, frame, origin, zoom);
+
+        // Small devices lie on top of large ones, and a mouse on everything.
+        let mut order = (0..boards.len()).collect::<Vec<_>>();
+        order.sort_by(|&a, &b| {
+            let area = |i: usize| boards[i].size().x * boards[i].size().y;
+            let mouse = |i: usize| family(boards[i].target) == "Mouse";
+            let size = area(b).total_cmp(&area(a));
+            mouse(a).cmp(&mouse(b)).then(size)
+        });
+        // Devices are easier to grab with some room around them.
+        const REACH: f32 = 8.;
+        if !t.layers[active].kind.has_center() || ui.input(|i| i.key_pressed(Key::Escape)) {
+            c.center = false;
+        }
+        let centering = c.center;
+        let select = c.tool == Tool::Select;
+        // With Select, the body of a device moves it and its lights don't.
+        let bare = ui.input(|i| !i.modifiers.any());
+        let grabs = !space && !centering && ui.is_enabled() && (arranging || select && bare);
+        let mut lift = None;
+        let mut outline = None;
+        {
+            let scene = Scene {
+                boards: &*boards,
+                order: &order,
+                origin,
+                zoom,
+            };
+            let under = |at: Pos2| {
+                scene
+                    .under(at, REACH)
+                    .filter(|_| arranging || scene.light(at).is_none())
+            };
+            if response.secondary_clicked() {
+                let at = response.interact_pointer_pos();
+                let i = at.and_then(|at| scene.under(at, REACH));
+                c.menu_at = i.map(|i| boards[i].target);
+            }
+            if grabs && c.drawing.is_none() {
+                outline = response.hover_pos().and_then(under);
+                if arranging && response.clicked_by(PointerButton::Primary) {
+                    c.focus = outline.map(|i| boards[i].target);
+                }
+                if response.drag_started_by(PointerButton::Primary) {
+                    lift = press.and_then(under);
+                    c.sweep = arranging && lift.is_none();
+                    if c.sweep {
+                        c.pan += response.drag_delta();
+                    }
+                }
+            }
+            if select && response.double_clicked_by(PointerButton::Primary) && !space {
+                let at = response.interact_pointer_pos();
+                if let Some(i) = at.and_then(|at| scene.under(at, 0.)) {
+                    c.reset_view();
+                    c.near = Some(boards[i].target);
+                    ui.ctx().request_repaint();
+                }
+            }
+        }
+        if let Some(action) = canvas_menu(&response, !c.clipboard.is_empty()) {
+            let at = c.menu_at;
+            c.apply_action(action, t, active, at, boards);
+        }
+
+        if let Some((i, press)) = lift.zip(press) {
+            let b = &boards[i];
+            c.focus = Some(b.target);
+            c.carry = Some(Carry {
+                target: b.target,
+                grab: world(press) - b.center,
+                at: b.center,
+                riders: riders(boards, i)
+                    .into_iter()
+                    .map(|n| (boards[n].target, boards[n].center - b.center))
+                    .collect(),
+                moved: false,
+            });
+        }
+        let (guides, dropped) = c.move_device(ui, frame, boards, zoom, world);
+        if let Some(carry) = &c.carry {
+            // What moves is on top, and its riders are above it.
+            let rank = |i: usize| {
+                let t = boards[i].target;
+                if t == carry.target {
+                    1
+                } else {
+                    2 * u8::from(carry.riders.iter().any(|r| r.0 == t))
+                }
+            };
+            order.sort_by_key(|&i| rank(i));
+        }
+        let boards = &*boards;
+        let scene = Scene {
+            boards,
+            order: &order,
+            origin,
+            zoom,
+        };
+        let views = boards
+            .iter()
+            .map(|b| b.view(origin, zoom))
+            .collect::<Vec<_>>();
+        let bodies = (0..boards.len())
+            .map(|i| scene.on_screen(i))
+            .collect::<Vec<_>>();
+        let pointer = ui.input(|i| i.pointer.interact_pos());
+        let hot = response.hover_pos().and_then(|at| scene.light(at));
+        // The middle of the effect belongs to the devices it plays on.
+        let plays_on = |l: &Layer, b: &Board<'_>| l.on(b.target).is_some();
+        if centering
+            && !panning
+            && let Some(at) = response.interact_pointer_pos()
+            && (response.clicked() || response.dragged())
+            && let Some(i) = order.iter().rev().copied().find(|&i| {
+                bodies[i].expand(12.).contains(at) && plays_on(&t.layers[active], &boards[i])
+            })
+        {
+            let spot = (at - views[i].origin) / views[i].scale;
+            let size = boards[i].layout.size;
+            t.layers[active].motion.center = std::array::from_fn(|n| {
+                let at = spot[n] * 1000. / f32::from(size[n].max(1));
+                at.round().clamp(0., 1000.) as u16
+            });
+        }
+        if centering && (response.clicked() || response.drag_stopped()) {
+            c.center = false;
+        }
+        let enabled = ui.is_enabled() && !arranging && !panning && !centering && c.carry.is_none();
+        if response.hovered() || response.dragged() {
+            ui.ctx()
+                .set_cursor_icon(if panning && !space || c.carry.is_some() {
+                    CursorIcon::Grabbing
+                } else if space {
+                    CursorIcon::Grab
+                } else if centering || enabled && !select {
+                    CursorIcon::Crosshair
+                } else if outline.is_some() {
+                    CursorIcon::Grab
+                } else {
+                    CursorIcon::Default
+                });
+        }
+        let reach = |b: &Board<'_>, cell: &Cell, fill: bool| {
+            let cells = if fill {
+                b.fill(cell)
+            } else {
+                b.whole_zones([cell.id].into())
+            };
+            (b.target, cells)
+        };
+        let next = hot
+            .filter(|(b, _)| enabled && t.selected(b.target).reactive())
+            .map(|(b, cell)| (b.target, cell.id));
+        if c.hover_key != next {
+            c.hover_key = next;
+            if let Some((target, id)) = next {
+                let color = crate::studio::Press::random_color();
+                c.pulse = Some((target, id, Instant::now(), color));
+            }
+        }
+        let pulse = c.pulse.and_then(|(target, id, start, color)| {
+            let age_ms = start.elapsed().as_millis() as u32;
+            let press = crate::studio::Press { age_ms, color };
+            (age_ms < 2000).then_some((target, id, press))
+        });
+        if pulse.is_none() {
+            c.pulse = None;
+        } else {
+            ui.ctx().request_repaint_after(Duration::from_millis(25));
+        }
+        let hover: Picks = hot
+            .filter(|_| enabled)
+            .map(|(b, cell)| reach(b, cell, c.tool == Tool::Bucket))
+            .into_iter()
+            .collect();
+        let layer = &mut t.layers[active];
+        let clicked = response.clicked_by(PointerButton::Primary);
+        let start = response.drag_started_by(PointerButton::Primary) || clicked;
+        let from = press.or(pointer).filter(|_| enabled && start);
+        // A click beside the lights of a device selects all of them.
+        let device = from
+            .filter(|_| select && clicked)
+            .filter(|&at| scene.light(at).is_none())
+            .and_then(|at| scene.under(at, 0.));
+        if let Some(i) = device {
+            let b = &boards[i];
+            let hits = [(b.target, b.layout.all())].into();
+            let op = Op::from(ui.input(|i| i.modifiers), false);
+            c.focus = Some(b.target);
+            c.select(op.combine(&c.picks, &hits), boards);
+        } else if let Some(from) = from {
+            // The other tools change the effect. Select changes only what is
+            // selected.
+            let op = if c.tool == Tool::Clear {
+                Op::Remove
+            } else {
+                Op::from(ui.input(|i| i.modifiers), !select)
+            };
+            let initial = if select {
+                c.picks.clone()
+            } else {
+                covered(layer, boards)
+            };
+            c.drawing = Some(StrokeState {
+                origin: from,
+                last: from,
+                initial,
+                hits: Picks::new(),
+                op,
+            });
+        }
+        let mut marquee = None;
+        let mut chosen = None;
+        if enabled
+            && let Some(stroke) = &mut c.drawing
+            && let Some(pt) = pointer
+        {
+            match c.tool {
+                Tool::Select => {
+                    let area = Rect::from_two_pos(stroke.origin, pt);
+                    stroke.hits = if area.size().length() < 3. {
+                        let hit = scene.light(pt).map(|(b, cell)| reach(b, cell, false));
+                        hit.into_iter().collect()
+                    } else {
+                        marquee = Some(area);
+                        boards
+                            .iter()
+                            .zip(&views)
+                            .map(|(b, &v)| {
+                                let inside = |cell: &&Cell| {
+                                    b.rects(cell, v).iter().any(|r| r.intersects(area))
+                                };
+                                let cells = b.layout.visible().filter(inside);
+                                (b.target, b.whole_zones(cells.map(|cell| cell.id).collect()))
+                            })
+                            .filter(|(_, cells)| !cells.is_empty())
+                            .collect()
+                    };
+                }
+                Tool::Pen | Tool::Clear => {
+                    let steps = ((pt - stroke.last).length() / 2.).ceil().clamp(1., 2048.) as usize;
+                    for i in 0..=steps {
+                        let at = stroke.last.lerp(pt, i as f32 / steps as f32);
+                        if let Some((b, cell)) = scene.light(at) {
+                            let (target, cells) = reach(b, cell, false);
+                            stroke.hits.entry(target).or_default().extend(cells);
+                        }
+                    }
+                }
+                Tool::Bucket => {
+                    let hit = scene.light(pt).map(|(b, cell)| reach(b, cell, true));
+                    stroke.hits = hit.into_iter().collect();
+                }
+                Tool::Arrange => {}
+            }
+            stroke.last = pt;
+            let mut prior = stroke.initial.clone();
+            if !select && stroke.op == Op::Add {
+                // Painting a device that the effect covers completely starts
+                // over there. The other devices keep theirs.
+                prior.retain(|t, cells| {
+                    !stroke.hits.contains_key(t)
+                        || boards
+                            .iter()
+                            .all(|b| b.target != *t || *cells != b.layout.all())
+                });
+            }
+            let next = stroke.op.combine(&prior, &stroke.hits);
+            if select {
+                chosen = Some(next);
+            } else if !stroke.hits.is_empty() {
+                assign(layer, &next, boards);
+            }
+        }
+        if let Some(next) = chosen {
+            c.select(next, boards);
+        }
+        if !ui.input(|i| i.pointer.primary_down()) {
+            c.drawing = None;
+            c.sweep = false;
+        }
+
+        // The other tools show what the effect covers instead.
+        let explicit = layer.target.is_some()
+            || layer.selection_cleared()
+            || !layer.mask.is_empty()
+            || !layer.parts.is_empty();
+        let selected = match c.tool {
+            Tool::Pen | Tool::Bucket | Tool::Clear if explicit => covered(layer, boards),
+            Tool::Pen | Tool::Bucket | Tool::Clear => Picks::new(),
+            _ => c.picks.clone(),
+        };
+        // An effect from the list lands on the selected lights, on the device
+        // under the pointer, or everywhere.
+        let mut landing = None;
+        if let Some(kind) = response.dnd_hover_payload::<Kind>()
+            && let Some(at) = pointer
+        {
+            let chosen = scene.light(at).is_some_and(|(b, cell)| {
+                c.picks
+                    .get(&b.target)
+                    .is_some_and(|cells| cells.contains(&cell.id))
+            });
+            let device = scene.under(at, 0.).filter(|_| !chosen);
+            let on = if chosen {
+                c.picks.clone()
+            } else {
+                let b = device.map(|i| &boards[i]);
+                b.map(|b| (b.target, b.layout.all())).into_iter().collect()
+            };
+            landing = Some((chosen, device));
+            if response.dnd_release_payload::<Kind>().is_some() {
+                c.dropped = Some((*kind, on));
+            }
+        }
+        let level = 0.5 + f32::from(t.level) * 0.005;
+        let live = boards.iter().any(|b| b.ready);
+        for (b, v, body) in order.iter().map(|&i| (&boards[i], views[i], &bodies[i])) {
+            if !body.expand(30.).intersects(frame) {
+                continue;
+            }
+            let lighting = t.selected(b.target);
+            let single = b.per_light(&lighting);
+            // Every device has its own clock while it plays this lighting.
+            let ms = self.moments.get(&b.target).copied();
+            let ms = ms.unwrap_or(self.position);
+            let color = |cell: &Cell| {
+                let press = pulse
+                    .filter(|p| (p.0, p.1) == (b.target, cell.id))
+                    .map(|p| p.2);
+                let rgb = b.shade(&lighting, single, cell, (ms, battery), press);
+                swatch(
+                    rgb.unwrap_or_default()
+                        .map(|x| (f32::from(x) * level) as u8),
+                )
+            };
+            let lit = b
+                .layout
+                .visible()
+                .map(|cell| (cell, b.rects(cell, v), color(cell)))
+                .collect::<Vec<_>>();
+            let marks = selected.get(&b.target);
+            let hovers = hover.get(&b.target);
+            let fade = if b.ready || !live { 1. } else { 0.45 };
+            paint(p, b, v, *body, &lit, fade, |id| {
+                if hovers.is_some_and(|h| h.contains(&id)) {
+                    Some(Stroke::new(2., Color32::WHITE))
+                } else if marks.is_some_and(|m| m.contains(&id)) {
+                    Some(if landing.is_some_and(|l| l.0) {
+                        Stroke::new(2., accent())
+                    } else {
+                        Stroke::new(1.4, Color32::from_white_alpha(190))
+                    })
+                } else {
+                    None
                 }
             });
         }
-        let Some(ready) = snap.ready(id) else {
-            return;
-        };
-        if ready.map.preview_only() {
-            ui.weak(trf!(
-                "{0} supports offline preview only in Studio.",
-                output_name(target)
-            ));
-        }
-        if ready.per_led
-            && let Some(issue) = snap.connected.and_then(|m| m.frames.err())
-        {
-            ui.horizontal_wrapped(|ui| {
-                ui.weak(frame_issue(issue));
-                if small(ui, tr("Check lighting again")).clicked() {
-                    c.retry_lighting = Some(snap.pid);
+        if let Some((chosen, device)) = landing {
+            let pen = Stroke::new(2., accent());
+            match device {
+                Some(i) => {
+                    p.rect_stroke(bodies[i].expand(7.), 9, pen, StrokeKind::Outside);
                 }
-                // An unverified connected keyboard can still be edited locally.
-                // Keep whole-zone selection until the user chooses preview.
-                if snap.saved.is_none() && snap.live.is_some() {
-                    let mut offline = c.offline_keys == Some(target);
-                    if ui.checkbox(&mut offline, tr("Offline preview")).changed() {
-                        c.offline_keys = offline.then_some(target);
-                        c.reset_view();
+                None if !chosen => {
+                    p.rect_stroke(frame, 8, pen, StrokeKind::Inside);
+                }
+                None => (),
+            }
+        }
+        let carried = c.carry.as_ref().map(|carry| carry.target);
+        for (i, b) in boards.iter().enumerate() {
+            let ink = if carried == Some(b.target) || arranging && c.focus == Some(b.target) {
+                accent()
+            } else if outline == Some(i) && carried.is_none() {
+                Color32::from_white_alpha(if arranging { 170 } else { 60 })
+            } else {
+                continue;
+            };
+            let pen = Stroke::new(1.5, ink);
+            p.rect_stroke(bodies[i].expand(7.), 9, pen, StrokeKind::Outside);
+        }
+        for (axis, guide) in guides.into_iter().enumerate() {
+            let Some((at, span)) = guide else { continue };
+            let pen = Stroke::new(1., accent());
+            let a = origin[axis] + at * zoom;
+            let (from, to) = (
+                origin[1 - axis] + span.min * zoom - 14.,
+                origin[1 - axis] + span.max * zoom + 14.,
+            );
+            if axis == 0 {
+                p.vline(a, from..=to, pen);
+            } else {
+                p.hline(from..=to, a, pen);
+            }
+        }
+        for (b, body) in boards.iter().zip(&bodies) {
+            let place = ui.interact(
+                body.intersect(frame),
+                ui.id().with(("device", b.target)),
+                Sense::hover(),
+            );
+            place.widget_info(|| {
+                WidgetInfo::labeled(WidgetType::Image, true, output_name(b.target))
+            });
+            if b.ready {
+                continue;
+            }
+            p.text(
+                body.center_bottom() + vec2(0., 9.),
+                Align2::CENTER_TOP,
+                if b.away {
+                    tr("Not connected")
+                } else {
+                    tr("Preview only")
+                },
+                FontId::proportional(11.),
+                look::AMBER,
+            );
+        }
+        if centering {
+            let [x, y] = t.layers[active].motion.center.map(f32::from);
+            for (b, v) in boards.iter().zip(&views) {
+                if !plays_on(&t.layers[active], b) {
+                    continue;
+                }
+                let [w, h] = b.layout.size.map(f32::from);
+                let at = v.point(pos2(x * w, y * h) / 1000.);
+                for (width, color) in [(3., Color32::BLACK), (1.5, Color32::WHITE)] {
+                    let pen = Stroke::new(width, color);
+                    p.circle_stroke(at, 9., pen);
+                    p.hline(at.x - 14. ..=at.x + 14., at.y, pen);
+                    p.vline(at.x, at.y - 14. ..=at.y + 14., pen);
+                }
+            }
+        }
+        if let Some(area) = marquee {
+            p.rect_filled(area, 3, Color32::from_white_alpha(14));
+            p.rect_stroke(
+                area,
+                3,
+                Stroke::new(1., Color32::from_white_alpha(150)),
+                StrokeKind::Inside,
+            );
+        }
+        if let Some((b, cell)) = hot.filter(|_| enabled) {
+            let label = cell
+                .key
+                .map(crate::bindings::key_name)
+                .filter(|s| *s != "?")
+                .or_else(|| {
+                    let z = zone(cell, &b.zones);
+                    b.zones.iter().find(|p| p.0 == z).map(|p| tr(p.1))
+                })
+                .unwrap_or("LED");
+            response.on_hover_text(trf!(
+                "{0} · Row {1}, column {2}",
+                label,
+                1 + cell.id / 256,
+                1 + cell.id % 256
+            ));
+        } else if let Some(i) = outline.filter(|_| carried.is_none()) {
+            response.on_hover_text(output_name(boards[i].target));
+        }
+        dropped
+    }
+}
+impl Board<'_> {
+    /// Nothing to say about this device above the canvas.
+    fn quiet(&self) -> bool {
+        (self.live.is_some() || self.dedicated)
+            && !self.layout.preview_only()
+            && !(self.per_led && self.issue.is_some())
+            && (!self.saved || self.playable)
+    }
+}
+
+impl Canvas {
+    /// Follow the pointer with the device it holds. True once it is put down
+    /// somewhere new.
+    fn move_device(
+        &mut self,
+        ui: &Ui,
+        frame: Rect,
+        boards: &mut [Board<'_>],
+        zoom: f32,
+        world: impl Fn(Pos2) -> Pos2,
+    ) -> (Guides, bool) {
+        const EDGE: f32 = 26.;
+        let Some(carry) = &mut self.carry else {
+            return Default::default();
+        };
+        let Some(i) = boards.iter().position(|b| b.target == carry.target) else {
+            self.carry = None;
+            return Default::default();
+        };
+        if ui.input(|i| i.key_pressed(Key::Escape)) {
+            self.carry = None;
+            return Default::default();
+        }
+        let mut guides = Guides::default();
+        let down = ui.input(|i| i.pointer.primary_down());
+        if let Some(pointer) = ui.input(|i| i.pointer.interact_pos()) {
+            let mut at = world(pointer) - carry.grab;
+            if !ui.input(|i| i.modifiers.alt) {
+                let others = boards
+                    .iter()
+                    .filter(|b| {
+                        b.target != carry.target && carry.riders.iter().all(|r| r.0 != b.target)
+                    })
+                    .map(body)
+                    .collect::<Vec<_>>();
+                let moving = Rect::from_center_size(at, boards[i].size());
+                let (by, lines) = snap(moving, &others, 8. / zoom);
+                at += by;
+                guides = lines;
+            }
+            carry.moved |= at != carry.at;
+            carry.at = at;
+            // Near an edge, bring more of the desk into view.
+            let pull = |v: f32, r: Rangef| {
+                f32::from(u8::from(v < r.min + EDGE)) - f32::from(u8::from(v > r.max - EDGE))
+            };
+            let pull = vec2(
+                pull(pointer.x, frame.x_range()),
+                pull(pointer.y, frame.y_range()),
+            );
+            if down && pull != Vec2::ZERO {
+                self.pan += pull * 5.;
+                ui.ctx().request_repaint();
+            }
+        }
+        boards[i].center = carry.at;
+        for (target, from) in &carry.riders {
+            if let Some(b) = boards.iter_mut().find(|b| b.target == *target) {
+                b.center = carry.at + *from;
+            }
+        }
+        if down {
+            return (guides, false);
+        }
+        // Only a release puts it down. Losing the pointer doesn't.
+        let moved = carry.moved && ui.input(|i| i.pointer.primary_released());
+        self.carry = None;
+        (Guides::default(), moved)
+    }
+    /// Select a named group of lights, all of them or the others.
+    fn groups(&mut self, ui: &mut Ui, boards: &[Board<'_>]) {
+        let boards_with_lights = || boards.iter().filter(|b| b.pixels);
+        let bits = boards_with_lights()
+            .flat_map(|b| b.layout.visible())
+            .fold(0, |bits, c| bits | c.groups);
+        if boards_with_lights().next().is_none() {
+            return;
+        }
+        // All, and the others, of the devices that are selected.
+        let scope = boards
+            .iter()
+            .filter(|b| self.picks.is_empty() || self.picks.contains_key(&b.target))
+            .map(|b| (b.target, b.layout.all()))
+            .collect::<Picks>();
+        let count = |p: &Picks| p.values().map(Set::len).sum::<usize>();
+        let mut next = None;
+        ui.menu_button(tr("Select group"), |ui| {
+            ui.weak(trf!("{0} / {1} lights", count(&self.picks), count(&scope)));
+            if ui.button(tr("All")).clicked() {
+                next = Some(scope.clone());
+            }
+            if ui.button(tr("Invert")).clicked() {
+                next = Some(Op::Remove.combine(&scope, &self.picks));
+            }
+            ScrollArea::vertical().max_height(360.).show(ui, |ui| {
+                for (i, &label) in GROUPS.iter().enumerate() {
+                    if bits & (1 << i) == 0 {
+                        continue;
+                    }
+                    let item = ui.button(tr(label));
+                    if item.on_hover_text(tr("Shift adds, Alt removes")).clicked() {
+                        let hits = boards_with_lights()
+                            .map(|b| {
+                                let cells = b.layout.visible();
+                                let cells = cells.filter(|c| c.groups & (1 << i) != 0);
+                                (b.target, cells.map(|c| c.id).collect())
+                            })
+                            .collect();
+                        let op = Op::from(ui.input(|i| i.modifiers), false);
+                        next = Some(op.combine(&self.picks, &hits));
                     }
                 }
             });
-            if snap.saved.is_some() || c.offline_keys == Some(target) {
-                ui.colored_label(
-                    Color32::LIGHT_RED,
-                    tr("Preview only. Could not verify individual LED control."),
-                );
+            if next.is_some() {
+                ui.close();
             }
+        });
+        if let Some(next) = next {
+            self.select(next, boards);
         }
-        let pixels = ready.per_led
-            && (ready.playable || snap.saved.is_some() || c.offline_keys == Some(target));
-        let items = &snap.items;
-        if !pixels && items.is_empty() {
-            return;
+    }
+}
+
+fn dots(p: &Painter, frame: Rect, origin: Pos2, zoom: f32) {
+    let mut step = 40. * zoom;
+    while step < 26. {
+        step *= 2.;
+    }
+    let first = |min: f32, at: f32| min + (at - min).rem_euclid(step);
+    let mut y = first(frame.top(), origin.y);
+    while y < frame.bottom() {
+        let mut x = first(frame.left(), origin.x);
+        while x < frame.right() {
+            let dot = Rect::from_center_size(pos2(x, y), Vec2::splat(1.5));
+            p.rect_filled(dot, 0, Color32::from_gray(33));
+            x += step;
         }
-        if snap.saved.is_some()
-            && !ready.playable
-            && let Some((edition, true)) = snap.live
-        {
-            let message = trf!(
-                "Preview only. This effect uses layout {0}. The device reports {1}.",
-                layout_name(id),
-                layout_name(edition)
+        y += step;
+    }
+}
+
+fn bright(c: Color32) -> u8 {
+    c.r().max(c.g()).max(c.b())
+}
+fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
+    a.lerp_to_gamma(b, t.clamp(0., 1.))
+}
+fn paint(
+    p: &Painter,
+    b: &Board<'_>,
+    v: art::View,
+    body: Rect,
+    lit: &[(&Cell, Vec<Rect>, Color32)],
+    fade: f32,
+    mark: impl Fn(u16) -> Option<Stroke>,
+) {
+    let keyboard = lit.iter().filter(|(c, ..)| c.key.is_some()).count() > 8;
+    // Some keys, such as Fn, have no scan code. Strips and logos aren't keys.
+    const TRIM: u32 = 0b1100_0000_1111_0000_0000;
+    let cap = |c: &Cell| c.key.is_some() || keyboard && c.groups & TRIM == 0 && !b.art.shaped(c.id);
+    let scale = v.scale / b.unit;
+    let corner =
+        |r: f32, low: f32, high: f32| CornerRadius::same((r * scale).clamp(low, high) as u8);
+    let glow = |r: Rect, color: Color32, spread: f32| {
+        if bright(color) > 10 {
+            let shape = epaint::RectShape::filled(
+                r.expand(spread * 0.4),
+                CornerRadius::same((spread * 0.8).clamp(2., 60.) as u8),
+                color.gamma_multiply(0.5 * fade),
             );
-            ui.colored_label(Color32::LIGHT_RED, message);
+            p.add(shape.with_blur_width(spread));
         }
-        if !pixels
-            && items.len() > 1
-            && !ready
-                .map
-                .visible()
-                .any(|cell| items.iter().any(|p| p.0 == cell.region))
+    };
+    // Lights around the edge spill onto the desk, so they go under the body.
+    for (cell, rects, color) in lit.iter().filter(|(c, ..)| !cap(c)) {
+        let spread = (18. * scale).clamp(6., 34.);
+        if bright(*color) > 10
+            && b.art
+                .glow(p, cell.id, v, color.gamma_multiply(fade), spread)
         {
-            return;
+            continue;
         }
-        let board = Board {
-            target,
-            id,
-            layout: ready.map,
-            pixels,
-            zones: items.clone(),
-            detail: snap.detail(ready.map, c.offline_keys),
-        };
-        c.view(
-            ui,
-            &board,
-            &mut self.draft,
-            self.selected,
-            (
-                self.moments.get(&target).copied().unwrap_or(self.position),
-                battery,
-            ),
-            zones,
+        for r in rects {
+            glow(*r, *color, spread);
+        }
+    }
+    if !b.art.fill(p, v, Color32::from_gray(21)) {
+        p.rect(
+            body.expand(if keyboard { 5. * scale } else { 0. }),
+            corner(9., 3., 14.),
+            Color32::from_gray(20),
+            Stroke::new(1., Color32::from_gray(48)),
+            StrokeKind::Inside,
         );
+    }
+    b.art.outline(p, v);
+    for (_, rects, color) in lit.iter().filter(|(c, ..)| cap(c)) {
+        for r in rects {
+            glow(*r, *color, (7. * scale).clamp(3., 14.));
+        }
+    }
+    for (cell, rects, color) in lit {
+        let mark = mark(cell.id);
+        let color = color.gamma_multiply(fade);
+        if !cap(cell) {
+            if !b
+                .art
+                .draw(p, cell.id, v, color, mark.unwrap_or(Stroke::NONE))
+            {
+                // A corner has two strips. Mark both before filling them, so
+                // no line crosses the joint.
+                let round = |r: &Rect| (r.width().min(r.height()) * 0.5).min(5. * scale) as u8;
+                if let Some(stroke) = mark {
+                    for r in rects {
+                        p.rect_stroke(*r, round(r), stroke, StrokeKind::Outside);
+                    }
+                }
+                for r in rects {
+                    p.rect_filled(*r, round(r), color);
+                }
+            }
+            continue;
+        }
+        let Some(r) = rects.first() else { continue };
+        let cap = r.shrink((1.4 * scale).clamp(0.6, 2.5));
+        let round = corner(3.5, 1., 7.);
+        p.rect(
+            cap,
+            round,
+            Color32::from_gray(15),
+            Stroke::new(
+                (1.3 * scale).clamp(0.8, 2.2),
+                mix(Color32::from_gray(44), color, 0.85),
+            ),
+            StrokeKind::Inside,
+        );
+        // The raised top of the cap sits slightly toward the back.
+        let edge = (3. * scale).clamp(1., 6.);
+        let top = Rect::from_min_max(
+            cap.min + vec2(edge, edge * 0.8),
+            cap.max - vec2(edge, edge * 1.6),
+        );
+        if top.width() > 5. && top.height() > 5. {
+            p.rect_filled(top, round, Color32::from_gray(25));
+        }
+        if let Some(stroke) = mark {
+            p.rect_stroke(cap.expand(1.), round, stroke, StrokeKind::Outside);
+        }
+        let Some(key) = cell.key.filter(|_| cap.height() >= 11.) else {
+            continue;
+        };
+        let ink = if bright(color) < 40 {
+            Color32::from_gray(96)
+        } else {
+            mix(color, Color32::WHITE, 0.38)
+        };
+        let (name, short) = legend(key);
+        let mut font = FontId::proportional((cap.height() * 0.4).clamp(7.5, 15.));
+        let fits = |s: &str, f: &FontId| {
+            p.layout_no_wrap(s.into(), f.clone(), ink).size().x <= cap.width() - 4.
+        };
+        let label = if !matches!(key, 79..=82 | 89..=98) && fits(name, &font) {
+            name
+        } else {
+            short
+        };
+        if !fits(label, &font) {
+            font.size = 7.5;
+        }
+        if label != "?" && fits(label, &font) {
+            p.text(top.center(), Align2::CENTER_CENTER, label, font, ink);
+        }
     }
 }

@@ -49,6 +49,11 @@ fn quiet(ui: &mut Ui, label: &str) {
     ui.label(RichText::new(label).size(13.).color(SOFT));
 }
 
+/// The effect can travel from one device to the next.
+pub(super) fn flows(kind: Kind) -> bool {
+    matches!(kind, Kind::Wave | Kind::Tidal | Kind::Ripple | Kind::Fire)
+}
+
 pub(super) fn motion(ui: &mut Ui, l: &mut Layer, center: &mut bool) {
     let k = l.kind;
     if matches!(k, Kind::Static | Kind::Battery) {

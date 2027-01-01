@@ -229,7 +229,14 @@ impl Editor {
         }
         let mut seed = Editor::blank();
         seed.layers[0].target = self.origin;
-        !self.name.trim().is_empty() || self.draft != seed
+        if !self.name.trim().is_empty() {
+            return true;
+        }
+        // Following the desk isn't an edit.
+        self.draft != seed && {
+            seed.positions = desk::flow(&self.desk);
+            self.draft != seed
+        }
     }
     fn validate(&self, p: &Preferences) -> Result<()> {
         let name = self.name.trim();
@@ -328,10 +335,6 @@ impl Editor {
             let mut properties = !self.hide_properties;
             if ui.checkbox(&mut properties, tr("PROPERTIES")).changed() {
                 self.hide_properties = !properties;
-            }
-            let mut names = !self.canvas.no_names;
-            if ui.checkbox(&mut names, tr("Device names")).changed() {
-                self.canvas.no_names = !names;
             }
             ui.menu_button(tr("Canvas shortcuts"), canvas::shortcuts_panel);
         })
@@ -557,7 +560,7 @@ impl App {
     ) {
         let editor = &mut self.desk.prefs.studio;
         if editor.draft.ambient != preset {
-            let original = editor.draft.clone();
+            let original = editor.now();
             editor.draft.ambient = preset;
             editor.record_edit(original, dragging);
         }
@@ -628,12 +631,15 @@ impl App {
         self.studio_page(&mut page);
         ui.advance_cursor_after_rect(all);
     }
-    fn studio_page(&mut self, ui: &mut Ui) {
-        let zones = self.studio_zones();
-        let maps = zones
+    fn studio_maps(&self, zones: &Zones) -> canvas::Maps {
+        zones
             .keys()
             .filter_map(|&t| self.studio_map(t).map(|layout| (t, layout)))
-            .collect();
+            .collect()
+    }
+    fn studio_page(&mut self, ui: &mut Ui) {
+        let zones = self.studio_zones();
+        let maps = self.studio_maps(&zones);
         let devices = self.studio_devices();
         // Layout choices are saved when the pointer lets go.
         if !ui.input(|i| i.pointer.primary_down() || i.pointer.primary_released()) {
@@ -664,6 +670,9 @@ impl App {
         let clocks = self.studio_clocks(&self.desk.prefs.studio.draft);
         let prefs = &mut self.desk.prefs;
         prefs.studio.clocks = clocks;
+        let frame = ui.ctx().cumulative_frame_nr();
+        let places = &self.desk.places;
+        prefs.studio.meet_desk(&places.desk, frame, &prefs.data);
         let (asks, original) = prefs.studio.shell(ui, &prefs.data, Some(power));
         let look::Asks {
             mut save,
@@ -720,6 +729,10 @@ impl App {
                         studio: &mut self.studio,
                     },
                 );
+                let nudging = state.canvas.nudging;
+                if std::mem::take(&mut state.canvas.moved) || nudging {
+                    self.desk.places.set(state.desk.clone(), nudging);
+                }
                 save |= state.canvas.save && state.changed(&prefs.data);
                 if let Some(model) = state.canvas.retry_lighting.take()
                     && let Some(pid) = self.hardware.profile_connection(model)
@@ -800,6 +813,15 @@ impl App {
         let positions = state.canvas.origins(&state.draft, &zones);
         let layer = std::mem::take(&mut self.desk.prefs.studio.rack.open_ambient);
         self.studio_ambient(ui, &positions, layer);
+        if positions.is_empty() {
+            return;
+        }
+        // Which part of the screen each device shows.
+        let maps = self.studio_maps(&zones);
+        let state = &mut self.desk.prefs.studio;
+        CollapsingHeader::new(tr("Arrange"))
+            .id_salt("ambient-areas")
+            .show(ui, |ui| state.ambient_areas(ui, &zones, &maps));
     }
 }
 
@@ -1064,8 +1086,9 @@ mod tests {
             app.edit_ambient_preset(Some(preset), true);
         }
         let editor = &mut app.desk.prefs.studio;
-        editor.record_edit(editor.draft.clone(), false);
-        assert_eq!(editor.history.as_slice(), std::slice::from_ref(&initial));
+        editor.record_edit(editor.now(), false);
+        let steps: Vec<_> = editor.history.iter().map(|step| &step.draft).collect();
+        assert_eq!(steps, [&initial]);
         let mut key = |key| {
             let modifiers = Modifiers::COMMAND;
             let _ = crate::ui::offscreen_frame(

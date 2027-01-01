@@ -13,12 +13,14 @@ struct Palette<'a> {
     studio: &'a mut crate::ui::studio::State,
 }
 mod controls;
+pub(super) mod desk;
 mod effect;
 mod files;
 mod look;
 mod panel;
 mod rack;
 use crate::studio::{Blend, Kind, Layer, Output, Program, Rgb, Timeline};
+use desk::Desk;
 use std::time::Instant;
 type Zones = BTreeMap<Output, Vec<(u8, &'static str)>>;
 
@@ -78,12 +80,34 @@ impl Drag {
         }
     }
 }
+/// One step of the undo history.
+#[derive(Clone, PartialEq, Debug)]
+struct Edit {
+    draft: Timeline,
+    desk: Desk,
+}
+impl Edit {
+    /// The devices were moved elsewhere. Going back to this step keeps that.
+    fn adopt(&mut self, desk: &Desk) {
+        let t = &mut self.draft;
+        if !t.positions.is_empty() && t.positions == desk::travel(&self.desk, &t.extents) {
+            t.positions = desk::travel(desk, &t.extents);
+        }
+        self.desk.clone_from(desk);
+    }
+}
 #[derive(Default)]
 pub(super) struct Editor {
     name: String,
     selected: usize,
     position: u32,
     draft: Timeline,
+    /// Where the devices stand. It belongs to the user, not to the draft.
+    desk: Desk,
+    /// This draft had its chance to follow the desk.
+    seeded: bool,
+    /// The last frame that showed the Studio.
+    seen: u64,
     animation: Option<(Instant, u32)>,
     /// When the devices that play the draft started, from the worker.
     clocks: BTreeMap<Output, Instant>,
@@ -97,9 +121,9 @@ pub(super) struct Editor {
     leave: bool,
     files: Option<Box<files::Transfer>>,
     moving: Option<Drag>,
-    history: Vec<Timeline>,
-    redo: Vec<Timeline>,
-    edit_start: Option<Timeline>,
+    history: Vec<Edit>,
+    redo: Vec<Edit>,
+    edit_start: Option<Edit>,
     canvas: canvas::Canvas,
     rack: rack::Rack,
     colors: colors::Stops,
@@ -300,6 +324,13 @@ fn layer_label(layer: &Layer) -> &str {
 
 use crate::ui::studio::blend_label;
 
+/// Keys reach the canvas only while nothing else is waiting for them.
+fn keys_free(ui: &Ui) -> bool {
+    ui.is_enabled()
+        && !Popup::is_any_open(ui.ctx())
+        && ui.memory(|m| m.focused().is_none() && m.top_modal_layer().is_none())
+}
+
 impl Editor {
     /// Start with something alive instead of one flat color.
     fn blank() -> Timeline {
@@ -330,6 +361,8 @@ impl Editor {
                 ..Default::default()
             },
             draft: t,
+            desk: std::mem::take(&mut self.desk),
+            seen: self.seen,
             follow: self.follow.reopened(),
             show_timeline: self.show_timeline,
             paused: self.paused,
@@ -338,8 +371,42 @@ impl Editor {
         };
         self.canvas.preview_height = preview_height;
     }
-    fn remember(&mut self, old: Timeline) {
-        if old != self.draft && self.history.last() != Some(&old) {
+    fn now(&self) -> Edit {
+        Edit {
+            draft: self.draft.clone(),
+            desk: self.desk.clone(),
+        }
+    }
+    /// The Studio is on screen. Pick up a desk that another window or the last
+    /// session arranged, and let new lighting flow across it.
+    fn meet_desk(&mut self, desk: &Desk, frame: u64, p: &Preferences) {
+        if frame > self.seen + 1 {
+            self.canvas.let_go();
+        }
+        self.seen = frame;
+        if self.desk != *desk {
+            let mut now = self.now();
+            now.adopt(desk);
+            // Saved lighting changes only when the user changes it.
+            if self.loaded.is_none() {
+                self.draft = now.draft;
+            }
+            self.desk = now.desk;
+            for edit in self.history.iter_mut().chain(&mut self.redo) {
+                edit.adopt(desk);
+            }
+            self.edit_start = None;
+        }
+        if !std::mem::replace(&mut self.seeded, true)
+            && self.loaded.is_none()
+            && self.draft.positions.is_empty()
+            && !self.changed(p)
+        {
+            self.draft.positions = desk::flow(&self.desk);
+        }
+    }
+    fn remember(&mut self, old: Edit) {
+        if old != self.now() && self.history.last() != Some(&old) {
             if self.history.len() >= 60 {
                 self.history.remove(0);
             }
@@ -357,6 +424,26 @@ impl Editor {
         self.draft.length = length;
         self.position = self.position.min(length - 1);
     }
+    /// Undo or redo one step.
+    fn step(&mut self, undo: bool) {
+        let (from, to) = if undo {
+            (&mut self.history, &mut self.redo)
+        } else {
+            (&mut self.redo, &mut self.history)
+        };
+        let Some(next) = from.pop() else {
+            return;
+        };
+        to.push(Edit {
+            draft: std::mem::replace(&mut self.draft, next.draft),
+            desk: self.desk.clone(),
+        });
+        if self.desk != next.desk {
+            self.desk = next.desk;
+            self.canvas.moved = true;
+            self.canvas.reset_view();
+        }
+    }
     fn toolbar(&mut self, ui: &mut Ui) {
         let history_idle = self.moving.is_none() && self.edit_start.is_none();
         let can_undo =
@@ -367,27 +454,25 @@ impl Editor {
                     || i.consume_key(Modifiers::COMMAND, Key::Y)
             });
         let undo = can_undo && !redo && ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Z));
-        if (ui
+        if ui
             .add_enabled(
                 history_idle && !self.history.is_empty(),
                 Button::new(tr("Undo")),
             )
             .clicked()
-            || undo)
-            && let Some(old) = self.history.pop()
+            || undo
         {
-            self.redo.push(std::mem::replace(&mut self.draft, old));
+            self.step(true);
         }
-        if (ui
+        if ui
             .add_enabled(
                 history_idle && !self.redo.is_empty(),
                 Button::new(tr("Redo")),
             )
             .clicked()
-            || redo)
-            && let Some(next) = self.redo.pop()
+            || redo
         {
-            self.history.push(std::mem::replace(&mut self.draft, next));
+            self.step(false);
         }
     }
     /// Preview, rewind, play position and duration stay with the timeline
@@ -708,6 +793,9 @@ impl Editor {
             palette,
         );
         effect::motion(ui, l, &mut self.canvas.center);
+        if effect::flows(l.kind) {
+            self.flow(ui, zones, maps);
+        }
         ui.add_space(4.);
         CollapsingHeader::new(RichText::new(tr("More options")).size(13.).color(SOFT))
             .id_salt("more")
@@ -876,7 +964,7 @@ impl Editor {
         zones: &Zones,
         maps: &canvas::Maps,
         battery: Option<u8>,
-        original: Timeline,
+        original: Edit,
         available: f32,
         mut palette: Palette<'_>,
     ) -> bool {
@@ -918,11 +1006,11 @@ impl Editor {
             } else if handle.dragged() {
                 self.rack.width = left + ui.input(|i| i.pointer.delta().x);
             }
-            let chosen = self.canvas.picked_device();
+            let chosen = self.canvas.picked_devices().collect::<Vec<_>>();
             look::side(ui, all.with_max_x(line), "layers-panel", |ui| {
                 let height = ui.available_height() + 20.;
                 self.layer_panel(ui, height, |ui| {
-                    picked = look::device_list(ui, devices, chosen);
+                    picked = look::device_list(ui, devices, &chosen);
                     ui.add_space(8.);
                 });
             });
@@ -997,7 +1085,8 @@ impl Editor {
             }
         }
 
-        self.record_edit(original, ui.input(|i| i.pointer.primary_down()));
+        let held = ui.input(|i| i.pointer.primary_down()) || self.canvas.nudging;
+        self.record_edit(original, held);
         picked.again
     }
     /// The canvas gets all the space unless the timeline is shown.
@@ -1048,9 +1137,9 @@ impl Editor {
             });
     }
 
-    fn record_edit(&mut self, original: Timeline, dragging: bool) {
+    fn record_edit(&mut self, original: Edit, dragging: bool) {
         if dragging {
-            if original != self.draft {
+            if original != self.now() {
                 self.edit_start.get_or_insert(original);
             }
         } else {
@@ -1227,7 +1316,7 @@ mod tests {
     fn picked_color_applies_to_the_selected_layer_and_is_undoable() {
         let mut s = Editor::default();
         s.draft.layers[0].kind = Kind::Static;
-        let before = s.draft.clone();
+        let before = s.now();
         assert!(
             s.colors
                 .apply_picked(&mut s.draft.layers[s.selected], [12, 34, 56])
@@ -1243,7 +1332,7 @@ mod tests {
         let mut s = Editor::default();
         s.draft.layers.push(Layer::new(Kind::Wave, s.draft.length));
         s.draft.layers[1].start = s.draft.length - 1;
-        let old = s.draft.clone();
+        let old = s.now();
         s.resize(100);
         s.draft.validate().unwrap();
         assert_eq!(s.draft.layers[1].start, 99);
