@@ -932,6 +932,7 @@ impl Session {
     // on the normal worker path, including publication of new owners.
     pub(super) fn revalidate_lighting_owners_on_wake(&mut self) {
         self.last_scan = None;
+        self.unverified_scans = 0;
         if self.lighting_disabled || self.usb.is_empty() || unsynapsed_engine::TEST_SUPPORT {
             return;
         }

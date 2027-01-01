@@ -408,9 +408,8 @@ pub fn scan_silent(
     };
     for &pid in usb {
         if let Some(owner) = observe(pid, arrivals.get(&pid).copied(), &devices, |tx, confirm| {
-            let read = || operate(pid, tx, confirm, None, || Ok(()));
-            let result = read().or_else(|e| if unsettled(&e) { read() } else { Err(e) });
-            if result.as_ref().is_err_and(|e| silent(pid, e)) {
+            let (result, no_answer) = settle(pid, || operate(pid, tx, confirm, None, || Ok(())));
+            if no_answer {
                 quiet.insert(pid);
             }
             result
@@ -419,6 +418,20 @@ pub fn scan_silent(
         }
     }
     (out, quiet)
+}
+/// Reads once more when two readings did not match up. Also says whether the
+/// device gave no answer at all: after a first answer, a failed second try
+/// is not silence.
+#[cfg(any(windows, test))]
+fn settle(pid: u16, mut read: impl FnMut() -> Result<Owner>) -> (Result<Owner>, bool) {
+    match read() {
+        Err(e) if unsettled(&e) => (read(), false),
+        Err(e) => {
+            let no_answer = silent(pid, &e);
+            (Err(e), no_answer)
+        }
+        owner => (owner, false),
+    }
 }
 /// The device answered, but its two readings did not match up. Over the air
 /// one of them gets lost now and then, so both are worth another try.
@@ -796,6 +809,31 @@ mod tests {
         assert!(unsettled(&Check::Changed.into()));
         assert!(!unsettled(&none().context(Check::Read)));
         assert!(!unsettled(&Check::Invalid.into()));
+    }
+
+    #[test]
+    fn a_failed_second_try_after_an_answer_is_not_silence() {
+        let pid = 0xab;
+        let lost =
+            |check: Check| -> Result<Owner> { Err(anyhow::anyhow!("No response").context(check)) };
+        let run = |replies: Vec<Result<Owner>>| {
+            let mut replies = VecDeque::from(replies);
+            let (owner, no_answer) = settle(pid, || replies.pop_front().unwrap());
+            (owner.ok(), no_answer, replies.len())
+        };
+        assert_eq!(
+            run(vec![lost(Check::Read), Ok(Owner::App)]),
+            (None, true, 1)
+        );
+        for first in [Check::Confirm, Check::Changed] {
+            assert_eq!(run(vec![lost(first), lost(Check::Read)]), (None, false, 0));
+        }
+        let twice = vec![lost(Check::Confirm), Ok(Owner::App), Ok(Owner::App)];
+        assert_eq!(run(twice), (Some(Owner::App), false, 1));
+        assert_eq!(
+            run(vec![Ok(Owner::Windows), Ok(Owner::App)]),
+            (Some(Owner::Windows), false, 1)
+        );
     }
 
     struct Mock {
