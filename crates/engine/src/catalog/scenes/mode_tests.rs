@@ -14,7 +14,7 @@ pub(super) struct State {
     frames: bool,
     pub(super) custom_echo: Option<Vec<u8>>,
     pub(super) paired: bool,
-    drop_row: Option<u8>,
+    pub(super) drop_row: Option<u8>,
     slot: u8,
     pub(super) identity: u8,
     reject_default_name: bool,

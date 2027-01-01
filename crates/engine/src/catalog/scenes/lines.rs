@@ -338,7 +338,7 @@ impl Lines {
         self.all.retain(|id, line| {
             let mut state = line.lock();
             let idle = !used.contains(id) && !state.drawing && state.ended.is_empty();
-            if !idle && !(state.gone && !used.contains(id)) {
+            if !idle && (!state.gone || used.contains(id)) {
                 return true;
             }
             state.quit = true;
