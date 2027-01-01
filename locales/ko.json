@@ -5471,7 +5471,7 @@
   "Move a playing stream into this session. Stop before closing the player to restore its output. PipeWire may remember routing choices.": "재생 중인 스트림을 이 세션으로 이동합니다. 원래 출력을 복원하려면 플레이어를 닫기 전에 세션을 중지하세요. PipeWire가 라우팅 선택을 기억할 수 있습니다.",
   "Move both mice slowly in the same horizontal direction for at least 13 mm, then stop.": "두 마우스를 같은 수평 방향으로 천천히 13mm 이상 움직인 후 멈추세요.",
   "Move both mice together in one horizontal direction, then stop.": "두 마우스를 동시에 같은 방향으로 수평 이동한 다음 멈추세요.",
-  "Move device — drag its body · Arrow keys nudge it in Arrange": "장치 이동 — 본체 드래그 · 배치에서 화살표 키로 조금씩 이동",
+  "Move device — Arrange M, then drag it or use the arrow keys": "장치 이동 — 배치 M, 그다음 드래그하거나 화살표 키 사용",
   "Move down": "아래로 이동",
   "Move out of folder": "폴더 밖으로 이동",
   "Move playhead to end": "재생 헤드를 끝으로 이동",

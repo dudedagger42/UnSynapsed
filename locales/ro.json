@@ -5471,7 +5471,7 @@
   "Move a playing stream into this session. Stop before closing the player to restore its output. PipeWire may remember routing choices.": "Redirecționați către această sesiune un flux aflat în redare. Selectați „Opriți” înainte de a închide playerul pentru a restabili ieșirea acestuia. PipeWire poate memora opțiunile de rutare.",
   "Move both mice slowly in the same horizontal direction for at least 13 mm, then stop.": "Mișcați ambii mouse-uri încet în aceeași direcție orizontală timp de cel puțin 13 mm, apoi opriți-vă.",
   "Move both mice together in one horizontal direction, then stop.": "Deplasați ambii mouse-uri împreună într-o direcție orizontală, apoi opriți-vă.",
-  "Move device — drag its body · Arrow keys nudge it in Arrange": "Mutați dispozitivul — trageți de carcasă · Săgețile îl deplasează treptat în Aranjați",
+  "Move device — Arrange M, then drag it or use the arrow keys": "Mutați dispozitivul — Aranjați M, apoi trageți-l sau folosiți săgețile",
   "Move down": "Deplasați-vă în jos",
   "Move out of folder": "Mutați din folder",
   "Move playhead to end": "Mutați capul de redare la final",

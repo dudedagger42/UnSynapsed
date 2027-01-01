@@ -5471,7 +5471,7 @@
   "Move a playing stream into this session. Stop before closing the player to restore its output. PipeWire may remember routing choices.": "Reindirizza a questa sessione un flusso in riproduzione. Seleziona «Interrompi» prima di chiudere il lettore per ripristinarne l’uscita. PipeWire può memorizzare le scelte di instradamento.",
   "Move both mice slowly in the same horizontal direction for at least 13 mm, then stop.": "Muovi lentamente entrambi i mouse nella stessa direzione orizzontale per almeno 13 mm, poi fermati.",
   "Move both mice together in one horizontal direction, then stop.": "Muovi insieme i due mouse in orizzontale nella stessa direzione, poi fermati.",
-  "Move device — drag its body · Arrow keys nudge it in Arrange": "Sposta dispositivo — trascina il corpo · Le frecce lo spostano poco a poco in Disponi",
+  "Move device — Arrange M, then drag it or use the arrow keys": "Sposta dispositivo — Disponi M, poi trascinalo o usa le frecce",
   "Move down": "Sposta giù",
   "Move out of folder": "Sposta fuori dalla cartella",
   "Move playhead to end": "Sposta la testina alla fine",

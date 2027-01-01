@@ -5471,7 +5471,7 @@
   "Move a playing stream into this session. Stop before closing the player to restore its output. PipeWire may remember routing choices.": "Przenieś odtwarzany strumień do tej sesji. Aby przywrócić jego wyjście, zatrzymaj sesję przed zamknięciem odtwarzacza. PipeWire może zapamiętać ustawienia przekierowania.",
   "Move both mice slowly in the same horizontal direction for at least 13 mm, then stop.": "Powoli przesuń obie myszy poziomo w tym samym kierunku o co najmniej 13 mm, a następnie zatrzymaj je.",
   "Move both mice together in one horizontal direction, then stop.": "Przesuń obie myszy jednocześnie w poziomie w tym samym kierunku, a następnie je zatrzymaj.",
-  "Move device — drag its body · Arrow keys nudge it in Arrange": "Przenieś urządzenie — przeciągnij obudowę · Strzałki przesuwają je po trochu w trybie Rozmieść",
+  "Move device — Arrange M, then drag it or use the arrow keys": "Przenieś urządzenie — Rozmieść M, potem przeciągnij je lub użyj strzałek",
   "Move down": "Przesuń w dół",
   "Move out of folder": "Przenieś poza folder",
   "Move playhead to end": "Przesuń głowicę na koniec",

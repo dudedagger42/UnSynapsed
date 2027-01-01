@@ -5471,7 +5471,7 @@
   "Move a playing stream into this session. Stop before closing the player to restore its output. PipeWire may remember routing choices.": "Переместите воспроизводимый поток в этот сеанс. Чтобы восстановить его выход, остановите сеанс перед закрытием проигрывателя. PipeWire может запомнить настройки маршрутизации.",
   "Move both mice slowly in the same horizontal direction for at least 13 mm, then stop.": "Медленно переместите обе мыши по горизонтали в одну сторону не менее чем на 13 мм, затем остановитесь.",
   "Move both mice together in one horizontal direction, then stop.": "Одновременно переместите обе мыши по горизонтали в одном направлении и остановитесь.",
-  "Move device — drag its body · Arrow keys nudge it in Arrange": "Переместить устройство — перетащите корпус · Стрелки сдвигают его понемногу в режиме «Расположить»",
+  "Move device — Arrange M, then drag it or use the arrow keys": "Переместить устройство — Расположить M, затем перетащите его или используйте стрелки",
   "Move down": "Переместить вниз",
   "Move out of folder": "Переместить из папки",
   "Move playhead to end": "Перейти в конец воспроизведения",

@@ -5471,7 +5471,7 @@
   "Move a playing stream into this session. Stop before closing the player to restore its output. PipeWire may remember routing choices.": "再生中のストリームをこのセッションに移動します。元の出力に戻すには、プレーヤーを閉じる前に停止してください。PipeWire が出力先を記憶することがあります。",
   "Move both mice slowly in the same horizontal direction for at least 13 mm, then stop.": "両方のマウスを同じ向きに水平に 13 mm 以上ゆっくり動かしてから止めてください。",
   "Move both mice together in one horizontal direction, then stop.": "2 台のマウスを一緒に水平方向に同じ向きに動かしてから止めてください。",
-  "Move device — drag its body · Arrow keys nudge it in Arrange": "デバイスを移動 — 本体をドラッグ · 「配置」では矢印キーで少しずつ移動",
+  "Move device — Arrange M, then drag it or use the arrow keys": "デバイスを移動 — 配置 M、その後ドラッグまたは矢印キー",
   "Move down": "下に移動",
   "Move out of folder": "フォルダーの外に移動",
   "Move playhead to end": "再生ヘッドを末尾に移動",

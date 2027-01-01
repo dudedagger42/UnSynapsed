@@ -5471,7 +5471,7 @@
   "Move a playing stream into this session. Stop before closing the player to restore its output. PipeWire may remember routing choices.": "ย้ายสตรีมที่กำลังเล่นมายังเซสชันนี้ หยุดเซสชันก่อนปิดโปรแกรมเล่นเพื่อคืนค่าเอาต์พุตเดิม PipeWire อาจจดจำเส้นทางที่เลือก",
   "Move both mice slowly in the same horizontal direction for at least 13 mm, then stop.": "เลื่อนเมาส์ทั้งสองช้า ๆ ไปทางเดียวกันในแนวนอนอย่างน้อย 13 มม. แล้วหยุด",
   "Move both mice together in one horizontal direction, then stop.": "เลื่อนเมาส์ทั้งสองตัวพร้อมกันในแนวนอนไปทางเดียวกันแล้วหยุด",
-  "Move device — drag its body · Arrow keys nudge it in Arrange": "ย้ายอุปกรณ์ — ลากตัวเครื่อง · ปุ่มลูกศรขยับทีละนิดในโหมดจัดวาง",
+  "Move device — Arrange M, then drag it or use the arrow keys": "ย้ายอุปกรณ์ — จัดวาง M แล้วลากหรือใช้ปุ่มลูกศร",
   "Move down": "เลื่อนลง",
   "Move out of folder": "ย้ายออกจากโฟลเดอร์",
   "Move playhead to end": "ย้ายตำแหน่งเล่นไปยังจุดสิ้นสุด",

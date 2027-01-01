@@ -1957,29 +1957,107 @@ fn bare(r: &mut Rig, t: Output) -> Pos2 {
     panic!("every part of {t:?} is a light");
 }
 #[test]
-fn a_device_moves_in_select_when_it_is_held_beside_its_lights() {
+fn a_device_moves_only_in_arrange() {
+    let m = Modifiers::NONE;
+    let by = vec2(30., 40.);
     for t in [MOUSE, KEYS, MAT] {
+        for tool in [Tool::Select, Tool::Pen, Tool::Bucket, Tool::Clear] {
+            let mut r = Rig::new();
+            r.here = vec![619, 0xaa, 0xc00];
+            r.settle();
+            r.e.canvas.pick(tool);
+            r.e.canvas.focus = Some(t);
+            let layers = r.e.draft.layers.clone();
+            let places = [MOUSE, KEYS, MAT].map(|t| r.center(t));
+            // Beside its lights, and on one of them.
+            for at in [bare(&mut r, t), r.spot(t)] {
+                r.drag(at, by, m);
+            }
+            for k in [Key::ArrowRight, Key::ArrowDown] {
+                r.press(k, m);
+                r.press(k, Modifiers::SHIFT);
+            }
+            r.settle();
+            assert_eq!([MOUSE, KEYS, MAT].map(|t| r.center(t)), places, "{tool:?}");
+            assert!(r.saves == 0 && r.desk.desk.is_empty(), "{t:?} {tool:?}");
+            assert_eq!(r.e.canvas.pan, Vec2::ZERO);
+            assert_eq!(r.e.canvas.tool, tool);
+            if tool == Tool::Select {
+                assert_eq!(r.e.draft.layers, layers);
+                assert!(r.e.history.is_empty());
+                // A click beside the lights selects the whole device.
+                let at = bare(&mut r, t);
+                r.drag(at, Vec2::ZERO, m);
+                assert!(r.e.canvas.picked_devices().eq([t]));
+                assert_eq!(r.e.canvas.cover().unwrap().target, Some(t));
+            }
+        }
         let mut r = Rig::new();
         r.here = vec![619, 0xaa, 0xc00];
         r.settle();
-        assert_eq!(r.e.canvas.tool, Tool::Select);
-        let layers = r.e.draft.layers.clone();
+        r.press(Key::M, m);
         let (at, before) = (bare(&mut r, t), r.center(t));
-        let by = vec2(30., 40.);
-        r.drag(at, by, Modifiers::NONE);
+        r.drag(at, by, m);
         let went = (r.center(t) - before) * r.zoom();
         // Without Alt it can snap to a neighbor.
         assert!((went - by).length() < 16., "{t:?} {went:?}");
-        assert!(r.e.canvas.picks.is_empty() && r.e.canvas.tool == Tool::Select);
-        assert_eq!(r.e.draft.layers, layers);
         assert_eq!((r.saves, r.e.history.len()), (1, 1), "{t:?}");
-        // A click there selects the whole device instead.
-        let at = bare(&mut r, t);
-        r.drag(at, Vec2::ZERO, Modifiers::NONE);
-        assert!(r.e.canvas.picked_devices().eq([t]));
-        assert_eq!(r.e.canvas.cover().unwrap().target, Some(t));
-        assert_eq!(r.saves, 1);
     }
+}
+/// Every tool stays readable, whatever the language and the room for it.
+#[test]
+fn the_canvas_tools_are_never_cut_off_or_covered() {
+    use crate::i18n::Language;
+    let previous = Language::current();
+    let mut problems = Vec::new();
+    for &language in Language::ALL {
+        language.activate();
+        let ctx = Context::default();
+        crate::ui::style::configure(&ctx);
+        crate::ui::configure_fonts(&ctx);
+        for width in (300..=900).step_by(15) {
+            for said in ["", "Copied effect"] {
+                let mut canvas = Canvas {
+                    notice: said.into(),
+                    ..Default::default()
+                };
+                let area = Rect::from_min_size(Pos2::ZERO, vec2(width as f32, 200.));
+                let input = || RawInput {
+                    screen_rect: Some(area),
+                    ..Default::default()
+                };
+                let mut frame = FullOutput::default();
+                for _ in 0..2 {
+                    frame = crate::ui::offscreen_frame(&ctx, input(), |ui| {
+                        let mut ui = child(ui, area, "tools");
+                        look::soften(&mut ui);
+                        canvas.tools(&mut ui, &[], &Zones::new());
+                    });
+                }
+                let texts = frame.shapes.iter().filter_map(|s| match &s.shape {
+                    Shape::Text(t) => Some((t, t.visual_bounding_rect(), s.clip_rect)),
+                    _ => None,
+                });
+                let texts = texts.collect::<Vec<_>>();
+                for name in ["Select", "Paint", "Fill", "Arrange", "Add device", "Fit"] {
+                    let found = texts.iter().find(|(t, ..)| t.galley.text() == tr(name));
+                    let good = found.is_some_and(|(t, r, clip)| {
+                        t.galley.rows.len() == 1
+                            && !t.galley.elided
+                            && clip.intersect(area).expand(1.).contains_rect(*r)
+                            && texts.iter().filter(|(_, o, _)| o.intersects(*r)).count() == 1
+                    });
+                    if !good {
+                        let seen = found.map(|(t, r, _)| (t.galley.rows.len(), *r));
+                        problems.push(format!("{language:?} {width} {name} {said} {seen:?}"));
+                    }
+                }
+            }
+        }
+    }
+    previous.activate();
+    let few = &problems[..problems.len().min(60)];
+    assert!(problems.is_empty(), "{} problems: {few:#?}", problems.len());
 }
 #[test]
 fn devices_have_their_real_proportions() {
@@ -2104,6 +2182,7 @@ fn the_desk_survives_a_restart() {
         app
     };
     let mut r = Rig::new();
+    r.press(Key::M, Modifiers::NONE);
     let at = bare(&mut r, MOUSE);
     r.drag(at, vec2(60., 50.), Modifiers::NONE);
     let desk = r.desk.desk.clone();

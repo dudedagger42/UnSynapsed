@@ -5471,7 +5471,7 @@
   "Move a playing stream into this session. Stop before closing the player to restore its output. PipeWire may remember routing choices.": "Leiten Sie einen laufenden Stream in diese Sitzung um. Wählen Sie vor dem Schließen des Players „Stoppen“, um den ursprünglichen Ausgang wiederherzustellen. PipeWire kann sich die Zuordnung merken.",
   "Move both mice slowly in the same horizontal direction for at least 13 mm, then stop.": "Bewegen Sie beide Mäuse langsam mindestens 13 mm waagerecht in die gleiche Richtung und halten Sie dann an.",
   "Move both mice together in one horizontal direction, then stop.": "Bewegen Sie beide Mäuse zusammen waagerecht in dieselbe Richtung und halten Sie dann an.",
-  "Move device — drag its body · Arrow keys nudge it in Arrange": "Gerät verschieben — am Gehäuse ziehen · Pfeiltasten verschieben es unter Anordnen schrittweise",
+  "Move device — Arrange M, then drag it or use the arrow keys": "Gerät verschieben — Anordnen M, dann ziehen oder die Pfeiltasten verwenden",
   "Move down": "Nach unten verschieben",
   "Move out of folder": "Aus Ordner verschieben",
   "Move playhead to end": "Abspielkopf ans Ende setzen",

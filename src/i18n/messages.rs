@@ -1840,7 +1840,7 @@ mod tests {
             "Fit — Ctrl+Shift+F · Actual size — Ctrl+F",
             "Pan — Space + drag · Zoom — Ctrl + wheel",
             "Select lights — drag or Ctrl-click · Shift-drag adds · Alt-drag removes",
-            "Move device — drag its body · Arrow keys nudge it in Arrange",
+            "Move device — Arrange M, then drag it or use the arrow keys",
             "M · Move devices to match your desk",
             "Flow across devices",
             "Use my desk",

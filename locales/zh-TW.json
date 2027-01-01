@@ -5471,7 +5471,7 @@
   "Move a playing stream into this session. Stop before closing the player to restore its output. PipeWire may remember routing choices.": "將播放中的串流移至這次工作階段。請先停止工作階段再關閉播放器，以還原先前的輸出。PipeWire 可能會記住路由選擇。",
   "Move both mice slowly in the same horizontal direction for at least 13 mm, then stop.": "將兩支滑鼠朝相同水平方向緩慢移動至少 13 毫米，然後停下。",
   "Move both mice together in one horizontal direction, then stop.": "同時將兩隻滑鼠沿水平方向往同一側移動，然後停下。",
-  "Move device — drag its body · Arrow keys nudge it in Arrange": "移動裝置 — 拖曳機身 · 在「排列」中用方向鍵微調",
+  "Move device — Arrange M, then drag it or use the arrow keys": "移動裝置 — 排列 M，然後拖曳或使用方向鍵",
   "Move down": "下移",
   "Move out of folder": "移出資料夾",
   "Move playhead to end": "將播放磁頭移至結尾",
