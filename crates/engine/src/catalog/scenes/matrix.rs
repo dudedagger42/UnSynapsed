@@ -569,7 +569,7 @@ impl Stream {
         zones: &mut BTreeMap<u8, Zone>,
         staged: Option<&[u8]>,
     ) -> Result<()> {
-        if staged.is_none() && zones.values().all(|z| z.last.color == CUSTOM) {
+        if staged.is_none() && zones.values().all(|z| z.last.color == CUSTOM && !z.foreign) {
             return Ok(());
         }
         key.check(l, true)?;
@@ -596,12 +596,16 @@ impl Stream {
         }
         let mut all = true;
         for z in zones.values_mut() {
-            if z.region
-                .read(l)
-                .is_ok_and(|actual| z.pending == Some(actual))
+            // Another app's custom mode reads the same before and after. Only
+            // the reply to our own request shows that it was taken over.
+            if (!z.foreign || ack.is_ok())
+                && z.region
+                    .read(l)
+                    .is_ok_and(|actual| z.pending == Some(actual))
             {
                 z.last.color = CUSTOM;
                 z.pending = None;
+                z.foreign = false;
             } else {
                 all = false
             }
@@ -815,7 +819,8 @@ impl Stream {
         // Some models need one additional mode command for each changed
         // picture. A periodic ownership check alone is not a new picture.
         let latch = show_report(l, self.tx);
-        let entering = latch.is_some() && zones.values().any(|z| z.last.color != CUSTOM);
+        let entering =
+            latch.is_some() && zones.values().any(|z| z.last.color != CUSTOM || z.foreign);
         if staged.is_none() || refresh {
             self.activate(l, key, zones, staged)?;
         }

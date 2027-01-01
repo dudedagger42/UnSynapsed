@@ -332,6 +332,7 @@ mod tests {
             receiver: None,
             slot: None,
             wiring: None,
+            foreign: None,
             map: Some(matrix::Map {
                 id,
                 frames: frames

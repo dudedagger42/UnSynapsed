@@ -295,6 +295,7 @@ impl Bank {
                         map: matrix::probe(&mut p.link, &zones),
                         zones,
                         wiring: None,
+                        foreign: None,
                     };
                     p.attach_game(&panel, paint)?;
                 }

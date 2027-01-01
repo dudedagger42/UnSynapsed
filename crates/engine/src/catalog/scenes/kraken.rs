@@ -64,6 +64,7 @@ pub(super) fn panel(l: &Link, routes: &radio::Routes) -> Result<Panel> {
         slot: None,
         map: None,
         wiring: None,
+        foreign: None,
         zones: BTreeMap::from([(0, Region::new(TX, 0, 15))]),
     })
 }

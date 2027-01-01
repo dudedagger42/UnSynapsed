@@ -402,6 +402,7 @@ mod tests {
                     receiver: None,
                     slot: None,
                     wiring: None,
+                    foreign: None,
                     map: Some(matrix::Map {
                         id,
                         frames: Ok(matrix::Coverage::Full),
@@ -446,6 +447,7 @@ mod tests {
             receiver: None,
             slot: None,
             wiring: None,
+            foreign: None,
             map: None,
             zones: [(5, Region::new(0x1f, 5, 1 << 5))].into(),
         };

@@ -1600,6 +1600,8 @@ fn huntsman_studio_uses_the_connected_edition_only_for_identical_led_maps() -> R
             saved: original[&5],
             last: original[&5],
             pending: None,
+            foreign: false,
+            lost: false,
         };
         let mut zones = BTreeMap::from([(5, zone)]);
         let error = stream
@@ -1757,6 +1759,8 @@ fn invalid_mode_and_stale_slot_or_identity_block_live_writes() -> Result<()> {
         saved: frames[&5],
         last: frames[&5],
         pending: None,
+        foreign: false,
+        lost: false,
     };
     // Even a valid short reply cannot replace the long reply captured
     // above. A fresh lighting session has to observe the same shape twice.

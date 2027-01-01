@@ -169,6 +169,11 @@ impl Region {
         );
         Ok(Frame { level, color })
     }
+    /// The effect kept in an onboard profile. Never a guess or a default.
+    fn stored(self, l: &mut Link, slot: Option<u8>) -> Option<Value> {
+        let color = self.color().read_at(l, slot?).ok()?;
+        (color != matrix::CUSTOM && super::presets::supported(self.mask, color)).then_some(color)
+    }
 }
 
 // Capture: USB 0F1F reports [00,19,03,06,50] and
@@ -334,6 +339,26 @@ pub struct Panel {
     zones: BTreeMap<u8, Region>,
     map: Option<matrix::Map>,
     wiring: Option<Box<strips::Wiring>>,
+    foreign: Option<Foreign>,
+}
+/// Zones in custom mode that none of our scenes put there. Another app, or
+/// whatever it left behind, can't be read back. So only a pressed Apply takes
+/// its place.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Foreign {
+    /// The effect saved in the active profile, if it can be read. It comes back
+    /// on Stop. Without one the last picture stays.
+    stored: BTreeMap<u8, Option<Value>>,
+    allowed: bool,
+}
+/// What to do about such zones while reading a device.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Custom {
+    Refuse,
+    /// Say so in the panel.
+    Note,
+    /// The user resets this lighting right now.
+    Ignore,
 }
 fn addresses(pid: u16) -> impl Iterator<Item = u8> {
     PRODUCTS
@@ -392,7 +417,7 @@ pub fn reset_static(pid: u16, routes: &radio::Routes) -> Result<()> {
 }
 
 fn reset_static_on(l: &mut Link, routes: &radio::Routes) -> Result<()> {
-    let (panel, key, original) = Panel::capture_playing(l, routes, None, false, true)?;
+    let (panel, key, original) = Panel::capture_playing(l, routes, None, false, Custom::Ignore)?;
     let static_color = Value::Effect(1, [255; 3]);
     ensure!(
         panel
@@ -511,6 +536,7 @@ impl Panel {
             zones: [(id, region)].into(),
             map: None,
             wiring: None,
+            foreign: None,
         }
     }
     #[cfg(feature = "test-support")]
@@ -572,25 +598,36 @@ impl Panel {
         if keeps_colors(pid) {
             return unread::probe(&mut l, routes);
         }
-        Ok(Self::capture(&mut l, routes)?.0)
+        Ok(Self::capture_playing(&mut l, routes, None, false, Custom::Note)?.0)
+    }
+    /// It shows another app's lighting, which only a pressed Apply replaces.
+    pub fn foreign(&self) -> bool {
+        self.foreign.is_some()
+    }
+    /// The user pressed Apply for this device.
+    pub fn allow_takeover(&mut self) {
+        if let Some(foreign) = &mut self.foreign {
+            foreign.allowed = true;
+        }
     }
     fn capture(
         l: &mut Link,
         routes: &radio::Routes,
     ) -> Result<(Self, Profile, BTreeMap<u8, Frame>)> {
-        Self::capture_playing(l, routes, None, false, false)
+        Self::capture_playing(l, routes, None, false, Custom::Refuse)
     }
     fn capture_playing(
         l: &mut Link,
         routes: &radio::Routes,
         prior: Option<&BTreeMap<u8, Zone>>,
         follow_levels: bool,
-        recovery: bool,
+        custom: Custom,
     ) -> Result<(Self, Profile, BTreeMap<u8, Frame>)> {
         let pid = l.pid;
         let key = Profile::current(l)?;
         let mut zones = BTreeMap::new();
         let mut original = BTreeMap::new();
+        let mut foreign = BTreeMap::new();
         for tx in addresses(pid) {
             let (found, legacy_size) = if let Some(spec) = super::legacy_matrix::find(pid) {
                 let (control, size) = spec.region(l, tx)?;
@@ -647,16 +684,21 @@ impl Panel {
                         "Shared ARGB effect changed during inspection"
                     );
                 }
-                ensure!(
-                    frame.color != matrix::CUSTOM
-                        || recovery
-                        || prior
-                            .and_then(|zones| zones.get(&zone))
-                            .is_some_and(|z| z.region == r
-                                && (z.last == frame
-                                    || (follow_levels && z.unowned_level_matches(frame)))),
-                    "Stop the other lighting controller before using Studio"
-                );
+                let ours = || {
+                    prior.and_then(|zones| zones.get(&zone)).is_some_and(|z| {
+                        !z.foreign
+                            && z.region == r
+                            && (z.last == frame
+                                || (follow_levels && z.unowned_level_matches(frame)))
+                    })
+                };
+                if frame.color == matrix::CUSTOM && custom != Custom::Ignore && !ours() {
+                    ensure!(
+                        custom == Custom::Note && !r.shared_argb && r.legacy_size.is_none(),
+                        "Stop the other lighting controller before using Studio"
+                    );
+                    foreign.insert(zone, r.stored(l, key.id()));
+                }
                 original.insert(zone, frame);
             }
         }
@@ -682,6 +724,10 @@ impl Panel {
                 slot: key.slot().cloned(),
                 map,
                 wiring: None,
+                foreign: (!foreign.is_empty()).then_some(Foreign {
+                    stored: foreign,
+                    allowed: false,
+                }),
                 zones,
             },
             key,
@@ -924,6 +970,11 @@ struct Zone {
     /// Sent, but the device didn't answer whether it took it. It counts as our
     /// own lighting until the next complete read.
     pending: Option<Frame>,
+    /// Still another app's custom lighting. Our first confirmed write ends
+    /// this, so a start that is broken off never replaces it.
+    foreign: bool,
+    /// Nobody knows an effect to go back to. Stop leaves the last picture.
+    lost: bool,
 }
 impl Zone {
     // Unscaled Quick Effects and game-only streams own the custom mode.
@@ -1014,6 +1065,7 @@ impl Zone {
                 Ok(current) if current == expected => {
                     self.last = expected;
                     self.pending = None;
+                    self.foreign &= control != r.color();
                 }
                 reply => {
                     ack?;
@@ -1310,6 +1362,12 @@ impl Player {
             same_arrival(link.pid, arrival) && prior.is_none_or(|p| p.arrival == arrival),
             "Lighting connection changed"
         );
+        // A game can't ask, so it never takes over either.
+        let takeover = group.token != 0 && panel.foreign.as_ref().is_some_and(|f| f.allowed);
+        ensure!(
+            takeover || prior.is_some() || !panel.foreign(),
+            "The current lighting cannot be restored. Press Apply in Studio first."
+        );
         let mut unread = None;
         let (mut fresh, key, original, nommo, kraken) = if link.pid == kraken::HUB {
             let (panel, stream) = kraken::prepare(&mut link, routes, prior)?;
@@ -1327,7 +1385,11 @@ impl Player {
                 routes,
                 prior.map(|p| &p.zones),
                 prior.is_some_and(Self::follows_frame_levels),
-                false,
+                if takeover {
+                    Custom::Note
+                } else {
+                    Custom::Refuse
+                },
             )?;
             (panel, key, original, None, None)
         };
@@ -1338,8 +1400,17 @@ impl Player {
         // Game frames may use a confirmed custom stream even on devices
         // without the static preset. Token zero cannot come from Studio.
         let custom_game = group.token == 0 && matches!(fresh.lighting_map(), Some((_, true)));
+        let foreign = fresh.foreign.take().map(|f| f.stored).unwrap_or_default();
         ensure!(
-            panel == &fresh,
+            foreign.is_empty() || panel.foreign.as_ref().is_some_and(|f| f.stored == foreign),
+            "The other app’s lighting or the saved effect changed. Check the device again."
+        );
+        let reviewed = Panel {
+            foreign: None,
+            ..panel.clone()
+        };
+        ensure!(
+            reviewed == fresh,
             "Lighting capabilities changed. Check the device again."
         );
         // Rebuild the same live program the picker checked, this time from
@@ -1430,9 +1501,16 @@ impl Player {
                 continue;
             }
             let last = original[&id];
-            let mut saved = prior
-                .and_then(|p| p.zones.get(&id))
-                .map_or(last, |z| z.saved);
+            let known = foreign.get(&id).copied();
+            let before = prior.and_then(|p| p.zones.get(&id)).filter(|z| !z.foreign);
+            let lost = before.map_or(known == Some(None), |z| z.lost);
+            let mut saved = before.map_or(
+                Frame {
+                    color: known.flatten().unwrap_or(last.color),
+                    ..last
+                },
+                |z| z.saved,
+            );
             if prior.is_some_and(Self::follows_frame_levels) {
                 saved.level = last.level;
             }
@@ -1443,6 +1521,8 @@ impl Player {
                     saved,
                     last,
                     pending: None,
+                    foreign: known.is_some(),
+                    lost,
                 },
             );
         }
@@ -1712,6 +1792,12 @@ impl Player {
         // a missing profile, an uncertain write or another owner's change.
         for zone in self.zones.values_mut() {
             let r = zone.region;
+            // Another app's picture can't be sent again. Only the brightness
+            // goes back.
+            if zone.foreign || zone.lost {
+                zone.saved.color = zone.last.color;
+                continue;
+            }
             let native = if r.shared_argb {
                 shared_argb_restorable(r.mask, zone.saved.color)
             } else {
@@ -2069,7 +2155,7 @@ impl Bank {
             routes,
             Some(&player.zones),
             follow_levels,
-            false,
+            Custom::Refuse,
         )?;
         player.check_previous(&panel, &key, &frames)?;
         if follow_levels {
@@ -2596,6 +2682,8 @@ impl Bank {
 #[cfg(test)]
 mod mode_tests;
 #[cfg(test)]
+mod takeover;
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::{catalog::tests::fake, studio::Timeline};
@@ -2682,6 +2770,8 @@ mod tests {
             last: saved,
             saved,
             pending: None,
+            foreign: false,
+            lost: false,
         };
         z.put(&mut l, &profile, Frame::from_light(Light::default()))?;
         assert_ne!(saved, r.read(&mut l)?);
@@ -2908,6 +2998,8 @@ mod tests {
                     saved,
                     last: saved,
                     pending: None,
+                    foreign: false,
+                    lost: false,
                 },
             );
         }
@@ -3090,6 +3182,7 @@ mod frame_quick_tests {
                     ports: None,
                 }),
                 wiring: None,
+                foreign: None,
             };
             let mut prefs = Preferences::from([
                 ("Quick Effect".into(), Preference::Choice("Fire".into())),
@@ -3149,6 +3242,7 @@ mod frame_quick_tests {
                 ports: None,
             }),
             wiring: None,
+            foreign: None,
         };
         let choice = Preference::Choice("Starlight".into());
         let make = |rgb| {
@@ -3183,6 +3277,8 @@ mod frame_quick_tests {
                         saved,
                         last,
                         pending: None,
+                        foreign: false,
+                        lost: false,
                     },
                 )
             })
@@ -3265,6 +3361,7 @@ mod frame_quick_tests {
                 ports: None,
             }),
             wiring: None,
+            foreign: None,
         };
         let choice = Preference::Choice("Starlight".into());
         let color = Preference::Color([20, 80, 200]);
