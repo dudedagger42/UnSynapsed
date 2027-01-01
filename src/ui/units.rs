@@ -1057,6 +1057,15 @@ impl Window {
             self.foreground(|app| app.audio_route.saved(saved));
         }
     }
+    /// The main library keeps the open tab of whichever device is in front.
+    fn save_last_tab(&mut self, ctx: &Context, leaving: bool) {
+        if let Some(place) = self.foreground(|app| app.take_last_tab(ctx, leaving))
+            && !self.primary.run(|| self.main.save_last_tab(&place))
+            && !leaving
+        {
+            self.foreground(App::retry_last_tab);
+        }
+    }
     fn poll_notices(&mut self, ctx: &Context) {
         let tray = self.foreground(|app| app.tray.is_some());
         let editors =
@@ -1083,6 +1092,7 @@ impl Window {
             return false;
         }
         if self.foreground(|app| app.closing) {
+            self.save_last_tab(ctx, true);
             return self.finish_exit(ctx);
         }
         // Revoke a retained mapping before recording or dispatching any
@@ -1108,6 +1118,7 @@ impl Window {
             self.main.automatic_audio.cancel();
             self.lighting_confirmation = None;
         }
+        self.save_last_tab(ctx, closing);
         if closing {
             return self.finish_exit(ctx);
         }

@@ -828,6 +828,9 @@ impl App {
                     self.set_device_lighting(&data.lighting_excluded);
                     self.desk.tabs.closed.clone_from(&data.closed_tabs);
                     self.desk.tabs.layout.clone_from(&data.tab_layout);
+                    if data.welcome_complete {
+                        self.restore_last_tab(data.extensions.get(tabs::last::KEY));
+                    }
                     if !unsynapsed_engine::TEST_SUPPORT {
                         crate::foreground::gaming::replace(
                             &data.gaming_fullscreen_exceptions,
@@ -940,6 +943,21 @@ impl App {
         let previous = std::mem::take(&mut self.msg);
         let saved = self.store_preferences(next);
         self.msg = previous;
+        saved
+    }
+
+    /// Unlike a choice the user made, this fails silently.
+    pub(in crate::ui) fn save_last_tab(&mut self, place: &tabs::last::Place) -> bool {
+        let Ok(place) = serde_json::to_value(place) else {
+            return false;
+        };
+        let mut next = self.desk.prefs.data.clone();
+        next.extensions.insert(tabs::last::KEY.into(), place);
+        let status = std::mem::take(&mut self.msg);
+        let dialog = self.desk.message.take();
+        let saved = self.store_preferences(next);
+        self.msg = status;
+        self.desk.message = dialog;
         saved
     }
 

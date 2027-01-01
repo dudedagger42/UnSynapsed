@@ -1952,6 +1952,7 @@ impl App {
         let ctx = root.ctx().clone();
         let r = root.max_rect();
         root.painter().rect_filled(r, 0, BG);
+        self.reopen_last_tab();
         let mut header = child(root, r.with_max_y(r.top() + 126.), "header");
         if self.page_blocked() {
             header.disable();
