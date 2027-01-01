@@ -209,6 +209,8 @@ pub(super) struct State {
     current: BTreeMap<u64, Run>,
     timings: BTreeMap<Output, scenes::FrameTiming>,
     paused: BTreeMap<Output, Run>,
+    /// Devices the user stopped. Only a press lights them again.
+    ended: BTreeSet<Output>,
     pending: Option<Pending>,
     requested: BTreeMap<Output, Link>,
     // Only loading desktop preferences at launch can arm these outputs.
@@ -317,6 +319,7 @@ impl State {
                 }
             } else {
                 self.paused.remove(&t);
+                self.ended.remove(&t);
             }
             self.current.retain(|_, r| {
                 r.targets.remove(&t);
@@ -917,6 +920,12 @@ impl App {
                 }
             }
             Pending::Stop(token, only, resume) if result.is_ok() => {
+                if let Some(run) = self.studio.current.get(&token).filter(|run| !run.game) {
+                    let stopped = run.targets.keys().copied();
+                    self.studio
+                        .ended
+                        .extend(stopped.filter(|t| only.is_none_or(|one| one == *t)));
+                }
                 self.studio.stopped(token, only);
                 if let (Some(target), Some(previous)) = (only, resume)
                     && let Some(&route) = previous.routes.get(&target)
@@ -1365,6 +1374,37 @@ impl App {
                     && self.scene_supported(program, t)
             })
             .collect()
+    }
+
+    /// Auto apply lights what Apply would, except for devices that a game, a
+    /// rule or the user's own Stop took, or whose layers need a confirmation.
+    fn auto_apply_outputs(&self, program: &Program, buttons: &buttons::Plan) -> Vec<Output> {
+        let mut targets = self.playable_outputs(program);
+        targets.retain(|&t| {
+            let Some((pid, unit)) = self.scene_route(t) else {
+                return false;
+            };
+            buttons.enabled(t, false)
+                && !self.studio.ended.contains(&t)
+                && self.studio.running(t).is_none_or(|(_, run)| !run.game)
+                && !self.devices.reset_lighting.contains(&(pid, unit))
+                && !self.lighting_taken(t, pid, unit)
+                // A scene that already plays shares the device with a
+                // brightness rule. Never start one over it.
+                && (self.playing_on(t) || !self.brightness_rule(t, pid))
+        });
+        targets
+    }
+    /// Send a finished edit without a press.
+    pub(super) fn auto_apply(&mut self, ctx: &Context, name: &str, program: &Program) {
+        let all = self.playable_outputs(program);
+        let buttons = buttons::Plan::resolve(self, program, &all);
+        let targets = self.auto_apply_outputs(program, &buttons);
+        buttons.start(self, ctx, name, program, targets, false);
+    }
+    /// A scene that no game started is playing.
+    pub(super) fn scene_lit(&self) -> bool {
+        self.studio.current.values().any(|run| !run.game)
     }
 
     /// Eligible devices and anything still playing, which stays stoppable
