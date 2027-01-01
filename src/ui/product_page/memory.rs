@@ -307,6 +307,7 @@ impl App {
         }
         self.product.live = None;
         self.product.switches.invalidate();
+        self.hardware.forget_reading(pid);
         if self.hardware.selected == Some(pid) {
             self.hardware.readings.clear();
             self.hardware.message = format!("Slot {slot} is active.");
@@ -331,6 +332,7 @@ impl App {
         result: Result<Response, String>,
     ) {
         let visible = self.product.opened(pid);
+        self.hardware.forget_reading(pid);
         if self.hardware.selected == Some(pid) {
             self.hardware.message.clear();
             self.hardware.readings.clear();
