@@ -187,9 +187,11 @@ fn unlit(t: &Timeline) -> bool {
 }
 
 /// Test builds of December 2026 kept the open lighting here between starts.
-const TAB_MEMORY: &str = "tab_memory";
-#[derive(Deserialize)]
-struct Draft {
+pub(in super::super) const TAB_MEMORY: &str = "tab_memory";
+/// Unsaved lighting for the next start. See `preferences/draft.rs`.
+pub(in super::super) const DRAFT: &str = "studio_draft";
+#[derive(Serialize, Deserialize)]
+pub(in super::super) struct Draft {
     name: String,
     #[serde(default)]
     loaded: Option<String>,
@@ -199,20 +201,50 @@ struct Draft {
     selected: usize,
     timeline: Timeline,
 }
+impl Draft {
+    pub(in super::super) fn read(saved: &serde_json::Value) -> Option<Self> {
+        let draft = Self::deserialize(saved).ok()?;
+        draft.timeline.validate().is_ok().then_some(draft)
+    }
+}
 
 impl Editor {
-    /// Open unsaved lighting that a test build left in the settings. This never
+    /// Update the copy for the next start. Only unsaved lighting needs one.
+    /// True when it changed.
+    pub(in super::super) fn keep(&self, p: &Preferences, kept: &mut Option<Draft>) -> bool {
+        if !self.changed(p) {
+            return kept.take().is_some();
+        }
+        if kept.as_ref().is_some_and(|d| {
+            d.name == self.name
+                && d.loaded == self.loaded
+                && d.origin == self.origin
+                && d.selected == self.selected
+                && d.timeline == self.draft
+        }) || self.draft.validate().is_err()
+        {
+            return false;
+        }
+        *kept = Some(Draft {
+            name: self.name.clone(),
+            loaded: self.loaded.clone(),
+            origin: self.origin,
+            selected: self.selected,
+            timeline: self.draft.clone(),
+        });
+        true
+    }
+    /// Open unsaved lighting that the last session left in the settings. This never
     /// plays it, and the settings keep it until it's saved or discarded.
     pub(in super::super) fn recover(&mut self, p: &Preferences) -> bool {
         if self.loaded.is_some() || self.changed(p) {
             return false;
         }
-        let Some(d) = p
-            .extensions
-            .get(TAB_MEMORY)
-            .and_then(|memory| memory.get("studio"))
-            .and_then(|d| Draft::deserialize(d).ok())
-            .filter(|d| d.timeline.validate().is_ok())
+        let older = p.extensions.get(TAB_MEMORY).and_then(|m| m.get("studio"));
+        let Some(d) = [p.extensions.get(DRAFT), older]
+            .into_iter()
+            .flatten()
+            .find_map(Draft::read)
         else {
             return false;
         };
@@ -401,15 +433,12 @@ impl App {
     }
     /// Lighting that was opened from the last session is saved or discarded.
     fn forget_recovered(&mut self) {
-        if !std::mem::take(&mut self.desk.prefs.studio.recovered) {
+        let recovered = std::mem::take(&mut self.desk.prefs.studio.recovered);
+        if !self.desk.prefs.draft.forget() && !recovered {
             return;
         }
         let mut next = self.desk.prefs.data.clone();
-        if let Some(memory) = next.extensions.get_mut(TAB_MEMORY)
-            && let Some(memory) = memory.as_object_mut()
-        {
-            memory.remove("studio");
-        }
+        next.keep_draft(None);
         self.store_preferences(next);
     }
     fn store_timeline(&mut self) -> bool {

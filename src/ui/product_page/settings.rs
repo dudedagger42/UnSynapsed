@@ -2811,7 +2811,7 @@ mod tests {
         app.hardware.arrivals.insert(PAD, pad);
         app.hardware.readings[0].1 = Ok(Value::PerformanceMode(reading(None)));
         let blocked = draw(&mut app, vec![]);
-        assert!(shows(&blocked, "Could not read Max fan status"));
+        assert!(shows(&blocked, "Couldn’t check Max fan"));
         assert!(!shows(&blocked, "Stop other fan rules first"));
         click_label(&mut |events| draw(&mut app, events), start);
         assert!(app.confirmation.is_none());

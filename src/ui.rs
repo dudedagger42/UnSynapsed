@@ -578,7 +578,7 @@ impl App {
                 | Job::StopRate(..)
                 | Job::Wheel(..)
         );
-        if self.pending.is_some() {
+        if self.pending.is_some() || self.remembered_write(&job) {
             let message = "Another device operation is in progress. Try again after it finishes.";
             if browser {
                 self.hardware.message = message.into()
@@ -1124,6 +1124,8 @@ impl App {
                                 *edit = Some(next);
                             }
                         }
+                    } else {
+                        self.hardware.forget_reading(pid);
                     }
                 }
                 Reply::LightingRule(pid, result) => {
@@ -1245,6 +1247,8 @@ impl App {
                             } else {
                                 self.hardware.queue_read(change.pid);
                             }
+                        } else {
+                            self.hardware.forget_reading(change.pid);
                         }
                     }
                     Err(e) => {
@@ -1522,6 +1526,8 @@ impl App {
                 },
                 Reply::SampleRate(pid, profile, result) => self.received_rate(pid, profile, result),
                 Reply::Pod(result) => {
+                    self.hardware
+                        .forget_reading(crate::catalog::onboard::pod::PID);
                     if self.hardware.selected == Some(crate::catalog::onboard::pod::PID) {
                         self.hardware.readings.clear();
                         self.hardware.message.clear();
@@ -2533,6 +2539,7 @@ impl App {
         root.painter().rect_filled(r, 0, BG);
         refresh_accent(&ctx);
         window::resize_edges(&ctx, r);
+        self.reopen_tab();
         // The Studio's views share the title line. It uses the space below.
         let top = r.top() + if self.page.in_studio() { 84. } else { 126. };
         let mut header = child(root, r.with_max_y(top), "header");

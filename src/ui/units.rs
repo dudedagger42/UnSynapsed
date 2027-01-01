@@ -848,11 +848,22 @@ impl Window {
             self.foreground(|app| app.audio_route.saved(saved));
         }
     }
+    /// Keep the open tab, its section and unsaved lighting for the next start.
+    /// This only writes the settings file.
+    fn save_tab_memory(&mut self, ctx: &Context, leaving: bool) {
+        if let Some(memory) = self.foreground(|a| a.take_tab_memory(ctx, leaving))
+            && !self.primary.run(|| self.main.save_tab_memory(memory))
+        {
+            self.foreground(|a| a.retry_tab_memory());
+        }
+        self.primary.run(|| self.main.save_draft(ctx, leaving));
+    }
     pub(crate) fn tick(&mut self, ctx: &Context) -> bool {
         if self.poll_lighting_transition(ctx) {
             return false;
         }
         if self.foreground(|app| app.closing) {
+            self.save_tab_memory(ctx, true);
             return self.finish_exit(ctx);
         }
         // Revoke a retained mapping before recording or dispatching any
@@ -874,6 +885,8 @@ impl Window {
         // Playback can finish opening in the tray. A hidden window gets
         // logic ticks but may never draw another frame before Exit.
         self.save_audio_changes(ctx);
+        let leaving = closing || waiting || ctx.input(|i| i.viewport().close_requested());
+        self.save_tab_memory(ctx, leaving);
         if closing || waiting || !allow_startup {
             self.lighting_confirmation = None;
         }

@@ -1,5 +1,5 @@
 //! Coordinates use a centered 1280-point workspace at the system display scale.
-use crate::i18n::{Language, tr, uppercase};
+use crate::i18n::{Language, tr, trf, uppercase};
 use eframe::egui::*;
 
 mod chart;
@@ -1100,17 +1100,7 @@ pub(super) fn option_strip_click(ui: &mut Ui, names: &[&str], selected: usize) -
     enabled_option_strip_click(ui, names, selected, |_| true)
 }
 
-/// Explicit choice (including the already selected item), optionally gated
-/// per option. Hardware editors keep their existing availability checks.
-pub(super) fn enabled_option_strip_click(
-    ui: &mut Ui,
-    names: &[&str],
-    selected: usize,
-    enabled: impl Fn(usize) -> bool,
-) -> Option<usize> {
-    if names.is_empty() {
-        return None;
-    }
+fn strip_size(ui: &Ui, names: &[&str]) -> Vec2 {
     let width = 12.
         + names
             .iter()
@@ -1123,11 +1113,22 @@ pub(super) fn enabled_option_strip_click(
                     + 36.
             })
             .sum::<f32>();
+    vec2(ui.available_width().min(width.max(472.)), 36.)
+}
+
+/// Explicit choice (including the already selected item), optionally gated
+/// per option. Hardware editors keep their existing availability checks.
+pub(super) fn enabled_option_strip_click(
+    ui: &mut Ui,
+    names: &[&str],
+    selected: usize,
+    enabled: impl Fn(usize) -> bool,
+) -> Option<usize> {
+    if names.is_empty() {
+        return None;
+    }
     let mut index = selected;
-    let (r, row) = ui.allocate_exact_size(
-        vec2(ui.available_width().min(width.max(472.)), 36.),
-        Sense::hover(),
-    );
+    let (r, row) = ui.allocate_exact_size(strip_size(ui, names), Sense::hover());
     // Two rows can have the same labels in one editor. Scope both
     // per-cell hits and the narrow fallback combo to this allocation.
     segment_click(
@@ -1138,6 +1139,123 @@ pub(super) fn enabled_option_strip_click(
         &mut index,
         enabled,
     )
+}
+
+#[derive(Clone)]
+pub(super) struct Segment<'a> {
+    pub name: &'a str,
+    pub enabled: bool,
+    /// Why the segment is there but cannot be chosen.
+    pub tip: Option<&'a str>,
+}
+impl<'a> Segment<'a> {
+    pub fn new(name: &'a str) -> Self {
+        Self {
+            name,
+            enabled: true,
+            tip: None,
+        }
+    }
+}
+/// A strip for a device setting. The filled segment is in use now. The
+/// outlined one is saved but not in use. Reports a click on any enabled
+/// segment, including the filled one, so a saved choice can be taken back.
+pub(super) fn state_strip(
+    ui: &mut Ui,
+    items: &[Segment<'_>],
+    filled: Option<usize>,
+    outlined: Option<usize>,
+) -> Option<usize> {
+    let names = items.iter().map(|s| s.name).collect::<Vec<_>>();
+    let outlined = outlined.filter(|i| Some(*i) != filled);
+    let (r, row) = ui.allocate_exact_size(strip_size(ui, &names), Sense::hover());
+    let id = row.id.with("states");
+    let mut clicked = None;
+    let Some(cells) = segment_rects(ui, r, &names) else {
+        let name = |i: Option<usize>| i.and_then(|i| names.get(i)).copied();
+        let label: String = match (name(filled), name(outlined)) {
+            (Some(now), Some(saved)) => trf!("{0} (saved: {1})", now, saved),
+            (None, Some(saved)) => trf!("Saved: {0}", saved),
+            (now, None) => now.unwrap_or(tr("Select…")).into(),
+        };
+        let mut sub = child(ui, r, id);
+        card_combo(&sub, id, label).show_ui(&mut sub, |ui| {
+            for (i, item) in items.iter().enumerate() {
+                let mut res = ui
+                    .add_enabled_ui(item.enabled, |ui| {
+                        ui.selectable_label(filled == Some(i), item.name)
+                    })
+                    .inner;
+                if let Some(tip) = item.tip {
+                    res = res.on_disabled_hover_text(tip);
+                }
+                if res.clicked() {
+                    clicked = Some(i);
+                }
+            }
+        });
+        return clicked;
+    };
+    ui.painter().rect_filled(r, 18, PANEL);
+    border(ui, r, 18, EDGE);
+    for (i, (item, cell)) in items.iter().zip(cells).enumerate() {
+        let (now, saved) = (filled == Some(i), outlined == Some(i));
+        let active = ui.is_enabled() && item.enabled;
+        let res = active.then(|| hit(ui, cell, (id, i)));
+        if let Some(response) = &res {
+            response.widget_info(|| {
+                let name = if saved {
+                    trf!("Saved: {0}", item.name)
+                } else {
+                    item.name.to_owned()
+                };
+                WidgetInfo::selected(WidgetType::SelectableLabel, true, now, name)
+            });
+            if response.clicked() {
+                clicked = Some(i);
+            }
+        } else if let Some(tip) = item.tip {
+            ui.interact(cell, id.with(i), Sense::hover())
+                .on_hover_text(tip);
+        }
+        let fill = if now {
+            // A state that can't be chosen here, such as Max fan, is still on.
+            Some(if ui.is_enabled() {
+                accent()
+            } else {
+                accent_fill()
+            })
+        } else {
+            res.as_ref().is_some_and(Response::hovered).then_some(BG)
+        };
+        if let Some(fill) = fill {
+            ui.painter().rect_filled(cell, 14, fill);
+        }
+        if saved {
+            border(ui, cell, 14, accent());
+        }
+        if res.as_ref().is_some_and(Response::has_focus) {
+            border(ui, cell, 14, INK);
+        }
+        let ink = if !ui.is_enabled() || !item.enabled && !now {
+            SOFT
+        } else if now {
+            BLACK
+        } else if saved {
+            accent()
+        } else {
+            INK
+        };
+        text(
+            ui,
+            cell.center(),
+            Align2::CENTER_CENTER,
+            item.name,
+            14.,
+            ink,
+        );
+    }
+    clicked
 }
 
 pub(super) fn segments(ui: &mut Ui, r: Rect, id: &str, names: &[&str], value: &mut usize) {

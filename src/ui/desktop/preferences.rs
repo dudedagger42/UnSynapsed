@@ -4,6 +4,7 @@ use crate::catalog::levels::surround::broadcast::Bank as MixerBank;
 use crate::ui::studio::Startup;
 use crate::ui::units::{LightingPreference, WindowOptions};
 mod backup;
+mod draft;
 mod kept;
 mod lighting;
 mod scene_options;
@@ -512,6 +513,7 @@ pub(super) struct State {
     delete: bool,
     startup_name: Option<String>,
     studio: timeline::Editor,
+    draft: draft::Keeper,
     skipped: std::collections::BTreeSet<&'static str>,
 }
 
@@ -533,6 +535,7 @@ impl Default for State {
             delete: false,
             startup_name: None,
             studio: timeline::Editor::fresh(),
+            draft: Default::default(),
             skipped: Default::default(),
         }
     }
@@ -838,6 +841,7 @@ impl App {
                     self.desk.tabs.closed.clone_from(&data.closed_tabs);
                     self.desk.tabs.order.clone_from(&data.tab_order);
                     self.desk.places.desk.clone_from(&data.desk);
+                    self.restore_tabs(data.tab_memory(), data.welcome_complete);
                 }
                 self.desk.hide_notices = data.hide_notices;
                 self.wifi.hue.presets = data.hue.clone();
@@ -2382,6 +2386,14 @@ impl App {
             (RoomTab::Ambient, tr("Ambient")),
         ]
         .map(|(view, name)| (crate::i18n::uppercase(name), view == current))
+    }
+
+    pub(super) fn return_to_room_view(&mut self, index: usize) {
+        self.desk.prefs.room_tab = match index {
+            1 => RoomTab::Quick,
+            2 => RoomTab::Ambient,
+            _ => RoomTab::Studio,
+        };
     }
 
     /// Choosing the open Quick Effects view also leaves a nested scene editor.
