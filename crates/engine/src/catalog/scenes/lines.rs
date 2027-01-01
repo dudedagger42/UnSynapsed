@@ -230,7 +230,9 @@ pub(super) struct Lines {
     /// Several devices that show the same screen share one capture.
     screen: Arc<Mutex<AmbientBatch>>,
     /// Scenes that failed on a line since the last tick.
-    errors: Vec<anyhow::Error>,
+    errors: Vec<(Option<u16>, anyhow::Error)>,
+    /// What the last tick reported, for each device.
+    pub(super) stopped: Vec<Stopped>,
 }
 impl Default for Lines {
     fn default() -> Self {
@@ -241,6 +243,7 @@ impl Default for Lines {
             due: BTreeMap::new(),
             screen: Arc::default(),
             errors: Vec::new(),
+            stopped: Vec::new(),
         }
     }
 }
@@ -298,13 +301,16 @@ impl Lines {
     }
     pub(super) fn clear_errors(&mut self) {
         self.errors.clear();
+        self.stopped.clear();
     }
     pub(super) fn take_error(&mut self) -> Option<anyhow::Error> {
         let mut errors = std::mem::take(&mut self.errors);
+        let all = errors.iter().map(|(pid, e)| (*pid, format!("{e:#}")));
+        self.stopped = all.collect();
         if errors.len() < 2 {
-            return errors.pop();
+            return errors.pop().map(|(_, e)| e);
         }
-        let all: Vec<_> = errors.iter().map(|e| format!("{e:#}")).collect();
+        let all: Vec<_> = self.stopped.iter().map(|(_, e)| e.as_str()).collect();
         Some(anyhow::anyhow!(all.join("\n")))
     }
     fn open(&mut self, id: u16) -> std::io::Result<Arc<Line>> {
@@ -422,12 +428,11 @@ impl Bank {
                 }
                 Err(Missing::Stuck) => {
                     // Its thread drops the player if the transfer ever ends.
-                    self.5.notes.remove(&target);
+                    let pid = self.5.notes.remove(&target).map(|n| n.pid);
                     self.3.insert(target);
-                    self.5.errors.push(
-                        anyhow::anyhow!("The device no longer answers")
-                            .context(format!("Stopped lighting for {}", target.name())),
-                    );
+                    let e = anyhow::anyhow!("The device no longer answers");
+                    let e = e.context(format!("Stopped lighting for {}", target.name()));
+                    self.5.errors.push((pid, e));
                 }
                 Err(Missing::Ended) => {}
             }
@@ -459,7 +464,9 @@ impl Bank {
             let gone = state.gone;
             let seats: BTreeSet<_> = state.seats.keys().copied().collect();
             #[cfg(target_os = "linux")]
-            self.5.errors.extend(state.warning.take());
+            self.5
+                .errors
+                .extend(state.warning.take().map(|e| (None, e)));
             drop(state);
             for ended in ended {
                 self.5.notes.remove(&ended.target);
@@ -473,15 +480,14 @@ impl Bank {
             self.5.notes.retain(|&t, n| {
                 let keep = n.port != id || (!gone && seats.contains(&t));
                 if !keep && !n.owed {
-                    broken.push(t);
+                    broken.push((t, n.pid));
                 }
                 keep
             });
-            for target in broken {
+            for (target, pid) in broken {
                 self.3.insert(target);
-                self.5
-                    .errors
-                    .push(anyhow::anyhow!("Stopped lighting for {}", target.name()));
+                let e = anyhow::anyhow!("Stopped lighting for {}", target.name());
+                self.5.errors.push((Some(pid), e));
             }
         }
     }
@@ -495,6 +501,7 @@ impl Bank {
         if !crate::live_effects::displaced(&e) {
             self.3.insert(target);
         }
+        let pid = player.link.pid;
         let back = self.gave_back(target, player, back);
         let e = match back {
             Err(back) if !self.4.contains_key(&target) => {
@@ -502,7 +509,7 @@ impl Bank {
             }
             _ => e.context(format!("Stopped lighting for {}", target.name())),
         };
-        self.5.errors.push(e);
+        self.5.errors.push((Some(pid), e));
     }
     /// The next picture of a game that already plays on a line. Nothing waits
     /// for the device.

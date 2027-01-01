@@ -1921,12 +1921,19 @@ pub struct Bank(
     /// The players that draw on threads of their own right now.
     lines::Lines,
 );
+/// A device whose lighting stopped by itself, and the reason. Some notices
+/// belong to no device.
+pub type Stopped = (Option<u16>, String);
 /// The devices a start left out, and why.
 pub type Failed = BTreeMap<Output, anyhow::Error>;
 impl Bank {
     /// The scenes that ended without anyone asking since the last call.
     pub fn take_lost(&mut self) -> std::collections::BTreeSet<Output> {
         std::mem::take(&mut self.3)
+    }
+    /// Every device that the last failed tick stopped. Its error names one.
+    pub fn take_stopped(&mut self) -> Vec<Stopped> {
+        std::mem::take(&mut self.5.stopped)
     }
     /// This scene ends everywhere because another of its devices failed.
     pub fn lose(&mut self, token: u64) {
@@ -2502,14 +2509,21 @@ impl Bank {
         self.retry_owed(Instant::now());
         let mut error = None;
         let mut restore_failure = None;
+        let mut stopped = BTreeMap::<Output, Stopped>::new();
         if let Some(l) = self.1.as_mut()
             && let Err(e) = l.frame()
         {
             if !crate::live_effects::displaced(&e) {
                 self.3.insert(cooler::TARGET);
             }
-            error = Some(e.context("Stopped cooler lighting"));
+            let e = e.context("Stopped cooler lighting");
+            stopped.insert(cooler::TARGET, (Some(hanbo::PID), format!("{e:#}")));
+            error = Some(e);
             restore_failure = l.stop().err();
+            if let Some(e) = &restore_failure {
+                let e = format!("{}: {e:#}", cooler::TARGET.name());
+                stopped.insert(cooler::TARGET, (Some(hanbo::PID), e));
+            }
             if restore_failure
                 .as_ref()
                 .is_some_and(crate::live_effects::displaced)
@@ -2523,6 +2537,9 @@ impl Bank {
                 #[cfg(target_os = "linux")]
                 if error.is_none() {
                     error = p.ambient.take_warning();
+                    if let Some(e) = &error {
+                        stopped.insert(*t, (None, format!("{e:#}")));
+                    }
                 }
                 false
             }
@@ -2538,7 +2555,9 @@ impl Bank {
                 if !crate::live_effects::displaced(&e) {
                     self.3.insert(*t);
                 }
-                error = Some(e.context(format!("Stopped lighting for {}", t.name())));
+                let e = e.context(format!("Stopped lighting for {}", t.name()));
+                stopped.insert(*t, (Some(p.link.pid), format!("{e:#}")));
+                error = Some(e);
                 true
             }
         });
@@ -2557,14 +2576,17 @@ impl Bank {
                         eprintln!("[FRAME {pid:04X}] token={token} RESTORE FAILED: {e:#}");
                     }
                     if !self.4.contains_key(&t) {
-                        restore_failure =
-                            Some(e.context("Check device lighting before playing again"));
+                        let e = e.context("Check device lighting before playing again");
+                        stopped.insert(t, (Some(pid), format!("{}: {e:#}", t.name())));
+                        restore_failure = Some(e);
                     }
                 }
             }
         }
         let here = restore_failure.or(error);
-        match (self.5.take_error(), here) {
+        let lent = self.5.take_error();
+        self.5.stopped.extend(stopped.into_values());
+        match (lent, here) {
             (Some(a), Some(b)) => Err(anyhow::anyhow!("{b:#}\n{a:#}")),
             (a, b) => a.or(b).map_or(Ok(()), Err),
         }

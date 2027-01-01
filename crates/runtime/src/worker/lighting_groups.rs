@@ -239,7 +239,12 @@ impl Session {
     pub(super) fn tick_panels(&mut self, batch: &mut scenes::AmbientBatch, send: &impl Fn(Reply)) {
         if let Some(Err(e)) = self.managed_lighting(|s| s.panels.tick_in(batch)) {
             self.games.interrupted(&self.live, &self.panels);
-            send(Reply::Error(format!("{e:#}")));
+            let stopped = self.panels.take_stopped();
+            if stopped.is_empty() {
+                send(Reply::Error(format!("{e:#}")));
+            } else {
+                self.check_unplugged(Instant::now(), stopped);
+            }
         }
     }
     // Unlike a timer tick, a request must always complete its pending reply.
