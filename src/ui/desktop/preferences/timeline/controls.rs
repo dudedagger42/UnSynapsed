@@ -255,7 +255,7 @@ impl Editor {
         self.recovered = true;
         true
     }
-    fn changed(&self, p: &Preferences) -> bool {
+    pub(super) fn changed(&self, p: &Preferences) -> bool {
         if let Some(old) = self.loaded.as_deref() {
             return old != self.name.trim() || p.timelines.get(old) != Some(&self.draft);
         }
