@@ -8,6 +8,7 @@ mod backup;
 mod lighting;
 mod migration;
 mod scene_options;
+mod set_aside;
 mod timeline;
 mod workspace;
 use anyhow::{Result, ensure};
@@ -310,7 +311,9 @@ impl Preferences {
     // Stale links can survive an older build or a partial restore. A
     // newly created or imported effect must never inherit those triggers.
     fn scene_name_taken(&self, name: &str) -> bool {
-        self.scene_saved_or_linked(name) || self.suggested_scene(name)
+        self.scene_saved_or_linked(name)
+            || self.suggested_scene(name)
+            || self.scenes_aside().contains(name)
     }
 
     fn scene_saved_or_linked(&self, name: &str) -> bool {
@@ -344,6 +347,12 @@ impl Preferences {
         let Some(bytes) = bytes else {
             return Ok(Self::default());
         };
+        set_aside::read(bytes)
+    }
+
+    // Any error here rejects the whole file. Checks of a single item belong
+    // here too. `set_aside` then moves only that item out of the way.
+    fn parse(bytes: &[u8]) -> Result<Self> {
         let mut value: Self = serde_json::from_slice(bytes)?;
         ensure!(
             value.schema_version == 1,
@@ -851,6 +860,11 @@ impl App {
                 }
                 self.studio.timelines_changed();
                 self.wifi.timelines_changed(&data.timelines);
+                if data.has_items_aside() {
+                    self.msg =
+                        "Some saved items don’t work with this version. They stay saved unchanged."
+                            .into();
+                }
                 self.desk.prefs.data = data;
                 true
             }

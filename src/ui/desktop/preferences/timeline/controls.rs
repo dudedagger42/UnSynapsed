@@ -146,6 +146,12 @@ impl Editor {
                         action = Some(Intent::Load(name.clone()));
                     }
                 }
+                for name in p.scenes_aside() {
+                    ui.add_enabled(false, Button::selectable(false, name))
+                        .on_disabled_hover_text(tr(
+                            "This version can’t play this scene. It stays saved unchanged.",
+                        ));
+                }
             });
         ui.menu_button("•••", |ui| {
             if ui.button(tr("New timeline")).clicked() {
