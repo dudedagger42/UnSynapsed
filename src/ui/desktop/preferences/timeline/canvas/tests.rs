@@ -115,6 +115,18 @@ fn disconnected_frame(editor: &mut Editor) -> FullOutput {
         |ui| editor.draw(ui, &Zones::new(), &Maps::new(), None),
     )
 }
+fn picked(e: &Editor) -> Vec<u8> {
+    let map = layout::find(619, 1).unwrap();
+    let cells = e.canvas.picks.as_ref().map(|p| &p.cells);
+    map.visible()
+        .filter(|c| cells.is_some_and(|cells| cells.contains(&c.id)))
+        .filter_map(|c| c.key)
+        .collect()
+}
+fn press(ctx: &Context, e: &mut Editor, name: &str) {
+    let frame = run(ctx, e, vec![], Modifiers::NONE);
+    click(ctx, e, label(&frame, name), Modifiers::NONE);
+}
 fn selected(e: &Editor) -> Vec<u8> {
     let map = layout::find(619, 1).unwrap();
     let layer = &e.draft.layers[e.selected];
@@ -892,18 +904,26 @@ fn a_new_scene_explains_a_zone_only_connection_and_can_preview_individual_keys()
     let out = draw(&mut e, vec![]);
     label(&out, &frame_issue(issue));
     label(&out, "Check lighting again");
-    click(&mut e, label(&out, "W"));
-    assert_eq!(e.draft.layers[0].mask, [5].into());
-    assert!(e.draft.layers[0].pixels.is_none());
+    let before = e.draft.clone();
+    let chosen = |e: &mut Editor, p| {
+        click(e, p);
+        assert_eq!(e.draft, before);
+        let mut l = e.draft.layers[0].clone();
+        e.canvas.picks.as_ref().unwrap().apply(&mut l);
+        l
+    };
+    // Without single lights the only zone is the whole keyboard.
+    let l = chosen(&mut e, label(&out, "W"));
+    assert_eq!(l.target, Some(target));
+    assert!(l.mask.is_empty() && l.pixels.is_none());
     click(&mut e, label(&out, "Offline preview"));
     let preview = draw(&mut e, vec![]);
     label(
         &preview,
         "Preview only. Could not verify individual LED control.",
     );
-    click(&mut e, label(&preview, "W"));
+    let layer = chosen(&mut e, label(&preview, "W"));
     assert_eq!(e.canvas.retry_lighting, None);
-    let layer = &e.draft.layers[0];
     assert_eq!(layer.target, Some(target));
     let selection = layer.pixels.as_ref().unwrap();
     assert_eq!(selection.layout, 1);
@@ -998,6 +1018,8 @@ fn rotating_a_board_moves_real_contours_and_the_center_picker_together() {
         let painted = run(&ctx, &mut e, vec![], m);
         let point = label(&painted, "W");
         click(&ctx, &mut e, point, m);
+        assert_eq!(picked(&e), [26], "{turn:?}");
+        press(&ctx, &mut e, "Only here");
         assert_eq!(selected(&e), [26], "{turn:?}");
         let layer = &mut e.draft.layers[0];
         layer.change(Kind::Wheel);
@@ -1067,11 +1089,15 @@ fn select_toggle_paint_undo_and_bucket_follow_rendered_keys() {
     run(&ctx, &mut e, vec![], plain);
     let f = run(&ctx, &mut e, vec![], plain);
     let (w, a, d) = (label(&f, "W"), label(&f, "A"), label(&f, "D"));
+    let before = e.draft.clone();
     click(&ctx, &mut e, w, plain);
-    assert_eq!(selected(&e), [26]);
+    assert_eq!(picked(&e), [26]);
     click(&ctx, &mut e, a, Modifiers::COMMAND);
-    assert_eq!(selected(&e), [26, 4]);
+    assert_eq!(picked(&e), [26, 4]);
     click(&ctx, &mut e, a, Modifiers::COMMAND);
+    assert_eq!(picked(&e), [26]);
+    assert_eq!(e.draft, before);
+    press(&ctx, &mut e, "Only here");
     assert_eq!(selected(&e), [26]);
     run(&ctx, &mut e, vec![key(Key::P, plain)], plain);
     assert_eq!(e.canvas.tool, Tool::Pen);
@@ -1105,6 +1131,73 @@ fn select_toggle_paint_undo_and_bucket_follow_rendered_keys() {
     assert_eq!(selected(&e), [26, 4, 22, 7]);
 }
 #[test]
+fn selecting_changes_no_effect_until_a_button_or_a_new_effect_uses_it() {
+    let ctx = Context::default();
+    let mut e = keyboard();
+    let plain = Modifiers::NONE;
+    run(&ctx, &mut e, vec![], plain);
+    let f = run(&ctx, &mut e, vec![], plain);
+    let (w, a) = (label(&f, "W"), label(&f, "A"));
+    let before = e.draft.clone();
+    for name in ["All", "Invert"] {
+        press(&ctx, &mut e, name);
+        assert_eq!(e.draft, before, "{name}");
+    }
+    assert!(e.canvas.picks.is_none(), "nothing is left after Invert");
+    click(&ctx, &mut e, w, plain);
+    press(&ctx, &mut e, "Only here");
+    assert_eq!(selected(&e), [26]);
+    click(&ctx, &mut e, a, plain);
+    assert_eq!(selected(&e), [26]);
+    press(&ctx, &mut e, "Add here");
+    assert_eq!(selected(&e), [26, 4]);
+    // Delete turns the effect off there and never removes the layer too.
+    e.draft.layers.push(Layer::new(Kind::Static, 4000));
+    for _ in 0..3 {
+        run(&ctx, &mut e, vec![key(Key::Delete, plain)], plain);
+        assert_eq!(selected(&e), [26]);
+        assert_eq!(e.draft.layers.len(), 2);
+    }
+    // A new effect lands on the selection.
+    press(&ctx, &mut e, "Wave");
+    assert_eq!(e.draft.layers.len(), 3);
+    assert_eq!(e.draft.layers[e.selected].kind, Kind::Wave);
+    assert_eq!(selected(&e), [4]);
+    run(&ctx, &mut e, vec![key(Key::Escape, plain)], plain);
+    assert!(e.canvas.picks.is_none());
+    e.draft.validate().unwrap();
+}
+#[test]
+fn a_selection_keeps_its_drawing_and_follows_layers_of_that_drawing_only() {
+    use crate::studio::Instance;
+    let ctx = Context::default();
+    let mut e = keyboard();
+    let plain = Modifiers::NONE;
+    let second = Instance {
+        number: 2,
+        ..Default::default()
+    };
+    e.draft.layers[0].target = Some(Output::Product(619));
+    let mut other = e.draft.layers[0].clone();
+    other.instance = Some(second);
+    e.draft.layers.extend([other.clone(), other]);
+    e.selected = 1;
+    run(&ctx, &mut e, vec![], plain);
+    let f = run(&ctx, &mut e, vec![], plain);
+    click(&ctx, &mut e, label(&f, "W"), plain);
+    press(&ctx, &mut e, "Only here");
+    assert_eq!(selected(&e), [26]);
+    assert_eq!(e.draft.layers[1].instance, Some(second));
+    // The next layer on the same drawing can use the same selection.
+    e.selected = 2;
+    run(&ctx, &mut e, vec![], plain);
+    assert_eq!(picked(&e), [26]);
+    // The first drawing is another place on the desk.
+    e.selected = 0;
+    run(&ctx, &mut e, vec![], plain);
+    assert!(e.canvas.picks.is_none());
+}
+#[test]
 fn reactive_can_be_added_previewed_and_edited_without_opening_the_keyboard() {
     let ctx = Context::default();
     let mut e = keyboard();
@@ -1127,12 +1220,13 @@ fn reactive_can_be_added_previewed_and_edited_without_opening_the_keyboard() {
     );
     assert_eq!(e.draft, before);
     click(&ctx, &mut e, w, m);
+    press(&ctx, &mut e, "Only here");
     assert_eq!(selected(&e), [26]);
     let frame = run(&ctx, &mut e, vec![], m);
     click(&ctx, &mut e, label(&frame, "Fast"), m);
     assert_eq!(e.draft.layers[e.selected].motion.period, Some(500));
     let frame = run(&ctx, &mut e, vec![], m);
-    click(&ctx, &mut e, label(&frame, "All"), m);
+    click(&ctx, &mut e, label(&frame, "Everything"), m);
     assert!(e.draft.layers[e.selected].pixels.is_none());
     let frame = run(&ctx, &mut e, vec![], m);
     click(&ctx, &mut e, label(&frame, "Random color"), m);
@@ -1260,6 +1354,7 @@ fn canvas_tools_use_synapse_labels_and_clear_selection_removes_lights() {
     }
     let w = label(&frame, "W");
     click(&ctx, &mut e, w, plain);
+    press(&ctx, &mut e, "Only here");
     assert_eq!(selected(&e), [26]);
     run(&ctx, &mut e, vec![key(Key::C, plain)], plain);
     assert_eq!(e.canvas.tool, Tool::Clear);
@@ -1410,7 +1505,9 @@ fn right_click_menu_does_not_swallow_drag_select_or_paint_strokes() {
     run(&ctx, &mut e, vec![pointer(w, true, plain)], plain);
     run(&ctx, &mut e, vec![Event::PointerMoved(a)], plain);
     run(&ctx, &mut e, vec![pointer(a, false, plain)], plain);
-    assert!(selected(&e).contains(&26));
+    assert!(picked(&e).contains(&26));
+    assert_eq!(e.draft, before);
+    press(&ctx, &mut e, "Only here");
     // A paint stroke from A to D still adds lights.
     run(&ctx, &mut e, vec![key(Key::P, plain)], plain);
     run(&ctx, &mut e, vec![Event::PointerMoved(a)], plain);

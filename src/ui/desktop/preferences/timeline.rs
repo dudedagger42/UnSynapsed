@@ -897,7 +897,11 @@ impl Editor {
                 self.draft.layers[self.selected].target.is_none() && zones.len() > 1,
             );
             if let Some(board) = self.quick_board(zones, maps) {
-                board.quick(ui, &mut self.draft.layers[self.selected]);
+                board.quick(
+                    ui,
+                    &mut self.draft.layers[self.selected],
+                    &mut self.canvas.picks,
+                );
             }
             ui.separator();
             if ui
