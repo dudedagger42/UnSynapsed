@@ -699,7 +699,7 @@ fn applying_the_same_quick_effect_sends_the_full_picture_once() -> Result<()> {
 
         // The regular check afterwards sends nothing.
         let sent = state.borrow().writes.len();
-        player.verified = Instant::now() - Duration::from_secs(2);
+        player.verified = Instant::now() - Duration::from_secs(11);
         player.frame()?;
         assert_eq!(state.borrow().writes.len(), sent, "{pid:04X}");
     }
@@ -1013,7 +1013,7 @@ fn live_key_frames_yield_on_disconnect_opt_out_or_another_controller() -> Result
         for reason in ["disconnect", "opt-out", "controller"] {
             let (mut player, state) = keyboard_player(pid, rows, cols, key)?;
             player.frame()?;
-            player.verified -= Duration::from_secs(2);
+            player.verified -= Duration::from_secs(11);
             let original = state.borrow().writes.clone();
             let mut bank = Bank::default();
             bank.0.insert(Output::Product(pid), player);
@@ -2048,7 +2048,7 @@ fn a_lost_reply_is_no_takeover() -> Result<()> {
     for (lost, taken) in [(true, false), (true, true), (false, false)] {
         let (mut player, state) = whole_device(0x026c, true, Kind::Wave)?;
         player.frame()?;
-        player.verified -= Duration::from_secs(1);
+        player.verified -= Duration::from_secs(11);
         if lost {
             state.borrow_mut().fail_lighting = Some((0x80, 1));
         } else {
@@ -2076,7 +2076,7 @@ fn asleep(pid: u16, wave: bool, dozes: bool) -> Result<(Bank, Rc<RefCell<State>>
     player.frame()?;
     if dozes {
         // It answers until the layout is read again.
-        player.verified -= Duration::from_secs(1);
+        player.verified -= Duration::from_secs(11);
         state.borrow_mut().fail_lighting = Some((0x80, 1));
         state.borrow_mut().dozes = true;
     } else {
@@ -2365,7 +2365,7 @@ fn staged_keyboards_run_the_full_checks_once_a_second() -> Result<()> {
         assert_eq!(writes.len(), 7, "{pid:04X}");
         assert!(writes[..6].iter().all(|w| w[1] == 3));
         assert_eq!(writes[6], [15, 2, 0, 0, 8, 0, 0, 0]);
-        player.verified -= Duration::from_secs(1);
+        player.verified -= Duration::from_secs(11);
         let (result, writes) = next(&mut player);
         assert!(result.is_err() && writes.is_empty());
         // Another controller is noticed before the very next picture.

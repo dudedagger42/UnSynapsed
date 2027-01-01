@@ -176,6 +176,7 @@ impl Bank {
                 program,
                 start: group.start,
                 verified: Instant::now(),
+                checked: None,
                 scale: 100,
                 meter: None,
                 ambient: Default::default(),

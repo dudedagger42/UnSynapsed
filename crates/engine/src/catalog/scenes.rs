@@ -1070,7 +1070,10 @@ struct Player {
     token: u64,
     program: Program,
     start: Instant,
+    /// When the last full check ended.
     verified: Instant,
+    /// When the active profile was last confirmed.
+    checked: Option<Instant>,
     scale: u8,
     meter: Option<meter::Meter>,
     ambient: ambient::Ambient,
@@ -1086,6 +1089,16 @@ struct Player {
 // for its own animated Quick Effects. Keep scene/game/capture rates and
 // the worker's existing post-transfer quiet period policy unchanged.
 const ARGB_QUICK_FRAME: Duration = Duration::from_millis(40);
+
+/// The confirmed pace of models that show each picture with an own command.
+const SMOOTH_FRAME: Duration = Duration::from_millis(33);
+/// How often a smooth scene checks that its onboard profile is still active.
+const PROFILE_CHECK: Duration = Duration::from_millis(500);
+const FULL_CHECK: Duration = Duration::from_secs(1);
+/// The full check is long enough to see as a pause in a smooth animation.
+/// These models also look at a zone before every changed picture, so another
+/// controller is still noticed in between.
+const SMOOTH_FULL_CHECK: Duration = Duration::from_secs(10);
 
 fn argb_quick_interval(pid: u16, shared_stream: bool, program: &Program) -> Duration {
     if pid == strips::USB
@@ -1247,7 +1260,7 @@ impl Player {
         }
         self.program = program;
         self.token = group.token;
-        self.verified = Instant::now() - Duration::from_secs(1);
+        self.verified = Instant::now() - self.full_check();
         Ok(())
     }
 
@@ -1449,8 +1462,59 @@ impl Player {
             elite: None,
             game: None,
             verified: Instant::now(),
+            checked: None,
             scale: 100,
         })
+    }
+    /// Only connections that were seen to keep up get smooth frames. They
+    /// also look at a zone right before they repeat custom mode.
+    fn smooth(&self) -> bool {
+        let game = self.game.as_ref().and_then(|g| g.stream.as_ref());
+        let mut streams = self.stream.iter().chain(game);
+        streams.any(|s| s.smooth(&self.link))
+    }
+    fn full_check(&self) -> Duration {
+        if self.smooth() {
+            SMOOTH_FULL_CHECK
+        } else {
+            FULL_CHECK
+        }
+    }
+    /// The interval this player asks for, if its picture moves.
+    fn interval(&self) -> Option<Duration> {
+        if self.smooth() && (self.game.is_some() || !self.program.screen()) {
+            Some(SMOOTH_FRAME.min(self.program.frame_interval()))
+        } else if self.game.is_some() {
+            // A matrix stream can itself be the Ambient player.
+            // Only a game override replaces its timeline.
+            Some(crate::live_effects::FRAME)
+        } else if self.unread.is_some() {
+            Some(unread::Stream::interval(&self.program))
+        } else if self.animated() {
+            #[cfg(windows)]
+            if self
+                .stream
+                .as_ref()
+                .is_some_and(matrix::Stream::fast_active)
+            {
+                return None;
+            }
+            Some(argb_quick_interval(
+                self.link.pid,
+                self.shared_argb_ports.is_some() && self.stream.is_some(),
+                &self.program,
+            ))
+        } else {
+            None
+        }
+    }
+    fn animated(&self) -> bool {
+        self.game.is_some()
+            || self.nommo.is_some()
+            || self.kraken.is_some()
+            || self.unread.is_some()
+            || self.stream.is_some()
+            || matches!(&self.program, Program::Layers(t) if !t.reactive())
     }
     fn frame(&mut self) -> Result<()> {
         self.frame_in(&mut ambient::Batch::default())
@@ -1461,19 +1525,29 @@ impl Player {
     fn frame_managed(&mut self, batch: &mut ambient::Batch) -> Result<()> {
         require_management()?;
         self.check_arrival()?;
-        let full = self.verified.elapsed() >= Duration::from_secs(1);
-        let debug = frame_debug(self.link.pid) && self.stream.is_some();
-        let result = self.key.check(&mut self.link, full);
-        if debug && let Err(e) = &result {
-            eprintln!(
-                "[FRAME {:04X}] profile check full={full} FAILED: {e:#}",
-                self.link.pid
-            );
+        let full = self.verified.elapsed() >= self.full_check();
+        // Smooth frames come more often than the profile needs to be read.
+        if full || !self.smooth() || self.checked.is_none_or(|t| t.elapsed() >= PROFILE_CHECK) {
+            let debug = frame_debug(self.link.pid) && self.stream.is_some();
+            let result = self.key.check(&mut self.link, full);
+            if debug && let Err(e) = &result {
+                eprintln!(
+                    "[FRAME {:04X}] profile check full={full} FAILED: {e:#}",
+                    self.link.pid
+                );
+            }
+            result?;
+            self.checked = Some(Instant::now());
         }
-        result?;
+        let result = self.draw(batch, full);
+        // Count from the end. A check that takes as long as its own interval
+        // would otherwise make every frame a full one.
         if full {
             self.verified = Instant::now();
         }
+        result
+    }
+    fn draw(&mut self, batch: &mut ambient::Batch, full: bool) -> Result<()> {
         if self.game.is_some() {
             self.ambient.interrupt();
             return self.game_frame(full);
@@ -2040,31 +2114,7 @@ impl Bank {
                 c.program.frame_interval()
             }
         });
-        let players = self.0.values().filter_map(|p| {
-            // A matrix stream can itself be the Ambient player.
-            // Only a game override replaces its timeline.
-            if p.game.is_some() {
-                Some(crate::live_effects::FRAME)
-            } else if p.unread.is_some() {
-                Some(unread::Stream::interval(&p.program))
-            } else if p.nommo.is_some()
-                || p.kraken.is_some()
-                || p.stream.is_some()
-                || matches!(&p.program, Program::Layers(t) if !t.reactive())
-            {
-                #[cfg(windows)]
-                if p.stream.as_ref().is_some_and(matrix::Stream::fast_active) {
-                    return None;
-                }
-                Some(argb_quick_interval(
-                    p.link.pid,
-                    p.shared_argb_ports.is_some() && p.stream.is_some(),
-                    &p.program,
-                ))
-            } else {
-                None
-            }
-        });
+        let players = self.0.values().filter_map(Player::interval);
         FrameDeadline::interval(cooler.into_iter().chain(players))
     }
 
@@ -2093,15 +2143,7 @@ impl Bank {
         )
     }
     pub fn animated(&self) -> bool {
-        self.1.is_some()
-            || self.0.values().any(|p| {
-                p.game.is_some()
-                    || p.nommo.is_some()
-                    || p.kraken.is_some()
-                    || p.unread.is_some()
-                    || p.stream.is_some()
-                    || matches!(&p.program, Program::Layers(t) if !t.reactive())
-            })
+        self.1.is_some() || self.0.values().any(Player::animated)
     }
     pub fn retain(&mut self, ids: &[u16]) {
         self.0.retain(|_, p| {
@@ -2853,6 +2895,7 @@ mod tests {
             program: Program::Preset(Light::default()),
             start: Instant::now(),
             verified: Instant::now(),
+            checked: None,
             scale: 100,
             meter: None,
             ambient: Default::default(),
@@ -3090,6 +3133,7 @@ mod frame_quick_tests {
             program: previous,
             start,
             verified: Instant::now(),
+            checked: None,
             scale: 100,
             meter: None,
             ambient: Default::default(),

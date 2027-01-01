@@ -631,6 +631,10 @@ impl Stream {
         self.request_custom(l)?;
         Ok(())
     }
+    /// Does this connection show each changed picture with an own command?
+    pub(super) fn smooth(&self, l: &Link) -> bool {
+        show_report(l, self.tx).is_some()
+    }
     /// The next frame sends every row, also when nothing changed.
     pub(super) fn forget_picture(&mut self) {
         self.last.clear();
@@ -776,10 +780,12 @@ impl Stream {
     ) -> Result<()> {
         self.stop_fast();
         let staged = legacy_matrix::staged(l.pid).map(|_| image.as_slice());
-        let refresh = full
-            || self
-                .refresh
-                .is_none_or(|t| t.elapsed() >= Duration::from_secs(1));
+        let every = if self.smooth(l) {
+            SMOOTH_FULL_CHECK
+        } else {
+            FULL_CHECK
+        };
+        let refresh = full || self.refresh.is_none_or(|t| t.elapsed() >= every);
         if refresh {
             self.verify_layout(l, zones)?;
         }
@@ -967,7 +973,7 @@ mod tests {
             player.frame()?;
             let before = state.borrow().writes.len();
             // Simulate both periodic layout checks, without a wall-clock sleep.
-            let elapsed = Instant::now() - Duration::from_secs(2);
+            let elapsed = Instant::now() - Duration::from_secs(11);
             player.verified = elapsed;
             player.stream.as_mut().unwrap().refresh = Some(elapsed);
             player.frame()?;
@@ -1314,7 +1320,7 @@ mod tests {
         }));
         let (mut player, _) = start_game(&state)?;
         state.borrow_mut().levels.insert(5, 38);
-        player.verified = Instant::now() - Duration::from_secs(2);
+        player.verified = Instant::now() - Duration::from_secs(11);
         player.frame()?;
         assert_eq!(player.zones[&5].saved.level, Value::Brightness(38));
         assert_eq!(player.zones[&5].last.level, Value::Brightness(38));
@@ -1437,7 +1443,7 @@ mod tests {
             bank.tick()?;
             let writes = state.borrow().writes.len();
             state.borrow_mut().levels.insert(5, 38);
-            bank.0.get_mut(&output).unwrap().verified = Instant::now() - Duration::from_secs(2);
+            bank.0.get_mut(&output).unwrap().verified = Instant::now() - Duration::from_secs(11);
             if quick && scale == 100 {
                 bank.tick()?;
                 bank.end_games(&Default::default())?;
@@ -1471,7 +1477,7 @@ mod tests {
         assert_eq!(bank.game_owner(out), Some(paint.owner));
         let writes = state.borrow().writes.len();
         state.borrow_mut().external = true;
-        bank.0.get_mut(&out).unwrap().verified = Instant::now() - Duration::from_secs(2);
+        bank.0.get_mut(&out).unwrap().verified = Instant::now() - Duration::from_secs(11);
         assert!(bank.tick().is_err());
         assert!(bank.take_lost().is_empty(), "another app took the lights");
         assert!(bank.game_owner(out).is_none());
@@ -1528,7 +1534,7 @@ mod tests {
         player.frame()?;
         assert!(player.follows_frame_levels());
         state.borrow_mut().levels.insert(5, 38);
-        player.verified = Instant::now() - Duration::from_secs(2);
+        player.verified = Instant::now() - Duration::from_secs(11);
         player.frame()?;
         assert_eq!(player.zones[&5].saved.level, Value::Brightness(38));
         assert_eq!(player.zones[&5].last.level, Value::Brightness(38));
@@ -1600,7 +1606,7 @@ mod tests {
             } else {
                 state.borrow_mut().external = true;
             }
-            player.verified = Instant::now() - Duration::from_secs(2);
+            player.verified = Instant::now() - Duration::from_secs(11);
             assert!(player.frame().is_err());
             assert!(player.restore().is_err());
             assert_eq!(state.borrow().writes.len(), count);
