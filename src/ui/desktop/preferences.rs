@@ -208,6 +208,9 @@ struct Preferences {
     /// Studio edits reach the devices without Apply.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     studio_auto_apply: bool,
+    /// Height of the Studio effects list. None fits every effect.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    studio_effects_height: Option<u16>,
 }
 // Early development builds saved only a scene name. That is not a device
 // authorization. Keep unrelated desktop settings readable without arming it.
@@ -285,6 +288,7 @@ impl Default for Preferences {
             startup_lighting: Default::default(),
             color_swatches: Default::default(),
             studio_auto_apply: false,
+            studio_effects_height: None,
         }
     }
 }
