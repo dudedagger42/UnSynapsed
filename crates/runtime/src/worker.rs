@@ -2325,6 +2325,8 @@ struct Session {
     global: crate::brightness::Memory,
     last_scan: Option<Instant>,
     last_presence: Option<Instant>,
+    /// A device scan on its own thread, so playing effects never wait for it.
+    presence: Option<Receiver<Result<crate::catalog::units::Discovery>>>,
     units: Vec<crate::catalog::units::Unit>,
     arrivals: BTreeMap<u16, crate::catalog::units::Unit>,
     usb: Vec<u16>,
@@ -2620,6 +2622,8 @@ impl Session {
             crate::catalog::ble::scan_for(Some(unit.pid))?;
         }
         self.last_presence = Some(Instant::now());
+        // An answer from before this scan would be out of date.
+        self.presence = None;
         let found = crate::catalog::units::discover()?;
         Ok(self.scan_usb(found))
     }
@@ -2627,11 +2631,36 @@ impl Session {
     // Check USB presence without reading settings or invalidating an in-flight
     // edit. Keep heavier plate and receiver discovery on its own schedule.
     fn background_scan(&mut self) -> Option<Result<Inventory>> {
-        if self.last_presence?.elapsed() < PRESENCE_INTERVAL {
-            return None;
-        }
-        self.last_presence = Some(Instant::now());
-        let found = match crate::catalog::units::discover() {
+        let found = if let Some(answer) = &self.presence {
+            let found = match answer.try_recv() {
+                Err(TryRecvError::Empty) => return None,
+                Err(TryRecvError::Disconnected) => {
+                    Err(anyhow::anyhow!("USB inventory unavailable"))
+                }
+                Ok(found) => found,
+            };
+            self.presence = None;
+            found
+        } else {
+            if self.last_presence?.elapsed() < PRESENCE_INTERVAL {
+                return None;
+            }
+            self.last_presence = Some(Instant::now());
+            // macOS keeps its device list on the thread that opened it.
+            if cfg!(not(target_os = "macos")) && (self.panels.animated() || self.live.animated()) {
+                let (send, answer) = channel();
+                let scan = crate::catalog::units::scoped(crate::catalog::units::discover);
+                let thread = thread::Builder::new()
+                    .name("Device scan".into())
+                    .spawn(move || drop(send.send(scan())));
+                if thread.is_ok() {
+                    self.presence = Some(answer);
+                    return None;
+                }
+            }
+            crate::catalog::units::discover()
+        };
+        let found = match found {
             Ok(usb) => usb,
             Err(e) => {
                 self.last_scan = None;
