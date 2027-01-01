@@ -165,7 +165,10 @@ impl Window {
     fn check_editors(&mut self, mut check: impl FnMut(&mut App, &mut Recovery)) -> Recovery {
         // Editors retain unresolved releases and leases. Recheck them each
         // frame so a worker can still confirm restoration after a local timeout.
-        let mut progress = Recovery::default();
+        let mut progress = Recovery {
+            pending: self.check_retired(),
+            ..Default::default()
+        };
         self.primary.run(|| check(&mut self.main, &mut progress));
         for (&unit, app) in &mut self.peers {
             Scope::Device(unit).run(|| check(app, &mut progress));

@@ -798,8 +798,21 @@ pub struct Worker {
     last_id: u64,
     handle: Option<thread::JoinHandle<()>>,
 }
-impl Drop for Worker {
-    fn drop(&mut self) {
+/// A worker that was told to end. Nothing waits for it, because the device it
+/// talks to may never answer.
+#[derive(Default)]
+pub struct Retired(Option<thread::JoinHandle<()>>);
+impl Retired {
+    pub fn finished(&self) -> bool {
+        self.0.as_ref().is_none_or(|h| h.is_finished())
+    }
+}
+/// Dropping a worker waits no longer than this. Windows calls a window hung
+/// after five seconds.
+const DROP_LIMIT: Duration = Duration::from_secs(3);
+impl Worker {
+    /// End the thread without waiting for it.
+    pub fn retire(&mut self) -> Retired {
         // Like input-mode commands, shutdown never owns a UI completion.
         // It must still reach the thread if the request counter is exhausted.
         let _ = self.tx.send(Message::from(Request {
@@ -807,8 +820,15 @@ impl Drop for Worker {
             job: Job::Quit,
             arrival: None,
         }));
-        if let Some(h) = self.handle.take() {
-            let _ = h.join();
+        Retired(self.handle.take())
+    }
+}
+impl Drop for Worker {
+    fn drop(&mut self) {
+        let retired = self.retire();
+        let until = Instant::now() + DROP_LIMIT;
+        while !retired.finished() && Instant::now() < until {
+            thread::sleep(Duration::from_millis(2));
         }
     }
 }
@@ -2723,14 +2743,20 @@ impl Session {
         if self.raptors.lost_stand() {
             return true;
         }
+        // A full scan reads settings from devices that also take frames.
+        let full = if self.panels.animated() {
+            INVENTORY_INTERVAL * 3
+        } else {
+            INVENTORY_INTERVAL
+        };
         #[cfg(windows)]
-        let pause = self.owner_pause().unwrap_or(INVENTORY_INTERVAL);
+        let pause = self.owner_pause().unwrap_or(full);
         #[cfg(not(windows))]
-        let pause = INVENTORY_INTERVAL;
+        let pause = full;
         self.usb != usb
             || self
                 .last_scan
-                .is_none_or(|t| t.elapsed() >= pause.min(INVENTORY_INTERVAL))
+                .is_none_or(|t| t.elapsed() >= pause.min(full))
             // An asleep mouse may wake behind a receiver without a USB event.
             || (self.link.is_none() && ROUTES.iter().any(|r| usb.contains(&r.pid)))
     }

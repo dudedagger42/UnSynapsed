@@ -29,7 +29,8 @@ const ALONE: bool = cfg!(any(test, feature = "test-support", target_os = "macos"
 const PATIENCE: Duration = Duration::from_secs(10);
 /// The pause after a frame on models without a confirmed faster pace.
 const QUIET: Duration = Duration::from_millis(80);
-const SMOOTH_QUIET: Duration = Duration::from_millis(5);
+/// The mat waits for a keyboard up to this slow, so both move together.
+const ROUND: Duration = Duration::from_millis(120);
 /// A wait on Windows ends up to one timer tick late, which shows as uneven
 /// motion. The last part is slept in steps that end on time.
 const LATE: Duration = Duration::from_millis(16);
@@ -109,6 +110,30 @@ const _: fn() = || {
     sendable::<(nommo::Stream, kraken::Stream, unread::Stream)>();
     sendable::<(elite_lighting::Game, game::Layer)>();
 };
+
+/// When the keyboard started its last picture, and how long after the one
+/// before. The mat starts its pictures at the same moments. Nobody waits for
+/// it: a keyboard that is late or gone is simply ignored.
+#[derive(Default)]
+struct Beat(Option<(Instant, Duration)>);
+impl Beat {
+    fn started(&mut self, at: Instant) {
+        let last = self.0.map_or(at, |b| b.0);
+        self.0 = Some((at, at.saturating_duration_since(last)));
+    }
+    fn align(&self, due: Instant) -> Instant {
+        let Some((mut at, cycle)) = self.0 else {
+            return due;
+        };
+        if !(SMOOTH_FRAME..=ROUND).contains(&cycle) || due > at + cycle * 3 {
+            return due;
+        }
+        while at + Duration::from_millis(3) < due {
+            at += cycle;
+        }
+        at.max(due)
+    }
+}
 
 struct Seat {
     /// None while it is drawn.
@@ -241,6 +266,7 @@ pub(super) struct Lines {
     due: BTreeMap<Output, Instant>,
     /// Several devices that show the same screen share one capture.
     screen: Arc<Mutex<AmbientBatch>>,
+    beat: Arc<Mutex<Beat>>,
     /// Scenes that failed on a line since the last tick.
     errors: Vec<(Option<u16>, anyhow::Error)>,
     /// What the last tick reported, for each device.
@@ -254,6 +280,7 @@ impl Default for Lines {
             notes: BTreeMap::new(),
             due: BTreeMap::new(),
             screen: Arc::default(),
+            beat: Arc::default(),
             errors: Vec::new(),
             stopped: Vec::new(),
         }
@@ -331,10 +358,11 @@ impl Lines {
         }
         let line = Arc::new(Line::default());
         let (own, screen) = (line.clone(), self.screen.clone());
+        let beat = self.beat.clone();
         let context = device_management::share();
         let task = super::super::units::scoped(move || {
             let _context = context.map(device_management::join);
-            run(&own, &screen);
+            run(&own, &screen, &beat);
         });
         thread::Builder::new()
             .name(format!("Lighting {id:04X}"))
@@ -607,7 +635,7 @@ impl Drop for Exit<'_> {
     }
 }
 
-fn run(line: &Line, screen: &Arc<Mutex<AmbientBatch>>) {
+fn run(line: &Line, screen: &Arc<Mutex<AmbientBatch>>, beat: &Mutex<Beat>) {
     let _exit = Exit(line);
     METER.set(Some(None));
     let mut state = line.lock();
@@ -659,7 +687,7 @@ fn run(line: &Line, screen: &Arc<Mutex<AmbientBatch>>) {
         state.drawing = true;
         drop(state);
         let mut batch = AmbientBatch::shared(screen.clone());
-        let frame = || draw(lent, paint, &mut batch);
+        let frame = || draw(lent, paint, &mut batch, beat);
         let drawn = catch_unwind(AssertUnwindSafe(|| match &lease {
             // An outdated permission ends the scene like any other failure.
             Some(lease) => with_management(lease, frame),
@@ -711,16 +739,28 @@ fn run(line: &Line, screen: &Arc<Mutex<AmbientBatch>>) {
     }
 }
 
-fn draw(Lent(work): Lent, paint: Option<Paint>, batch: &mut AmbientBatch) -> Drawn {
+fn draw(
+    Lent(work): Lent,
+    paint: Option<Paint>,
+    batch: &mut AmbientBatch,
+    beat: &Mutex<Beat>,
+) -> Drawn {
     let start = Instant::now();
+    let beat = || beat.lock().unwrap_or_else(|e| e.into_inner());
     match work {
         Work::Play(mut player) => {
             if let (Some(paint), Some(game)) = (paint, &mut player.game) {
                 game.show(paint);
             }
+            if load::keyboard(player.link.pid) && player.load().is_some() {
+                beat().started(start);
+            }
             match player.frame_in(batch) {
                 Ok(()) => {
-                    let due = player.due(start, Instant::now());
+                    let mut due = player.due(start, Instant::now());
+                    if player.link.pid == unread::MAT && player.animated() {
+                        due = beat().align(due);
+                    }
                     Drawn::Again(Lent(Work::Play(player)), due)
                 }
                 Err(e) => {
@@ -759,7 +799,8 @@ impl Player {
         let interval = self.interval().unwrap_or(crate::live_effects::FRAME);
         let smooth = interval <= SMOOTH_FRAME && (self.smooth() || self.unread.is_some());
         let quiet = if smooth {
-            SMOOTH_QUIET
+            let rest = self.load().map_or(Duration::ZERO, load::Load::rest);
+            load::quiet(self.link.pid, end.saturating_duration_since(start)) + rest
         } else {
             QUIET.min(interval * 4 / 5)
         };
@@ -780,4 +821,4 @@ impl Player {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

@@ -20,7 +20,7 @@ struct Wire {
     mixed: AtomicUsize,
 }
 #[derive(Default)]
-struct Fake {
+pub(in crate::catalog::scenes) struct Fake {
     wire: Arc<Wire>,
     wait: Mutex<Duration>,
     silent: AtomicBool,
@@ -101,7 +101,13 @@ fn playing(pid: u16, fake: &Arc<Fake>) -> Result<(Output, Player)> {
     let player = Player::prepare(l, &routes, &panel, &group, program, None)?;
     Ok((target, player))
 }
-fn bank(devices: &[(u16, &Arc<Fake>)]) -> Result<Bank> {
+pub(in crate::catalog::scenes) fn fake() -> Arc<Fake> {
+    Arc::default()
+}
+pub(in crate::catalog::scenes) fn slow(fake: &Fake, wait: Duration) {
+    *fake.wait.lock().unwrap() = wait;
+}
+pub(in crate::catalog::scenes) fn bank(devices: &[(u16, &Arc<Fake>)]) -> Result<Bank> {
     let mut bank = Bank::with_lines();
     for (pid, fake) in devices {
         let (target, mut player) = playing(*pid, fake)?;
@@ -320,7 +326,9 @@ fn only_smooth_models_get_fast_frames_and_the_others_keep_their_pace() -> Result
         (0x0298, [6, 17], 0x61, false),
     ] {
         let (player, _) = keyboard_player(pid, size[0], size[1], key)?;
-        let (frame, pause) = if smooth { (33, 5) } else { (100, 80) };
+        // A keyboard rests longer after a long frame, a mouse doesn't need to.
+        let pause = if pid == 0x00ab { 5 } else { 80 };
+        let frame = if smooth { 33 } else { 100 };
         assert_eq!(player.due(start, start + ms(1)), start + ms(frame));
         assert_eq!(
             player.due(start, start + ms(400)),
@@ -373,4 +381,108 @@ fn a_slow_full_check_does_not_turn_every_frame_into_one() -> Result<()> {
         assert!(!other || stalled, "{:?}", first.elapsed());
     }
     Ok(())
+}
+
+/// Counts reports, and answers the one that shows a picture as told.
+#[derive(Default)]
+struct Busy {
+    status: std::cell::Cell<u8>,
+    deaf: std::cell::Cell<bool>,
+    sent: std::cell::RefCell<Vec<[u8; 2]>>,
+}
+struct Commit(Box<dyn Transport>, std::rc::Rc<Busy>, [u8; 2]);
+impl Transport for Commit {
+    fn send(&mut self, b: &[u8; 90]) -> Result<()> {
+        self.2 = [b[6], b[7]];
+        self.1.sent.borrow_mut().push(self.2);
+        self.0.send(b)
+    }
+    fn recv(&mut self) -> Result<[u8; 90]> {
+        let mut b = self.0.recv()?;
+        let shows = matches!(self.2, [15, 2] | [3, 10]);
+        if shows || (self.1.deaf.get() && self.2[1] >= 0x80) {
+            b[0] = self.1.status.get();
+        }
+        Ok(b)
+    }
+}
+fn with_busy(player: &mut Player) -> std::rc::Rc<Busy> {
+    let busy = std::rc::Rc::new(Busy::default());
+    busy.status.set(2);
+    let io = std::mem::replace(
+        &mut player.link.io,
+        Box::new(Io(0, Arc::default(), [0; 90])),
+    );
+    player.link.io = Box::new(Commit(io, busy.clone(), [0; 2]));
+    busy
+}
+fn recolor(player: &mut Player, n: u8) {
+    let Program::Layers(t) = &mut player.program else {
+        unreachable!()
+    };
+    t.layers[0].stops.insert(0, [n, 2, 3]);
+}
+
+/// Without this, frames piled up in the keyboard until typing suffered.
+#[test]
+fn a_keyboard_that_does_not_confirm_a_picture_is_asked_before_the_next_one() -> Result<()> {
+    let (mut player, _) = super::mode_tests::keyboard_player(0x0226, 12, 23, 0x62)?;
+    player.frame()?;
+    let busy = with_busy(&mut player);
+    for status in [0, 1] {
+        busy.status.set(status);
+        busy.sent.borrow_mut().clear();
+        player.stream.as_mut().unwrap().looked_now();
+        recolor(&mut player, 10 + status);
+        player.frame()?;
+        let sent = busy.sent.borrow();
+        assert_eq!(sent.last(), Some(&[15, 0x82]), "{sent:02X?}");
+        assert_eq!(sent.iter().filter(|c| **c == [15, 2]).count(), 1);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_keyboard_that_stays_busy_gets_rest_and_then_its_scene_ends() -> Result<()> {
+    let (mut player, _) = super::mode_tests::keyboard_player(0x0226, 12, 23, 0x62)?;
+    player.frame()?;
+    let busy = with_busy(&mut player);
+    busy.status.set(1);
+    busy.deaf.set(true);
+    let start = Instant::now();
+    let normal = player.due(start, start) - start;
+    let mut frames = 0;
+    let error = loop {
+        recolor(&mut player, 20 + frames);
+        frames += 1;
+        busy.sent.borrow_mut().clear();
+        let result = player.frame();
+        // At most one question each, never the usual four.
+        let sent = busy.sent.borrow();
+        let asked = sent.iter().filter(|c| **c == [15, 0x82]).count();
+        assert!(asked <= 1, "{sent:02X?}");
+        match result {
+            Ok(()) => assert!(player.due(start, start) - start > normal),
+            Err(e) => break e,
+        }
+        assert!(frames < 10);
+    };
+    let error = format!("{error:#}");
+    assert!(error.contains("no longer takes"), "{error}");
+    Ok(())
+}
+
+#[test]
+fn the_mat_starts_its_pictures_together_with_the_keyboard() {
+    let ms = Duration::from_millis;
+    let start = Instant::now();
+    let mut beat = Beat::default();
+    assert_eq!(beat.align(start + ms(33)), start + ms(33));
+    beat.started(start);
+    beat.started(start + ms(60));
+    assert_eq!(beat.align(start + ms(93)), start + ms(120));
+    // One that stopped or got too slow no longer counts.
+    assert_eq!(beat.align(start + ms(400)), start + ms(400));
+    beat.started(start + ms(500));
+    assert_eq!(beat.align(start + ms(533)), start + ms(533));
 }

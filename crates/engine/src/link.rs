@@ -213,6 +213,10 @@ fn packet(tx: u8, class: u8, op: u8, len: u8, args: &[u8]) -> Result<[u8; 90]> {
     b[88] = crc(&b);
     Ok(b)
 }
+/// Is this the final reply to that report?
+pub(crate) fn final_reply(sent: &[u8; 90], b: &[u8; 90]) -> bool {
+    b[0] >= 2 && b[1] == sent[1] && b[6..8] == sent[6..8] && valid_checksum(b)
+}
 /// How long to wait for the reply to one volatile lighting report, in
 /// milliseconds. Rows wait once, and longer only while the device is busy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -222,6 +226,9 @@ pub(crate) enum Pace {
     /// A single picture outside an animation.
     Still,
 }
+/// Further looks at a device that says it is still busy, without sending it
+/// anything else.
+const BUSY_WAITS: [u64; 10] = [10; 10];
 impl Pace {
     fn waits(self) -> [u64; 3] {
         match self {
@@ -275,7 +282,22 @@ pub enum EditWrite {
 }
 
 thread_local! {
+    /// How often a GET may be sent here. `None` keeps the usual number.
+    static TRIES: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
     static EDIT_WRITE: std::cell::Cell<Option<EditWrite>> = const { std::cell::Cell::new(None) };
+}
+
+/// Ask a device that may be behind with its work at most this often. The usual
+/// repeats would only give it more to do.
+pub(crate) fn tries<T>(limit: u8, ask: impl FnOnce() -> T) -> T {
+    struct Restore(Option<u8>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TRIES.set(self.0);
+        }
+    }
+    let _scope = Restore(TRIES.replace(Some(limit)));
+    ask()
 }
 
 pub fn edit_write() -> Option<EditWrite> {
@@ -452,13 +474,15 @@ impl Link {
     }
     /// The same row on models that are confirmed to show one frame after
     /// another. Its reply tells a refused row from one that was shown.
-    pub(crate) fn lighting_row_read(&mut self, tx: u8, row: u8, rgb: &[u8]) -> Result<()> {
+    pub(crate) fn lighting_row_read(&mut self, tx: u8, row: u8, rgb: &[u8]) -> Result<bool> {
         let (data, len) = rgb_row(row, rgb)?;
         self.lighting_report(tx, (15, 3), len as u8, &data[..len], Pace::Row)
     }
     /// Send one volatile lighting report and look for its reply. Never send
-    /// it again. A refusal and a transport error are [`Undelivered`]. Some
-    /// firmware never answers, so a missing reply is not an error.
+    /// it again. A refusal and a transport error are [`Undelivered`], and so is
+    /// a row that leaves a wired keyboard or mat busy. Returns whether the
+    /// device confirmed it. Some firmware never answers, so a missing reply is
+    /// not an error, but the caller must not take it for a confirmation.
     pub(crate) fn lighting_report(
         &mut self,
         tx: u8,
@@ -466,7 +490,7 @@ impl Link {
         len: u8,
         args: &[u8],
         pace: Pace,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let cmd = packet(tx, class, op, len, args)?;
         crate::catalog::scenes::claim(self)?;
         crate::catalog::scenes::require_device_management(self.pid)?;
@@ -479,7 +503,17 @@ impl Link {
             (15, 3) => Some(2),
             _ => None,
         };
-        for wait in pace.waits() {
+        let more = match pace {
+            Pace::Row if crate::catalog::scenes::wired_load(self) => &BUSY_WAITS[..],
+            Pace::Commit => &BUSY_WAITS[..],
+            Pace::Row | Pace::Still => &[],
+        };
+        let waits = pace.waits();
+        let mut busy = false;
+        for (i, &wait) in waits.iter().chain(more).enumerate() {
+            if i >= waits.len() && !busy {
+                break;
+            }
             thread::sleep(Duration::from_millis(wait));
             let b = self.io.recv().map_err(|e| Undelivered(format!("{e:#}")))?;
             let ours = b[1] == tx
@@ -491,7 +525,7 @@ impl Link {
             if ours {
                 match b[0] {
                     0 | 1 => {}
-                    2 => return Ok(()),
+                    2 => return Ok(true),
                     code => {
                         let status = DeviceStatus {
                             pid: self.pid,
@@ -503,23 +537,16 @@ impl Link {
                     }
                 }
             }
-            if pace == Pace::Row && !(ours && b[0] == 1) {
+            busy = ours && b[0] == 1;
+            if pace == Pace::Row && !busy {
                 break;
             }
         }
-        Ok(())
-    }
-    /// Select custom mode again after the rows of a changed frame. Like the
-    /// rows, this is sent once and nobody waits for an acknowledgement.
-    pub(crate) fn show_lighting_rows(&mut self, tx: u8, length: u8) -> Result<()> {
-        crate::catalog::scenes::claim(self)?;
-        crate::catalog::scenes::require_device_management(self.pid)?;
-        let cmd = packet(tx, 15, 2, length, &[0, 0, 8])?;
-        self.io
-            .send(&cmd)
-            .map_err(|e| Undelivered(format!("{e:#}")))?;
-        thread::sleep(Duration::from_millis(5));
-        Ok(())
+        // More rows would only pile up in a keyboard that is behind.
+        if busy && pace == Pace::Row && !more.is_empty() {
+            return Err(Undelivered(format!("{class:02X}/{op:02X} stays busy")).into());
+        }
+        Ok(false)
     }
     /// Each 16-LED display row spans two adjacent 8-pixel scanlines.
     /// Activate the custom effect only after all four transfers succeed.
@@ -579,6 +606,9 @@ impl Link {
         } else {
             1
         };
+        let attempts = TRIES
+            .get()
+            .map_or(attempts, |limit| attempts.min(limit.into()));
         #[cfg(any(windows, test))]
         let receiver_owner = tx <= 0x1f
             && (class, op, len) == (15, 0x90, 1)

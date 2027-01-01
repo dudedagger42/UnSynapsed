@@ -112,7 +112,10 @@ fn main() -> eframe::Result {
         unsafe {
             windows_sys::Win32::System::Console::AttachConsole(u32::MAX);
         }
-        if matches!(args[0].as_str(), "--read-controls" | "--check-device") {
+        if matches!(
+            args[0].as_str(),
+            "--read-controls" | "--check-device" | catalog::scenes::bench::COMMAND
+        ) {
             println!("{}", build_label(option_env!("UNSYNAPSED_BUILD_SHA")));
         }
         let _hardware = instance::diagnostic(&args[0]).unwrap_or_else(|e| {
@@ -390,6 +393,13 @@ fn main() -> eframe::Result {
             }
             return Ok(());
         }
+        if args[0] == catalog::scenes::bench::COMMAND {
+            if let Err(e) = catalog::scenes::bench::run(&args[1..]) {
+                eprintln!("Measurement stopped. {e:#}");
+                std::process::exit(1);
+            }
+            return Ok(());
+        }
         if args[0] == "--check-device" {
             if let Err(e) = check_device(&args[1..]) {
                 eprintln!("Device check stopped. {e:#}");
@@ -424,7 +434,7 @@ fn main() -> eframe::Result {
             return Ok(());
         }
         eprintln!(
-            "{APP_NAME} [--inventory | --status | --probe | --export-wayland-focus NEW_DIR [--pointer] (Linux) | --check-device PID | --catalog [FILTER] | --check-catalog [FILE] | --audit-catalog | --read-controls PID [--via RECEIVER] | --test-polling PID (Windows) | --check-buttons PID [DB] | --import-buttons PID [DB] | --check-profiles [DB] | --import-profiles [DB] | --check-drafts FILE | --check-macros [PATH...] | --import-macros [PATH...]]"
+            "{APP_NAME} [--inventory | --status | --probe | --export-wayland-focus NEW_DIR [--pointer] (Linux) | --check-device PID | --measure-lighting PID... [--seconds N] --light-devices | --catalog [FILTER] | --check-catalog [FILE] | --audit-catalog | --read-controls PID [--via RECEIVER] | --test-polling PID (Windows) | --check-buttons PID [DB] | --import-buttons PID [DB] | --check-profiles [DB] | --import-profiles [DB] | --check-drafts FILE | --check-macros [PATH...] | --import-macros [PATH...]]"
         );
         return Ok(());
     }

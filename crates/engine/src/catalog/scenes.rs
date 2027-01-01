@@ -10,12 +10,14 @@ pub use ambient::{
     Display as AmbientDisplay, Monitor, Options as AmbientOptions, available as ambient_available,
     configured_plan as ambient_layers, monitors, plan as ambient_plan, select_display,
 };
+pub mod bench;
 mod cooler;
 mod device_management;
 pub mod dock;
 mod game;
 mod kraken;
 mod lines;
+mod load;
 pub(super) use device_management::frame_context;
 pub use device_management::{
     DeviceLighting, device_lighting_allowed, device_lighting_pending, device_lighting_routes,
@@ -25,6 +27,7 @@ pub use device_management::{
 pub(crate) use device_management::{lighting_arrival, same_arrival, target as device_target};
 pub(crate) use lines::claim;
 pub use lines::turn_over;
+pub(crate) use load::wired as wired_load;
 mod management;
 pub use management::{
     MANAGEMENT_DISABLED, require_management, with_management, with_recovery_deadline,
@@ -521,7 +524,9 @@ pub fn game_candidate(pid: u16) -> bool {
 }
 fn open(pid: u16, routes: &radio::Routes) -> Result<Link> {
     ensure!(candidate(pid), "No Chroma discovery endpoint");
-    radio::controls(pid, routes)
+    let mut link = radio::controls(pid, routes)?;
+    bench::watch(&mut link);
+    Ok(link)
 }
 
 impl Panel {
@@ -1557,6 +1562,13 @@ impl Player {
         let mut streams = self.stream.iter().chain(game);
         streams.any(|s| s.smooth(&self.link))
     }
+    /// How well the device keeps up, if it takes smooth frames.
+    fn load(&self) -> Option<&load::Load> {
+        let game = self.game.as_ref().and_then(|g| g.stream.as_ref());
+        let mut streams = self.stream.iter().chain(game);
+        let smooth = streams.find(|s| s.smooth(&self.link)).map(|s| &s.load);
+        smooth.or(self.unread.as_ref().map(|s| &s.load))
+    }
     fn full_check(&self) -> Duration {
         if self.smooth() {
             SMOOTH_FULL_CHECK
@@ -1616,7 +1628,14 @@ impl Player {
         self.frame_in(&mut ambient::Batch::default())
     }
     fn frame_in(&mut self, batch: &mut ambient::Batch) -> Result<()> {
-        with_device_target(self.link.pid, || self.frame_managed(batch))
+        let limited = self.load().is_some() && wired_load(&self.link);
+        with_device_target(self.link.pid, || {
+            if limited {
+                crate::link::tries(2, || self.frame_managed(batch))
+            } else {
+                self.frame_managed(batch)
+            }
+        })
     }
     fn frame_managed(&mut self, batch: &mut ambient::Batch) -> Result<()> {
         require_management()?;
@@ -1641,7 +1660,7 @@ impl Player {
                 (Ok(()), None) => {}
                 // No picture without this check, but the next frame tries again.
                 (Err(e), Some(stream)) if !crate::live_effects::displaced(&e) => {
-                    return stream.check_lost(e);
+                    return stream.check_lost(&self.link, e);
                 }
                 (Err(e), _) => return Err(e),
             }

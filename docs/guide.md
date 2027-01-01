@@ -1104,7 +1104,7 @@ The **Display** card shows the active renderer. **DirectX 12** means the new set
 
 On native Wayland with a tray icon, **X**, **Alt+F4** and the taskbar’s **Close** command remove the window from the taskbar. UnSynapsed keeps running with your drafts open. Choose **Show Window** in the tray or launch UnSynapsed again to return. **Minimize** keeps a taskbar entry. Choose **Exit** in the tray to quit. If the tray disappears, the window reopens. Without a tray, closing the window quits after any prompts for unsaved work.
 
-Exit the desktop app to run `--status`, `--probe`, `--check-device` or `--read-controls`. Inventory, catalog queries and offline draft checks can run while the app is open.
+Exit the desktop app to run `--status`, `--probe`, `--check-device`, `--measure-lighting` or `--read-controls`. Inventory, catalog queries and offline draft checks can run while the app is open.
 
 ### Verify a download
 
@@ -1200,6 +1200,7 @@ On Windows, the portable executable opens as a desktop application. PowerShell c
 | `UnSynapsed --check-catalog [FILE]` | Compares the local Synapse dashboard cache or an exported AvailableDevices.json with the compiled table. |
 | `UnSynapsed --audit-catalog` | Emits the compiled model and connection inventory as JSON. No device access or profile reads. |
 | `UnSynapsed --read-controls PID` | Prints the build and reads controls by hexadecimal connection ID. On supported models it also checks button layers, the active slot or the special-key report format without recording input. A supported Bluetooth ID requests a scan of the paired device family. Use the desktop app for network lights. |
+| `UnSynapsed --measure-lighting PID... [--seconds N] --light-devices` | Plays a Wave on the listed devices for 10 seconds, or N up to 60, and prints frames per second, gaps, reply statuses and the time per report. It lights the devices, ends at once if one gets slow and restores the earlier lighting. |
 | `UnSynapsed --test-polling PID` | Windows only. Use the USB ID of the connected mouse, receiver or dock from `--inventory`. Keep the test window active and move in wide, fast circles until it closes. The first second is excluded. The next ten measure reports delivered to Windows. Motion, foreground focus and Smart Polling can affect the result. |
 | `UnSynapsed --read-controls 0096` | Checks the Naga X scroll click and side buttons in slot 1. The layer check reports which selectors the mouse echoed without printing the assignments. |
 | `UnSynapsed --read-controls 00B7 --via 00B3` | Checks a paired DeathAdder V3 Pro through its HyperPolling Wireless Dongle. Substitute the mouse and receiver IDs for another supported pair. Reports the polling source and available rates when the receiver answers. |

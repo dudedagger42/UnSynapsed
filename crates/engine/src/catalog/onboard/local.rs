@@ -50,6 +50,9 @@ pub(crate) use replacement::check_desktop;
 pub use replacement::windows_support;
 use replacement::{Capture, Selection};
 
+/// How long the interface may wait for a playback to end.
+const STOP_LIMIT: Duration = Duration::from_secs(3);
+
 /// Only the Windows desktop check raises this interruption. A driver or
 /// output failure with similar diagnostic text must never grant a retry.
 #[derive(Debug)]
@@ -609,6 +612,16 @@ impl Session {
     pub fn stop(&mut self) -> Result<()> {
         self.state.cancel.store(true, Ordering::Release);
         if let Some(worker) = self.worker.take() {
+            // The interface calls this. A device that no longer answers must
+            // not freeze it, so its thread ends by itself later.
+            let until = Instant::now() + STOP_LIMIT;
+            while !worker.is_finished() {
+                ensure!(
+                    Instant::now() < until,
+                    "Local playback stopped unexpectedly"
+                );
+                std::thread::sleep(Duration::from_millis(2));
+            }
             worker
                 .join()
                 .map_err(|_| anyhow::anyhow!("Local playback stopped unexpectedly"))??;

@@ -3,7 +3,7 @@
 //! ownership of every region, and a validated device-specific layout.
 use super::*;
 use crate::catalog::legacy_matrix;
-use crate::link::Undelivered;
+use crate::link::{Pace, Undelivered};
 use crate::studio::{
     Timeline,
     layout::{self, Cell, Layout},
@@ -415,8 +415,11 @@ fn unread(e: anyhow::Error) -> anyhow::Error {
     }
     Undelivered(format!("{e:#}")).into()
 }
-/// How many frames in a row may get lost before the scene ends.
-const FAILURES: u8 = 15;
+/// How many frames in a row may get lost before the scene ends. A radio has
+/// short gaps. A cable doesn't, so a keyboard that misses frames needs rest.
+fn failures(l: &Link) -> u8 {
+    if wired_load(l) { 5 } else { 15 }
+}
 pub(super) struct Stream {
     tx: u8,
     coverage: Coverage,
@@ -436,6 +439,7 @@ pub(super) struct Stream {
     failed: Option<u8>,
     /// Profile checks without a reply in a row.
     unchecked: u8,
+    pub(super) load: load::Load,
     #[cfg(windows)]
     fast: Option<port::Animation>,
 }
@@ -520,6 +524,7 @@ impl Stream {
             looked: None,
             failed: None,
             unchecked: 0,
+            load: Default::default(),
             #[cfg(windows)]
             fast: None,
         })
@@ -660,6 +665,11 @@ impl Stream {
     pub(super) fn smooth(&self, l: &Link) -> bool {
         show_report(l, self.tx).is_some()
     }
+    /// The regular look at a zone is not due for the next picture.
+    #[cfg(test)]
+    pub(super) fn looked_now(&mut self) {
+        self.looked = Some(Instant::now() + Duration::from_secs(3600));
+    }
     /// Look at the first zone before the next changed picture.
     #[cfg(test)]
     fn look_again(&mut self) {
@@ -670,8 +680,9 @@ impl Stream {
         self.unchecked = 0;
     }
     /// A short gap in the connection doesn't end a scene that already plays.
-    pub(super) fn check_lost(&mut self, e: anyhow::Error) -> Result<()> {
-        if self.failed.is_none() || self.unchecked + 1 >= FAILURES {
+    pub(super) fn check_lost(&mut self, l: &Link, e: anyhow::Error) -> Result<()> {
+        self.load.slow_down();
+        if self.failed.is_none() || self.unchecked + 1 >= failures(l) {
             return Err(e.context("The device no longer takes lighting frames"));
         }
         self.unchecked += 1;
@@ -902,7 +913,12 @@ impl Stream {
             return Ok(());
         }
         let resend = if latch.is_some() { entering } else { refresh };
-        match self.send(l, key, zones, &image, resend) {
+        let sent = self.send(l, key, zones, &image, resend);
+        let load = self.load.finish(l);
+        if sent.as_ref().err().is_none_or(|e| e.is::<Undelivered>()) {
+            load?;
+        }
+        match sent {
             Ok(changed) => {
                 if changed || self.failed.is_none() {
                     self.failed = Some(0);
@@ -912,7 +928,7 @@ impl Stream {
             // scene. `last` is empty now, so the next one is sent completely.
             Err(e) if latch.is_some() && e.is::<Undelivered>() => {
                 let failed = self.failed.as_mut();
-                return match failed.filter(|n| **n + 1 < FAILURES) {
+                return match failed.filter(|n| **n + 1 < failures(l)) {
                     Some(n) => {
                         *n += 1;
                         Ok(())
@@ -958,7 +974,9 @@ impl Stream {
                 guard = Instant::now();
             }
             let result = if latch.is_some() {
-                l.lighting_row_read(self.tx, i as u8, row)
+                let tx = self.tx;
+                let row = || l.lighting_row_read(tx, i as u8, row);
+                self.load.time(row).map(drop)
             } else {
                 l.lighting_row(self.tx, i as u8, row)
             };
@@ -975,17 +993,38 @@ impl Stream {
             // controller, so look first. Zones take turns, and the profile has
             // its own regular check.
             if self.looked.is_none_or(|t| t.elapsed() >= ZONE_CHECK) {
-                let turn = self.turn % zones.len().max(1);
-                if let Some((id, z)) = zones.iter().nth(turn) {
-                    let color = z.region.color().read_at(l, 0).map_err(unread)?;
-                    ensure!(color == CUSTOM, "Zone {id} changed in another controller");
-                }
-                self.turn = self.turn.wrapping_add(1);
-                self.looked = Some(Instant::now());
+                self.look(l, zones)?;
             }
-            l.show_lighting_rows(tx, length)?;
+            let commit = || l.lighting_report(tx, (15, 2), length, &[0, 0, 8], Pace::Commit);
+            // Without a confirmation, an answer to a later question shows that
+            // the device is done with this picture. Never start another before.
+            if !self.load.time(commit)? {
+                self.look(l, zones)?;
+            }
         }
         Ok(changed)
+    }
+    /// Does the next zone still show our frames?
+    fn look(&mut self, l: &mut Link, zones: &BTreeMap<u8, Zone>) -> Result<()> {
+        let turn = self.turn % zones.len().max(1);
+        if let Some((id, z)) = zones.iter().nth(turn) {
+            let once = wired_load(l);
+            let read = || z.region.color().read_at(l, 0);
+            let color = self
+                .load
+                .time(|| {
+                    if once {
+                        crate::link::tries(1, read)
+                    } else {
+                        read()
+                    }
+                })
+                .map_err(unread)?;
+            ensure!(color == CUSTOM, "Zone {id} changed in another controller");
+        }
+        self.turn = self.turn.wrapping_add(1);
+        self.looked = Some(Instant::now());
+        Ok(())
     }
 }
 
@@ -1093,7 +1132,7 @@ mod tests {
             for color in [[1, 2, 3], [4, 5, 6]] {
                 edit(&mut player, color);
                 state.borrow_mut().drop_row = Some(lost);
-                for _ in 1..FAILURES {
+                for _ in 1..failures(&player.link) {
                     player.frame()?;
                 }
                 // One that arrives starts the count again.
@@ -1105,7 +1144,7 @@ mod tests {
             }
             edit(&mut player, [7, 8, 9]);
             state.borrow_mut().drop_row = Some(lost);
-            for _ in 1..FAILURES {
+            for _ in 1..failures(&player.link) {
                 player.frame()?;
             }
             let error = player.frame().unwrap_err();
@@ -1174,7 +1213,7 @@ mod tests {
                 edit(&mut player, [30, 2, u8::from(ends)]);
                 state.borrow_mut().deaf = Some((15, 0x82));
                 let before = shown();
-                for _ in 1..FAILURES {
+                for _ in 1..failures(&player.link) {
                     player.frame()?;
                 }
                 if ends {
@@ -1198,7 +1237,7 @@ mod tests {
             edit(&mut player, [40, 2, u8::from(ends)]);
             state.borrow_mut().deaf = Some((0, 0x84));
             let before = state.borrow().writes.len();
-            for _ in 1..FAILURES {
+            for _ in 1..failures(&player.link) {
                 player.frame()?;
             }
             if ends {

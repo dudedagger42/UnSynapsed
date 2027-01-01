@@ -325,6 +325,13 @@ pub(crate) struct Window {
     // A dropped worker or editor cannot subsequently verify a failed
     // release. A new connection carries no evidence about the old one.
     release_failed: bool,
+    /// Workers of removed editors that still finish their last transfer, with
+    /// the Snap Tap leases that they give back.
+    retired: Vec<(
+        crate::worker::Retired,
+        Option<usize>,
+        Vec<crate::catalog::onboard::actuation::priority::GateLease>,
+    )>,
     active: Option<Unit>,
     // A global opt-out also disarms numbered devices first seen later.
     allow_startup_lighting: bool,
@@ -352,6 +359,7 @@ impl Window {
             numbers: Default::default(),
             check_taps: Default::default(),
             release_failed: false,
+            retired: Default::default(),
             active: None,
             allow_retained: true,
         }
@@ -467,7 +475,25 @@ impl Window {
             tr("Check Snap Tap"), tr("The original connection or profile is no longer selected. Check the table manually."))));
     }
 
+    /// Returns whether a removed editor's worker still runs.
+    fn check_retired(&mut self) -> bool {
+        use crate::catalog::onboard::actuation::priority::GateStatus;
+        let done = self.retired.extract_if(.., |(w, ..)| w.finished());
+        for (_, number, leases) in done.collect::<Vec<_>>() {
+            for lease in leases {
+                if lease.status() != GateStatus::Done {
+                    self.release_failed = true;
+                    if let Some(number) = number {
+                        self.check_taps.insert((lease.unit().pid, number));
+                    }
+                }
+            }
+        }
+        !self.retired.is_empty()
+    }
+
     fn synchronize(&mut self, ctx: &Context, allow_startup: bool) {
+        self.check_retired();
         #[cfg(target_os = "macos")]
         {
             let enabled = self.main.menu_temperatures();
@@ -498,7 +524,7 @@ impl Window {
         let root_available = self.main.inventory_available();
         let units = &self.main.hardware.units;
         let active = self.active;
-        let mut retired_taps = Vec::new();
+        let retired = &mut self.retired;
         self.peers.retain(|unit, app| {
             let keep = Some(*unit) == active || units.contains(unit);
             if !keep {
@@ -508,25 +534,18 @@ impl Window {
                     app.stop_keyboard_blocks();
                     self.release_failed |= !app.stop_foreground_inputs_for_exit();
                     self.release_failed |= !app.stop_playback_for_exit();
-                    // Revoke now, then inspect the result after Worker::drop
-                    // has joined the original worker. Never use a replacement.
+                    // Revoke now, then inspect the result after the original
+                    // worker has ended. Never use a replacement, and never
+                    // wait here for a device that may not answer.
                     app.stop_native_taps();
                     let number = app.devices.current.map(|(_, n)| n);
-                    for (_, lease) in std::mem::take(&mut app.game_keys.native_tap).into_values() {
-                        retired_taps.push((number, lease));
-                    }
+                    let taps = std::mem::take(&mut app.game_keys.native_tap);
+                    let leases = taps.into_values().map(|(_, lease)| lease).collect();
+                    retired.push((app.worker.retire(), number, leases));
                 });
             }
             keep
         });
-        for (number, lease) in retired_taps {
-            if lease.status() != crate::catalog::onboard::actuation::priority::GateStatus::Done {
-                self.release_failed = true;
-                if let Some(number) = number {
-                    self.check_taps.insert((lease.unit().pid, number));
-                }
-            }
-        }
         self.main.devices.endpoints.clear();
         if units.is_empty() && self.peers.is_empty() {
             self.main.devices.cards.clear();

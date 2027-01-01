@@ -26,7 +26,7 @@ pub(super) const MAT: u16 = 0x0c00;
 const FRAME: Duration = Duration::from_millis(33);
 /// A device can miss a report in passing. This many failed frames in a row end
 /// a scene that already worked.
-const FAILURES: u8 = 15;
+const FAILURES: u8 = 5;
 /// A picture that doesn't change is sent again after this long, in case the
 /// device lost it. All seven reports of a keyboard hold up the other devices.
 const REPEAT: Duration = Duration::from_secs(10);
@@ -75,7 +75,8 @@ fn known(pid: u16) -> Result<Format> {
 }
 
 /// Send one frame. The last report shows it, so a failed row shows nothing.
-fn send(l: &mut Link, image: &[u8], moving: bool) -> Result<()> {
+/// It only counts once the device is known to be done with it.
+fn send(l: &mut Link, load: &mut load::Load, image: &[u8], moving: bool) -> Result<()> {
     let f = known(l.pid)?;
     let width = usize::from(f.cols) * 3;
     ensure!(
@@ -97,9 +98,25 @@ fn send(l: &mut Link, image: &[u8], moving: bool) -> Result<()> {
         args.extend_from_slice(colors);
         // Its length covers three more bytes than the 15 colors need.
         let len = if f.rows == 1 { 0x32 } else { args.len() as u8 };
-        l.lighting_report(f.tx, (3, op), len, &args, pace)?;
+        let report = || l.lighting_report(f.tx, (3, op), len, &args, pace);
+        if moving {
+            load.time(report)?;
+        } else {
+            report()?;
+        }
     }
-    l.lighting_report(f.tx, (3, 10), 2, &[5, 0], last)
+    let commit = || l.lighting_report(f.tx, (3, 10), 2, &[5, 0], last);
+    let shown = if moving {
+        load.time(commit)?
+    } else {
+        commit()?
+    };
+    if !shown {
+        // Any answer to a later question shows that it is done.
+        load.time(|| crate::link::tries(1, || brightness(l, &f)))
+            .map_err(|e| Undelivered(format!("{e:#}")))?;
+    }
+    Ok(())
 }
 
 fn brightness(l: &mut Link, f: &Format) -> Result<u8> {
@@ -205,6 +222,7 @@ pub(super) struct Stream {
     pub(super) sent: Instant,
     /// Failed frames in a row. `None` until the first frame was taken.
     failed: Option<u8>,
+    pub(super) load: load::Load,
 }
 impl Stream {
     pub(super) fn new(panel: &Panel) -> Result<Self> {
@@ -216,6 +234,7 @@ impl Stream {
             last: None,
             sent: Instant::now(),
             failed: None,
+            load: Default::default(),
         })
     }
     pub(super) fn interval(program: &Program) -> Duration {
@@ -237,7 +256,9 @@ impl Stream {
         }
         // Only a picture that keeps changing needs the fast pace.
         let moving = self.last.as_ref().is_some_and(|last| *last != image);
-        match send(l, &image, moving) {
+        let sent = send(l, &mut self.load, &image, moving);
+        self.load.finish(l)?;
+        match sent {
             Ok(()) => {
                 self.failed = Some(0);
                 self.last = Some(image);
