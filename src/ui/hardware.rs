@@ -974,27 +974,36 @@ impl App {
         }
         self.hardware.end_recall();
     }
-    /// Whether this write relies on a reading from before the last switch.
+    /// Whether this job could rely on a reading from before the last switch and
+    /// change something. Anything that isn't known to only read counts.
     pub(super) fn remembered_write(&self, job: &Job) -> bool {
-        self.hardware.recalled()
-            && match job {
-                Job::Change(_)
-                | Job::ManualRate(..)
-                | Job::Polling(..)
-                | Job::ReviseRate(..)
-                | Job::QuickLighting(_)
-                | Job::ReviewStaticColor(_)
-                | Job::LightingRule(_)
-                | Job::Backlight(_)
-                | Job::PowerLight(_)
-                | Job::Cooling(_)
-                | Job::Fans(_)
-                | Job::Screen(_)
-                | Job::Boss(_) => true,
-                Job::Oled(request) => request.edit.is_some(),
-                Job::Wheel(_, change) => change.is_some(),
-                _ => false,
-            }
+        use crate::catalog::onboard::Request;
+        let reads = match job {
+            Job::Inspect(_)
+            | Job::InspectDock(_)
+            | Job::Discover
+            | Job::ScanBluetooth
+            | Job::Panel(_)
+            | Job::ReadTracking
+            | Job::ReadSlots(_)
+            | Job::ReadKeys(..)
+            | Job::Wheel(_, None)
+            | Job::Button(_, None, None)
+            | Job::Memory(
+                Request::Inspect(_)
+                | Request::Export(..)
+                | Request::Keymaps(_, None)
+                | Request::Thumbstick(_, None)
+                | Request::Review(..),
+            ) => true,
+            Job::Oled(r) => r.edit.is_none(),
+            Job::SystemAudio(r) => r.edit.is_none(),
+            Job::SampleRate(r, _) => r.edit.is_none(),
+            Job::Actuation(r) => r.edit.is_none() && r.gate.is_none(),
+            Job::CalibrateKeys(r) => r.reads_only(),
+            _ => false,
+        };
+        self.hardware.recalled() && !reads
     }
     // Do not steal an open editor if a second transport becomes available.
     pub(super) fn poll_controls(&mut self, ctx: &Context) {
@@ -6856,6 +6865,17 @@ mod tests {
                     shown = app.hardware.readings[0].1 == Ok(Value::Sleep(300));
                     assert!(!ui.is_enabled());
                     assert!(app.remembered_write(&change()));
+                    // Only known reads pass. Every other job waits.
+                    for job in [Job::AudioGames(true), Job::StopOled(pid), Job::Open(pid)] {
+                        assert!(app.remembered_write(&job));
+                    }
+                    for job in [
+                        Job::Inspect(pid),
+                        Job::ReadSlots(pid),
+                        Job::Wheel(pid, None),
+                    ] {
+                        assert!(!app.remembered_write(&job));
+                    }
                     app.send(change());
                     app.confirmation = Some(change());
                 });

@@ -231,7 +231,10 @@ impl Editor {
     ) -> (Asks, Edit) {
         // A tab/device change can interrupt a gesture while the Studio is
         // hidden. Commit that edit once, but never reorder on a later click.
-        if !ui.input(|i| i.pointer.primary_down() || i.pointer.primary_released()) {
+        // An arrow key that is still down goes on with its own edit.
+        if !self.canvas.nudging
+            && !ui.input(|i| i.pointer.primary_down() || i.pointer.primary_released())
+        {
             self.moving = None;
             if let Some(old) = self.edit_start.take() {
                 self.remember(old);

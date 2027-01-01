@@ -925,8 +925,9 @@ impl Editor {
     #[cfg(test)]
     fn draw(&mut self, ui: &mut Ui, zones: &Zones, maps: &canvas::Maps, battery: Option<u8>) {
         let prefs = Preferences::default();
-        let available = ui.available_height();
         let (_, original) = self.shell(ui, &prefs, None);
+        // Like the page, which gives the workspace what the top row leaves.
+        let available = ui.available_height();
         self.draw_workspace(
             ui,
             &[],

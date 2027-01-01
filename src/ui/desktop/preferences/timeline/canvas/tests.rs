@@ -2047,6 +2047,12 @@ fn a_held_delete_key_removes_one_layer() {
             run(&ctx, &mut e, vec![held.clone()], m);
         }
         assert_eq!(e.draft.layers.len(), 3, "{k:?}");
+        // egui counts a second press as a repeat until the key comes up.
+        let mut up = key(k, m);
+        if let Event::Key { pressed, .. } = &mut up {
+            *pressed = false;
+        }
+        run(&ctx, &mut e, vec![up], m);
         run(&ctx, &mut e, vec![key(k, m)], m);
         assert_eq!(e.draft.layers.len(), 2, "{k:?}");
     }
