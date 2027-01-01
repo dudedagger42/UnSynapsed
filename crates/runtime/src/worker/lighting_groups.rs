@@ -984,23 +984,21 @@ impl Session {
         let mut known = std::mem::take(&mut self.silent_owners);
         let app = self.owners.iter().filter(|(_, o)| **o == Owner::App);
         known.extend(app.map(|(&pid, _)| pid));
-        let mut allowed = self.update_owners(retained, observed);
+        self.update_owners(retained, observed);
         known.retain(|pid| silent.contains(pid) && retained.contains(pid));
         self.silent_owners = known;
-        for &pid in retained.iter().filter(|pid| !allowed.contains(pid)) {
-            let mut route = std::iter::once(pid).chain(self.radios.get(&pid).copied());
-            if route
-                .all(|id| self.silent_owners.contains(&id) || self.require_app_lighting(id).is_ok())
-            {
-                allowed.push(pid);
-            }
-        }
         self.unverified_scans = if self.owners.values().any(|o| *o == Owner::Unverified) {
             self.unverified_scans.saturating_add(1)
         } else {
             0
         };
-        allowed
+        let plays =
+            |id: &u16| self.silent_owners.contains(id) || self.require_app_lighting(*id).is_ok();
+        retained
+            .iter()
+            .copied()
+            .filter(|pid| plays(pid) && self.radios.get(pid).is_none_or(plays))
+            .collect()
     }
     /// A device without an answer is asked again soon, then less often.
     pub(super) fn owner_pause(&self) -> Option<Duration> {
@@ -1932,8 +1930,7 @@ mod tests {
         );
         assert!(session.owner_pause().is_none() && !session.needs_scan(&both));
         for scan in 0..8 {
-            let mut kept = session.update_playing_owners(&both, lost(), &silent);
-            kept.sort_unstable();
+            let kept = session.update_playing_owners(&both, lost(), &silent);
             assert_eq!(kept, both, "scan {scan}");
             assert!(session.require_app_lighting(mouse).is_err());
             assert_eq!(
