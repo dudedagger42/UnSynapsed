@@ -298,7 +298,7 @@ fn plain(zones: &[(u8, &str)]) -> &'static Layout {
     }
     let mut drawn = DRAWN.lock().unwrap_or_else(|e| e.into_inner());
     // There are only a few combinations of zones, so they can stay.
-    *drawn.entry(ids).or_insert_with_key(|ids| {
+    drawn.entry(ids).or_insert_with_key(|ids| {
         let n = ids.len() as u16;
         let step = 4096 / n;
         &*Box::leak(Box::new(Layout {
