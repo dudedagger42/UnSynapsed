@@ -755,7 +755,9 @@ impl App {
                 self.product_controls(ui, pid, Some(("Customize", group)));
             });
         }
+        // An old mode must not stop or start local shortcut blocking.
         let observed = control
+            .filter(|_| !self.hardware.recalled())
             .and_then(|c| self.hardware.readings.iter().find(|r| r.0 == c))
             .and_then(|r| r.1.as_ref().ok().copied());
         let saved = self
