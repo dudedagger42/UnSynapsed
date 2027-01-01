@@ -610,6 +610,7 @@ impl Panel {
             foreign.allowed = true;
         }
     }
+    #[cfg(test)]
     fn capture(
         l: &mut Link,
         routes: &radio::Routes,

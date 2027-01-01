@@ -1648,7 +1648,7 @@ mod tests {
             &radio::Routes::new(),
             Some(&player.zones),
             true,
-            false,
+            Custom::Refuse,
         )?;
         player.check_previous(&panel, &key, &frames)?;
         assert!(Panel::capture(&mut player.link, &radio::Routes::new()).is_err());
