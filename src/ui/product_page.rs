@@ -171,6 +171,22 @@ pub(super) struct Position {
     edit_locally: bool,
 }
 
+impl Position {
+    pub(super) fn remembered(pid: u16, [section, view, layer]: [usize; 3]) -> Self {
+        Self {
+            pid,
+            section,
+            view,
+            layer,
+            preview: false,
+            edit_locally: false,
+        }
+    }
+    pub(super) fn place(&self) -> [usize; 3] {
+        [self.section, self.view, self.layer]
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Page {
     pid: Option<u16>,
@@ -736,7 +752,7 @@ impl App {
             return;
         };
         if let Some(screen) = Screen::dedicated(pid) {
-            self.go(screen);
+            self.go(self.remembered_editor(pid, screen));
             return;
         }
         let from_profiles = self.page == Screen::Profiles;
@@ -746,7 +762,14 @@ impl App {
         }
         self.go(Screen::Product);
         self.hardware.select(pid);
-        if let Some(pos) = self.desk.positions.get(&pid).copied().filter(|_| !same) {
+        // The tab also knows its place from before a restart or a reconnect.
+        let pos = self
+            .desk
+            .positions
+            .get(&pid)
+            .copied()
+            .or_else(|| self.remembered_device(pid));
+        if let Some(pos) = pos.filter(|_| !same) {
             self.product.return_to(pos);
         } else {
             self.product.select(p);

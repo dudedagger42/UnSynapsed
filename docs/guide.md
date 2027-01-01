@@ -10,7 +10,7 @@
 
 ## Device support
 
-Click **×** on a tab, or middle-click it, to close it. The dashboard stays open. Select **+** after the last tab to reopen a closed one. Drag a tab to move it. The app remembers which tabs are open and their order. Closing a tab keeps the device connected, and linked game rules, macros on your buttons and lighting keep working. Opening a closed page from the dashboard, **Modules** or a shortcut shows its tab again. **Settings > Devices > Device controls > Restore closed tabs** restores everything.
+Click **×** on a tab, or middle-click it, to close it. The dashboard stays open. Select **+** after the last tab to reopen a closed one. Drag a tab to move it. The app remembers which tabs are open, their order and where you were in each one, also after a restart. It starts on the tab you used last, or on the dashboard if that device is away. Unsaved Studio lighting opens again without playing. Closing a tab keeps the device connected, and linked game rules, macros on your buttons and lighting keep working. Opening a closed page from the dashboard, **Modules** or a shortcut shows its tab again. **Settings > Devices > Device controls > Restore closed tabs** restores everything.
 
 Open **UnSynapsed → Devices**, search for a product or connection ID and choose **Open device page**. **Connected** filters by the latest hardware scan. A verified mouse connected through a supported dock appears alongside the dock. **Via dock** identifies the receiver. **With controls** filters by registered hardware support. The **Overview** tab lists controls for the selected connection. Settings marked local only stay on this computer.
 

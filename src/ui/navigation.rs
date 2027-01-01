@@ -48,6 +48,40 @@ pub(super) enum Workspace {
 }
 
 impl Screen {
+    const ALL: [Self; 28] = [
+        Self::Dashboard,
+        Self::Customize,
+        Self::Macro,
+        Self::Performance,
+        Self::Scrolling,
+        Self::Lighting,
+        Self::Power,
+        Self::Profiles,
+        Self::Calibration,
+        Self::DockLighting,
+        Self::Games,
+        Self::Settings,
+        Self::GamerRoom,
+        Self::Devices,
+        Self::Shortcuts,
+        Self::Pairing,
+        Self::LinkedDevices,
+        Self::General,
+        Self::Product,
+        Self::LightingSettings,
+        Self::Integrations,
+        Self::AboutSettings,
+        Self::WifiLights,
+        Self::LightingScenes,
+        Self::SyncLighting,
+        Self::StartupLighting,
+        Self::Modules,
+        Self::AudioSettings,
+    ];
+    pub(super) fn from_id(id: usize) -> Option<Self> {
+        Self::ALL.into_iter().find(|page| *page as usize == id)
+    }
+
     pub(super) fn in_studio(self) -> bool {
         matches!(
             self,

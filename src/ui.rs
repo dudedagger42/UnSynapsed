@@ -2539,6 +2539,7 @@ impl App {
         root.painter().rect_filled(r, 0, BG);
         refresh_accent(&ctx);
         window::resize_edges(&ctx, r);
+        self.reopen_tab();
         // The Studio's views share the title line. It uses the space below.
         let top = r.top() + if self.page.in_studio() { 84. } else { 126. };
         let mut header = child(root, r.with_max_y(top), "header");

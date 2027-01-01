@@ -2,7 +2,61 @@
 //! reached through a paired receiver. Keep an offline editor reachable
 //! while it is open. Overflow never competes with the window buttons.
 use super::*;
-use std::collections::BTreeSet;
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    time::{Duration, Instant},
+};
+
+/// The dashboard tab has no key of its own.
+const HOME: &str = "home";
+/// Changes to the open tab and its section are saved once they pause.
+const PAUSE: Duration = Duration::from_secs(1);
+const RETRY: Duration = Duration::from_secs(10);
+
+/// Where the user was in each tab, also while its device is away.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub(in crate::ui) struct Memory {
+    last: String,
+    spots: BTreeMap<String, Spot>,
+}
+#[derive(Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+struct Spot {
+    page: usize,
+    /// The section, view and layer of a device page.
+    device: [usize; 3],
+    macro_tab: usize,
+    /// The open view of the Studio.
+    room: usize,
+}
+impl Memory {
+    /// Other builds share this part of the file. Skip what can't be read.
+    pub(super) fn read(saved: &serde_json::Value) -> Self {
+        let spots = saved.get("spots").and_then(|v| v.as_object());
+        Self {
+            last: saved["last"].as_str().unwrap_or_default().into(),
+            spots: spots
+                .into_iter()
+                .flatten()
+                .filter_map(|(key, v)| Some((key.clone(), Spot::deserialize(v).ok()?)))
+                .collect(),
+        }
+    }
+    /// Keep everything else that another build saved beside it.
+    pub(super) fn write(&self, saved: &mut serde_json::Value) {
+        if !saved.is_object() {
+            *saved = serde_json::json!({});
+        }
+        saved["last"] = self.last.clone().into();
+        if !saved["spots"].is_object() {
+            saved["spots"] = serde_json::json!({});
+        }
+        for (key, spot) in &self.spots {
+            saved["spots"][key.as_str()] = serde_json::json!(spot);
+        }
+    }
+}
 
 // Closing a window tab never disconnects a device or clears its editor.
 // This state travels with the window, including while a second unit is active.
@@ -16,6 +70,11 @@ pub(in crate::ui) struct Visibility {
     moved: bool,
     drag: Option<Drag>,
     menu: Menu,
+    memory: Memory,
+    /// When to save the memory, if it changed.
+    due: Option<Instant>,
+    /// The tab to open again after a start, and since when it is awaited.
+    reopen: Option<(String, Instant)>,
 }
 
 /// The tab being dragged, and how far from its left edge it was grabbed.
@@ -250,9 +309,176 @@ impl App {
         }
     }
 
+    pub(super) fn restore_tabs(&mut self, memory: Memory, reopen: bool) {
+        if let Some(spot) = memory.spots.get(&module_key(Screen::Macro)) {
+            self.editor.view = spot.macro_tab.min(1);
+        }
+        if let Some(spot) = memory.spots.get(&module_key(Screen::GamerRoom)) {
+            self.return_to_room_view(spot.room);
+        }
+        self.desk.tabs.reopen =
+            (reopen && !memory.last.is_empty()).then(|| (memory.last.clone(), Instant::now()));
+        self.desk.tabs.memory = memory;
+    }
+
+    /// Remember the place in the open tab.
+    fn note_tab(&mut self, key: Option<String>) {
+        if self.desk.tabs.reopen.is_some()
+            || key.is_none() && self.page.group() != Workspace::Dashboard
+        {
+            return;
+        }
+        let key = key.unwrap_or_else(|| HOME.into());
+        let spot = Spot {
+            page: self.page as usize,
+            device: self
+                .product
+                .position()
+                .filter(|_| self.page == Screen::Product)
+                .map_or([0; 3], |p| p.place()),
+            macro_tab: if self.page == Screen::Macro {
+                self.editor.view
+            } else {
+                0
+            },
+            room: if self.page.in_studio() {
+                usize::from(self.room_scroll_key())
+            } else {
+                0
+            },
+        };
+        let tabs = &mut self.desk.tabs;
+        if tabs.memory.last != key || tabs.memory.spots.get(&key) != Some(&spot) {
+            tabs.memory.spots.insert(key.clone(), spot);
+            tabs.memory.last = key;
+            tabs.due = Some(Instant::now() + PAUSE);
+        }
+    }
+
+    /// What to save, once the changes have paused or the app is closing.
+    pub(in crate::ui) fn take_tab_memory(&mut self, ctx: &Context, now: bool) -> Option<Memory> {
+        let wait = self
+            .desk
+            .tabs
+            .due?
+            .saturating_duration_since(Instant::now());
+        if !now && !wait.is_zero() {
+            ctx.request_repaint_after(wait);
+            return None;
+        }
+        self.desk.tabs.due = None;
+        Some(self.desk.tabs.memory.clone())
+    }
+    pub(in crate::ui) fn retry_tab_memory(&mut self) {
+        self.desk.tabs.due = Some(Instant::now() + RETRY);
+    }
+
+    fn device_key(&self, pid: u16) -> String {
+        let model = PRODUCTS[&pid].model;
+        if let Some((unit, _)) = self.devices.current {
+            return unit_key(unit, model);
+        }
+        if let Some(screen) = Screen::dedicated(pid) {
+            return module_key(screen);
+        }
+        #[cfg(target_os = "linux")]
+        if pid == crate::catalog::display::FAST
+            && let Some(usb) = &self.hardware.raptor
+        {
+            return format!("stand-{}", usb.usb);
+        }
+        format!("device-{model:04x}")
+    }
+    /// The last place in the tab of a catalog device.
+    pub(in crate::ui) fn remembered_device(&self, pid: u16) -> Option<product_page::Position> {
+        let spot = self.desk.tabs.memory.spots.get(&self.device_key(pid))?;
+        (spot.page == Screen::Product as usize)
+            .then(|| product_page::Position::remembered(pid, spot.device))
+    }
+    /// The last page in the tab of a device with its own editor.
+    pub(in crate::ui) fn remembered_editor(&self, pid: u16, first: Screen) -> Screen {
+        self.remembered_page(&self.device_key(pid), first)
+    }
+    fn remembered_page(&self, key: &str, first: Screen) -> Screen {
+        let spot = self.desk.tabs.memory.spots.get(key);
+        spot.and_then(|spot| Screen::from_id(spot.page))
+            .filter(|page| page.group() == first.group())
+            .unwrap_or(first)
+    }
+
+    /// After a start, open the last tab as soon as its device is there. This
+    /// only navigates. Stop waiting once the user went anywhere.
+    pub(in crate::ui) fn reopen_tab(&mut self) {
+        let Some((key, since)) = self.desk.tabs.reopen.clone() else {
+            return;
+        };
+        if self.page != Screen::Dashboard
+            || self.devices.current.is_some()
+            || self.welcome.is_some()
+            || self.wifi.open
+        {
+            self.desk.tabs.reopen = None;
+            return;
+        }
+        if key == HOME {
+            self.desk.tabs.reopen = None;
+            self.go(self.remembered_page(HOME, Screen::Dashboard));
+            return;
+        }
+        let idle = self.pending.is_none() && self.confirmation.is_none();
+        let found = self
+            .all_items()
+            .into_iter()
+            .find(|item| item.key.as_ref() == Some(&key))
+            .map(|item| item.destination)
+            .filter(|destination| match destination {
+                // Its library can't open while this one has unsaved changes.
+                Open::Physical(_) => idle && !self.dirty() && !self.studio_dirty(),
+                // Its editor needs the settings from the mouse.
+                Open::Module(Screen::Customize) => idle && self.online,
+                _ => true,
+            });
+        if let Some(destination) = found {
+            self.desk.tabs.reopen = None;
+            self.open_tab(destination);
+        } else if since.elapsed() > Duration::from_secs(15)
+            || self.scan.is_none() && idle && since.elapsed() > Duration::from_secs(5)
+        {
+            self.desk.tabs.reopen = None;
+        }
+    }
+
+    /// Open a tab where the user left it.
+    fn open_tab(&mut self, destination: Open) {
+        match destination {
+            #[cfg(target_os = "linux")]
+            Open::Raptor(index) => self.open_raptor(index),
+            Open::Physical(dest) => self.change_device(dest),
+            // The open tab leads back to its first page. So does the
+            // dashboard of the main library from a duplicate device.
+            Open::Module(page)
+                if page.group() == self.page.group()
+                    || page == Screen::Dashboard && self.devices.current.is_some() =>
+            {
+                self.go(page)
+            }
+            Open::Module(Screen::Dashboard) => {
+                self.go(self.remembered_page(HOME, Screen::Dashboard))
+            }
+            Open::Module(page) => self.go(self.remembered_page(&module_key(page), page)),
+            Open::Device(pid) => {
+                if self.page != Screen::Product || !self.product.opened(pid) {
+                    self.open_product(pid)
+                }
+            }
+        }
+    }
+
     fn window_items(&mut self) -> Vec<Item> {
         let mut items = self.all_items();
         self.desk.tabs.sort(&mut items);
+        let open = items.iter().find(|item| item.selected);
+        self.note_tab(open.and_then(|item| item.key.clone()));
         items.retain(|item| self.desk.tabs.visible(item));
         items
     }
@@ -724,17 +950,9 @@ impl App {
             ui.ctx().request_repaint();
             return x;
         }
-        match action {
-            #[cfg(target_os = "linux")]
-            Some(Open::Raptor(index)) => self.open_raptor(index),
-            Some(Open::Physical(dest)) => self.change_device(dest),
-            Some(Open::Module(page)) => self.go(page),
-            Some(Open::Device(pid))
-                if self.page != Screen::Product || !self.product.opened(pid) =>
-            {
-                self.open_product(pid)
-            }
-            _ => {}
+        if let Some(destination) = action {
+            self.desk.tabs.reopen = None;
+            self.open_tab(destination);
         }
         x
     }
@@ -1325,6 +1543,63 @@ mod tests {
         assert!(shown.iter().any(|i| i.selected));
         assert_eq!(shown.len() + hidden.len(), 10);
         assert!(shown.iter().map(|v| v.width + 3.).sum::<f32>() + 42. <= 770.);
+    }
+    #[test]
+    fn each_tab_opens_where_it_was_left_even_after_its_device_was_away() {
+        let mut app = workspace();
+        app.go(Screen::General);
+        app.window_items();
+        app.go(Screen::Modules);
+        app.window_items();
+        app.open_tab(Open::Module(Screen::Settings));
+        assert_eq!(app.page, Screen::General);
+        app.open_tab(Open::Module(Screen::Settings));
+        assert_eq!(app.page, Screen::Settings);
+        app.open_tab(Open::Module(Screen::Dashboard));
+        assert_eq!(app.page, Screen::Modules);
+
+        app.hardware.discovered(Ok(vec![0xc4]));
+        app.open_performance(&PRODUCTS[&0xc4]);
+        let place = app.product.position();
+        let open = app.window_items().into_iter().find(|i| i.selected).unwrap();
+        app.close_active_tab(open.key.unwrap());
+        app.hardware.discovered(Ok(vec![]));
+        assert_eq!(app.window_items().len(), 5);
+        app.product = Default::default();
+        app.desk.positions.clear();
+        app.hardware.discovered(Ok(vec![0xc4]));
+        assert_eq!(app.window_items().len(), 5);
+        app.open_product(0xc4);
+        assert_eq!(app.product.position(), place);
+    }
+    #[test]
+    fn the_tab_memory_of_another_build_loads_and_keeps_its_own_parts() {
+        // The builds of 24 December used page 19 for Modules.
+        let mut saved = serde_json::json!({
+            "last": "module-11", "studio_options": {"guide": true},
+            "spots": {
+                "home": {"page": 19, "device": [0, 0, 0], "macro_tab": 0},
+                "module-11": {"page": 17, "device": [0, 0, 0], "macro_tab": 0},
+                "future": {"page": "new"}
+            }
+        });
+        let mut app = workspace();
+        app.restore_tabs(Memory::read(&saved), true);
+        assert_eq!(app.desk.tabs.memory.spots.len(), 2);
+        app.reopen_tab();
+        assert_eq!(app.page, Screen::General);
+        app.open_tab(Open::Module(Screen::Dashboard));
+        assert_eq!(app.page, Screen::Dashboard);
+        app.window_items();
+        app.desk.tabs.memory.write(&mut saved);
+        assert_eq!(saved["last"], HOME);
+        assert_eq!(saved["spots"]["future"]["page"], "new");
+        assert_eq!(saved["studio_options"]["guide"], true);
+
+        let mut odd = serde_json::json!([1]);
+        assert!(Memory::read(&odd) == Memory::default());
+        app.desk.tabs.memory.write(&mut odd);
+        assert!(Memory::read(&odd) == app.desk.tabs.memory);
     }
     #[test]
     fn back_and_forward_restore_a_device_subpage_and_macro_tab() {

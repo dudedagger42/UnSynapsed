@@ -13,6 +13,7 @@ struct Palette<'a> {
     studio: &'a mut crate::ui::studio::State,
 }
 mod controls;
+pub(super) use controls::{DRAFT, Draft, TAB_MEMORY};
 mod effect;
 mod files;
 mod look;
