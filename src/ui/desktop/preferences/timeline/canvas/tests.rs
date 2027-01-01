@@ -1168,6 +1168,115 @@ fn selecting_changes_no_effect_until_a_button_or_a_new_effect_uses_it() {
     e.draft.validate().unwrap();
 }
 #[test]
+fn effects_can_be_dragged_to_the_selection_the_device_or_a_layer() {
+    let ctx = Context::default();
+    let mut e = keyboard();
+    let plain = Modifiers::NONE;
+    run(&ctx, &mut e, vec![], plain);
+    let f = run(&ctx, &mut e, vec![], plain);
+    let (w, a) = (label(&f, "W"), label(&f, "A"));
+    let drag = |e: &mut Editor, name: &str, to: Pos2| {
+        let f = run(&ctx, e, vec![], plain);
+        let from = label(&f, name);
+        run(
+            &ctx,
+            e,
+            vec![Event::PointerMoved(from), pointer(from, true, plain)],
+            plain,
+        );
+        run(
+            &ctx,
+            e,
+            vec![Event::PointerMoved(from.lerp(to, 0.5))],
+            plain,
+        );
+        run(&ctx, e, vec![Event::PointerMoved(to)], plain);
+        run(&ctx, e, vec![pointer(to, false, plain)], plain);
+    };
+    click(&ctx, &mut e, w, plain);
+    drag(&mut e, "Wave", w);
+    assert_eq!(e.draft.layers.len(), 2);
+    assert_eq!(e.draft.layers[0].kind, Kind::Wave);
+    assert_eq!(selected(&e), [26]);
+    // Outside the selection it covers the whole device.
+    drag(&mut e, "Fire", a);
+    let layer = &e.draft.layers[0];
+    assert_eq!(layer.kind, Kind::Fire);
+    assert_eq!(layer.target, Some(Output::Product(619)));
+    assert!(layer.pixels.is_none() && !layer.selection_cleared());
+    assert_eq!(picked(&e), [26], "the selection stays");
+    // On a layer it takes that place in the list.
+    let f = run(&ctx, &mut e, vec![], plain);
+    let row = label(&f, "Gradient") + vec2(0., 6.);
+    drag(&mut e, "Static", row);
+    let kinds: Vec<_> = e.draft.layers.iter().map(|l| l.kind).collect();
+    assert_eq!(
+        kinds,
+        [Kind::Fire, Kind::Wave, Kind::Gradient, Kind::Static]
+    );
+    assert_eq!(e.selected, 3);
+    // Letting go beside every target adds nothing.
+    drag(&mut e, "Starlight", pos2(1025., 1195.));
+    assert_eq!(e.draft.layers.len(), 4);
+    e.draft.validate().unwrap();
+}
+#[test]
+fn an_effect_dropped_on_a_card_lights_that_device_and_beside_them_all_devices() {
+    let ctx = Context::default();
+    let (keys, mat) = (Output::Product(0x226), Output::Product(0x0c00));
+    let zones = Zones::from([
+        (keys, vec![(5, "Backlight")]),
+        (mat, vec![(0, "All zones")]),
+    ]);
+    let maps = Maps::new();
+    let mut e = Editor::default();
+    let frame = |e: &mut Editor, events| {
+        crate::ui::offscreen_frame(
+            &ctx,
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280., 1000.))),
+                events,
+                ..Default::default()
+            },
+            |ui| e.draw(ui, &zones, &maps, None),
+        )
+    };
+    frame(&mut e, vec![]);
+    let shown = frame(&mut e, vec![]);
+    let from = label(&shown, tr("Wave"));
+    let card = label(&shown, output_name(keys));
+    // Another mouse button never carries an effect away.
+    let before = e.draft.clone();
+    for event in crate::ui::test_input::drag(from, card, PointerButton::Secondary) {
+        frame(&mut e, vec![event]);
+    }
+    assert_eq!(e.draft, before);
+    // The corner of the canvas is free of devices.
+    let beside = shown
+        .shapes
+        .iter()
+        .find_map(|s| match &s.shape {
+            Shape::Rect(r) if r.fill == Color32::from_gray(11) && r.rect.contains(card) => {
+                Some(r.rect.min + vec2(5., 5.))
+            }
+            _ => None,
+        })
+        .expect("The canvas");
+    for (to, target, kind) in [(card, Some(keys), Kind::Wave), (beside, None, Kind::Fire)] {
+        // The first layer covers every device, so all of them are shown.
+        let count = e.draft.layers.len();
+        e.selected = count - 1;
+        frame(&mut e, vec![]);
+        let from = label(&frame(&mut e, vec![]), tr(kind.label()));
+        for event in crate::ui::test_input::drag(from, to, PointerButton::Primary) {
+            frame(&mut e, vec![event]);
+        }
+        assert_eq!(e.draft.layers.len(), count + 1);
+        assert_eq!(e.draft.layers[0].kind, kind);
+        assert_eq!(e.draft.layers[0].target, target);
+    }
+}
+#[test]
 fn a_selection_keeps_its_drawing_and_follows_layers_of_that_drawing_only() {
     use crate::studio::Instance;
     let ctx = Context::default();
