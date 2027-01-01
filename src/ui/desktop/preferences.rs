@@ -1076,11 +1076,12 @@ impl App {
     /// capture keeps the key, and so does a recording shortcut on F5.
     pub(super) fn refresh_key(&self, ui: &Ui) -> bool {
         const F5: crate::hotkeys::Chord = crate::hotkeys::Chord { usage: 62, mods: 0 };
+        let records = self.page == Screen::Macro && self.editor.record.shortcut == Some(F5);
         ui.is_enabled()
+            && !records
             && !self.modal_input_blocked()
             && self.desk.guide.is_none()
             && !self.page_input_busy(ui.ctx())
-            && !(self.page == Screen::Macro && self.editor.record.shortcut == Some(F5))
             && !keyboard::listening(ui.ctx())
             && !Popup::is_any_open(ui.ctx())
             && !ui.ctx().text_edit_focused()
