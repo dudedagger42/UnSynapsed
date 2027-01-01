@@ -333,12 +333,13 @@ fn only_smooth_models_get_fast_frames_and_the_others_keep_their_pace() -> Result
     Ok(())
 }
 
+const SLOW: Duration = Duration::from_millis(1200);
 /// Reading the layout takes as long as the pause between two full checks.
 struct Slow(Box<dyn Transport>, std::rc::Rc<std::cell::Cell<Instant>>);
 impl Transport for Slow {
     fn send(&mut self, b: &[u8; 90]) -> Result<()> {
         if b[6..8] == [15, 0x80] {
-            thread::sleep(Duration::from_millis(1200));
+            thread::sleep(SLOW);
             self.1.set(Instant::now());
         }
         self.0.send(b)
@@ -366,8 +367,10 @@ fn a_slow_full_check_does_not_turn_every_frame_into_one() -> Result<()> {
     let (first, before) = (player.verified, read.get());
     for _ in 0..3 {
         player.frame()?;
+        let other = read.get() != before;
+        // Only a machine that stalls here may reach the next check.
+        let stalled = first.elapsed() >= FULL_CHECK + SLOW;
+        assert!(!other || stalled, "{:?}", first.elapsed());
     }
-    // Only a machine that stalls here may reach the next check.
-    assert!(read.get() == before || first.elapsed() >= FULL_CHECK);
     Ok(())
 }
