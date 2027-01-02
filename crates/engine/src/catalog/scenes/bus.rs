@@ -43,8 +43,9 @@ static PULSE: Pulse = Pulse::new();
 pub(crate) fn sent(took: Duration) {
     PULSE.sent(took);
 }
+/// Tests run side by side, so one with a slow device must not change the others.
 pub(crate) fn slow() -> bool {
-    PULSE.slow()
+    !cfg!(test) && PULSE.slow()
 }
 
 /// Who waits for the connection, in order. The first one has it.
