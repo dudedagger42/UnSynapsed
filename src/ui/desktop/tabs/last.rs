@@ -27,15 +27,26 @@ pub(super) struct Last {
     due: Option<Instant>,
     /// Where to go after a start, and since when its device is awaited.
     reopen: Option<(Place, Option<Instant>)>,
+    /// A numbered device opens in its own workspace, a frame later. This state
+    /// travels there with the window.
+    arriving: Option<Place>,
+    /// The device did not come back. Keep its tab for the next start until the
+    /// user opens something else.
+    absent: bool,
 }
 impl Last {
     pub(super) fn stop_waiting(&mut self) {
         self.reopen = None;
+        self.absent = false;
+    }
+    fn give_up(&mut self) {
+        self.reopen = None;
+        self.absent = true;
     }
 }
 
 impl App {
-    pub(in crate::ui::desktop) fn restore_last_tab(&mut self, saved: Option<&serde_json::Value>) {
+    pub(in crate::ui) fn restore_last_tab(&mut self, saved: Option<&serde_json::Value>) {
         if let Some(place) = saved.and_then(|v| Place::deserialize(v).ok()) {
             self.desk.tabs.last.place = place.clone();
             self.desk.tabs.last.reopen = Some((place, None));
@@ -57,7 +68,11 @@ impl App {
                 .map_or([0; 3], |p| p.place()),
         };
         let last = &mut self.desk.tabs.last;
-        if last.reopen.is_none() && last.place != place {
+        if last.absent && self.page == Screen::Dashboard {
+            return;
+        }
+        last.absent = false;
+        if last.reopen.is_none() && last.arriving.is_none() && last.place != place {
             last.place = place;
             last.due = Some(Instant::now() + PAUSE);
         }
@@ -81,15 +96,21 @@ impl App {
     /// Open the last tab as soon as its device is there. This only navigates,
     /// like a click on the tab. Stop waiting once the user went anywhere.
     pub(in crate::ui) fn reopen_last_tab(&mut self) {
+        if let Some(place) = self.desk.tabs.last.arriving.take() {
+            if let Some((unit, _)) = self.devices.current {
+                self.return_to_place(unit.pid, &place);
+            }
+            return;
+        }
         if self.desk.tabs.last.reopen.is_none() {
             return;
         }
-        if self.page != Screen::Dashboard
-            || self.devices.current.is_some()
-            || self.welcome.is_some()
-            || self.desk.arranging
-        {
+        if self.page != Screen::Dashboard || self.devices.current.is_some() {
             self.desk.tabs.last.stop_waiting();
+            return;
+        }
+        if self.welcome.is_some() || self.desk.arranging {
+            self.desk.tabs.last.give_up();
             return;
         }
         if self.modal_input_blocked() {
@@ -115,8 +136,8 @@ impl App {
             .find(|item| item.key == place.tab)
             .map(|item| item.destination)
             .filter(|open| match open {
-                // Its library can't open while this one has unsaved changes.
-                Open::Physical(_) => idle && !self.dirty() && !self.studio_dirty(),
+                // Opening it now would only explain why it can't.
+                Open::Physical(_) => self.device_change_blocker().is_none(),
                 // Its editor needs the settings from the mouse.
                 Open::Module(Screen::Customize) => idle && self.online,
                 _ => true,
@@ -125,7 +146,7 @@ impl App {
             if waited > Duration::from_secs(15)
                 || self.scan.is_none() && idle && waited > Duration::from_secs(5)
             {
-                self.desk.tabs.last.stop_waiting();
+                self.desk.tabs.last.give_up();
             }
             return;
         };
@@ -136,12 +157,28 @@ impl App {
             }
             Open::Device(pid) => {
                 self.open_tab(open);
-                if self.page == Screen::Product && self.product.opened(pid) {
-                    self.product
-                        .return_to(product_page::Position::remembered(pid, place.device));
-                }
+                self.return_to_place(pid, &place);
             }
-            _ => self.open_tab(open),
+            Open::Physical(_) => {
+                self.open_tab(open);
+                self.desk.tabs.last.arriving = Some(place);
+            }
+            #[cfg(target_os = "linux")]
+            Open::Raptor(_) => self.open_tab(open),
+        }
+    }
+
+    /// The section of the device page that just opened.
+    fn return_to_place(&mut self, pid: u16, place: &Place) {
+        let Some(page) = Screen::from_id(place.page).filter(|p| p.group() == self.page.group())
+        else {
+            return;
+        };
+        if page != Screen::Product {
+            self.go(page);
+        } else if self.product.opened(pid) {
+            self.product
+                .return_to(product_page::Position::remembered(pid, place.device));
         }
     }
 }
@@ -206,6 +243,45 @@ mod tests {
         busy.hardware.discovered(Ok(vec![0xc4]));
         busy.reopen_last_tab();
         assert_eq!(busy.page, Screen::Dashboard);
+    }
+
+    #[test]
+    fn an_absent_device_keeps_its_tab_for_the_next_start() {
+        let dir = desktop();
+        let ctx = Context::default();
+        let mut app = start(&ctx, &dir);
+        app.hardware.discovered(Ok(vec![0xc4]));
+        app.open_product(0xc4);
+        save(&ctx, &mut app);
+
+        let mut away = start(&ctx, &dir);
+        away.scan = None;
+        let (_, since) = away.desk.tabs.last.reopen.as_mut().unwrap();
+        *since = Instant::now().checked_sub(Duration::from_secs(20));
+        assert!(since.is_some());
+        away.reopen_last_tab();
+        assert!(away.desk.tabs.last.reopen.is_none());
+        draw(&ctx, &mut away);
+        assert!(away.take_last_tab(&ctx, true).is_none());
+        // It does not open later, when the user may be busy.
+        away.hardware.discovered(Ok(vec![0xc4]));
+        away.reopen_last_tab();
+        assert_eq!(away.page, Screen::Dashboard);
+
+        let mut next = start(&ctx, &dir);
+        next.hardware.discovered(Ok(vec![0xc4]));
+        next.reopen_last_tab();
+        assert!(next.product.opened(0xc4));
+
+        // Once the user opens something, that is the last tab.
+        away.go(Screen::Macro);
+        draw(&ctx, &mut away);
+        away.go(Screen::Dashboard);
+        save(&ctx, &mut away);
+        let mut home = start(&ctx, &dir);
+        home.hardware.discovered(Ok(vec![0xc4]));
+        home.reopen_last_tab();
+        assert_eq!(home.page, Screen::Dashboard);
     }
 
     #[test]

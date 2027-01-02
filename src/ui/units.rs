@@ -220,10 +220,8 @@ impl App {
             || self.profile_name.is_some()
     }
 
-    pub(super) fn change_device(&mut self, dest: Destination) {
-        if self.navigation_blocked() || self.defer_assignment(assignment::Leave::Physical(dest)) {
-            return;
-        }
+    /// Why another device's workspace can't open now.
+    pub(super) fn device_change_blocker(&self) -> Option<&'static str> {
         if self.game_keys.blocks.is_some()
             || self.recorder.is_some()
             || self.editor.game_take.is_some()
@@ -232,8 +230,7 @@ impl App {
             || self.freyja.active()
             || self.mixer.session.is_some()
         {
-            self.info("Stop the active input or audio session before switching devices.");
-            return;
+            return Some("Stop the active input or audio session before switching devices.");
         }
         if self.pending.is_some()
             || self.confirmation.is_some()
@@ -247,11 +244,18 @@ impl App {
             || self.wifi.controlling_room()
             || self.wifi.hue.streaming()
         {
-            self.info("Finish the current operation before switching devices.");
+            return Some("Finish the current operation before switching devices.");
+        }
+        (self.dirty() || self.studio_dirty())
+            .then_some("Save or discard your changes before switching devices.")
+    }
+
+    pub(super) fn change_device(&mut self, dest: Destination) {
+        if self.navigation_blocked() || self.defer_assignment(assignment::Leave::Physical(dest)) {
             return;
         }
-        if self.dirty() || self.studio_dirty() {
-            self.info("Save or discard your changes before switching devices.");
+        if let Some(reason) = self.device_change_blocker() {
+            self.info(reason);
             return;
         }
         if !self.save_profile_edits() {
@@ -2222,6 +2226,43 @@ mod tests {
         jump(&mut window, false);
         assert_eq!(window.active, None);
         assert_eq!(window.main.page, Screen::Macro);
+    }
+
+    #[test]
+    fn the_last_tab_of_a_numbered_device_opens_its_section_without_a_dialog() {
+        let ctx = Context::default();
+        let mut window = Window::create(|| App::workspace(&ctx));
+        let pid = 0x00c4;
+        let first = Unit::new(pid, b"left", 1);
+        let second = Unit::new(pid, b"right", 1);
+        for (i, unit) in [first, second].into_iter().enumerate() {
+            let mut app = Box::new(App::with_art(&ctx, window.main.artwork.clone()));
+            app.devices.current = Some((unit, i + 1));
+            app.hardware.discovered(Ok(vec![pid]));
+            app.hardware.arrivals.insert(pid, unit);
+            window.peers.insert(unit, app);
+        }
+        window.main.hardware.units = vec![first, second];
+        window.synchronize(&ctx, true);
+        let place = serde_json::json!({
+            "tab": format!("unit-{}-{:04x}", second.folder(), PRODUCTS[&pid].model),
+            "page": Screen::Product as usize, "device": [1, 0, 0]
+        });
+        window.main.restore_last_tab(Some(&place));
+        // Unsaved work keeps this workspace open, without a question.
+        window.main.seq.steps.push(Step::Delay(7));
+        window.main.reopen_last_tab();
+        assert!(window.main.devices.next.is_none() && window.main.desk.message.is_none());
+        window.main.seq.steps.clear();
+        window.main.reopen_last_tab();
+        let target = window.main.devices.next.take().unwrap();
+        window.navigate(target);
+        assert_eq!(window.active, Some(second));
+        window.foreground(|app| {
+            app.reopen_last_tab();
+            assert_eq!(app.product.position().unwrap().place(), [1, 0, 0]);
+            assert!(app.desk.message.is_none());
+        });
     }
 
     #[test]
