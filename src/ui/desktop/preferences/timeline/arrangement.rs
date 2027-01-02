@@ -1,7 +1,15 @@
 //! Where new timelines place the devices. Saved timelines keep their own
 //! places, because these also steer waves, ripples and Ambient.
 use super::*;
-use crate::studio::{Orientation, ambient::Extents};
+use crate::studio::{
+    Orientation,
+    ambient::{Extents, Placement},
+};
+use serde_json::Value;
+
+// Keep the original value in Preferences::extensions until the user moves
+// devices and saves. Even a future version's rotations then survive a save.
+const KEY: &str = "studio_arrangement";
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -14,15 +22,43 @@ pub(in super::super) struct Arrangement {
     orientations: BTreeMap<Output, Orientation>,
 }
 impl Arrangement {
-    pub(in super::super) fn is_empty(&self) -> bool {
-        *self == Self::default()
-    }
-    /// Places that can't be read must not cost all the other settings.
-    pub(in super::super) fn read<'de, D: serde::Deserializer<'de>>(
-        d: D,
-    ) -> std::result::Result<Self, D::Error> {
-        let saved = serde_json::Value::deserialize(d)?;
-        Ok(serde_json::from_value(saved).unwrap_or_default())
+    /// Salvage independent entries, then let Timeline check the combined geometry.
+    fn read(saved: &Value) -> Self {
+        fn entries<T: serde::de::DeserializeOwned>(section: &Value) -> BTreeMap<Output, T> {
+            section
+                .as_object()
+                .into_iter()
+                .flatten()
+                .filter_map(|(key, value)| {
+                    let output = Output::try_from(key.clone()).ok()?;
+                    Some((output, T::deserialize(value).ok()?))
+                })
+                .take(512)
+                .collect()
+        }
+        let mut positions = entries::<[i16; 2]>(&saved["positions"]);
+        positions.retain(|_, center| center.iter().all(|n| (-1000..=1000).contains(n)));
+        let mut extents = entries(&saved["extents"]);
+        extents.retain(|key, &mut extent| {
+            positions.get(key).is_some_and(|&center| {
+                let place = Placement { center, extent };
+                place == place.constrained()
+            })
+        });
+        let mut orientations = entries(&saved["orientations"]);
+        let mut count = positions.len();
+        orientations.retain(|key, _| {
+            if positions.contains_key(key) {
+                return true;
+            }
+            count += 1;
+            count <= 512
+        });
+        Self {
+            positions,
+            extents,
+            orientations,
+        }
     }
     pub(super) fn of(t: &Timeline) -> Self {
         Self {
@@ -61,15 +97,27 @@ impl Editor {
     }
 }
 impl Preferences {
+    pub(in super::super) fn arrangement(&self) -> Arrangement {
+        self.extensions
+            .get(KEY)
+            .map(Arrangement::read)
+            .unwrap_or_default()
+    }
     /// Only moving, resizing or turning devices counts. Saving new lighting in
     /// an older timeline must not bring its places into the next new one.
-    pub(super) fn keep_arrangement(&mut self, e: &Editor) {
+    pub(super) fn keep_arrangement(&mut self, e: &Editor) -> Result<()> {
         let old = e.loaded.as_ref().and_then(|name| self.timelines.get(name));
         let old = old.map_or_else(|| Arrangement::of(&e.seed()), Arrangement::of);
         let new = Arrangement::of(&e.draft);
         if new != old {
-            self.studio_arrangement = new;
+            if new == Arrangement::default() {
+                self.extensions.remove(KEY);
+            } else {
+                self.extensions
+                    .insert(KEY.into(), serde_json::to_value(new)?);
+            }
         }
+        Ok(())
     }
 }
 
@@ -159,7 +207,7 @@ mod tests {
         a.studio_switch(controls::Intent::Load("Plain".into()));
         draft(&mut a).level = 80;
         save(&mut a, "Plain");
-        assert!(a.desk.prefs.data.studio_arrangement == moved);
+        assert!(a.desk.prefs.data.arrangement() == moved);
 
         // A discarded move is not remembered either.
         draft(&mut a).positions.insert(Output::Mouse, [-500, 0]);
@@ -189,10 +237,14 @@ mod tests {
         for turn in turned["orientations"].as_object_mut().unwrap().values_mut() {
             *turn = "Diagonal".into();
         }
+        let mut rotation_only = saved.clone();
+        rotation_only.positions.clear();
+        let mut position_only = saved.clone();
+        position_only.orientations.clear();
         for (places, expected) in [
             (good, saved),
-            (far, Arrangement::default()),
-            (turned, Arrangement::default()),
+            (far, rotation_only),
+            (turned, position_only),
             (serde_json::Value::Null, Arrangement::default()),
         ] {
             let file = serde_json::json!({
@@ -202,8 +254,49 @@ mod tests {
             });
             let p = Preferences::decode(Some(file.to_string().as_bytes())).unwrap();
             assert!(p.studio_auto_apply);
-            assert_eq!(p.studio_arrangement, expected);
+            assert_eq!(p.arrangement(), expected);
+            assert_eq!(serde_json::to_value(&p).unwrap()[KEY], places);
         }
+    }
+
+    #[test]
+    fn only_a_saved_layout_edit_replaces_unreadable_placement_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("desktop.json");
+        let ctx = Context::default();
+        let original = serde_json::json!({
+            "positions": {"Mouse":[200,100],"Dock":[5000,40],"Future":[30,10]},
+            "extents": {"Mouse":[40,20],"Dock":[10,10]},
+            "orientations": {"Mouse":"Diagonal","Dock":"Left"},
+            "future_field":true,
+        });
+        let file = serde_json::json!({"schema_version":1, KEY:original});
+        std::fs::write(&path, file.to_string()).unwrap();
+        let read = || serde_json::from_slice::<Value>(&std::fs::read(&path).unwrap()).unwrap();
+        {
+            let mut a = app(&ctx, &dir);
+            let mut next = a.desk.prefs.data.clone();
+            next.hide_notices = true;
+            assert!(a.store_preferences(next));
+        }
+        assert_eq!(read()[KEY], original);
+        assert_eq!(read()["hide_notices"], true);
+        let mut a = app(&ctx, &dir);
+        assert!(!a.studio_dirty());
+        let t = draft(&mut a);
+        t.validate().unwrap();
+        assert_eq!(t.positions, [(Output::Mouse, [200, 100])].into());
+        assert_eq!(t.extents, [(Output::Mouse, [40, 20])].into());
+        assert_eq!(t.orientations, [(Output::Dock, Orientation::Left)].into());
+        t.level = 50;
+        save(&mut a, "Color");
+        assert_eq!(read()[KEY], original);
+        draft(&mut a).positions.insert(Output::Mouse, [300, 20]);
+        save(&mut a, "Color");
+        let moved = Arrangement::of(draft(&mut a));
+        assert_eq!(read()[KEY], serde_json::to_value(&moved).unwrap());
+        let mut reopened = app(&ctx, &dir);
+        assert_eq!(Arrangement::of(draft(&mut reopened)), moved);
     }
 
     #[test]

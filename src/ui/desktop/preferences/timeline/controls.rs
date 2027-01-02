@@ -37,7 +37,7 @@ impl Preferences {
                 .is_none_or(|old| self.timelines.contains_key(old)),
             "The original timeline has changed."
         );
-        self.keep_arrangement(e);
+        self.keep_arrangement(e)?;
         let name = e.name.trim();
         if let Some(old) = e.loaded.as_deref()
             && old != name
@@ -86,7 +86,7 @@ impl Preferences {
             !name.is_empty() && name.len() <= 256 && !name.chars().any(char::is_control),
             "Use a shorter name without control characters."
         );
-        self.keep_arrangement(e);
+        self.keep_arrangement(e)?;
         self.timelines.insert(name.clone(), e.draft.clone());
         Ok(name)
     }
@@ -366,7 +366,7 @@ impl App {
                 self.studio.load_ambient(None);
                 p.studio.load("", Timeline::default());
                 p.studio.origin = target;
-                p.studio.arrangement = p.data.studio_arrangement.clone();
+                p.studio.arrangement = p.data.arrangement();
                 p.studio.draft = p.studio.seed();
             }
             Intent::Delete(name) => {
