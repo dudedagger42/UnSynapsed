@@ -136,6 +136,8 @@ impl Bench {
                 _ => None,
             })
             .filter(|(name, _)| !["Plugged In", "On Battery"].contains(&name.as_str()))
+            // The speed slider has a box in the same color.
+            .filter(|(name, _)| name.parse::<u16>().is_err())
             .collect()
     }
     fn settled(&mut self, names: &[&str]) {
@@ -456,6 +458,48 @@ fn a_fixed_speed_starts_within_the_reported_limits() {
         b.settled(&["Balanced", "Fixed"]);
         assert_eq!(b.plan().plugged.tuning().fixed, Some(4100));
         assert!(b.says("Lower speeds can run hotter."));
+    });
+    // A drag in the slider is one change, sent on release.
+    let fixed = setting(BLADE, 0, |v| {
+        for i in 0..2 {
+            v["fans"][i]["target"] = 41.into();
+        }
+    });
+    Bench::run(BLADE, fixed, |mut b| {
+        b.settled(&["Balanced", "Fixed"]);
+        let bar = b
+            .draw(vec![])
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                Shape::Rect(r) if r.rect.height() == 6. && r.rect.width() > 150. => Some(r.rect),
+                _ => None,
+            })
+            .expect("speed slider");
+        let at = |part: f32| pos2(bar.left() + bar.width() * part, bar.center().y);
+        let button = |pos, pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        b.draw(vec![Event::PointerMoved(at(0.4))]);
+        b.draw(vec![button(at(0.4), true)]);
+        for part in [0.6, 0.8, 0.98] {
+            b.draw(vec![Event::PointerMoved(at(part))]);
+            b.quiet();
+        }
+        b.draw(vec![button(at(0.98), false)]);
+        let (id, old, next) = b.change();
+        assert_eq!(old, fixed);
+        assert!(next.target().is_some_and(|n| (50..=52).contains(&n)));
+        b.reply(id, next);
+        b.quiet();
+        assert_eq!(
+            b.plan().plugged.tuning().fixed,
+            next.target().map(|n| u16::from(n) * 100)
+        );
+        assert!(b.draft.is_empty());
     });
     // A saved speed follows its mode once the new limits are known.
     Bench::run(BLADE, setting(BLADE, 0, |_| ()), |mut b| {
