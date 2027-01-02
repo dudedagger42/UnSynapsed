@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "version": "0.7.102",
+  "version": "0.7.103",
   "published_at": "2027-01-01",
   "contributors": [
     "remesis",
@@ -9,16 +9,20 @@
   "sections": [
     {
       "id": "our-playback",
-      "title": "Wireless mice",
+      "title": "Lighting",
       "icon": "lighting",
       "changes": [
         {
-          "text": "The app asks a wireless mouse that didn't answer again after seconds, so the Studio can use it sooner.",
+          "text": "The app waits until a wired keyboard has finished one lighting frame before it sends the next, so frames no longer pile up.",
           "type": "bug-fix"
         },
         {
-          "text": "Lighting that already plays continues while the mouse is briefly silent.",
+          "text": "Lighting on a wired device stops by itself when the device can't keep up.",
           "type": "bug-fix"
+        },
+        {
+          "text": "Studio devices move only in Arrange.",
+          "type": "improvement"
         }
       ]
     }
