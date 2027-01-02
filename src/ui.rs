@@ -462,6 +462,10 @@ impl App {
         if let Job::ActivateButtons(request) = &mut job {
             request.approve();
         }
+        if let Job::PlayFire(review, token) = job {
+            self.confirm_fire(review, token);
+            return;
+        }
         if let Job::QuickLighting(plan) = &mut job {
             plan.approve_review();
         }
@@ -1954,6 +1958,7 @@ impl App {
         let ctx = root.ctx().clone();
         let r = root.max_rect();
         root.painter().rect_filled(r, 0, BG);
+        window::resize_edges(&ctx, r);
         let mut header = child(root, r.with_max_y(r.top() + 126.), "header");
         if self.page_blocked() {
             header.disable();
@@ -2004,15 +2009,6 @@ impl App {
         self.onboard_dialog(&ctx);
         self.info_dialog(&ctx);
         self.status_notices(&ctx);
-        if !ctx.input(|i| i.viewport().maximized.unwrap_or(false)) {
-            let b = Rect::from_min_size(r.max - Vec2::splat(15.), Vec2::splat(15.));
-            let handle = root
-                .interact(b, Id::new("resize"), Sense::drag())
-                .on_hover_cursor(CursorIcon::ResizeNwSe);
-            if handle.drag_started() {
-                ctx.send_viewport_cmd(ViewportCommand::BeginResize(ResizeDirection::SouthEast));
-            }
-        }
         self.oled_progress(&ctx);
         self.tutorial(&ctx);
         self.macro_dialog(&ctx);
