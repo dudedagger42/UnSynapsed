@@ -462,6 +462,10 @@ impl App {
         if let Job::ActivateButtons(request) = &mut job {
             request.approve();
         }
+        if let Job::PlayFire(review, token) = job {
+            self.confirm_fire(review, token);
+            return;
+        }
         if let Job::QuickLighting(plan) = &mut job {
             plan.approve_review();
         }
@@ -1952,8 +1956,11 @@ impl App {
         let ctx = root.ctx().clone();
         let r = root.max_rect();
         root.painter().rect_filled(r, 0, BG);
+        window::resize_edges(&ctx, r);
         self.reopen_last_tab();
-        let mut header = child(root, r.with_max_y(r.top() + 126.), "header");
+        // The Studio has no row of sub-tabs and uses that space itself.
+        let top = r.top() + if self.page.in_studio() { 84. } else { 126. };
+        let mut header = child(root, r.with_max_y(top), "header");
         if self.page_blocked() {
             header.disable();
         }
@@ -1965,7 +1972,7 @@ impl App {
         if dock {
             std::mem::swap(&mut self.p, &mut self.desk.dock);
         }
-        let mut body = child(root, r.with_min_y(r.top() + 126.), ("page", self.page));
+        let mut body = child(root, r.with_min_y(top), ("page", self.page));
         if self.page_blocked() {
             body.disable();
         }
@@ -2003,15 +2010,6 @@ impl App {
         self.onboard_dialog(&ctx);
         self.info_dialog(&ctx);
         self.status_notices(&ctx);
-        if !ctx.input(|i| i.viewport().maximized.unwrap_or(false)) {
-            let b = Rect::from_min_size(r.max - Vec2::splat(15.), Vec2::splat(15.));
-            let handle = root
-                .interact(b, Id::new("resize"), Sense::drag())
-                .on_hover_cursor(CursorIcon::ResizeNwSe);
-            if handle.drag_started() {
-                ctx.send_viewport_cmd(ViewportCommand::BeginResize(ResizeDirection::SouthEast));
-            }
-        }
         self.oled_progress(&ctx);
         self.tutorial(&ctx);
         self.macro_dialog(&ctx);
@@ -2255,6 +2253,17 @@ mod frame_tests {
             assert_eq!(app.desk.dock, dock);
             assert!(!app.edits_pending() && script.next_request().is_none());
         }
+    }
+
+    #[test]
+    fn the_studio_uses_the_space_of_the_missing_sub_tabs() {
+        let ctx = Context::default();
+        configure(&ctx);
+        let mut app = App::workspace(&ctx);
+        app.go(Screen::GamerRoom);
+        let out = frame(&ctx, 1280., vec![], |ui| app.draw_window(ui));
+        let view = label(&out, "Ambient");
+        assert!((84. ..126.).contains(&view.y), "{view:?}");
     }
 
     #[test]
