@@ -197,6 +197,9 @@ fn preview_level(ms: u32, length: u32) -> f32 {
     1. - (phase * 2. - 1.).abs()
 }
 
+// Leave room for combining marks above the first text row in a scroll area.
+const HEADING_INSET: f32 = 4.;
+
 // Reserve a bounded rectangle before drawing any panel. Long layer lists
 // and properties scroll within their own column, not over the timeline.
 fn panel(
@@ -677,8 +680,9 @@ impl Editor {
         palette: &mut Palette<'_>,
     ) {
         let l = &mut self.draft.layers[self.selected];
+        ui.add_space(HEADING_INSET);
         overline(ui, &crate::i18n::uppercase(effect_label(l.kind)));
-        ui.add_space(7.);
+        ui.add_space(7. - HEADING_INSET);
         ui.spacing_mut().slider_width = 109.;
         ui.spacing_mut().combo_width = 80.;
         ui.horizontal_wrapped(|ui| {
@@ -1571,6 +1575,31 @@ mod tests {
                 }
             },
         )
+    }
+
+    #[test]
+    fn translated_effect_headings_fit_at_the_top_of_properties() {
+        let saved = Language::current();
+        for &language in Language::ALL {
+            language.activate();
+            let frame = panel_frame(Some(Kind::Wave), 234.);
+            let title = crate::i18n::uppercase(effect_label(Kind::Wave));
+            let (bounds, clip) = frame
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    Shape::Text(t) if t.galley.text() == title => {
+                        Some((t.visual_bounding_rect(), s.clip_rect))
+                    }
+                    _ => None,
+                })
+                .expect("Properties heading");
+            assert!(
+                clip.expand(0.5).contains_rect(bounds),
+                "{language:?}: {bounds:?} outside {clip:?}"
+            );
+        }
+        saved.activate();
     }
 
     #[test]
