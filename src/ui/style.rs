@@ -1,5 +1,5 @@
 //! Coordinates use a centered 1280-point workspace at the system display scale.
-use crate::i18n::{Language, tr, trf, uppercase};
+use crate::i18n::{Language, tr, uppercase};
 use eframe::egui::*;
 
 mod chart;

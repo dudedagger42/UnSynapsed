@@ -5,7 +5,7 @@ On Windows and Linux, HyperBoost runs for one session with one powered Razer Lap
 ## Start and stop
 
 1. Connect the recommended laptop adapter. Connect one pad to external power and directly to the laptop by USB. Turn the pad on and keep its air path clear. Close other fan controllers.
-2. Stop other fan rules and set the laptop fans to automatic. Turn off Max fan if it is on. Open **Performance** on the laptop and read the current settings.
+2. Stop other fan rules and set the laptop fans to automatic. Open **Performance** on the laptop and choose **Auto** if **Max** is marked. The page reads the current settings by itself.
 3. Choose **Start HyperBoost…** and review the confirmation. Leave UnSynapsed running. The displayed pad RPM is the requested speed. The app cannot measure actual rotation.
 4. Choose **Stop HyperBoost** before disconnecting. The app checks that the Blade has left the mode before reducing pad cooling. It tries to restore the earlier automatic mode if power permits and otherwise requests Balanced. It leaves outside changes alone.
 

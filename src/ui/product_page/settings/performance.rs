@@ -7,7 +7,7 @@ use crate::catalog::{
     system::{
         banks::Source,
         cooling::{
-            self, Mode, Setting, hyperboost,
+            self, Limits, Mode, Setting, hyperboost,
             profile::{self, Control as Fan, Plan, Tuning},
             session::{Policy, Request, Status},
         },
