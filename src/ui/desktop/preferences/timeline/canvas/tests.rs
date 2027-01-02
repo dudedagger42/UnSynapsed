@@ -1473,6 +1473,24 @@ fn all_devices_show_and_select_lights_without_changing_an_old_timeline() {
     assert_eq!(e.draft.orientations, before.orientations);
 }
 #[test]
+fn several_offline_devices_share_the_desk_of_a_layer_for_all_devices() {
+    let mut e = Editor::default();
+    let (keys, mouse) = (Output::Product(0x226), Output::Product(0xaa));
+    disconnected_frame(&mut e);
+    for target in [keys, mouse] {
+        let mut l = Layer::new(Kind::Static, 4000);
+        l.target = Some(target);
+        e.draft.layers.push(l);
+    }
+    let before = e.draft.clone();
+    disconnected_frame(&mut e);
+    let frame = disconnected_frame(&mut e);
+    for target in [keys, mouse] {
+        label(&frame, output_name(target));
+    }
+    assert_eq!(e.draft, before);
+}
+#[test]
 fn a_selection_keeps_its_drawing_and_follows_layers_of_that_drawing_only() {
     use crate::studio::Instance;
     let ctx = Context::default();

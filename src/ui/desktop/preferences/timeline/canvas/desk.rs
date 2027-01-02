@@ -422,6 +422,8 @@ impl Canvas {
                 self.tapped = Some(items[i].drawing);
             }
             let (target, name) = (items[i].drawing.target, items[i].drawing.name());
+            // A layer for all devices opens only what is connected.
+            let open = open && zones.contains_key(&target);
             response.on_hover_text(name);
             if open {
                 self.focus_target(target);

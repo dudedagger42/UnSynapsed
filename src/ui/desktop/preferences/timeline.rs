@@ -904,7 +904,9 @@ impl Editor {
             }
         });
         ui.horizontal_wrapped(|ui| {
-            let all = self.draft.layers[self.selected].target.is_none() && zones.len() > 1;
+            let all = self
+                .canvas
+                .covers_several(&self.draft, self.selected, zones);
             self.canvas.tools(ui, all);
             if let Some(board) = self.quick_board(zones, maps) {
                 board.quick(

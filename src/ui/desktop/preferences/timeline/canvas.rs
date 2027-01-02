@@ -625,6 +625,11 @@ impl Canvas {
         target
     }
 
+    /// This layer plays on all devices, and there are several to show. The ones
+    /// other layers name count too, so a desk can be designed offline.
+    pub(super) fn covers_several(&self, t: &Timeline, active: usize, zones: &Zones) -> bool {
+        t.layers[active].target.is_none() && self.origins(t, zones).len() > 1
+    }
     pub(super) fn overview_visible(&self, all_devices: bool) -> bool {
         all_devices && self.tool == Tool::Select && !self.single_preview
     }
@@ -1656,13 +1661,12 @@ impl Editor {
         zones: &'a Zones,
         maps: &'a Maps,
     ) -> Option<Board<'a>> {
+        let all = self
+            .canvas
+            .covers_several(&self.draft, self.selected, zones);
         let layer = &self.draft.layers[self.selected];
         let target = self.canvas.locate(layer, zones)?;
-        if self.canvas.tool == Tool::Move
-            || self
-                .canvas
-                .overview_visible(layer.target.is_none() && zones.len() > 1)
-        {
+        if self.canvas.tool == Tool::Move || self.canvas.overview_visible(all) {
             return None;
         }
         let snap = snapshot(&self.canvas, &self.draft, zones, maps, target)?;
@@ -1680,15 +1684,15 @@ impl Editor {
         c.picks_shown = false;
         let target = c.locate(&self.draft.layers[self.selected], zones);
         c.drawn_preview_height = None;
-        if target.is_none() && zones.is_empty() {
+        let all = c.covers_several(&self.draft, self.selected, zones);
+        let overview = c.overview_visible(all);
+        if target.is_none() && zones.is_empty() && !overview {
             caption(
                 ui,
                 tr("Use Design offline to choose a lighting layout, or connect a device."),
             );
             return;
         }
-        let overview = c
-            .overview_visible(self.draft.layers[self.selected].target.is_none() && zones.len() > 1);
         if c.tool == Tool::Move {
             c.arrange(ui, &mut self.draft, zones, maps);
             return;
