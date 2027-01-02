@@ -411,11 +411,13 @@ impl Canvas {
                 });
         }
         if enabled && let Some(i) = hot {
-            // Two quick clicks on different devices are not a double click.
+            // Two quick clicks on different devices are not a double click. After
+            // one elsewhere, egui counts the second click here as the third.
             let again = self.tapped == Some(items[i].drawing);
             let open = again
                 && items[i].shape.is_some()
-                && response.double_clicked_by(PointerButton::Primary);
+                && (response.double_clicked_by(PointerButton::Primary)
+                    || response.triple_clicked_by(PointerButton::Primary));
             if response.clicked() {
                 self.tapped = Some(items[i].drawing);
             }
