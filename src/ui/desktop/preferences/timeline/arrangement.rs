@@ -3,7 +3,7 @@
 use super::*;
 use crate::studio::{Orientation, ambient::Extents};
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub(in super::super) struct Arrangement {
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
