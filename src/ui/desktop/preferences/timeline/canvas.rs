@@ -1812,7 +1812,7 @@ impl Editor {
     pub(super) fn canvas(&mut self, ui: &mut Ui, zones: &Zones, maps: &Maps, battery: Option<u8>) {
         self.stage(ui, zones, maps, battery);
         if let Some((kind, cover)) = self.canvas.dropped.take() {
-            self.place(kind, 0, None, Some(&cover));
+            self.place(kind, 0, None, &cover);
         }
     }
     fn stage(&mut self, ui: &mut Ui, zones: &Zones, maps: &Maps, battery: Option<u8>) {

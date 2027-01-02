@@ -1226,6 +1226,32 @@ fn effects_can_be_dragged_to_the_selection_the_device_or_a_layer() {
     e.draft.validate().unwrap();
 }
 #[test]
+fn escape_cancels_an_effect_drag() {
+    let ctx = Context::default();
+    let mut e = keyboard();
+    let plain = Modifiers::NONE;
+    run(&ctx, &mut e, vec![], plain);
+    let f = run(&ctx, &mut e, vec![], plain);
+    let (from, to) = (label(&f, "Wave"), label(&f, "W"));
+    let before = e.draft.clone();
+    for cancel in [true, false] {
+        let mut steps = vec![
+            vec![Event::PointerMoved(from), pointer(from, true, plain)],
+            vec![Event::PointerMoved(from.lerp(to, 0.5))],
+            vec![Event::PointerMoved(to)],
+        ];
+        if cancel {
+            steps.push(vec![key(Key::Escape, plain)]);
+        }
+        steps.extend([vec![pointer(to, false, plain)], vec![]]);
+        for events in steps {
+            run(&ctx, &mut e, events, plain);
+        }
+        assert_eq!(e.draft == before, cancel);
+    }
+    assert_eq!(e.draft.layers[0].kind, Kind::Wave);
+}
+#[test]
 fn an_effect_dropped_on_a_card_lights_that_device_and_beside_them_all_devices() {
     let ctx = Context::default();
     let (keys, mat) = (Output::Product(0x226), Output::Product(0x0c00));
@@ -1364,6 +1390,50 @@ fn a_keyboard_with_an_unknown_layout_plays_as_a_whole() {
         assert_eq!(layer.target, Some(target), "{name}");
         assert!(layer.pixels.is_none() && layer.mask.is_empty(), "{name}");
         assert!(!layer.selection_cleared(), "{name}");
+        assert_eq!(e.draft.matrix_layout(), None);
+    }
+}
+#[test]
+fn an_effect_dropped_on_a_keyboard_with_an_unknown_layout_covers_it_whole() {
+    let ctx = Context::default();
+    let (keys, mat) = (Output::Product(619), Output::Product(0x0c00));
+    let zones = Zones::from([
+        (keys, vec![(5, "Backlight")]),
+        (mat, vec![(0, "All zones")]),
+    ]);
+    let mut maps = Maps::new();
+    let map = StudioMap {
+        id: None,
+        frames: Err(FrameIssue::UnknownLayout),
+        ports: None,
+    };
+    maps.insert(keys, map);
+    // On its card among all devices, and on the open device.
+    for target in [None, Some(keys)] {
+        let mut e = Editor::default();
+        e.draft.layers[0].target = target;
+        let frame = |e: &mut Editor, events| {
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280., 1000.))),
+                events,
+                ..Default::default()
+            };
+            crate::ui::offscreen_frame(&ctx, input, |ui| e.draw(ui, &zones, &maps, None))
+        };
+        frame(&mut e, vec![]);
+        let shown = frame(&mut e, vec![]);
+        let to = match target {
+            None => label(&shown, output_name(keys)),
+            Some(_) => label(&shown, "W"),
+        };
+        let from = label(&shown, "Wave");
+        for event in crate::ui::test_input::drag(from, to, PointerButton::Primary) {
+            frame(&mut e, vec![event]);
+        }
+        let layer = &e.draft.layers[0];
+        assert_eq!((layer.kind, layer.target), (Kind::Wave, Some(keys)));
+        assert!(layer.pixels.is_none() && layer.mask.is_empty());
+        assert!(!layer.selection_cleared());
         assert_eq!(e.draft.matrix_layout(), None);
     }
 }
