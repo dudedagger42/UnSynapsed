@@ -634,8 +634,7 @@ impl Editor {
         }
     }
     fn effects(&mut self, ui: &mut Ui) {
-        ui.add_space(HEADING_INSET);
-        overline(ui, tr("ADD EFFECT"));
+        panel_heading(ui, tr("ADD EFFECT"));
         ui.horizontal_wrapped(|ui| {
             for kind in TILES {
                 if kind.is_none_or(|kind| choices().any(|k| k == kind)) {

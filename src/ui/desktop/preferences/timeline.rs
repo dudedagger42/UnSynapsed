@@ -198,8 +198,16 @@ fn preview_level(ms: u32, length: u32) -> f32 {
     1. - (phase * 2. - 1.).abs()
 }
 
-// Leave room for combining marks above the first text row in a scroll area.
+// Leave room for combining marks and glyphs that extend left of their origin
+// at the top of a scroll area.
 const HEADING_INSET: f32 = 4.;
+
+fn panel_heading(ui: &mut Ui, label: &str) {
+    ui.add_space(HEADING_INSET);
+    Frame::new()
+        .inner_margin(Margin::symmetric(3, 0))
+        .show(ui, |ui| overline(ui, label));
+}
 
 // Reserve a bounded rectangle before drawing any panel. Long layer lists
 // and properties scroll within their own column, not over the timeline.
@@ -681,8 +689,7 @@ impl Editor {
         palette: &mut Palette<'_>,
     ) {
         let l = &mut self.draft.layers[self.selected];
-        ui.add_space(HEADING_INSET);
-        overline(ui, &crate::i18n::uppercase(effect_label(l.kind)));
+        panel_heading(ui, &crate::i18n::uppercase(effect_label(l.kind)));
         ui.add_space(7. - HEADING_INSET);
         ui.spacing_mut().slider_width = 109.;
         ui.spacing_mut().combo_width = 80.;
