@@ -912,4 +912,44 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn move_places_the_same_offline_devices_and_saves_only_a_real_move() {
+        let mouse = Output::Product(0xaa);
+        let mut r = Rig::new(&[]);
+        for target in [KEYS, mouse] {
+            let mut l = Layer::new(Kind::Wave, r.e.draft.length);
+            l.target = Some(target);
+            r.e.draft.layers.insert(0, l);
+        }
+        r.e.selected = 2;
+        r.settle();
+        let before = r.e.draft.clone();
+        let items = r.e.canvas.desk_items(&r.e.draft, &r.zones, &r.maps);
+        let shown = items.iter().map(|i| i.drawing.target).collect::<Vec<_>>();
+        assert_eq!(shown.len(), 2);
+        assert!(r.frame.is_positive(), "all devices are drawn");
+
+        r.e.canvas.tool = Tool::Move;
+        r.settle();
+        let place = |r: &Rig, d: Output| {
+            r.ctx
+                .data(|m| m.get_temp::<Rect>(Id::new(("device-rect", d))))
+        };
+        for target in shown {
+            assert!(place(&r, target).is_some(), "{target:?}");
+        }
+        assert!(r.e.draft == before, "looking saves nothing");
+
+        let origins = r.e.canvas.origins(&before, &r.zones);
+        let at = place(&r, mouse).unwrap().center();
+        r.drag(at, at + vec2(30., 20.), Modifiers::ALT);
+        let saved = &r.e.draft.positions;
+        assert_eq!(saved.keys().collect::<Vec<_>>(), [&mouse, &KEYS]);
+        assert_ne!(saved[&mouse], origins[&mouse]);
+        // The first move also keeps the others where they were.
+        assert_eq!(saved[&KEYS], origins[&KEYS]);
+        assert!(r.e.draft.extents.is_empty());
+        assert!(r.e.draft.layers == before.layers);
+    }
 }
