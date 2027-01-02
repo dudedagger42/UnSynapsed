@@ -107,8 +107,14 @@ const GAP: Duration = Duration::from_millis(500);
 pub(super) struct Follow {
     /// The lighting as it was opened or last sent.
     rested: Option<Timeline>,
-    edit: Option<(Timeline, Instant)>,
+    edit: Option<PendingEdit>,
     seen: u64,
+}
+struct PendingEdit {
+    draft: Timeline,
+    at: Instant,
+    targets: Option<crate::ui::studio::AutoTargets>,
+    dragging: bool,
 }
 impl Follow {
     fn forget(&mut self) {
@@ -129,13 +135,26 @@ impl Follow {
             self.edit = None;
             return false;
         }
-        match &self.edit {
-            Some((last, at)) if last == draft => !held && now.duration_since(*at) >= SETTLE,
-            _ => {
-                self.edit = Some((draft.clone(), now));
-                false
+        if let Some(edit) = &mut self.edit {
+            if !edited(&edit.draft, draft, lit) {
+                edit.dragging &= held;
+                return !held && now.duration_since(edit.at) >= SETTLE;
+            }
+            // Keep the original destinations through the release frame.
+            if edit.dragging {
+                edit.draft.clone_from(draft);
+                edit.at = now;
+                edit.dragging = held;
+                return false;
             }
         }
+        self.edit = Some(PendingEdit {
+            draft: draft.clone(),
+            at: now,
+            targets: None,
+            dragging: held,
+        });
+        false
     }
     fn sent(&mut self, draft: &Timeline) {
         self.rested = Some(draft.clone());
@@ -476,6 +495,7 @@ impl App {
             return;
         }
         if state.draft.validate().is_err() {
+            state.follow.forget();
             return;
         }
         let held = ui.input(|i| i.pointer.any_down());
@@ -483,16 +503,28 @@ impl App {
         if state.follow.edit.is_none() {
             return;
         }
-        if !due || self.studio_modal_open() || !self.scene_ready() || !self.scene_rested(GAP) {
+        let program = crate::ui::studio::saved_playback(&state.draft);
+        let ready =
+            due && !self.studio_modal_open() && self.scene_ready() && self.scene_rested(GAP);
+        if !ready {
+            let current = self.auto_apply_targets(&program);
+            if let Some(edit) = &mut self.desk.prefs.studio.follow.edit {
+                match &mut edit.targets {
+                    Some(previous) => previous.restrict_to(&current),
+                    None => edit.targets = Some(current),
+                }
+            }
             ui.ctx().request_repaint_after(Duration::from_millis(60));
             return;
         }
         let state = &mut self.desk.prefs.studio;
-        let program = crate::ui::studio::saved_playback(&state.draft);
         let title = state.playback_title();
         // Without a device to light, a later connection must not start this.
+        let intended = state.follow.edit.take().and_then(|e| e.targets);
         state.follow.sent(&state.draft);
-        self.auto_apply(ui.ctx(), &title, &program);
+        if let Some(intended) = intended {
+            self.auto_apply(ui.ctx(), &title, &program, intended);
+        }
     }
 
     pub(in super::super) fn studio_editor(&mut self, ui: &mut Ui) {
@@ -1219,6 +1251,60 @@ mod tests {
             f.due(&old, false, false, start);
             assert!(!f.due(&moved, false, false, start) && f.edit.is_none());
             assert!(!f.due(&moved, false, true, start) && f.edit.is_some());
+        }
+    }
+
+    #[test]
+    fn auto_apply_does_not_follow_a_replacement_reconnect_or_late_arrival() {
+        use crate::catalog::{scenes::Panel, units::Unit};
+        let ctx = Context::default();
+        let pid = 0x28d;
+        let target = Output::Product(pid);
+        let first = Unit::new(pid, b"keyboard", 1);
+        let other = Unit::new(pid, b"second", 1);
+        let reconnected = Unit::new(pid, b"keyboard", 2);
+        let connect = |app: &mut App, unit| {
+            app.hardware.connected = vec![pid];
+            app.hardware.arrivals.insert(pid, unit);
+            app.studio
+                .test_panel(pid, unit, Panel::static_sample(pid, 5));
+        };
+        let tick = |app: &mut App| {
+            crate::ui::offscreen_frame(&ctx, RawInput::default(), |ui| app.follow_edits(ui));
+        };
+        let settle = |app: &mut App| {
+            app.desk.prefs.studio.follow.edit.as_mut().unwrap().at -= SETTLE;
+            tick(app);
+        };
+        for (start, end, gap) in [
+            (Some(first), other, true),
+            (Some(first), reconnected, false),
+            (Some(first), first, true),
+            (None, other, false),
+        ] {
+            let mut app = App::workspace(&ctx);
+            if let Some(unit) = start {
+                connect(&mut app, unit);
+            }
+            app.open_studio(target);
+            app.desk.prefs.data.studio_auto_apply = true;
+            tick(&mut app);
+            app.desk.prefs.studio.draft.level = 70;
+            tick(&mut app);
+            if gap {
+                app.disconnect_catalog(pid);
+                app.hardware.arrivals.remove(&pid);
+                app.hardware.connected.clear();
+                tick(&mut app);
+            }
+            connect(&mut app, end);
+            settle(&mut app);
+            assert!(!app.studio.test_pending() && !app.playing_on(target));
+            // A real edit made after reconnection is for the new keyboard.
+            app.desk.prefs.studio.draft.level = 85;
+            tick(&mut app);
+            settle(&mut app);
+            assert!(app.studio.test_pending());
         }
     }
 
