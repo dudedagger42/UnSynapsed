@@ -11,7 +11,7 @@ pub(super) struct Rack {
     /// Height of the effects list. None fits every effect.
     pub(super) effects: Option<u16>,
     /// Height of the buttons below the layers in the last frame.
-    buttons: f32,
+    pub(super) buttons: f32,
     pub(super) open_ambient: bool,
 }
 #[derive(Clone, Copy, Default, PartialEq)]
