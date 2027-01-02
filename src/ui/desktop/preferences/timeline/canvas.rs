@@ -707,6 +707,9 @@ pub(super) struct Board<'a> {
     pub(super) id: u8,
     pub(super) layout: &'a Layout,
     pub(super) pixels: bool,
+    /// Connected, but its layout isn't confirmed. Lights named on a guessed
+    /// layout would keep the whole lighting from playing there.
+    guessed: bool,
     pub(super) zones: Vec<(u8, &'static str)>,
 }
 impl Board<'_> {
@@ -746,6 +749,10 @@ impl Board<'_> {
             return;
         }
         l.select_all();
+        if self.pixels && self.guessed && !self.layout.preview_only() && cells == self.layout.all()
+        {
+            return;
+        }
         if self.pixels {
             // Selecting All should restore the native reactive preset path.
             if self.layout.preview_only() || l.kind != Kind::Reactive || cells != self.layout.all()
@@ -946,6 +953,9 @@ impl<'a> Snapshot<'a> {
             .and_then(|m| m.ports.as_ref().filter(|_| m.id == Some(id)))
             .or_else(|| layout::design::find(self.pid, id))
     }
+    fn guessed(&self) -> bool {
+        self.connected.is_some() && !matches!(self.live, Some((_, true)))
+    }
     fn ready(&self, id: u8) -> Option<Ready<'a>> {
         let map = self.map(id)?;
         Some(Ready {
@@ -966,6 +976,7 @@ impl<'a> Snapshot<'a> {
             id: ready.id,
             layout: ready.map,
             pixels,
+            guessed: self.guessed(),
             zones: self.items.clone(),
         })
     }
@@ -1298,6 +1309,7 @@ impl Canvas {
                         id: saved_layout(t, id).unwrap_or(0),
                         layout,
                         pixels: layout.individual_lights(),
+                        guessed: false,
                         zones: items.to_vec(),
                     };
                     let per_cell = selected.matrix_layout().is_some()
@@ -1861,6 +1873,7 @@ impl Editor {
             id,
             layout: ready.map,
             pixels,
+            guessed: snap.guessed(),
             zones: items.clone(),
         };
         c.view(
