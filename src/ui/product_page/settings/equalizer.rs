@@ -177,7 +177,7 @@ impl App {
             && self.hardware.connected.contains(&p.pid);
         let row = self
             .hardware
-            .readings
+            .display_rows()
             .iter()
             .find(|r| r.0 == control)
             // An old curve must not seed the editor.

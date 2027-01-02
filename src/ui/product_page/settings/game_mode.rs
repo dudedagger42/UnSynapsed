@@ -784,11 +784,11 @@ impl App {
         let hybrid_loading = self.hybrid_ui_loading(pid);
         let hybrid_busy = self.hybrid_transition_busy(pid) || hybrid_loading;
         if let Some(group) = g.hardware {
-            let available = if self.hardware.readings.is_empty() {
+            let available = if self.hardware.display_rows().is_empty() {
                 self.hardware.reading != Some(pid)
             } else {
                 self.hardware
-                    .readings
+                    .display_rows()
                     .iter()
                     .any(|(c, r, edit)| Some(*c) == control && r.is_ok() && edit.is_some())
             };

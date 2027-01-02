@@ -32,6 +32,8 @@ use crate::catalog::{Change, Control, PRODUCTS, Readings, Value};
 use crate::product::Preferences;
 use crate::product::{Preference, StageOptions, preference_key};
 
+type ControlRow = (Control, Result<Value, String>, Option<Value>);
+
 #[derive(Default)]
 pub(super) struct Browser {
     pub lighting_disabled: bool,
@@ -116,13 +118,13 @@ pub(super) struct Browser {
     configurable: bool,
     family: String,
     pub message: String,
-    pub readings: Vec<(Control, Result<Value, String>, Option<Value>)>,
+    pub readings: Vec<ControlRow>,
     /// The last reading of each connected device that is not selected.
     remembered: std::collections::BTreeMap<u16, Remembered>,
     /// The connection the current read was sent to.
     reading_from: Connection,
-    /// `readings` holds a remembered reading while the cards are drawn.
-    recalled: bool,
+    /// Temporary display rows. Never put these into the live edit buffer.
+    recalled: Option<Vec<ControlRow>>,
 }
 /// The physical unit, and the receiver it was reached through. A new arrival
 /// at the same port is a different unit.
@@ -270,7 +272,11 @@ impl Browser {
 
     /// Remembered readings are only for display. They never permit a write.
     pub(super) fn recalled(&self) -> bool {
-        self.recalled
+        self.recalled.is_some()
+    }
+    /// Use only for drawing. Actions and background work always use `readings`.
+    pub(super) fn display_rows(&self) -> &[ControlRow] {
+        self.recalled.as_deref().unwrap_or(&self.readings)
     }
     /// The device may have changed while another one was selected.
     pub(super) fn forget_reading(&mut self, pid: u16) {
@@ -288,7 +294,8 @@ impl Browser {
     }
     /// What the selected device last said, only while it is read again.
     fn last_reading(&self, pid: u16) -> Option<&Readings> {
-        if !self.readings.is_empty()
+        if self.recalled()
+            || !self.readings.is_empty()
             || self.selected != Some(pid)
             || !self.connected.contains(&pid)
             || (self.queued != Some(pid) && self.reading != Some(pid))
@@ -304,21 +311,23 @@ impl Browser {
         let Some(rows) = self.last_reading(pid) else {
             return false;
         };
-        self.readings = rows
+        let mut display: Vec<_> = rows
             .iter()
             .map(|(control, value)| (*control, value.clone(), value.as_ref().ok().copied()))
             .collect();
-        self.recalled = true;
-        self.show_batteries();
+        Self::refresh_battery_rows(&mut display, self.batteries.get(&pid).copied());
+        self.recalled = Some(display);
         true
     }
     fn end_recall(&mut self) {
-        self.readings.clear();
-        self.recalled = false;
+        self.recalled = None;
     }
     fn show_batteries(&mut self) {
         let Some(pid) = self.selected else { return };
-        for (control, value, edit) in &mut self.readings {
+        Self::refresh_battery_rows(&mut self.readings, self.batteries.get(&pid).copied());
+    }
+    fn refresh_battery_rows(rows: &mut [ControlRow], battery: Option<crate::catalog::Battery>) {
+        for (control, value, edit) in rows {
             // An inventory GET cannot confirm that an earlier
             // temporary mode switch was restored. Keep that
             // warning until the user rereads the controls.
@@ -327,10 +336,8 @@ impl Browser {
                     .as_ref()
                     .is_err_and(|error| error.starts_with(crate::catalog::sound::RESTORE_FAILED))
             {
-                *value = self
-                    .batteries
-                    .get(&pid)
-                    .map(|&(n, c)| Value::Battery(n, c))
+                *value = battery
+                    .map(|(n, c)| Value::Battery(n, c))
                     .ok_or_else(|| "Battery temporarily unavailable".to_owned());
                 // Read-only rows need a matching display value,
                 // including when the initial inspection failed.
@@ -917,6 +924,9 @@ impl Browser {
         prefer_saved: bool,
         settings: &std::collections::BTreeMap<String, Value>,
     ) {
+        if self.recalled() {
+            return;
+        }
         let (prior, selected, prefer) = &self.draft_profile;
         let changed = *prior != pid || selected != name || *prefer != prefer_saved;
         let fresh = std::mem::take(&mut self.refresh_preview);
@@ -1010,7 +1020,7 @@ impl Browser {
             let rows = std::mem::take(&mut self.readings);
             if let Some(old) = self.selected
                 && !rows.is_empty()
-                && !self.recalled
+                && !self.recalled()
             {
                 let rows = rows.into_iter().map(|(c, value, _)| (c, value)).collect();
                 self.remember_reading(old, self.connection(old), rows);
@@ -1229,11 +1239,10 @@ impl App {
         }
         // Not a new scope. That would change the IDs of the open sections.
         ui.disable();
-        let asked = self.confirmation.is_some();
+        // Leave an existing prompt intact, even if a card tries to queue a new one.
+        let previous = self.confirmation.take();
         cards(self, ui);
-        if !asked {
-            self.confirmation = None;
-        }
+        self.confirmation = previous;
         self.hardware.end_recall();
     }
     /// Whether this job could rely on a reading from before the last switch and
@@ -1768,7 +1777,7 @@ impl App {
         let name = profiles.selected.clone();
         let settings = editor_settings(profiles, p);
         let same_read = self.hardware.selected == Some(pid);
-        if same_read || self.hardware.readings.is_empty() {
+        if same_read || self.hardware.display_rows().is_empty() {
             let prefer_saved = preview || (self.product.opened(pid) && self.product.preview);
             self.hardware
                 .display_profile(pid, &name, prefer_saved, &settings);
@@ -1777,14 +1786,19 @@ impl App {
         let mut levels = Vec::new();
         for &c in &controls {
             let row = same_read
-                .then(|| self.hardware.readings.iter().find(|(k, _, _)| *k == c))
+                .then(|| {
+                    self.hardware
+                        .display_rows()
+                        .iter()
+                        .find(|(k, _, _)| *k == c)
+                })
                 .flatten();
             if let Some((_, Ok(Value::Brightness(old)), Some(Value::Brightness(next)))) = row {
                 actual.push((c, Value::Brightness(*old)));
                 // The loaded level and verified level can differ. A later
                 // reading may match the draft without matching this gesture.
                 levels.push((c, *next, Some(*old)));
-            } else if local && self.hardware.readings.is_empty() {
+            } else if local && self.hardware.display_rows().is_empty() {
                 let key = setting_key(c);
                 let initial = self
                     .hardware
@@ -1799,7 +1813,8 @@ impl App {
             }
         }
         let arrival = self.hardware.lighting_arrival(pid);
-        let ready = !self.hardware.lighting_paused(pid)
+        let ready = !self.hardware.recalled()
+            && !self.hardware.lighting_paused(pid)
             && self.pending.is_none()
             && self.confirmation.is_none()
             && levels.len() == controls.len()
@@ -2010,7 +2025,7 @@ impl App {
     }
     pub(super) fn product_controls(&mut self, ui: &mut Ui, pid: u16, filter: Option<(&str, &str)>) {
         if filter.is_none()
-            && (self.hardware.selected == Some(pid) || self.hardware.readings.is_empty())
+            && (self.hardware.selected == Some(pid) || self.hardware.display_rows().is_empty())
         {
             read_controls_hint(ui);
             self.read_controls_button(ui, pid);
@@ -2053,7 +2068,7 @@ impl App {
         keyboard_effect: Option<Control>,
     ) {
         let p = &PRODUCTS[&pid];
-        if self.hardware.selected != Some(pid) && !self.hardware.readings.is_empty() {
+        if self.hardware.selected != Some(pid) && !self.hardware.display_rows().is_empty() {
             // display_profile updates the edit buffer in place. Never seed it
             // with another device's settings during a page change.
             caption(ui, tr("Read the device to check its current settings."));
@@ -2091,16 +2106,17 @@ impl App {
         let fly_separate = sensitivity && self.fly_stage_row_available(p);
         let show_single = !fly_separate
             && (filter.is_none() || !self.hardware.integrated_stages(pid, &profile.settings));
+        let rows = self.hardware.display_rows();
         // Stage zero is a UI label for the independent live DPI, never a
         // hardware stage index or an entry in the saved stage table.
         let independent_dpi = sensitivity
             && show_single
-            && self.hardware.readings.iter().any(|(c, result, next)| {
+            && rows.iter().any(|(c, result, next)| {
                 matches!(c, Control::Stages { .. })
                     && matches!(result, Ok(Value::Stages { .. }))
                     && matches!(next, Some(Value::Stages { .. }))
             })
-            && self.hardware.readings.iter().any(|(c, result, next)| {
+            && rows.iter().any(|(c, result, next)| {
                 matches!(c, Control::Dpi { .. })
                     && matches!(result, Ok(Value::Dpi(..)))
                     && matches!(next, Some(Value::Dpi(..)))
@@ -2108,19 +2124,12 @@ impl App {
         let mut dependencies = DependentControls::default();
         let mut save = None;
         let mut sensor_edit = false;
-        if filter.is_some()
-            && self.hardware.reading == Some(pid)
-            && self.hardware.readings.is_empty()
-        {
+        if filter.is_some() && self.hardware.reading == Some(pid) && rows.is_empty() {
             loading_row(ui, tr("Reading device settings…"));
             return;
         }
         if filter.is_some_and(|(_, group)| group == "Polling Rate")
-            && !self
-                .hardware
-                .readings
-                .iter()
-                .any(|(c, _, _)| c.polling_control())
+            && !rows.iter().any(|(c, _, _)| c.polling_control())
             && online
             && !preview
         {
@@ -2139,7 +2148,7 @@ impl App {
         // The same row can reappear on another unit or onboard bank before
         // release, even when the incoming reading matches the old draft.
         let scope = self.card_scope(p).with(prefer_saved);
-        if filter.is_some() && self.hardware.readings.is_empty() {
+        if filter.is_some() && rows.is_empty() {
             for (i, &c) in p.controls.iter().enumerate() {
                 if !in_group(c)
                     || (local_dim && c == Control::SmartDimming)
@@ -2156,7 +2165,9 @@ impl App {
                 });
             }
         }
+        let display_only = self.hardware.recalled();
         let ready = online
+            && !display_only
             && self.hardware.selected == Some(pid)
             && self.pending.is_none()
             && self.confirmation.is_none();
@@ -2190,7 +2201,12 @@ impl App {
             live_brightness,
         );
         let lighting_blocked = self.hardware.lighting_paused(pid);
-        for (i, (c, result, next)) in self.hardware.readings.iter_mut().enumerate() {
+        let rows = self
+            .hardware
+            .recalled
+            .as_mut()
+            .unwrap_or(&mut self.hardware.readings);
+        for (i, (c, result, next)) in rows.iter_mut().enumerate() {
             if !in_group(*c)
                 || keyboard_effect.is_some_and(|only| only != *c)
                 || layout.replaced(*c)
@@ -2315,7 +2331,7 @@ impl App {
                     && gesture.before.value != *edit)
                     || (rate_click && ui.input(|i| i.focused));
                 let (committed, metadata) = gesture.finish(ui, edit, &mut options, clicked);
-                if has_stage_options(pid, *edit) {
+                if !display_only && has_stage_options(pid, *edit) {
                     self.hardware.stage_draft = Some((*edit, options.clone()));
                 }
                 let can_save = savable(pid, *c, *edit);
@@ -2342,7 +2358,7 @@ impl App {
                 }
             });
         }
-        if polling.queue_click(self, ui.ctx()) {
+        if display_only || polling.queue_click(self, ui.ctx()) {
             return;
         }
         let mut revision = None;
@@ -3469,10 +3485,7 @@ fn idle_power_toggle(pid: u16, c: Control) -> bool {
 // The live ARGB editor can replace the six stored slider rows only when
 // inventory and every active live brightness read agree. Stored values
 // remain available to profile editors and diagnostics.
-pub(super) fn complete_argb_live_brightness(
-    pid: u16,
-    readings: &[(Control, Result<Value, String>, Option<Value>)],
-) -> bool {
+pub(super) fn complete_argb_live_brightness(pid: u16, readings: &[ControlRow]) -> bool {
     let mut inventories = readings.iter().filter(|(c, _, _)| *c == Control::Ports);
     let Some((_, Ok(Value::Ports(ports)), _)) = inventories.next() else {
         return false;
@@ -7759,7 +7772,11 @@ mod tests {
         assert!(browser.recall(mouse) && browser.recalled());
         // Only the reading returns. An unfinished edit does not.
         let old = Value::Sleep(300);
-        assert_eq!(browser.readings, [(Control::Sleep(31), Ok(old), Some(old))]);
+        assert!(browser.readings.is_empty());
+        assert_eq!(
+            browser.display_rows(),
+            [(Control::Sleep(31), Ok(old), Some(old))]
+        );
         browser.end_recall();
         assert!(browser.readings.is_empty() && !browser.recalled());
         browser.started(mouse);
@@ -7837,7 +7854,12 @@ mod tests {
         crate::ui::offscreen_frame(&ctx, RawInput::default(), |ui| {
             ui.scope(|ui| {
                 app.with_last_reading(ui, pid, |app, ui| {
-                    shown = app.hardware.readings[0].1 == Ok(Value::Sleep(300));
+                    assert!(app.hardware.readings.is_empty());
+                    shown = app.hardware.display_rows()[0].1 == Ok(Value::Sleep(300));
+                    let drafts = app.hardware.draft_profile.clone();
+                    app.hardware
+                        .display_profile(pid, "preview", true, &Default::default());
+                    assert_eq!(app.hardware.draft_profile, drafts);
                     assert!(!ui.is_enabled());
                     assert!(app.remembered_write(&change()));
                     // Only known reads pass. Every other job waits.
@@ -7860,7 +7882,16 @@ mod tests {
         assert!(app.pending.is_none() && app.confirmation.is_none());
         // Everything outside the cards still waits for the device.
         assert!(app.hardware.readings.is_empty() && !app.hardware.recalled());
+        assert!(app.hardware.display_rows().is_empty());
         assert!(!app.remembered_write(&change()));
+        app.confirmation = Some(change());
+        crate::ui::offscreen_frame(&ctx, RawInput::default(), |ui| {
+            app.with_last_reading(ui, pid, |app, _| {
+                assert!(app.hardware.recalled());
+                app.confirmation = Some(Job::Inspect(pid));
+            });
+        });
+        assert!(matches!(app.confirmation.take(), Some(Job::Change(_))));
         app.hardware.started(pid);
         app.hardware
             .received(pid, Ok(vec![(control, Ok(Value::Sleep(240)))]));
