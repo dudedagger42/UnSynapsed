@@ -1,1 +1,1 @@
-[{"name": "drag", "release": "", "run": "53217787699", "steps": [{"name": "macro", "x": 205, "y": 24}]}, {"name": "studiotab", "release": "", "run": "53219086700", "steps": [{"name": "studio", "x": 205, "y": 24}]}]
+[{"name": "drag", "release": "", "run": "53217787699", "steps": [{"name": "close1", "x": 402, "y": 24}, {"name": "close2", "x": 243, "y": 24}, {"name": "plus", "x": 286, "y": 24}]}, {"name": "before", "release": "", "run": "53220498054", "steps": [{"name": "studio", "x": 546, "y": 102}]}]
