@@ -113,8 +113,10 @@ mod tests {
             load.finish(&mouse).unwrap();
         }
         assert_eq!(load.rest(), Duration::ZERO);
-        let mut load = Load::default();
-        load.longest = STALLED;
+        let mut load = Load {
+            longest: STALLED,
+            ..Default::default()
+        };
         load.finish(&keyboard).unwrap();
         load.longest = STALLED;
         assert!(load.finish(&keyboard).is_err());
