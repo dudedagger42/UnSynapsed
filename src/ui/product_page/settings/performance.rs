@@ -108,6 +108,15 @@ impl Running {
             Self::Fan(Fan::Auto)
         }
     }
+    /// What counts for the mode in view. Another mode's fans say nothing about
+    /// its saved choice. Only Max fan holds in every mode.
+    fn in_mode(self, active: bool) -> Self {
+        match self {
+            Self::Max { .. } => self,
+            _ if active => self,
+            _ => Self::Unknown,
+        }
+    }
 }
 enum Edit {
     PointRemoved,
@@ -581,8 +590,9 @@ impl App {
                 let limits = value
                     .filter(|v| v.battery == battery && v.code == m.code(battery))
                     .and_then(|v| v.limits);
-                let running =
-                    Running::new(value.filter(|v| v.battery == battery), controller.as_ref());
+                let live = value.filter(|v| v.battery == battery);
+                let running = Running::new(live, controller.as_ref())
+                    .in_mode(live.is_some_and(|v| v.code == m.code(battery)));
                 let mut tune = bank.tuning();
                 edited = ui
                     .push_id(("tuning", m.code(false), battery), |ui| {
@@ -1372,6 +1382,29 @@ fn choosing_the_running_fixed_speed_keeps_that_speed() {
         assert_eq!(tune.control, Fan::Fixed);
         assert_eq!(tune.fixed, Some(expected));
     }
+}
+
+#[test]
+fn a_mode_that_is_only_viewed_keeps_its_own_saved_speed() {
+    let ctx = Context::default();
+    let running = Running::Fixed(Some(5000)).in_mode(false);
+    let mut tune = Tuning {
+        fixed: Some(3000),
+        ..Default::default()
+    };
+    let frame = fan_strip(&ctx, 600., running, &mut tune, vec![]);
+    assert_eq!(states(&frame, "Fixed"), [(false, false)]);
+    super::tests::click_label(
+        &mut |events| fan_strip(&ctx, 600., running, &mut tune, events),
+        "Fixed",
+    );
+    assert_eq!((tune.control, tune.fixed), (Fan::Fixed, Some(3000)));
+    for can_stop in [true, false] {
+        let max = Running::Max { can_stop };
+        assert!(max.in_mode(false) == max);
+    }
+    let fixed = Running::Fixed(Some(5000));
+    assert!(fixed.in_mode(true) == fixed);
 }
 
 #[test]
