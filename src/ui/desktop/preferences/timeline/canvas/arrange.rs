@@ -70,6 +70,14 @@ impl Drawing {
             t.extents.get(&self.target).copied()
         }
     }
+    /// It has a saved position, not one by default.
+    pub(super) fn placed(self, t: &Timeline) -> bool {
+        if self.number == 1 {
+            t.positions.contains_key(&self.target)
+        } else {
+            self.extra(t).is_some_and(|i| i.placement.is_some())
+        }
+    }
     pub(super) fn orientation(self, t: &Timeline) -> Orientation {
         self.extra(t)
             .map_or_else(|| t.orientation(self.target), |i| i.orientation)
@@ -885,12 +893,11 @@ mod tests {
     fn a_mouse_moves_with_its_mat_and_alone() {
         let t = arranged();
         let all = |t: &Timeline| {
-            let origins = Canvas::default().origins(t, &Zones::new());
             [KEYS, MAT, MOUSE]
                 .map(Drawing::primary)
                 .map(|id| {
                     let place = Placement {
-                        center: id.center(t, &origins),
+                        center: id.center(t, &t.positions),
                         extent: id.extent(t).unwrap(),
                     };
                     (id, place)

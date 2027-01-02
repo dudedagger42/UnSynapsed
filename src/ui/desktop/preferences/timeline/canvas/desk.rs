@@ -12,8 +12,8 @@ const PLAIN: Vec2 = vec2(150., 70.);
 const GAP: f32 = 26.;
 /// The smallest area to click or drop on, however small the device is.
 const REACH: f32 = 22.;
-/// Devices closer than this on the saved canvas lie on top of each other on
-/// purpose, like a mouse on its mat. Default positions are further apart.
+/// Devices that were both saved closer than this lie on top of each other on
+/// purpose, like a mouse on its mat.
 const CLOSE: f32 = 200.;
 
 /// Selecting lights, from the press to the release.
@@ -33,7 +33,7 @@ struct Model<'a> {
 }
 struct Item<'a> {
     drawing: Drawing,
-    /// None for a device that reports only zones.
+    /// None for a device that reports only zones, or an unknown layout.
     shape: Option<Model<'a>>,
     turn: Orientation,
     size: Vec2,
@@ -47,12 +47,16 @@ impl Item<'_> {
         let scale = unit(shape.board.layout) * zoom;
         art::View::centered(body.center(), shape.bounds, scale, self.turn)
     }
+    /// The drawing in which single lights or zones can be chosen.
+    fn lights(&self) -> Option<&Board<'_>> {
+        self.shape.as_ref().filter(|s| s.editable).map(|s| &s.board)
+    }
     fn holds(&self, picks: &Picks) -> bool {
         Drawing::of(&picks.cover) == Some(self.drawing)
-            && self
-                .shape
-                .as_ref()
-                .is_some_and(|s| s.editable && s.board.id == picks.layout)
+            && match self.lights() {
+                Some(board) => board.id == picks.layout && !picks.cells.is_empty(),
+                None => picks.cells.is_empty(),
+            }
     }
     /// A layer for this whole drawing.
     fn whole(&self, t: &Timeline) -> Layer {
@@ -61,8 +65,31 @@ impl Item<'_> {
         l
     }
     fn pick(&self, t: &Timeline, cells: Set) -> Option<Picks> {
-        let shape = self.shape.as_ref().filter(|s| s.editable)?;
-        shape.board.pick(&self.whole(t), cells)
+        let cover = self.whole(t);
+        match self.lights() {
+            Some(board) => board.pick(&cover, cells),
+            // Without lights to choose from, only the whole device.
+            None => Some(Picks {
+                target: self.drawing.target,
+                layout: 0,
+                cells: Set::new(),
+                whole: true,
+                cover,
+            }),
+        }
+    }
+    /// The selection after a click or a box on this device.
+    fn select(&self, t: &Timeline, initial: &Option<Picks>, op: Op, hits: &Set) -> Option<Picks> {
+        let prior = initial.as_ref().filter(|p| self.holds(p));
+        if op == Op::Remove && prior.is_none() {
+            return initial.clone();
+        }
+        if self.lights().is_none() {
+            let off = op == Op::Remove || op == Op::Toggle && prior.is_some();
+            return if off { None } else { self.pick(t, Set::new()) };
+        }
+        let cells = prior.map_or_else(Set::new, |p| p.cells.clone());
+        self.pick(t, op.apply(&cells, hits))
     }
 }
 
@@ -71,27 +98,80 @@ pub(super) fn unit(layout: &Layout) -> f32 {
     f32::from(layout.design_size.max(1)) / 4096.
 }
 
-/// How far to spread the saved positions, so that neighbors just fit beside
-/// each other in their real sizes.
-fn spread(devices: &[(Pos2, Vec2)]) -> Vec2 {
+struct Spot {
+    at: Pos2,
+    size: Vec2,
+    /// Placed in Move, not by default.
+    saved: bool,
+}
+
+/// How far to spread the positions, so that neighbors just fit beside each
+/// other in their real sizes.
+fn spread(spots: &[Spot]) -> Vec2 {
     let mut by = Vec2::ZERO;
-    for (i, (a, size)) in devices.iter().enumerate() {
-        for (b, other) in &devices[..i] {
-            let apart = (*a - *b).abs();
-            let axis = usize::from(apart.y > apart.x);
-            if apart[axis] >= CLOSE {
-                let room = (size[axis] + other[axis]) * 0.5 + GAP;
-                by[axis] = by[axis].max(room / apart[axis]);
+    for (i, a) in spots.iter().enumerate() {
+        for b in &spots[..i] {
+            let apart = (a.at - b.at).abs();
+            if apart.max_elem() < CLOSE {
+                continue;
             }
+            // One axis is enough to keep them apart. Take the nearer one.
+            let need = ((a.size + b.size) * 0.5 + Vec2::splat(GAP)) / apart.max(Vec2::splat(0.1));
+            let axis = usize::from(need.y < need.x);
+            by[axis] = by[axis].max(need[axis]);
         }
     }
-    let largest = devices.iter().map(|d| d.1.max_elem()).fold(0., f32::max);
+    let largest = spots.iter().map(|s| s.size.max_elem()).fold(0., f32::max);
     match (by.x > 0., by.y > 0.) {
         (true, true) => by,
         (true, false) => Vec2::splat(by.x),
         (false, true) => Vec2::splat(by.y),
         (false, false) => Vec2::splat((largest + GAP) / 1000.),
     }
+}
+
+/// Where the devices are drawn at 100%. One that has no saved place yet moves
+/// beside those it would cover.
+fn places(spots: &[Spot]) -> Vec<Pos2> {
+    let by = spread(spots);
+    let mut at = spots
+        .iter()
+        .map(|s| (s.at.to_vec2() * by).to_pos2())
+        .collect::<Vec<_>>();
+    for (i, spot) in spots.iter().enumerate() {
+        if spot.saved {
+            continue;
+        }
+        loop {
+            let own = Rect::from_center_size(at[i], spot.size);
+            let right = (0..spots.len())
+                .filter(|&k| k < i || spots[k].saved)
+                .map(|k| Rect::from_center_size(at[k], spots[k].size))
+                .filter(|r| r.intersects(own))
+                .map(|r| r.right())
+                .reduce(f32::max);
+            let Some(right) = right else { break };
+            at[i].x = right + GAP + spot.size.x * 0.5;
+        }
+    }
+    at
+}
+
+/// The device in front at this point. However small it is, it can be reached.
+fn in_front(bodies: &[Rect], at: Pos2) -> Option<usize> {
+    (0..bodies.len()).rev().find(|&i| {
+        let size = bodies[i].size().max(Vec2::splat(REACH));
+        Rect::from_center_size(bodies[i].center(), size).contains(at)
+    })
+}
+
+/// Where the middle of the saved canvas is on screen.
+fn origin(frame: Rect, pan: Vec2, all: Rect, zoom: f32) -> Pos2 {
+    frame.center() + pan - all.center().to_vec2() * zoom
+}
+fn extent(items: &[Item<'_>]) -> Rect {
+    let bodies = items.iter().map(|i| i.body(Pos2::ZERO, 1.));
+    bodies.fold(Rect::NOTHING, |all, r| all.union(r))
 }
 
 impl Canvas {
@@ -104,13 +184,15 @@ impl Canvas {
                 let target = drawing.target;
                 let turn = drawing.orientation(t);
                 let shape = self.overview_map(target, maps, t).map(|layout| {
+                    // An ARGB controller reports the lights of its own ports,
+                    // which differ from the built-in drawing.
+                    let board = snapshot(self, t, zones, maps, target)
+                        .and_then(|s| s.board(s.id, self.offline_keys));
+                    let layout = board.as_ref().map_or(layout, |b| b.layout);
                     let art = art::for_layout(layout);
                     let [w, h] = layout.size.map(f32::from);
                     let logical = Rect::from_min_size(Pos2::ZERO, vec2(w, h));
                     let bounds = art.bounds().map_or(logical, |r| r.union(logical));
-                    let board = snapshot(self, t, zones, maps, target)
-                        .and_then(|s| s.board(s.id, self.offline_keys))
-                        .filter(|b| std::ptr::eq(b.layout, layout));
                     let editable = board.as_ref().is_some_and(Board::editable);
                     Model {
                         board: board.unwrap_or_else(|| Board {
@@ -141,9 +223,14 @@ impl Canvas {
                 }
             })
             .collect::<Vec<_>>();
-        let by = spread(&items.iter().map(|i| (i.center, i.size)).collect::<Vec<_>>());
-        for item in &mut items {
-            item.center = (item.center.to_vec2() * by).to_pos2();
+        let spots = items.iter().map(|i| Spot {
+            at: i.center,
+            size: i.size,
+            saved: i.drawing.placed(t),
+        });
+        let at = places(&spots.collect::<Vec<_>>());
+        for (item, at) in items.iter_mut().zip(at) {
+            item.center = at;
         }
         // Small devices lie on large ones.
         items.sort_by(|a, b| (b.size.x * b.size.y).total_cmp(&(a.size.x * a.size.y)));
@@ -179,18 +266,16 @@ impl Canvas {
         let (frame, response) = ui.allocate_exact_size(size, Sense::click_and_drag());
         let p = ui.painter_at(frame);
         p.rect_filled(frame, 5, Color32::from_gray(11));
-        let all = items
-            .iter()
-            .fold(Rect::NOTHING, |r, i| r.union(i.body(Pos2::ZERO, 1.)));
+        let all = extent(&items);
         // Leave room for the names below the devices.
         let room = (size - vec2(28., 52.)).max(Vec2::splat(20.));
         self.fit = (room.x / all.width())
             .min(room.y / all.height())
-            .clamp(0.1, 1.5);
+            .clamp(0.01, 1.5);
         let panning = self.hand
             || ui.input(|i| i.key_down(Key::Space)) && ui.ctx().memory(|m| m.focused().is_none());
         let zoom = self.navigate(ui, &response, all.size(), panning);
-        let origin = frame.center() + self.pan - all.center().to_vec2() * zoom;
+        let origin = origin(frame, self.pan, all, zoom);
         let bodies = items
             .iter()
             .map(|i| i.body(origin, zoom))
@@ -209,18 +294,8 @@ impl Canvas {
             }
         }
         let under = |at: Pos2| {
-            let front = || (0..items.len()).rev();
-            front()
-                .find(|&i| bodies[i].contains(at))
-                .or_else(|| {
-                    front().find(|&i| {
-                        let least = bodies[i].size().max(Vec2::splat(REACH));
-                        Rect::from_center_size(bodies[i].center(), least).contains(at)
-                    })
-                })
-                .or_else(|| {
-                    front().find(|&i| names[i].as_ref().is_some_and(|(r, _)| r.contains(at)))
-                })
+            let name = |i: usize| names[i].as_ref().is_some_and(|(r, _)| r.contains(at));
+            in_front(&bodies, at).or_else(|| (0..items.len()).rev().find(|&i| name(i)))
         };
         let views = items
             .iter()
@@ -274,24 +349,30 @@ impl Canvas {
                 })
             } else {
                 marquee = Some(area);
-                // A layer covers lights of one device. Stay on the one where
-                // the drag began, or take the one with the most lights.
                 let hits = |i: usize| match (&items[i].shape, views[i]) {
                     (Some(s), Some(view)) => marquee_hits(&rects[i], &s.art, area, view),
                     _ => Set::new(),
                 };
-                (0..items.len())
-                    .filter(|&i| sweep.from.is_none_or(|d| d == items[i].drawing))
-                    .map(|i| (i, hits(i)))
-                    .filter(|(_, cells)| !cells.is_empty())
-                    .max_by_key(|(_, cells)| cells.len())
+                let hit = |i: usize| {
+                    let cells = hits(i);
+                    let plain = items[i].lights().is_none() && bodies[i].intersects(area);
+                    (!cells.is_empty() || plain).then_some((i, cells))
+                };
+                // A layer covers lights of one device. With a modifier stay on
+                // the one that has the selection. Otherwise take the one where
+                // the drag began, or the one with the most lights.
+                let held = sweep.initial.as_ref().filter(|_| sweep.op != Op::Set);
+                held.and_then(|p| items.iter().position(|i| i.holds(p)))
+                    .and_then(hit)
+                    .or_else(|| {
+                        (0..items.len())
+                            .filter(|&i| sweep.from.is_none_or(|d| d == items[i].drawing))
+                            .filter_map(hit)
+                            .max_by_key(|(_, cells)| cells.len())
+                    })
             };
             self.picks = match hit {
-                Some((i, cells)) => {
-                    let prior = sweep.initial.as_ref().filter(|p| items[i].holds(p));
-                    let prior = prior.map_or_else(Set::new, |p| p.cells.clone());
-                    items[i].pick(t, sweep.op.apply(&prior, &cells))
-                }
+                Some((i, cells)) => items[i].select(t, &sweep.initial, sweep.op, &cells),
                 None if sweep.op == Op::Set => None,
                 None => sweep.initial.clone(),
             };
@@ -342,7 +423,13 @@ impl Canvas {
             }
             let target = item.drawing.target;
             let on = landing == Some(i) || landing.is_none() && hot == Some(i);
-            let edge = if on { GREEN } else { EDGE };
+            let chosen =
+                item.lights().is_none() && self.picks.as_ref().is_some_and(|p| item.holds(p));
+            let edge = match (on, chosen) {
+                (_, true) => Color32::WHITE,
+                (true, _) => GREEN,
+                _ => EDGE,
+            };
             p.rect_filled(
                 body.expand(3.),
                 4,
@@ -479,35 +566,318 @@ mod tests {
         assert_eq!(size(&t, mouse).0, small);
     }
 
+    fn spot(x: f32, y: f32, size: Vec2, saved: bool) -> Spot {
+        Spot {
+            at: pos2(x, y),
+            size,
+            saved,
+        }
+    }
+    fn placed(spots: &[Spot]) -> Vec<Rect> {
+        places(spots)
+            .iter()
+            .zip(spots)
+            .map(|(at, s)| Rect::from_center_size(*at, s.size))
+            .collect()
+    }
+
     #[test]
     fn neighbors_fit_beside_each_other_and_a_mouse_stays_on_its_mat() {
         let sizes = [vec2(900., 300.), vec2(120., 200.), vec2(700., 560.), PLAIN];
         for count in 1..=12 {
             let ids = (0..count).map(Output::Product).collect();
             let at = crate::studio::ambient::origins(&ids, &BTreeMap::new());
-            let devices = at
+            let spots = at
                 .values()
                 .enumerate()
-                .map(|(i, p)| (pos2(p[0].into(), p[1].into()), sizes[i % 4]))
+                .map(|(i, p)| spot(p[0].into(), p[1].into(), sizes[i % 4], false))
                 .collect::<Vec<_>>();
-            let by = spread(&devices);
-            let rects = devices
-                .iter()
-                .map(|(at, size)| Rect::from_center_size((at.to_vec2() * by).to_pos2(), *size))
-                .collect::<Vec<_>>();
+            let rects = placed(&spots);
             for (i, a) in rects.iter().enumerate() {
                 assert!(rects[..i].iter().all(|b| !a.intersects(*b)), "{count}");
             }
         }
-        let desk = [
-            (pos2(-700., 0.), sizes[0]),
-            (pos2(600., 0.), sizes[2]),
-            (pos2(640., 30.), sizes[1]),
-        ];
-        let by = spread(&desk);
-        let rect =
-            |i: usize| Rect::from_center_size((desk[i].0.to_vec2() * by).to_pos2(), desk[i].1);
-        assert!(rect(1).contains_rect(rect(2)));
-        assert!(!rect(0).intersects(rect(1)));
+        let desk = |saved| {
+            placed(&[
+                spot(-700., 0., sizes[0], true),
+                spot(600., 0., sizes[2], true),
+                spot(640., 30., sizes[1], saved),
+            ])
+        };
+        let rects = desk(true);
+        assert!(rects[1].contains_rect(rects[2]));
+        assert!(!rects[0].intersects(rects[1]));
+        // By default it only came close by accident.
+        let rects = desk(false);
+        assert!(!rects[1].intersects(rects[2]));
+    }
+
+    #[test]
+    fn neighbors_are_kept_apart_on_the_axis_with_more_room() {
+        let wide = vec2(900., 300.);
+        let spots = [spot(0., 0., wide, true), spot(200., 190., wide, true)];
+        let by = spread(&spots);
+        assert!(by.max_elem() < 1.8, "{by:?}");
+        let rects = placed(&spots);
+        assert!(!rects[0].intersects(rects[1]));
+    }
+
+    #[test]
+    fn a_tiny_device_on_a_larger_one_can_be_reached() {
+        let mat = Rect::from_center_size(pos2(200., 200.), vec2(300., 200.));
+        let mouse = Rect::from_center_size(pos2(220., 210.), Vec2::splat(5.));
+        let bodies = [mat, mouse];
+        assert_eq!(in_front(&bodies, pos2(229., 218.)), Some(1));
+        assert_eq!(in_front(&bodies, pos2(234., 218.)), Some(0));
+        assert_eq!(in_front(&bodies, pos2(20., 20.)), None);
+    }
+
+    const KEYS: Output = Output::Product(619);
+    const OTHER: Output = Output::Product(0x226);
+
+    struct Rig {
+        ctx: Context,
+        e: Editor,
+        zones: Zones,
+        maps: Maps,
+        frame: Rect,
+    }
+    impl Rig {
+        fn new(devices: &[Output]) -> Self {
+            let map = |d| StudioMap {
+                id: layout::find(model(d), 1).map(|_| 1).or(Some(0)),
+                frames: Ok(()),
+                ports: None,
+            };
+            Self {
+                ctx: Context::default(),
+                e: Editor::default(),
+                zones: devices
+                    .iter()
+                    .map(|&d| (d, vec![(5, "Backlight")]))
+                    .collect(),
+                maps: devices.iter().map(|&d| (d, map(d))).collect(),
+                frame: Rect::NOTHING,
+            }
+        }
+        fn draw(&mut self, events: Vec<Event>, m: Modifiers) -> FullOutput {
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280., 1000.))),
+                events: [Event::ModifiersChanged(m)]
+                    .into_iter()
+                    .chain(events)
+                    .collect(),
+                ..Default::default()
+            };
+            let (e, zones, maps) = (&mut self.e, &self.zones, &self.maps);
+            let out =
+                crate::ui::offscreen_frame(&self.ctx, input, |ui| e.draw(ui, zones, maps, None));
+            for s in &out.shapes {
+                if let Shape::Rect(r) = &s.shape
+                    && r.fill == Color32::from_gray(11)
+                    && r.rect.width() > 300.
+                {
+                    self.frame = r.rect;
+                }
+            }
+            out
+        }
+        fn settle(&mut self) {
+            self.draw(vec![], Modifiers::NONE);
+            self.draw(vec![], Modifiers::NONE);
+        }
+        /// The W key of this drawing: its number and place on screen.
+        fn w(&self, drawing: Drawing) -> (u16, Pos2) {
+            let c = &self.e.canvas;
+            let items = c.desk_items(&self.e.draft, &self.zones, &self.maps);
+            let zoom = if c.zoom > 0. { c.zoom } else { c.fit };
+            let origin = origin(self.frame, c.pan, extent(&items), zoom);
+            let item = items.iter().find(|i| i.drawing == drawing).unwrap();
+            let shape = item.shape.as_ref().unwrap();
+            let view = item.view(shape, item.body(origin, zoom), zoom);
+            let cells = display_cells(shape.board.layout, view);
+            let (cell, r) = cells.iter().find(|(c, _)| c.key == Some(26)).unwrap();
+            (cell.id, r.center())
+        }
+        fn drag(&mut self, from: Pos2, to: Pos2, m: Modifiers) {
+            for mut event in crate::ui::test_input::drag(from, to, PointerButton::Primary) {
+                if let Event::PointerButton { modifiers, .. } = &mut event {
+                    *modifiers = m;
+                }
+                self.draw(vec![event], m);
+            }
+            self.draw(vec![], Modifiers::NONE);
+        }
+        fn click(&mut self, at: Pos2, m: Modifiers) {
+            self.drag(at, at, m);
+        }
+        fn press(&mut self, name: &str) {
+            let shown = self.draw(vec![], Modifiers::NONE);
+            let at = shown.shapes.iter().find_map(|s| match &s.shape {
+                Shape::Text(t) if t.galley.text() == name => {
+                    Some(t.visual_bounding_rect().center())
+                }
+                _ => None,
+            });
+            let at = at.unwrap_or_else(|| panic!("missing {name}"));
+            self.click(at, Modifiers::NONE);
+        }
+        fn chosen(&self) -> Option<(Output, Set)> {
+            let picks = self.e.canvas.picks.as_ref()?;
+            Some((picks.target, picks.cells.clone()))
+        }
+    }
+
+    #[test]
+    fn a_click_selects_one_light_on_a_turned_device_at_any_zoom() {
+        let (keys, other) = (Drawing::primary(KEYS), Drawing::primary(OTHER));
+        for turn in Orientation::ALL {
+            let mut r = Rig::new(&[KEYS, OTHER]);
+            r.e.draft.rotate(KEYS, turn);
+            r.settle();
+            for zoom in [0., 0.6] {
+                r.e.canvas.zoom = zoom;
+                r.settle();
+                for (target, drawing) in [(KEYS, keys), (OTHER, other)] {
+                    // Bring it into view.
+                    r.e.canvas.pan += r.frame.center() - r.w(drawing).1;
+                    r.settle();
+                    let (id, at) = r.w(drawing);
+                    assert!(r.frame.contains(at), "{turn:?} {zoom}");
+                    r.click(at, Modifiers::NONE);
+                    assert_eq!(r.chosen(), Some((target, [id].into())), "{turn:?} {zoom}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn modifiers_keep_the_selection_on_its_device() {
+        let (keys, other) = (Drawing::primary(KEYS), Drawing::primary(OTHER));
+        let mut r = Rig::new(&[KEYS, OTHER]);
+        r.settle();
+        let (id, at) = r.w(keys);
+        r.click(at, Modifiers::NONE);
+        let first = Some((KEYS, Set::from([id])));
+        assert_eq!(r.chosen(), first);
+        r.click(r.w(other).1, Modifiers::ALT);
+        assert_eq!(r.chosen(), first, "nothing to remove there");
+        // A box over both devices, begun beside them.
+        let (from, to) = (r.frame.min + Vec2::splat(4.), r.frame.max - Vec2::splat(4.));
+        r.drag(from, to, Modifiers::SHIFT);
+        let (target, cells) = r.chosen().unwrap();
+        assert_eq!(target, KEYS);
+        assert!(cells.len() > 60 && cells.contains(&id));
+        r.drag(from, to, Modifiers::ALT);
+        assert_eq!(r.chosen(), None);
+    }
+
+    #[test]
+    fn the_selection_stays_after_only_here() {
+        let mut r = Rig::new(&[KEYS, OTHER]);
+        r.settle();
+        let (id, at) = r.w(Drawing::primary(OTHER));
+        r.click(at, Modifiers::NONE);
+        r.press("Only here");
+        r.settle();
+        let layer = &r.e.draft.layers[0];
+        assert_eq!(layer.target, Some(OTHER));
+        assert_eq!(layer.pixels.as_ref().unwrap().cells, Set::from([id]));
+        assert_eq!(r.chosen(), Some((OTHER, [id].into())));
+    }
+
+    #[test]
+    fn overlapping_devices_are_selected_from_the_front() {
+        let mouse = Output::Product(0xaa);
+        let mut r = Rig::new(&[KEYS, mouse]);
+        r.e.draft.positions = [(KEYS, [0, 0]), (mouse, [60, 10])].into();
+        r.settle();
+        let middle = {
+            let c = &r.e.canvas;
+            let items = c.desk_items(&r.e.draft, &r.zones, &r.maps);
+            let origin = origin(r.frame, c.pan, extent(&items), c.fit);
+            let body = |t| {
+                let item = items.iter().find(|i| i.drawing.target == t).unwrap();
+                item.body(origin, c.fit)
+            };
+            assert!(body(KEYS).intersects(body(mouse)));
+            body(mouse).center()
+        };
+        r.click(middle, Modifiers::NONE);
+        assert_eq!(r.chosen().unwrap().0, mouse);
+    }
+
+    #[test]
+    fn two_drawings_of_one_model_are_selected_apart() {
+        let mut r = Rig::new(&[KEYS, OTHER]);
+        let mut second = Layer::new(Kind::Static, r.e.draft.length);
+        second.target = Some(KEYS);
+        second.instance = Some(crate::studio::Instance {
+            number: 2,
+            ..Default::default()
+        });
+        r.e.draft.layers.push(second.clone());
+        r.settle();
+        let copy = Drawing::of(&second).unwrap();
+        for (drawing, instance) in [(Drawing::primary(KEYS), None), (copy, second.instance)] {
+            let (id, at) = r.w(drawing);
+            r.click(at, Modifiers::NONE);
+            let picks = r.e.canvas.picks.as_ref().unwrap();
+            assert_eq!((picks.target, picks.cells.clone()), (KEYS, [id].into()));
+            assert_eq!(picks.cover.instance, instance);
+        }
+    }
+
+    #[test]
+    fn a_controller_with_its_own_ports_keeps_single_lights_with_a_saved_selection() {
+        let mut r = Rig::new(&[KEYS, OTHER]);
+        let map = layout::find(619, 1).unwrap();
+        let ports = Layout {
+            cells: map
+                .cells
+                .iter()
+                .map(|c| Cell {
+                    leds: c.leds.clone(),
+                    ..*c
+                })
+                .collect(),
+            ..*map
+        };
+        r.maps.get_mut(&KEYS).unwrap().ports = Some(ports);
+        let mut l = Layer::new(Kind::Static, r.e.draft.length);
+        l.target = Some(KEYS);
+        l.pixels = Some(Selection {
+            layout: 1,
+            cells: map.all(),
+        });
+        r.e.draft.layers.push(l);
+        r.settle();
+        let (id, at) = r.w(Drawing::primary(KEYS));
+        r.click(at, Modifiers::NONE);
+        assert_eq!(r.chosen(), Some((KEYS, [id].into())));
+        let items = r.e.canvas.desk_items(&r.e.draft, &r.zones, &r.maps);
+        let item = items.iter().find(|i| i.drawing.target == KEYS).unwrap();
+        let own = r.maps[&KEYS].ports.as_ref().unwrap();
+        assert!(std::ptr::eq(item.lights().unwrap().layout, own));
+    }
+
+    #[test]
+    fn a_keyboard_with_an_unknown_layout_is_selected_as_a_whole() {
+        let mut r = Rig::new(&[KEYS, OTHER]);
+        let map = r.maps.get_mut(&KEYS).unwrap();
+        map.id = None;
+        map.frames = Err(FrameIssue::UnknownLayout);
+        r.settle();
+        let name = output_name(KEYS);
+        r.press(name);
+        assert_eq!(r.chosen(), Some((KEYS, Set::new())));
+        let (_, at) = r.w(Drawing::primary(OTHER));
+        r.click(at, Modifiers::ALT);
+        assert_eq!(r.chosen(), Some((KEYS, Set::new())));
+        r.press("Only here");
+        let layer = &r.e.draft.layers[0];
+        assert_eq!(layer.target, Some(KEYS));
+        assert!(layer.pixels.is_none() && layer.mask.is_empty());
+        assert!(!layer.selection_cleared());
     }
 }
