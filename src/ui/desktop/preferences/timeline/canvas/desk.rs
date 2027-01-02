@@ -451,7 +451,8 @@ impl Canvas {
                 }
                 continue;
             };
-            paint::body(&p, &shape.art, view, shape.bounds);
+            // The frame around each device already marks its area.
+            paint::body(&p, &shape.art, view, None);
             let lights = paint::Lights::new(shape.board.layout);
             let board = &shape.board;
             let picks = self.picks.as_ref().filter(|p| item.holds(p));
@@ -951,5 +952,38 @@ mod tests {
         assert_eq!(saved[&KEYS], origins[&KEYS]);
         assert!(r.e.draft.extents.is_empty());
         assert!(r.e.draft.layers == before.layers);
+    }
+
+    #[test]
+    fn all_devices_have_dark_keys_and_show_the_one_under_the_pointer() {
+        let mat = Output::Product(0xc00);
+        let mut r = Rig::new(&[KEYS, mat]);
+        r.settle();
+        let fills = |r: &Rig, f: &FullOutput, gray: u8| {
+            let count = f.shapes.iter().filter(|s| match &s.shape {
+                Shape::Rect(shape) => {
+                    shape.fill == Color32::from_gray(gray) && r.frame.intersects(shape.rect)
+                }
+                _ => false,
+            });
+            count.count()
+        };
+        // This mat has no outline to fill.
+        let middle = {
+            let c = &r.e.canvas;
+            let items = c.desk_items(&r.e.draft, &r.zones, &r.maps);
+            let origin = origin(r.frame, c.pan, extent(&items), c.fit);
+            let item = items.iter().find(|i| i.drawing.target == mat).unwrap();
+            item.body(origin, c.fit).center()
+        };
+        r.draw(vec![Event::PointerMoved(middle)], Modifiers::NONE);
+        let shown = r.draw(vec![], Modifiers::NONE);
+        assert_eq!(fills(&r, &shown, 34), 1);
+        assert_eq!(fills(&r, &shown, 20), 0, "nothing hides it");
+        r.e.canvas.zoom = 1.;
+        r.settle();
+        r.e.canvas.pan += r.frame.center() - r.w(Drawing::primary(KEYS)).1;
+        let shown = r.draw(vec![], Modifiers::NONE);
+        assert!(fills(&r, &shown, 15) > 20);
     }
 }

@@ -20,6 +20,12 @@ struct Area {
     bounds: Rect,
 }
 impl Area {
+    fn size(&self) -> f32 {
+        let strips = self.strips.iter();
+        strips
+            .map(|[a, b, c, d]| ((b.x - a.x) + (c.x - d.x)) * 0.5 * (d.y - a.y))
+            .sum()
+    }
     fn fill(&self, p: &Painter, v: View, color: Color32) {
         let mut mesh = Mesh::default();
         for strip in &self.strips {
@@ -115,6 +121,18 @@ impl Area {
     }
 }
 
+/// The height these parts cover together.
+fn spanned(parts: &[Area]) -> f32 {
+    let mut ranges: Vec<_> = parts.iter().map(|a| a.bounds.y_range()).collect();
+    ranges.sort_by(|a, b| a.min.total_cmp(&b.min));
+    let (mut sum, mut end) = (0., f32::NEG_INFINITY);
+    for r in ranges {
+        sum += (r.max - r.min.max(end)).max(0.);
+        end = end.max(r.max);
+    }
+    sum
+}
+
 impl Art {
     fn parse(data: &str) -> Self {
         let mut a = Self::default();
@@ -154,7 +172,7 @@ impl Art {
         }
         // Closed paths that span the device make up its silhouette. The others
         // are seams, buttons and logos.
-        a.body = a
+        let body: Vec<_> = a
             .shell
             .iter()
             .filter(|path| {
@@ -164,6 +182,12 @@ impl Art {
             })
             .map(|path| Area::new(vec![path.clone()], true))
             .collect();
+        // A keyboard and its wrist rest are two parts. Other outlines close
+        // only around one part, and filling just that looks wrong.
+        let filled: f32 = body.iter().map(Area::size).sum();
+        if spanned(&body) > bounds.height() * 0.8 && filled > bounds.area() * 0.4 {
+            a.body = body;
+        }
         a
     }
     // One shell can serve ANSI, ISO and JIS boards with different Enter
@@ -302,6 +326,10 @@ impl Drawing<'_> {
     pub fn bounds(&self) -> Option<Rect> {
         self.base.bounds
     }
+    /// This light has its own contour instead of a plain rectangle.
+    pub fn shaped(&self, id: u16) -> bool {
+        self.base.light.contains_key(&id)
+    }
     /// Fill the silhouette. False when the outline doesn't enclose the device.
     pub fn fill(&self, p: &Painter, v: View, color: Color32) -> bool {
         for area in &self.base.body {
@@ -435,6 +463,39 @@ mod tests {
             let (_, map) = layout::design::variants(model).next().unwrap();
             assert_eq!(!get(map.outline).body.is_empty(), filled, "{model:04X}");
         }
+    }
+    #[test]
+    fn a_filled_body_covers_nearly_the_whole_device() {
+        // Their outline closes only around a part.
+        for model in [
+            0x78, 0x91, 0x7a, 0x65, 0x0f1d, 0x0f6a, 0x0f12, 0x0f28, 0x0f35,
+        ] {
+            let (_, map) = layout::design::variants(model).next().unwrap();
+            assert!(get(map.outline).body.is_empty(), "{model:04X}");
+        }
+        let mut filled = 0;
+        for model in layout::design::models() {
+            for (_, map) in layout::design::variants(model) {
+                let art = get(map.outline);
+                let Some(bounds) = art.bounds.filter(|_| !art.body.is_empty()) else {
+                    continue;
+                };
+                filled += 1;
+                // At most heights some of the width is filled.
+                let covered = (0..50).filter(|i| {
+                    let y = bounds.top() + bounds.height() * (*i as f32 + 0.5) / 50.;
+                    art.body.iter().any(|part| {
+                        let inside = |s: &&[Pos2; 4]| s[0].y <= y && y < s[2].y;
+                        let width = |s: &[Pos2; 4]| (s[1].x - s[0].x).max(s[2].x - s[3].x);
+                        let strips = part.strips.iter().filter(inside);
+                        strips.map(width).sum::<f32>() > bounds.width() * 0.3
+                    })
+                });
+                let covered = covered.count();
+                assert!(covered >= 34, "{model:04X}: {covered} of 50");
+            }
+        }
+        assert!(filled > 200, "{filled}");
     }
     #[test]
     fn regional_enter_keys_leave_the_lower_left_corner_to_their_neighbor() {

@@ -1355,7 +1355,7 @@ impl Canvas {
         let dragging = primary && response.dragged();
         let k = base * self.navigate(ui, &response, size * base, panning);
         let view = art::View::centered(frame.center() + self.pan, bounds, k, turn);
-        paint::body(&p, &art, view, bounds);
+        paint::body(&p, &art, view, Some(bounds));
         let rects = display_cells(b.layout, view);
         let hit_at = |pt: Pos2| hit_cell(&rects, &art, pt, view);
         let pointer = edit_position(&response);
