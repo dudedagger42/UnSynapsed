@@ -32,7 +32,7 @@ const SHORTCUTS: [&str; 10] = [
     "Fit — Ctrl+Shift+F · Actual size — Ctrl+F",
     "Pan — Space + drag · Zoom — Ctrl + wheel",
     "Select lights — drag or Ctrl-click · Shift-drag adds · Alt-drag removes",
-    "Move device — drag its body · Arrow keys nudge it in Arrange",
+    "Move device — Arrange M, then drag it or use the arrow keys",
 ];
 // These shortcuts are handled by egui's COMMAND modifier. Keep the
 // physical Ctrl legends on the keyboard drawings unchanged.
@@ -1824,9 +1824,8 @@ impl Editor {
         }
         let centering = c.center;
         let select = c.tool == Tool::Select;
-        // With Select, the body of a device moves it and its lights don't.
-        let bare = ui.input(|i| !i.modifiers.any());
-        let grabs = !space && !centering && ui.is_enabled() && (arranging || select && bare);
+        // Only Arrange moves devices.
+        let grabs = arranging && !space && !centering && ui.is_enabled();
         let mut lift = None;
         let mut outline = None;
         {
@@ -1836,24 +1835,20 @@ impl Editor {
                 origin,
                 zoom,
             };
-            let under = |at: Pos2| {
-                scene
-                    .under(at, REACH)
-                    .filter(|_| arranging || scene.light(at).is_none())
-            };
+            let under = |at: Pos2| scene.under(at, REACH);
             if response.secondary_clicked() {
                 let at = response.interact_pointer_pos();
-                let i = at.and_then(|at| scene.under(at, REACH));
+                let i = at.and_then(under);
                 c.menu_at = i.map(|i| boards[i].target);
             }
             if grabs && c.drawing.is_none() {
                 outline = response.hover_pos().and_then(under);
-                if arranging && response.clicked_by(PointerButton::Primary) {
+                if response.clicked_by(PointerButton::Primary) {
                     c.focus = outline.map(|i| boards[i].target);
                 }
                 if response.drag_started_by(PointerButton::Primary) {
                     lift = press.and_then(under);
-                    c.sweep = arranging && lift.is_none();
+                    c.sweep = lift.is_none();
                     if c.sweep {
                         c.pan += response.drag_delta();
                     }
@@ -2184,7 +2179,7 @@ impl Editor {
             let ink = if carried == Some(b.target) || arranging && c.focus == Some(b.target) {
                 accent()
             } else if outline == Some(i) && carried.is_none() {
-                Color32::from_white_alpha(if arranging { 170 } else { 60 })
+                Color32::from_white_alpha(170)
             } else {
                 continue;
             };
@@ -2270,7 +2265,9 @@ impl Editor {
                 1 + cell.id / 256,
                 1 + cell.id % 256
             ));
-        } else if let Some(i) = outline.filter(|_| carried.is_none()) {
+        } else if carried.is_none()
+            && let Some(i) = response.hover_pos().and_then(|at| scene.under(at, 0.))
+        {
             response.on_hover_text(output_name(boards[i].target));
         }
         dropped

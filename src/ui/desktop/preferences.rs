@@ -4510,7 +4510,16 @@ mod tests {
                         },
                     );
                 }
-                for label in [tr("Apply"), tr("Auto apply"), tr("Undo"), tr("Save")] {
+                for label in [
+                    tr("Apply"),
+                    tr("Auto apply"),
+                    tr("Undo"),
+                    tr("Save"),
+                    tr("Select"),
+                    tr("Paint"),
+                    tr("Fill"),
+                    tr("Arrange"),
+                ] {
                     if !frame.shapes.iter().any(|s| {
                         matches!(&s.shape, Shape::Text(t)
                         if t.galley.text() == label && !t.galley.elided
