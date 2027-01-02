@@ -1,1 +1,1 @@
-[{"name": "fans", "release": "", "run": "53220883101", "steps": [{"name": "devices", "x": 696, "y": 102}, {"name": "s1", "x": 640, "y": 300, "type": "02E0"}]}]
+[{"name": "fans", "release": "", "run": "53220883101", "steps": [{"name": "devices", "x": 696, "y": 102}, {"name": "search", "x": 240, "y": 372, "type": "02E0"}, {"name": "row", "x": 300, "y": 480}, {"name": "p1", "x": 740, "y": 260}, {"name": "p2", "x": 740, "y": 300}]}]
