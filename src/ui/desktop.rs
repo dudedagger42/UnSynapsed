@@ -642,7 +642,11 @@ impl App {
         refresh.widget_info(|| WidgetInfo::labeled(WidgetType::Button, refresh.enabled(), label));
         if refresh
             .on_hover_ui(|ui| {
-                ui.label(format!("{label} · F5"));
+                if self.refresh_shortcut_enabled() {
+                    ui.label(format!("{label} · F5"));
+                } else {
+                    ui.label(label);
+                }
                 if self.page == Screen::Dashboard && self.devices.current.is_none() {
                     ui.weak(format!(
                         "{} > {}",

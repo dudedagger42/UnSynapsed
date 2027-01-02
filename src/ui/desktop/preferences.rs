@@ -1072,13 +1072,19 @@ impl App {
             || self.desk.assignment
     }
 
-    /// F5 works like the Refresh button. A text field, menu, dialog or key
-    /// capture keeps the key, and so does a recording shortcut on F5.
-    pub(super) fn refresh_key(&self, ui: &Ui) -> bool {
+    pub(super) fn refresh_shortcut_enabled(&self) -> bool {
         const F5: crate::hotkeys::Chord = crate::hotkeys::Chord { usage: 62, mods: 0 };
-        let records = self.page == Screen::Macro && self.editor.record.shortcut == Some(F5);
-        ui.is_enabled()
-            && !records
+        self.desk.prefs.data.shortcuts
+            && !(self.page == Screen::Macro && self.editor.record.shortcut == Some(F5))
+    }
+
+    /// Refresh can replace the values being dragged. Let the control process
+    /// the entire gesture, including a release in the same frame as F5.
+    pub(super) fn refresh_key(&self, ui: &Ui) -> bool {
+        self.refresh_shortcut_enabled()
+            && ui.is_enabled()
+            && ui.ctx().dragged_id().is_none()
+            && ui.ctx().drag_stopped_id().is_none()
             && !self.modal_input_blocked()
             && self.desk.guide.is_none()
             && !self.page_input_busy(ui.ctx())
@@ -1099,7 +1105,11 @@ impl App {
                         }
                     )
                 });
-                pressed && !edit_cancelled(i) && i.consume_key(Modifiers::NONE, Key::F5)
+                pressed
+                    && !i.pointer.any_down()
+                    && !i.pointer.any_released()
+                    && !edit_cancelled(i)
+                    && i.consume_key(Modifiers::NONE, Key::F5)
             })
     }
 
@@ -5144,6 +5154,53 @@ mod tests {
             assert_eq!(app.page, Screen::Dashboard);
             assert_eq!(typed, 1200);
         }
+    }
+
+    #[test]
+    fn refresh_respects_disabled_navigation_and_waits_for_drag_release() {
+        let ctx = Context::default();
+        let mut app = App::workspace(&ctx);
+        let f5 = |pressed| Event::Key {
+            key: Key::F5,
+            physical_key: Some(Key::F5),
+            pressed,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        let click = |pressed, pos| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        let tick = |app: &App, events| {
+            let mut refresh = false;
+            let input = RawInput {
+                events,
+                ..Default::default()
+            };
+            crate::ui::offscreen_frame(&ctx, input, |ui| {
+                ui.allocate_exact_size(vec2(500., 500.), Sense::click_and_drag());
+                refresh |= app.refresh_key(ui);
+            });
+            refresh
+        };
+        let from = pos2(140., 100.);
+        let to = pos2(210., 100.);
+        app.desk.prefs.data.shortcuts = false;
+        assert!(!tick(&app, vec![f5(true)]));
+        app.desk.prefs.data.shortcuts = true;
+        tick(
+            &app,
+            vec![f5(false), Event::PointerMoved(from), click(true, from)],
+        );
+        tick(&app, vec![Event::PointerMoved(to)]);
+        assert!(ctx.dragged_id().is_some());
+        assert!(!tick(&app, vec![f5(true)]));
+        tick(&app, vec![f5(false)]);
+        assert!(!tick(&app, vec![click(false, to), f5(true)]));
+        tick(&app, vec![f5(false)]);
+        assert!(tick(&app, vec![f5(true)]));
     }
 
     #[test]
