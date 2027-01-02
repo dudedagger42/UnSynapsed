@@ -76,14 +76,22 @@ fn known(pid: u16) -> Result<Format> {
 
 /// Send one frame. The last report shows it, so a failed row shows nothing.
 /// It only counts once the device is known to be done with it.
-fn send(l: &mut Link, load: &mut load::Load, image: &[u8], moving: bool) -> Result<()> {
+fn send(
+    l: &mut Link,
+    load: &mut load::Load,
+    image: &[u8],
+    moving: bool,
+    unread: bool,
+) -> Result<()> {
     let f = known(l.pid)?;
     let width = usize::from(f.cols) * 3;
     ensure!(
         image.len() == usize::from(f.rows) * width,
         "Check the lighting layout and live frame support"
     );
-    let (pace, last) = if moving {
+    let (pace, last) = if unread {
+        (Pace::Sent, Pace::Sent)
+    } else if moving {
         (Pace::Row, Pace::Commit)
     } else {
         (Pace::Still, Pace::Still)
@@ -117,7 +125,7 @@ fn send(l: &mut Link, load: &mut load::Load, image: &[u8], moving: bool) -> Resu
     } else {
         commit()?
     };
-    if !shown {
+    if !shown && !unread {
         // Any answer to a later question shows that it is done.
         load.time(|| crate::link::tries(1, || brightness(l, &f)))
             .map_err(|e| Undelivered(format!("{e:#}")))?;
@@ -228,6 +236,8 @@ pub(super) struct Stream {
     pub(super) sent: Instant,
     /// Failed frames in a row. `None` until the first frame was taken.
     failed: Option<u8>,
+    /// The last picture whose replies were read.
+    confirmed: Option<Instant>,
     pub(super) load: load::Load,
 }
 impl Stream {
@@ -240,6 +250,7 @@ impl Stream {
             last: None,
             sent: Instant::now(),
             failed: None,
+            confirmed: None,
             load: Default::default(),
         })
     }
@@ -262,11 +273,15 @@ impl Stream {
         }
         // Only a picture that keeps changing needs the fast pace.
         let moving = self.last.as_ref().is_some_and(|last| *last != image);
-        let sent = send(l, &mut self.load, &image, moving);
+        let unread = moving && bus::unread(self.failed, self.confirmed, &self.load);
+        let sent = send(l, &mut self.load, &image, moving, unread);
         self.load.finish(l)?;
         match sent {
             Ok(()) => {
                 self.failed = Some(0);
+                if !unread {
+                    self.confirmed = Some(Instant::now());
+                }
                 self.last = Some(image);
                 self.sent = Instant::now();
                 Ok(())

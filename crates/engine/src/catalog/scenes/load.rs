@@ -30,7 +30,10 @@ pub(super) fn keyboard(pid: u16) -> bool {
 }
 /// The shortest pause after a smooth frame.
 pub(super) fn quiet(pid: u16, took: Duration) -> Duration {
-    if keyboard(pid) {
+    // Slow reports say nothing about the keyboard then.
+    if keyboard(pid) && bus::slow() {
+        KEYBOARD_REST
+    } else if keyboard(pid) {
         (took / 3).clamp(KEYBOARD_REST, Duration::from_millis(80))
     } else {
         Duration::from_millis(5)

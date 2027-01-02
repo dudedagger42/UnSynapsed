@@ -2,6 +2,7 @@
 //! transfer takes about 8 ms, and a device that sends one after another keeps
 //! all others waiting for seconds. Pictures then take turns, and each one is
 //! sent with as few transfers as possible.
+use super::load;
 use std::{
     collections::VecDeque,
     sync::{
@@ -43,9 +44,29 @@ static PULSE: Pulse = Pulse::new();
 pub(crate) fn sent(took: Duration) {
     PULSE.sent(took);
 }
-/// Tests run side by side, so one with a slow device must not change the others.
+#[cfg(not(test))]
 pub(crate) fn slow() -> bool {
-    !cfg!(test) && PULSE.slow()
+    PULSE.slow()
+}
+/// Tests run side by side, so one with a slow device must not change the others.
+#[cfg(test)]
+pub(crate) fn slow() -> bool {
+    SLOW_HERE.get()
+}
+#[cfg(test)]
+thread_local! {
+    pub(super) static SLOW_HERE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Reading a reply takes as long as sending a report. On a slow connection a
+/// device that keeps up confirms one picture per second, and every one again
+/// as soon as something is lost or late.
+const CONFIRM: Duration = Duration::from_secs(1);
+pub(super) fn unread(failed: Option<u8>, confirmed: Option<Instant>, load: &load::Load) -> bool {
+    slow()
+        && failed == Some(0)
+        && load.rest().is_zero()
+        && confirmed.is_some_and(|t| t.elapsed() < CONFIRM)
 }
 
 /// Who waits for the connection, in order. The first one has it.

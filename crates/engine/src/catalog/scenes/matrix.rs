@@ -410,6 +410,8 @@ fn show_report(l: &Link, tx: u8) -> Option<(u8, u8)> {
 pub(super) const ZONE_CHECK: Duration = Duration::from_millis(250);
 /// The same on a slow connection.
 const SLOW_ZONE_CHECK: Duration = Duration::from_secs(1);
+/// More changed rows than this take two pictures on a slow connection.
+const HALVED: usize = 4;
 /// A lost reply, unless it says that something else changed.
 fn unread(e: anyhow::Error) -> anyhow::Error {
     if crate::live_effects::displaced(&e) {
@@ -439,6 +441,10 @@ pub(super) struct Stream {
     looked: Option<Instant>,
     /// Frames that failed in a row. `None` until the first one was shown.
     failed: Option<u8>,
+    /// The last picture whose replies were read.
+    confirmed: Option<Instant>,
+    /// Send the even rows of the next large picture, or the odd ones.
+    even: bool,
     /// Profile checks without a reply in a row.
     unchecked: u8,
     pub(super) load: load::Load,
@@ -525,6 +531,8 @@ impl Stream {
             turn: 0,
             looked: None,
             failed: None,
+            confirmed: None,
+            even: false,
             unchecked: 0,
             load: Default::default(),
             #[cfg(windows)]
@@ -829,18 +837,24 @@ impl Stream {
         l: &mut Link,
         key: &Profile,
         zones: &mut BTreeMap<u8, Zone>,
-        image: Vec<u8>,
+        mut image: Vec<u8>,
         level: Option<Levels>,
         full: bool,
     ) -> Result<()> {
         self.stop_fast();
         let staged = legacy_matrix::staged(l.pid).map(|_| image.as_slice());
-        let every = if self.smooth(l) {
-            SMOOTH_FULL_CHECK
-        } else {
-            FULL_CHECK
+        let every = match self.smooth(l) {
+            true if bus::slow() => SLOW_FULL_CHECK,
+            true => SMOOTH_FULL_CHECK,
+            false => FULL_CHECK,
         };
-        let refresh = full || self.refresh.is_none_or(|t| t.elapsed() >= every);
+        // On a slow connection the profile and the zones together would stop
+        // the motion for too long, so the zones follow with the next picture.
+        let later = full && self.smooth(l) && bus::slow() && self.failed.is_some();
+        if later {
+            self.refresh = None;
+        }
+        let refresh = !later && (full || self.refresh.is_none_or(|t| t.elapsed() >= every));
         if refresh {
             self.verify_layout(l, zones)?;
         }
@@ -915,7 +929,7 @@ impl Stream {
             return Ok(());
         }
         let resend = if latch.is_some() { entering } else { refresh };
-        let sent = self.send(l, key, zones, &image, resend);
+        let sent = self.send(l, key, zones, &mut image, resend);
         let load = self.load.finish(l);
         if sent.as_ref().err().is_none_or(|e| e.is::<Undelivered>()) {
             load?;
@@ -947,14 +961,15 @@ impl Stream {
         }
         Ok(())
     }
-    /// Send the rows that differ from what the device shows, and show them.
+    /// Send the rows that differ from what the device shows, and show them. A
+    /// row that has to wait for the next picture keeps its old colors in `image`.
     /// Returns whether there were any.
     fn send(
         &mut self,
         l: &mut Link,
         key: &Profile,
         zones: &BTreeMap<u8, Zone>,
-        image: &[u8],
+        image: &mut [u8],
         resend: bool,
     ) -> Result<bool> {
         let latch = show_report(l, self.tx);
@@ -970,12 +985,24 @@ impl Stream {
             };
             (i, row)
         });
-        let rows: Vec<_> = rows
+        let mut rows: Vec<_> = rows
             .filter(|&(i, row)| {
                 let start = i * stride;
                 !row.is_empty() && (resend || last.get(start..start + row.len()) != Some(row))
             })
             .collect();
+        // Half the rows at a time move twice as often as complete pictures.
+        let mut wait = Vec::new();
+        if latch.is_some() && bus::slow() && !resend && !last.is_empty() && rows.len() > HALVED {
+            let odd = usize::from(!self.even);
+            self.even = !self.even;
+            (rows, wait) = rows.into_iter().partition(|r| r.0 % 2 == odd);
+            if rows.is_empty() {
+                std::mem::swap(&mut rows, &mut wait);
+            }
+        }
+        let wait: Vec<_> = wait.into_iter().map(|r| r.0).collect();
+        let silent = latch.is_some() && bus::unread(self.failed, self.confirmed, &self.load);
         let final_row = rows.last().map(|r| r.0);
         for (i, row) in rows {
             // Smooth models have a regular check of their own between pictures.
@@ -988,7 +1015,7 @@ impl Stream {
                 // On a slow connection every reply costs as much time as a row.
                 // The last one is still read: it carries its row number, so
                 // that no older reply can confirm this picture.
-                let pace = if bus::slow() && Some(i) != final_row {
+                let pace = if silent || bus::slow() && Some(i) != final_row {
                     Pace::Sent
                 } else {
                     Pace::Row
@@ -1018,12 +1045,21 @@ impl Stream {
             if self.looked.is_none_or(|t| t.elapsed() >= every) {
                 self.look(l, zones)?;
             }
-            let commit = || l.lighting_report(tx, (15, 2), length, &[0, 0, 8], Pace::Commit);
+            let pace = if silent { Pace::Sent } else { Pace::Commit };
+            let commit = || l.lighting_report(tx, (15, 2), length, &[0, 0, 8], pace);
             // Without a confirmation, an answer to a later question shows that
             // the device is done with this picture. Never start another before.
-            if !self.load.time(commit)? {
-                self.look(l, zones)?;
+            let shown = self.load.time(commit)?;
+            if !silent {
+                if !shown {
+                    self.look(l, zones)?;
+                }
+                self.confirmed = Some(Instant::now());
             }
+        }
+        for i in wait {
+            let row = i * stride..(i + 1) * stride;
+            image[row.clone()].copy_from_slice(&last[row]);
         }
         Ok(changed)
     }
@@ -1127,6 +1163,50 @@ mod tests {
             assert!(player.frame().is_err());
             assert_eq!(state.borrow().writes.len(), before);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn a_slow_connection_gets_half_pictures_without_replies_and_short_checks() -> Result<()> {
+        bus::SLOW_HERE.set(true);
+        let (mut player, state) = super::super::mode_tests::keyboard_player(0x0226, 12, 23, 0x62)?;
+        player.frame()?;
+        let later = Instant::now() + Duration::from_secs(3600);
+        let quiet = |player: &mut Player| {
+            player.verified = later;
+            player.checked = Some(later);
+            let stream = player.stream.as_mut().unwrap();
+            stream.refresh = Some(later);
+            stream.looked = Some(later);
+            stream.confirmed = Some(later);
+        };
+        quiet(&mut player);
+        let image = player.stream.as_ref().unwrap().last.clone();
+        player.stream.as_mut().unwrap().last.fill(9);
+        state.borrow_mut().reads.clear();
+        state.borrow_mut().writes.clear();
+        player.frame()?;
+        assert!(player.stream.as_ref().unwrap().last != image);
+        player.frame()?;
+        assert!(player.stream.as_ref().unwrap().last == image);
+        player.frame()?;
+        {
+            let state = state.borrow();
+            let rows = |odd| {
+                let rows = state.writes.iter().filter(|w| w[1] == 3);
+                rows.filter(|w| w[4] % 2 == u8::from(odd)).count()
+            };
+            assert_eq!((rows(true), rows(false)), (4, 5));
+            // Each half is shown, and nothing else is sent or read.
+            assert_eq!(state.writes.len(), 9 + 2);
+            assert!(state.reads.is_empty());
+        }
+        // The long check takes two pictures and still finds somebody else.
+        state.borrow_mut().custom_echo = Some(vec![0, 5, 1, 0, 0, 1, 10, 11, 12]);
+        player.verified = Instant::now() - SLOW_FULL_CHECK - Duration::from_secs(1);
+        player.frame()?;
+        assert!(crate::live_effects::displaced(&player.frame().unwrap_err()));
+        bus::SLOW_HERE.set(false);
         Ok(())
     }
 

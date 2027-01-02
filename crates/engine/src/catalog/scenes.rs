@@ -1165,6 +1165,8 @@ const FULL_CHECK: Duration = Duration::from_secs(1);
 /// These models also look at a zone every [`matrix::ZONE_CHECK`], so another
 /// controller is still noticed in between.
 const SMOOTH_FULL_CHECK: Duration = Duration::from_secs(10);
+/// The same on a slow connection, where it takes several times as long.
+const SLOW_FULL_CHECK: Duration = Duration::from_secs(30);
 
 fn argb_quick_interval(pid: u16, shared_stream: bool, program: &Program) -> Duration {
     if pid == strips::USB
@@ -1575,7 +1577,9 @@ impl Player {
         smooth.or(self.unread.as_ref().map(|s| &s.load))
     }
     fn full_check(&self) -> Duration {
-        if self.smooth() {
+        if self.smooth() && bus::slow() {
+            SLOW_FULL_CHECK
+        } else if self.smooth() {
             SMOOTH_FULL_CHECK
         } else {
             FULL_CHECK

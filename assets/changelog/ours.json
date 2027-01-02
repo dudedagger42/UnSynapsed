@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "version": "0.7.105",
+  "version": "0.7.106",
   "published_at": "2027-01-02",
   "contributors": [
     "remesis",
@@ -13,7 +13,7 @@
       "icon": "sparkles",
       "changes": [
         {
-          "text": "Several devices on one slow USB connection no longer hold each other up. They take turns, and a keyboard gets each picture with about half the messages.",
+          "text": "Several devices on one slow USB connection no longer hold each other up. They take turns and get each picture with far fewer messages, so the motion is smoother.",
           "type": "bug-fix"
         }
       ]
