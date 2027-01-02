@@ -136,7 +136,7 @@ fn handles(rect: Rect, canvas: Rect) -> (Rect, Rect) {
 
 // Give narrow devices the same room for a name as a keyboard. Keep all
 // labels inside the canvas and off the lighting map and resize handles.
-fn label_rect(canvas: Rect, device: Rect, size: Vec2, taken: &[Rect]) -> Option<Rect> {
+pub(super) fn label_rect(canvas: Rect, device: Rect, size: Vec2, taken: &[Rect]) -> Option<Rect> {
     let room = canvas.shrink(3.);
     let size = size + Vec2::splat(2.);
     if size.x > room.width() || size.y > room.height() {

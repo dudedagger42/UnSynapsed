@@ -10,6 +10,7 @@ pub(super) type Maps = BTreeMap<Output, StudioMap>;
 type Set = BTreeSet<u16>;
 
 mod arrange;
+pub(super) mod desk;
 #[cfg(test)]
 mod tests;
 /// Canvas shortcut rows, listed on hover over the toolbar's shortcuts icon.
@@ -179,6 +180,10 @@ pub(super) struct Canvas {
     // loading another scene clears it without editing the saved layers.
     pub(super) preview_phases: Option<std::hash::RandomState>,
     hover_key: Option<(Output, u16)>,
+    /// Selecting lights among all devices.
+    sweep: Option<desk::Sweep>,
+    /// The last device clicked there.
+    tapped: Option<arrange::Drawing>,
     tool: Tool,
     pub(super) current: Option<Output>,
     search: String,
@@ -481,6 +486,7 @@ impl Canvas {
         self.fit = 0.;
         self.pan = Vec2::ZERO;
         self.drawing = None;
+        self.sweep = None;
     }
 
     pub(super) fn focus_target(&mut self, target: Output) {
@@ -493,6 +499,7 @@ impl Canvas {
     fn show_all(&mut self) {
         self.single_preview = false;
         self.picks = None;
+        self.reset_view();
     }
 
     pub(super) fn choose(&mut self, ui: &mut Ui, l: &mut Layer, zones: &Zones) -> Option<Output> {
@@ -618,7 +625,7 @@ impl Canvas {
         target
     }
 
-    fn overview_visible(&self, all_devices: bool) -> bool {
+    pub(super) fn overview_visible(&self, all_devices: bool) -> bool {
         all_devices && self.tool == Tool::Select && !self.single_preview
     }
 
@@ -667,7 +674,7 @@ impl Canvas {
         {
             self.show_all();
         }
-        if self.tool != Tool::Move && !self.overview_visible(all_devices) {
+        if self.tool != Tool::Move {
             let zoom = if self.zoom > 0. {
                 self.zoom
             } else {
@@ -718,6 +725,15 @@ pub(super) struct Board<'a> {
     pub(super) zones: Vec<(u8, &'static str)>,
 }
 impl Board<'_> {
+    /// Its lights or zones can be chosen in the drawing.
+    fn editable(&self) -> bool {
+        self.pixels
+            || self.zones.len() == 1
+            || self
+                .layout
+                .visible()
+                .any(|cell| self.zones.iter().any(|z| z.0 == cell.region))
+    }
     fn initial(&self, l: &Layer) -> Set {
         if self.pixels {
             l.pixels.as_ref().map_or_else(Set::new, |p| p.cells.clone())
@@ -1027,6 +1043,14 @@ fn snapshot<'a>(
         items,
     })
 }
+/// The zones of a device, or of one that isn't connected.
+fn device_zones(target: Output, zones: &Zones) -> Vec<(u8, &'static str)> {
+    zones
+        .get(&target)
+        .cloned()
+        .or_else(|| offline_zones(target))
+        .unwrap_or_default()
+}
 fn whole_device(target: Option<Output>) -> Layer {
     let mut l = Layer::new(Kind::Static, 1);
     l.target = target;
@@ -1105,13 +1129,6 @@ fn marquee_hits(
     hits
 }
 
-// Default positions span a normalized 2000-point field. Leave enough room
-// for both its edge insets and a gap between adjacent default cards.
-fn overview_half_extent(extent: f32, count: usize, cap: f32) -> f32 {
-    let n = count.max(1) as f32;
-    ((extent - 12. - n * 6.) / (2. * (n + 1.))).clamp(1., cap)
-}
-
 impl Canvas {
     pub(super) fn display_height(&self, ui: &Ui) -> f32 {
         // Reserve room for the divider, timeline ruler and at least one clip
@@ -1185,12 +1202,12 @@ impl Canvas {
                 selected.sample(position, zone, rank, battery, peak).ok()
             })
             .collect::<Vec<_>>();
-        let space = rect.height() - if self.no_names { 8. } else { 26. };
+        let space = rect.height() - 8.;
         let step = ((rect.width() - 8.) / colors.len().max(1) as f32).min(32.);
         if step < 2. || space < 2. {
             return;
         }
-        let center = rect.center() - vec2(0., if self.no_names { 0. } else { 9. });
+        let center = rect.center();
         let start = center.x - (colors.len() as f32 - 1.) * step / 2.;
         for (i, rgb) in colors.into_iter().enumerate() {
             let tile = Rect::from_center_size(
@@ -1223,156 +1240,47 @@ impl Canvas {
         }
         scene
     }
-    fn overview(
-        &mut self,
-        ui: &mut Ui,
-        t: &Timeline,
-        zones: &Zones,
-        maps: &Maps,
-        preview: (u32, Option<u8>),
-    ) {
-        let (position, battery) = preview;
-        let origins = self.origins(t, zones);
-        if origins.is_empty() {
-            return;
-        }
-        ui.horizontal_wrapped(|ui| {
-            let mut show = !self.no_names;
-            if ui.checkbox(&mut show, tr("Device names")).changed() {
-                self.no_names = !show;
-            }
-            ui.weak(tr("All devices"));
-        });
-        let drawings = arrange::Drawing::all(t, &origins);
-        let n = drawings.len();
-        let h = self.display_height(ui);
-        self.drawn_preview_height = Some(h);
-        let (r, room) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::hover());
-        ui.painter().rect_filled(r, 5, Color32::from_gray(11));
-        let mut landing = None;
-        let cols = n.min(4);
-        let rows = n.div_ceil(cols);
-        let half = vec2(
-            overview_half_extent(r.width(), cols, 145.),
-            overview_half_extent(r.height(), rows, 90.),
-        );
-        let area = r.shrink2(half + vec2(6., 6.));
-        let unit = area.size().max(Vec2::splat(1.)) / 2000.;
-        for drawing in drawings {
-            let id = drawing.target;
-            let xy = drawing.center(t, &origins);
-            let at = area.center() + vec2(xy[0] as f32, xy[1] as f32) * unit;
-            let rect = Rect::from_center_size(at, half * 2.);
-            let handle = ui.interact(rect, ui.id().with(("overview", drawing)), Sense::click());
-            let effect = handle.dnd_hover_payload::<Kind>();
-            if let Some(kind) = &effect {
-                let mut cover = whole_device(Some(id));
-                cover.instance = drawing.extra(t);
-                // Name its single lights, as All does on the open device.
-                let picks = snapshot(self, t, zones, maps, id)
-                    .and_then(|s| s.board(s.id, self.offline_keys))
-                    .and_then(|b| b.pick(&cover, b.layout.all()));
-                landing = Some(picks.map_or(cover, |p| p.cover(**kind)));
-            }
-            let on = handle.hovered() || effect.is_some();
-            ui.painter()
-                .rect_filled(rect, 4, Color32::from_gray(if on { 42 } else { 30 }));
-            ui.painter().rect_stroke(
-                rect,
-                4,
-                Stroke::new(1., if on { GREEN } else { SOFT }),
-                StrokeKind::Inside,
-            );
-            let painter = ui.painter_at(rect);
-            let selected = self.preview(ui, t.selected(id));
-            if handle.clicked() && self.overview_map(id, maps, t).is_some() {
-                self.focus_target(id);
-            }
-            let offline = (!zones.contains_key(&id))
-                .then(|| offline_zones(id))
-                .flatten();
-            let items = zones
-                .get(&id)
-                .map(Vec::as_slice)
-                .or(offline.as_deref())
-                .unwrap_or_default();
-            if let Some(layout) = self.overview_map(id, maps, t) {
-                let art = art::for_layout(layout);
-                let logical = Rect::from_min_size(
-                    Pos2::ZERO,
-                    vec2(layout.size[0] as f32, layout.size[1] as f32),
-                );
-                let bounds = art.bounds().map_or(logical, |r| r.union(logical));
-                let turn = drawing.orientation(t);
-                let [w, h] = turn.size([bounds.width(), bounds.height()]);
-                let size = vec2(w, h);
-                let k = ((rect.height() - if self.no_names { 10. } else { 27. }) / size.y)
-                    .min((rect.width() - 10.) / size.x)
-                    .max(0.);
-                if k > 0. {
-                    let view = art::View::centered(
-                        at - vec2(0., if self.no_names { 0. } else { 9. }),
-                        bounds,
-                        k,
-                        turn,
-                    );
-                    art.outline(&painter, view);
-                    let board = Board {
-                        target: id,
-                        id: saved_layout(t, id).unwrap_or(0),
-                        layout,
-                        pixels: layout.individual_lights(),
-                        zones: items.to_vec(),
-                    };
-                    let per_cell = selected.matrix_layout().is_some()
-                        || layout.preview_only()
-                        || selected.reactive();
-                    let mut zone_colors = BTreeMap::new();
-                    for (c, r) in display_cells(layout, view) {
-                        let evaluate = || {
-                            board
-                                .color(&selected, c, position, battery, None)
-                                .map(|rgb| swatch(rgb).gamma_multiply(selected.level as f32 / 100.))
-                                .unwrap_or(SOFT.gamma_multiply(0.4))
-                        };
-                        let color = if per_cell {
-                            evaluate()
-                        } else {
-                            *zone_colors
-                                .entry(zone(c, &board.zones))
-                                .or_insert_with(evaluate)
-                        };
-                        if !art.draw(&painter, c.id, view, color, Stroke::NONE) {
-                            painter.rect_filled(r, 1, color);
-                        }
-                    }
-                }
-            } else if selected.matrix_layout().is_none() {
-                self.zone_overview(&painter, rect, &selected, items, preview);
-            }
-            if !self.no_names {
-                let label = input_line(ui, &drawing.name(), 12., (rect.width() - 8.).max(1.), INK);
-                painter.galley(
-                    rect.center_bottom() - vec2(label.size().x * 0.5, label.size().y + 5.),
-                    label,
-                    INK,
-                );
-            }
-            handle.on_hover_text(drawing.name());
-        }
-        // An effect lands on the device under the pointer, or on all of them.
-        if room.dnd_hover_payload::<Kind>().is_some() {
-            if landing.is_none() {
-                ui.painter()
-                    .rect_stroke(r, 5, Stroke::new(2., GREEN), StrokeKind::Inside);
-            }
-            if primary_drop(ui)
-                && let Some(kind) = room.dnd_release_payload::<Kind>()
+    /// Zoom and pan with the wheel or by dragging. `size` is at 100%.
+    fn navigate(&mut self, ui: &Ui, response: &Response, size: Vec2, panning: bool) -> f32 {
+        let frame = response.rect;
+        let mut zoom = if self.zoom > 0. { self.zoom } else { self.fit };
+        if response.hovered() {
+            let delta = ui.input(|i| i.zoom_delta());
+            if (delta - 1.).abs() > 0.00001
+                && let Some(p) = response.hover_pos()
             {
-                let cover = landing.unwrap_or_else(|| whole_device(None));
-                self.dropped = Some((*kind, cover));
+                self.zoom = (zoom * delta).clamp(0.1, 4.);
+                let relative = p - frame.center();
+                self.pan = relative - (relative - self.pan) * (self.zoom / zoom);
+                zoom = self.zoom;
             }
         }
+        if primary_pointer(response)
+            && let Some(delta) = drag_step(response)
+            && panning
+        {
+            self.pan += delta;
+            self.drawing = None;
+        }
+        let limit = ((size * zoom - frame.size()) * 0.5 + Vec2::splat(16.)).max(Vec2::ZERO);
+        if response.hovered() && ui.is_enabled() {
+            ui.input_mut(|i| {
+                if i.modifiers.command {
+                    return;
+                }
+                let mut delta = i.smooth_scroll_delta();
+                if i.modifiers.shift || (limit.y == 0. && limit.x > 0.) {
+                    delta = vec2(delta.x + delta.y, 0.);
+                }
+                let next = (self.pan + delta).clamp(-limit, limit);
+                if next != self.pan {
+                    self.pan = next;
+                    i.smooth_scroll_delta = Vec2::ZERO;
+                }
+            });
+        }
+        self.pan = self.pan.clamp(-limit, limit);
+        zoom
     }
 
     fn view(
@@ -1404,48 +1312,11 @@ impl Canvas {
         p.rect_filled(frame, 2, Color32::from_gray(45));
         let panning = self.hand
             || ui.input(|i| i.key_down(Key::Space)) && ui.ctx().memory(|m| m.focused().is_none());
-        let base = b.layout.design_size.max(1) as f32 / 4096.;
+        let base = desk::unit(b.layout);
         self.fit = (((w - 34.) / size.x).min((h - 30.) / size.y) / base).clamp(0.1, 4.);
-        let mut zoom = if self.zoom > 0. { self.zoom } else { self.fit };
-        if response.hovered() {
-            let delta = ui.input(|i| i.zoom_delta());
-            if (delta - 1.).abs() > 0.00001
-                && let Some(p) = response.hover_pos()
-            {
-                self.zoom = (zoom * delta).clamp(0.1, 4.);
-                let relative = p - frame.center();
-                self.pan = relative - (relative - self.pan) * (self.zoom / zoom);
-                zoom = self.zoom;
-            }
-        }
         let primary = primary_pointer(&response);
         let dragging = primary && response.dragged();
-        if primary
-            && let Some(delta) = drag_step(&response)
-            && panning
-        {
-            self.pan += delta;
-            self.drawing = None;
-        }
-        let k = base * zoom;
-        let limit = ((size * k - frame.size()) * 0.5 + Vec2::splat(16.)).max(Vec2::ZERO);
-        if response.hovered() && ui.is_enabled() {
-            ui.input_mut(|i| {
-                if i.modifiers.command {
-                    return;
-                }
-                let mut delta = i.smooth_scroll_delta();
-                if i.modifiers.shift || (limit.y == 0. && limit.x > 0.) {
-                    delta = vec2(delta.x + delta.y, 0.);
-                }
-                let next = (self.pan + delta).clamp(-limit, limit);
-                if next != self.pan {
-                    self.pan = next;
-                    i.smooth_scroll_delta = Vec2::ZERO;
-                }
-            });
-        }
-        self.pan = self.pan.clamp(-limit, limit);
+        let k = base * self.navigate(ui, &response, size * base, panning);
         let view = art::View::centered(frame.center() + self.pan, bounds, k, turn);
         art.outline(&p, view);
         let rects = display_cells(b.layout, view);
@@ -1823,7 +1694,7 @@ impl Editor {
             return;
         }
         if overview {
-            c.overview(ui, &self.draft, zones, maps, (self.position, battery));
+            c.desk(ui, &self.draft, zones, maps, (self.position, battery));
             return;
         }
         let Some(target) = target else { return };
