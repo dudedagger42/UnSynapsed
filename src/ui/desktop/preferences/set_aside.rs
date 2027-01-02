@@ -37,7 +37,7 @@ const LISTS: &[&str] = &["global", "speaker_pairs", "mouse_settings"];
 #[derive(Serialize, Deserialize)]
 struct Item {
     section: String,
-    /// The name of a map entry. List entries have none.
+    /// Map entry name or fixed shortcut slot. Variable-length lists have none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     key: Option<String>,
     /// The version that could not use it.
@@ -180,6 +180,7 @@ fn sort(bytes: &[u8]) -> Option<Vec<u8>> {
     }
     let mut waiting = items(file.get(KEY))?;
     let mut aside = Vec::new();
+    repair_shortcuts(&mut file, &mut aside);
     for &section in MAPS {
         sort_map(&mut file, section, &mut aside);
     }
@@ -215,6 +216,28 @@ fn sort(bytes: &[u8]) -> Option<Vec<u8>> {
         file.insert(KEY.into(), serde_json::to_value(aside).ok()?);
     }
     serde_json::to_vec(&file).ok()
+}
+
+/// Number shortcuts are positional. Removing an entry would change every
+/// shortcut after it. Use only that slot's default, preserving the raw value.
+fn repair_shortcuts(file: &mut Map<String, Value>, aside: &mut Vec<Item>) {
+    let Some(Value::Array(pages)) = file.get_mut("pages") else {
+        return;
+    };
+    let defaults = Preferences::default().pages;
+    if pages.len() != defaults.len() {
+        return;
+    }
+    for (index, value) in pages.iter_mut().enumerate() {
+        if !value
+            .as_u64()
+            .and_then(|v| usize::try_from(v).ok())
+            .is_some_and(known_destination)
+        {
+            let original = std::mem::replace(value, Value::from(defaults[index]));
+            aside.push(Item::new("pages", Some(index.to_string()), original));
+        }
+    }
 }
 
 /// Scenes that are not complete without an item that waits.
@@ -367,6 +390,32 @@ mod tests {
         keys["layers"][0]["pixels"] = json!({"layout": 200, "cells": [60000]});
         file["timelines"]["Keys"] = keys;
         Ok(file)
+    }
+
+    #[test]
+    fn an_obsolete_destination_preserves_the_other_numbered_shortcuts() -> Result<()> {
+        let mut prefs = Preferences::default();
+        prefs.pages[0] = Screen::Settings as usize;
+        prefs.pages[3] = product_shortcut(NAGA_V2);
+        prefs.pages[8] = Screen::AboutSettings as usize;
+        prefs.welcome_complete = true;
+        let mut file = serde_json::to_value(&prefs)?;
+        file["pages"][2] = json!(21);
+        file["pages"][6] = json!({"future": true});
+        assert!(Preferences::parse(&serde_json::to_vec(&file)?).is_err());
+        let mut loaded = decode(&file)?;
+        assert!(loaded.welcome_complete);
+        assert_eq!(loaded.pages, prefs.pages);
+        loaded.hide_notices = true;
+        let again = decode(&serde_json::to_value(&loaded)?)?;
+        assert_eq!(again.pages, prefs.pages);
+        let aside = again.set_aside();
+        assert_eq!(aside.len(), 2);
+        assert!(aside[0].is("pages", "2") && aside[0].value == file["pages"][2]);
+        assert!(aside[1].is("pages", "6") && aside[1].value == file["pages"][6]);
+        file["pages"].as_array_mut().unwrap().pop();
+        assert!(decode(&file).is_err());
+        Ok(())
     }
 
     #[test]
