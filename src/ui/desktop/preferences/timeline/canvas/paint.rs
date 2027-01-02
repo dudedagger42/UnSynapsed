@@ -335,10 +335,10 @@ mod tests {
                 boards += 1;
                 let desc = format!("{model:04X}.{edition}");
                 let size = |c: &Cell| [c.bounds[2], c.bounds[3]];
-                let known = map.visible().filter(|c| c.key.is_some());
-                let sizes = known.clone().map(size).collect::<BTreeSet<_>>();
-                let rows = known.map(|c| c.bounds[1]);
-                let (top, bottom) = (rows.clone().min().unwrap(), rows.max().unwrap());
+                let known = || map.visible().filter(|c| c.key.is_some());
+                let sizes = known().map(size).collect::<BTreeSet<_>>();
+                let rows = || known().map(|c| c.bounds[1]);
+                let (top, bottom) = (rows().min().unwrap(), rows().max().unwrap());
                 let art = art::for_layout(map);
                 for c in map.visible() {
                     let light = c.groups & 0xc0f00 != 0;
