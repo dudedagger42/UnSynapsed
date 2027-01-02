@@ -1,4 +1,4 @@
-//! All devices together in their real relative sizes. This only draws the
+//! All devices together at approximate relative sizes. This only draws the
 //! saved positions. They also steer waves and Ambient, so nothing here
 //! changes them. That's what Move is for.
 use super::arrange::{Drawing, label_rect};
@@ -107,7 +107,7 @@ struct Spot {
 }
 
 /// How far to spread the positions, so that neighbors just fit beside each
-/// other in their real sizes.
+/// other at their designed sizes.
 fn spread(spots: &[Spot]) -> Vec2 {
     let mut by = Vec2::ZERO;
     for (i, a) in spots.iter().enumerate() {
@@ -260,7 +260,7 @@ impl Canvas {
             if ui.checkbox(&mut show, tr("Device names")).changed() {
                 self.no_names = !show;
             }
-            ui.weak(tr("All devices"));
+            self.all_devices_drop(ui);
         });
         let size = vec2(ui.available_width(), self.display_height(ui));
         self.drawn_preview_height = Some(size.y);
@@ -399,20 +399,16 @@ impl Canvas {
                 .map(|picks| picks.cover(*kind));
             onto_picks = chosen.is_some();
             landing = device.filter(|_| !onto_picks);
-            if device.is_none() {
-                p.rect_stroke(frame, 5, Stroke::new(2., GREEN), StrokeKind::Inside);
-            }
-            if primary_drop(ui)
+            if let Some(i) = device
+                && primary_drop(ui)
                 && let Some(kind) = response.dnd_release_payload::<Kind>()
             {
-                let whole = |i: usize| {
-                    // Name its single lights, as All does on the open device.
+                let cover = chosen.unwrap_or_else(|| {
+                    // Name its individual lights, as All does on the open device.
                     let cells = rects[i].iter().map(|(c, _)| c.id).collect();
                     let picks = items[i].pick(t, cells);
                     picks.map_or_else(|| items[i].whole(t), |p| p.cover(*kind))
-                };
-                let cover = chosen.or_else(|| device.map(whole));
-                let cover = cover.unwrap_or_else(|| whole_device(None));
+                });
                 self.dropped = Some((*kind, cover));
             }
         }

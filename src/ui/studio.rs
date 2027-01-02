@@ -870,6 +870,44 @@ impl App {
             self.studio.pending = Some(Pending::Start(token, run));
         }
     }
+    pub(in crate::ui) fn review_fire(
+        &mut self,
+        review: crate::catalog::quick_lighting::matrix::still::fire::Review,
+    ) {
+        let token = self.studio.token.wrapping_add(1).max(1);
+        self.confirmation = Some(Job::PlayFire(review, token));
+    }
+
+    pub(super) fn confirm_fire(
+        &mut self,
+        mut review: crate::catalog::quick_lighting::matrix::still::fire::Review,
+        token: u64,
+    ) {
+        if !self.scene_ready()
+            || !self.fire_current(&review)
+            || token != self.studio.token.wrapping_add(1).max(1)
+        {
+            self.info("Live lighting changed. Refresh and review again.");
+            return;
+        }
+        let unit = review.unit();
+        let output = Output::Product(unit.pid);
+        let run = Run {
+            startup: None,
+            title: tr("Fire").to_owned(),
+            targets: BTreeMap::from([(output, Program::Preset(review.preset()))]),
+            routes: BTreeMap::from([(output, (unit.pid, unit))]),
+            game: false,
+            start: Instant::now(),
+        };
+        self.studio.token = token;
+        review.approve();
+        self.send(Job::PlayFire(review, token));
+        if self.pending.is_some() {
+            self.studio.pending = Some(Pending::Start(token, run));
+        }
+    }
+
     fn stop_scene(&mut self, id: u64, only: Option<Output>) {
         if self.pending.is_some() || self.studio.pending.is_some() {
             return;
@@ -1399,8 +1437,9 @@ impl App {
     /// Auto apply lights what Apply would, except for devices that a game, a
     /// rule, Ambient or the user's own Stop took, or whose layers need a
     /// confirmation.
-    fn auto_apply_outputs(&self, program: &Program, buttons: &buttons::Plan) -> Vec<Output> {
+    pub(super) fn auto_apply_targets(&self, program: &Program) -> AutoTargets {
         let mut targets = self.playable_outputs(program);
+        let buttons = buttons::Plan::resolve(self, program, &targets);
         targets.retain(|&t| {
             let Some((pid, unit)) = self.scene_route(t) else {
                 return false;
@@ -1417,14 +1456,27 @@ impl App {
                 // brightness rule. Never start one over it.
                 && (self.playing_on(t) || !self.brightness_rule(t, pid))
         });
-        targets
+        AutoTargets(
+            targets
+                .into_iter()
+                .filter_map(|t| Some((t, (self.scene_route(t)?, self.scene_scope(t)))))
+                .collect(),
+        )
     }
-    /// Send a finished edit without a press.
-    pub(super) fn auto_apply(&mut self, ctx: &Context, name: &str, program: &Program) {
-        let all = self.playable_outputs(program);
-        let buttons = buttons::Plan::resolve(self, program, &all);
-        let targets = self.auto_apply_outputs(program, &buttons);
-        buttons.start(self, ctx, name, program, targets, false);
+    /// Recheck the exact endpoints and permissions immediately before dispatch.
+    pub(super) fn auto_apply(
+        &mut self,
+        ctx: &Context,
+        name: &str,
+        program: &Program,
+        mut intended: AutoTargets,
+    ) {
+        intended.restrict_to(&self.auto_apply_targets(program));
+        if !intended.0.is_empty() {
+            let targets: Vec<_> = intended.0.into_keys().collect();
+            let buttons = buttons::Plan::resolve(self, program, &targets);
+            buttons.start(self, ctx, name, program, targets, false);
+        }
     }
     /// The devices had a moment since the last lighting job.
     pub(super) fn scene_rested(&self, gap: Duration) -> bool {
@@ -1697,6 +1749,16 @@ impl App {
     }
 }
 
+/// A pending edit can lose destinations but never pick up a new device,
+/// arrival, receiver route, profile or layout while it waits.
+pub(super) struct AutoTargets(BTreeMap<Output, ((u16, Unit), Id)>);
+impl AutoTargets {
+    pub(super) fn restrict_to(&mut self, current: &Self) {
+        self.0
+            .retain(|target, route| current.0.get(target) == Some(route));
+    }
+}
+
 /// What one press of Apply would play, resolved before it's drawn.
 pub(super) struct ApplyButton {
     scope: Id,
@@ -1735,6 +1797,38 @@ fn room_tile_grid(width: f32, gap: f32) -> (usize, f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn auto_apply_keeps_only_original_outputs_on_the_same_route_and_profile() {
+        let ctx = Context::default();
+        let mut app = App::workspace(&ctx);
+        for pid in [0x28d, 0xa7] {
+            let unit = Unit::new(pid, b"first", 1);
+            app.hardware.connected.push(pid);
+            app.hardware.arrivals.insert(pid, unit);
+            app.studio
+                .test_panel(pid, unit, Panel::static_sample(pid, 5));
+        }
+        let keys = Output::Product(PRODUCTS[&0x28d].model);
+        let mouse = Output::Product(PRODUCTS[&0xa7].model);
+        let program = saved_playback(&Default::default());
+        let original = app.auto_apply_targets(&program);
+        assert!(original.0.contains_key(&keys) && original.0.contains_key(&mouse));
+        let replaced = Unit::new(0x28d, b"other", 1);
+        app.hardware.arrivals.insert(0x28d, replaced);
+        app.studio
+            .test_panel(0x28d, replaced, Panel::static_sample(0x28d, 5));
+        app.auto_apply(&ctx, "Edit", &program, original);
+        assert!(app.studio.test_pending());
+        app.pending = None;
+        app.scene_result(Ok(()));
+        assert!(!app.playing_on(keys) && app.playing_on(mouse));
+        let mut before = app.auto_apply_targets(&program);
+        assert!(before.0.contains_key(&keys));
+        app.library.products.entry(0x28d).or_default().selected = "Other".into();
+        before.restrict_to(&app.auto_apply_targets(&program));
+        assert!(!before.0.contains_key(&keys) && before.0.contains_key(&mouse));
+    }
+
     #[test]
     fn argb_quick_edits_only_replace_the_matching_quick_session() {
         use crate::catalog::{presets::port_key, strips};

@@ -743,6 +743,22 @@ impl Canvas {
             painter.rect_filled(grip.shrink(5.), 1., edge);
             painter.rect_stroke(grip.shrink(5.), 1., Stroke::new(1., BG), StrokeKind::Inside);
         }
+        // A selected mat can cover its mice. Draw these outlines last so
+        // the devices travelling with it stay visible throughout a move.
+        for (id, place) in &all {
+            let carried = carry
+                .as_ref()
+                .is_some_and(|c| c.moving && c.riders.iter().any(|(mouse, _)| mouse == id))
+                || push.as_ref().is_some_and(|p| p.riders.contains(id));
+            if carried {
+                painter.rect_stroke(
+                    bounds(board, *place),
+                    3.,
+                    Stroke::new(2., GREEN),
+                    StrokeKind::Inside,
+                );
+            }
+        }
         for (axis, guide) in guides.into_iter().enumerate() {
             let Some((line, ends)) = guide else { continue };
             let on = |k: usize, v: f32| board.center()[k] + v * board.size()[k] / 2000.;
@@ -1074,18 +1090,25 @@ mod tests {
         let escape = crate::ui::test_input::key(Key::Escape);
         for cancel in [true, false] {
             let start = t.clone();
-            let mut step = |events| {
-                desk(&ctx, &mut e, &mut t, events, Modifiers::ALT);
-            };
+            let mut step = |events| desk(&ctx, &mut e, &mut t, events, Modifiers::ALT);
             step(vec![hover.clone()]);
             step(vec![press.clone()]);
             step(vec![movement.clone()]);
-            step(vec![]);
+            let outlined = |frame: &FullOutput, id| {
+                let mouse = place(&ctx, id);
+                frame.shapes.iter().any(|s| {
+                    matches!(&s.shape, Shape::Rect(r) if r.rect == mouse
+                        && r.stroke == Stroke::new(2., GREEN))
+                })
+            };
+            let held = step(vec![]);
+            assert!(outlined(&held, MOUSE));
+            assert!(!outlined(&held, KEYS));
             if cancel {
                 step(vec![escape.clone()]);
             }
             step(vec![release.clone()]);
-            step(vec![]);
+            assert!(!outlined(&step(vec![]), MOUSE));
             if cancel {
                 assert_eq!(t, start);
                 continue;

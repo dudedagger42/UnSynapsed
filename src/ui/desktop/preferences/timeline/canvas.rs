@@ -1277,6 +1277,32 @@ impl Canvas {
         }
         scene
     }
+    /// Give a desk-wide drop its own target. A miss between two devices
+    /// must never turn into an edit of every light with Auto apply on.
+    fn all_devices_drop(&mut self, ui: &mut Ui) {
+        let dragging = eframe::egui::DragAndDrop::has_payload_of_type::<Kind>(ui.ctx());
+        let target = Frame::new()
+            .inner_margin(eframe::egui::Margin::symmetric(8, 3))
+            .show(ui, |ui| ui.weak(tr("All devices")))
+            .response;
+        if !dragging {
+            return;
+        }
+        let over = target.dnd_hover_payload::<Kind>().is_some();
+        let stroke = if over {
+            Stroke::new(2., GREEN)
+        } else {
+            Stroke::new(1., SOFT)
+        };
+        ui.painter()
+            .rect_stroke(target.rect, 4, stroke, StrokeKind::Inside);
+        if over
+            && primary_drop(ui)
+            && let Some(kind) = target.dnd_release_payload::<Kind>()
+        {
+            self.dropped = Some((*kind, whole_device(None)));
+        }
+    }
     /// Zoom and pan with the wheel or by dragging. `size` is at 100%.
     fn navigate(&mut self, ui: &Ui, response: &Response, size: Vec2, panning: bool) -> f32 {
         let frame = response.rect;

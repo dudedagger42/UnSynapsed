@@ -14,6 +14,7 @@ struct Palette<'a> {
     studio: &'a mut crate::ui::studio::State,
 }
 mod controls;
+pub(super) use controls::Draft;
 mod effect;
 mod files;
 mod panel;
@@ -195,6 +196,17 @@ fn preview_level(ms: u32, length: u32) -> f32 {
     let cycle = length.clamp(100, 2000);
     let phase = ((ms % cycle) as f32 / cycle as f32 + 0.25).fract();
     1. - (phase * 2. - 1.).abs()
+}
+
+// Leave room for combining marks and glyphs that extend left of their origin
+// at the top of a scroll area.
+const HEADING_INSET: f32 = 4.;
+
+fn panel_heading(ui: &mut Ui, label: &str) {
+    ui.add_space(HEADING_INSET);
+    Frame::new()
+        .inner_margin(Margin::symmetric(3, 0))
+        .show(ui, |ui| overline(ui, label));
 }
 
 // Reserve a bounded rectangle before drawing any panel. Long layer lists
@@ -677,8 +689,8 @@ impl Editor {
         palette: &mut Palette<'_>,
     ) {
         let l = &mut self.draft.layers[self.selected];
-        overline(ui, &crate::i18n::uppercase(effect_label(l.kind)));
-        ui.add_space(7.);
+        panel_heading(ui, &crate::i18n::uppercase(effect_label(l.kind)));
+        ui.add_space(7. - HEADING_INSET);
         ui.spacing_mut().slider_width = 109.;
         ui.spacing_mut().combo_width = 80.;
         ui.horizontal_wrapped(|ui| {
@@ -1577,6 +1589,31 @@ mod tests {
                 }
             },
         )
+    }
+
+    #[test]
+    fn translated_effect_headings_fit_at_the_top_of_properties() {
+        let saved = Language::current();
+        for &language in Language::ALL {
+            language.activate();
+            let frame = panel_frame(Some(Kind::Wave), 234.);
+            let title = crate::i18n::uppercase(effect_label(Kind::Wave));
+            let (bounds, clip) = frame
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    Shape::Text(t) if t.galley.text() == title => {
+                        Some((t.visual_bounding_rect(), s.clip_rect))
+                    }
+                    _ => None,
+                })
+                .expect("Properties heading");
+            assert!(
+                clip.expand(0.5).contains_rect(bounds),
+                "{language:?}: {bounds:?} outside {clip:?}"
+            );
+        }
+        saved.activate();
     }
 
     #[test]
