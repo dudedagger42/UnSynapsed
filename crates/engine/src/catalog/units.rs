@@ -296,7 +296,7 @@ pub fn discover() -> Result<Discovery> {
             Ok(found)
         }
         Scope::Primary(split) => {
-            let mut usb = Scope::Unfiltered.run(crate::link::connected)?;
+            let mut usb = Scope::Unfiltered.run(crate::link::present)?;
             let mut physical = physical()?;
             classify_usb(&mut usb, &physical, false);
             physical.extend(super::ble::known_units());

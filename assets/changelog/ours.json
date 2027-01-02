@@ -13,7 +13,7 @@
       "icon": "sparkles",
       "changes": [
         {
-          "text": "Several devices on one slow USB connection no longer hold each other up. They take turns and get each picture with far fewer messages, so the motion is smoother.",
+          "text": "Several devices on one slow USB connection no longer hold each other up. They take turns and get each picture with far fewer messages, so the motion is smoother. The regular look for new devices no longer stops the lighting.",
           "type": "bug-fix"
         }
       ]

@@ -125,8 +125,9 @@ fn send(
     } else {
         commit()?
     };
-    if !shown && !unread {
-        // Any answer to a later question shows that it is done.
+    if !unread && (!shown || bus::slow()) {
+        // Any answer to a later question shows that it is done. After pictures
+        // without replies, an old one could confirm this picture.
         load.time(|| crate::link::tries(1, || brightness(l, &f)))
             .map_err(|e| Undelivered(format!("{e:#}")))?;
     }

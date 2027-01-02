@@ -946,7 +946,58 @@ fn paired(a: &[u8], expected: u16) -> bool {
     }
     found
 }
+/// Listing HID devices reads three names from every interface. That takes over
+/// a second on a slow connection, and the lighting stands still meanwhile.
+/// Windows knows without asking any device whether the list is still the same.
+#[cfg(any(windows, test))]
+#[derive(Default)]
+struct Listed {
+    nodes: Vec<String>,
+    pids: Vec<u16>,
+    /// A device that just arrived may not open yet, so the same list has to
+    /// give the same answer twice.
+    sure: bool,
+}
+#[cfg(any(windows, test))]
+impl Listed {
+    fn get(
+        &mut self,
+        mut nodes: Vec<String>,
+        read: impl FnOnce() -> Result<Vec<u16>>,
+    ) -> Result<Vec<u16>> {
+        nodes.sort_unstable();
+        if self.sure && self.nodes == nodes {
+            return Ok(self.pids.clone());
+        }
+        let mut pids = read()?;
+        pids.sort_unstable();
+        pids.dedup();
+        self.sure = self.nodes == nodes && self.pids == pids;
+        self.nodes = nodes;
+        self.pids.clone_from(&pids);
+        Ok(pids)
+    }
+}
+/// [`connected`] for the regular look at all devices.
+pub(crate) fn present() -> Result<Vec<u16>> {
+    #[cfg(windows)]
+    {
+        static LISTED: std::sync::Mutex<Listed> = std::sync::Mutex::new(Listed {
+            nodes: Vec::new(),
+            pids: Vec::new(),
+            sure: false,
+        });
+        if let Ok(nodes) = crate::catalog::hid_nodes() {
+            let mut listed = LISTED.lock().unwrap_or_else(|e| e.into_inner());
+            return Ok(with_others(listed.get(nodes, hid_connected)?));
+        }
+    }
+    connected()
+}
 pub fn connected() -> Result<Vec<u16>> {
+    hid_connected().map(with_others)
+}
+fn hid_connected() -> Result<Vec<u16>> {
     #[cfg(not(target_os = "macos"))]
     let api = hidapi::HidApi::new()?;
     #[cfg(not(target_os = "macos"))]
@@ -970,6 +1021,10 @@ pub fn connected() -> Result<Vec<u16>> {
     if crate::catalog::asrock::present(&api) {
         pids.push(0x30a);
     }
+    Ok(pids)
+}
+/// Add the devices that are not found through HID.
+fn with_others(mut pids: Vec<u16>) -> Vec<u16> {
     pids.extend(crate::catalog::ble::connected());
     pids.extend(crate::catalog::serial::connected());
     pids.extend(crate::catalog::camera::connected());
@@ -977,7 +1032,7 @@ pub fn connected() -> Result<Vec<u16>> {
     pids.extend(crate::catalog::microphone::connected());
     pids.sort_unstable();
     pids.dedup();
-    Ok(pids)
+    pids
 }
 /// Only for unclassified products and ambiguous receiver IDs. Descriptors
 /// can help identify a device but cannot select a child or grant a route.
@@ -1049,6 +1104,27 @@ pub fn inventory() -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn devices_are_only_asked_again_after_the_list_changed() {
+        let list = |ids: &[&str]| ids.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let never = || -> Result<Vec<u16>> { panic!("asked the devices") };
+        let mut listed = Listed::default();
+        let both = list(&["mouse", "keyboard"]);
+        // The keyboard doesn't open yet.
+        assert_eq!(listed.get(both.clone(), || Ok(vec![2])).unwrap(), [2]);
+        assert_eq!(listed.get(both.clone(), || Ok(vec![2, 1])).unwrap(), [1, 2]);
+        assert_eq!(listed.get(both, || Ok(vec![1, 2, 1])).unwrap(), [1, 2]);
+        // The order means nothing.
+        let same = list(&["keyboard", "mouse"]);
+        assert_eq!(listed.get(same.clone(), never).unwrap(), [1, 2]);
+        // Unplugged, and back again.
+        let one = list(&["mouse"]);
+        assert_eq!(listed.get(one.clone(), || Ok(vec![2])).unwrap(), [2]);
+        assert!(listed.get(one.clone(), || bail!("busy")).is_err());
+        assert_eq!(listed.get(one.clone(), || Ok(vec![2])).unwrap(), [2]);
+        assert_eq!(listed.get(one, never).unwrap(), [2]);
+        assert_eq!(listed.get(same, || Ok(vec![1, 2])).unwrap(), [1, 2]);
+    }
     #[cfg(not(target_os = "macos"))]
     #[test]
     fn unnumbered_feature_counts_never_shift_or_truncate_the_body() {

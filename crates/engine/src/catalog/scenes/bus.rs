@@ -55,7 +55,23 @@ pub(crate) fn slow() -> bool {
 }
 #[cfg(test)]
 thread_local! {
-    pub(super) static SLOW_HERE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static SLOW_HERE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+/// A slow connection for this test, until it ends.
+#[cfg(test)]
+pub(super) struct SlowHere;
+#[cfg(test)]
+impl SlowHere {
+    pub(super) fn new() -> Self {
+        SLOW_HERE.set(true);
+        Self
+    }
+}
+#[cfg(test)]
+impl Drop for SlowHere {
+    fn drop(&mut self) {
+        SLOW_HERE.set(false);
+    }
 }
 
 /// Reading a reply takes as long as sending a report. On a slow connection a

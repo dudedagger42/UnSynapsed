@@ -49,6 +49,8 @@ pub(super) struct Load {
     strain: u8,
     /// The last frame had a report that took far too long.
     stalled: bool,
+    /// Pictures since then, for the diagnostic log.
+    counted: Option<(Instant, u32)>,
 }
 impl Load {
     pub(super) fn time<T>(&mut self, report: impl FnOnce() -> T) -> T {
@@ -62,6 +64,16 @@ impl Load {
         let most = if wired(l) { MOST_REST } else { RADIO_REST };
         self.rest = (self.rest * 2).clamp(LEAST_REST, most);
     }
+    fn count(&mut self, pid: u16) {
+        let (since, pictures) = self.counted.get_or_insert((Instant::now(), 0));
+        *pictures += 1;
+        let passed = since.elapsed();
+        if passed >= Duration::from_secs(10) {
+            let rate = f64::from(*pictures) / passed.as_secs_f64();
+            eprintln!("[FRAME {pid:04X}] {rate:.1} pictures per second");
+            self.counted = None;
+        }
+    }
     pub(super) fn rest(&self) -> Duration {
         self.rest
     }
@@ -70,6 +82,9 @@ impl Load {
         let longest = std::mem::take(&mut self.longest);
         if longest.is_zero() {
             return Ok(());
+        }
+        if frame_debug(l.pid) {
+            self.count(l.pid);
         }
         if longest > LATE {
             self.slow_down(l);

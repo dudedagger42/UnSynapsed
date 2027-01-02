@@ -409,7 +409,7 @@ fn show_report(l: &Link, tx: u8) -> Option<(u8, u8)> {
 /// custom mode again. Each look takes several milliseconds of a frame.
 pub(super) const ZONE_CHECK: Duration = Duration::from_millis(250);
 /// The same on a slow connection.
-const SLOW_ZONE_CHECK: Duration = Duration::from_secs(1);
+const SLOW_ZONE_CHECK: Duration = Duration::from_millis(1500);
 /// More changed rows than this take two pictures on a slow connection.
 const HALVED: usize = 4;
 /// A lost reply, unless it says that something else changed.
@@ -1051,7 +1051,8 @@ impl Stream {
             // the device is done with this picture. Never start another before.
             let shown = self.load.time(commit)?;
             if !silent {
-                if !shown {
+                // After pictures without replies, an old one could confirm this.
+                if !shown || bus::slow() {
                     self.look(l, zones)?;
                 }
                 self.confirmed = Some(Instant::now());
@@ -1168,7 +1169,7 @@ mod tests {
 
     #[test]
     fn a_slow_connection_gets_half_pictures_without_replies_and_short_checks() -> Result<()> {
-        bus::SLOW_HERE.set(true);
+        let _slow = bus::SlowHere::new();
         let (mut player, state) = super::super::mode_tests::keyboard_player(0x0226, 12, 23, 0x62)?;
         player.frame()?;
         let later = Instant::now() + Duration::from_secs(3600);
@@ -1206,7 +1207,6 @@ mod tests {
         player.verified = Instant::now() - SLOW_FULL_CHECK - Duration::from_secs(1);
         player.frame()?;
         assert!(crate::live_effects::displaced(&player.frame().unwrap_err()));
-        bus::SLOW_HERE.set(false);
         Ok(())
     }
 

@@ -1371,6 +1371,11 @@ fn table() -> Result<BTreeMap<u16, Product>> {
     }
     Ok(all)
 }
+/// The instance IDs of all connected HID devices, without opening any.
+#[cfg(windows)]
+pub(crate) fn hid_nodes() -> Result<Vec<String>> {
+    usb_windows::nodes("HID")
+}
 pub static PRODUCTS: LazyLock<BTreeMap<u16, Product>> =
     LazyLock::new(|| table().expect("Invalid compiled-in catalog"));
 
