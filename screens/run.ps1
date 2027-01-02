@@ -13,7 +13,7 @@ New-Item -ItemType Directory -Force shots, old, new | Out-Null
 $plan = Get-Content screens/plan.json -Raw | ConvertFrom-Json
 Set-DisplayResolution -Width 1920 -Height 1080 -Force -ErrorAction SilentlyContinue
 function Shot($name) {
-  $b = [Windows.Forms.SystemInformation]::VirtualScreen
+  $b = New-Object Drawing.Rectangle 0, 0, 1280, 910
   $i = New-Object Drawing.Bitmap $b.Width, $b.Height
   $g = [Drawing.Graphics]::FromImage($i); $g.CopyFromScreen($b.Location, [Drawing.Point]::Empty, $b.Size)
   $i.Save("$PWD/shots/$name.png"); $g.Dispose(); $i.Dispose()
@@ -35,7 +35,7 @@ foreach ($build in $plan) {
   $p = Start-Process $exe.FullName -PassThru -RedirectStandardError "shots/$($build.name)-errors.txt"
   Start-Sleep 15; $p.Refresh()
   "$($build.name) exited=$($p.HasExited) window=$($p.MainWindowHandle)"
-  if ($p.MainWindowHandle -ne 0) { [W]::MoveWindow($p.MainWindowHandle, 0, 0, 1280, 720, $true) | Out-Null; [W]::SetForegroundWindow($p.MainWindowHandle) | Out-Null }
+  if ($p.MainWindowHandle -ne 0) { [W]::MoveWindow($p.MainWindowHandle, 0, 0, 1280, 910, $true) | Out-Null; [W]::SetForegroundWindow($p.MainWindowHandle) | Out-Null }
   Start-Sleep 3; Shot "$($build.name)-0"
   $n = 1
   foreach ($step in $build.steps) {
