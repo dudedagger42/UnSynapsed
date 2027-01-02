@@ -37,6 +37,7 @@ impl Preferences {
                 .is_none_or(|old| self.timelines.contains_key(old)),
             "The original timeline has changed."
         );
+        self.keep_arrangement(e);
         let name = e.name.trim();
         if let Some(old) = e.loaded.as_deref()
             && old != name
@@ -85,6 +86,7 @@ impl Preferences {
             !name.is_empty() && name.len() <= 256 && !name.chars().any(char::is_control),
             "Use a shorter name without control characters."
         );
+        self.keep_arrangement(e);
         self.timelines.insert(name.clone(), e.draft.clone());
         Ok(name)
     }
@@ -170,9 +172,7 @@ impl Editor {
         if let Some(old) = self.loaded.as_deref() {
             return old != self.name.trim() || p.timelines.get(old) != Some(&self.draft);
         }
-        let mut seed = Timeline::default();
-        seed.layers[0].target = self.origin;
-        !self.name.trim().is_empty() || self.draft != seed
+        !self.name.trim().is_empty() || self.draft != self.seed()
     }
     /// What the running lighting is called. A draft doesn't need a name to play.
     fn playback_title(&self) -> String {
@@ -308,7 +308,7 @@ impl App {
             self.studio_request(Intent::New(Some(target)));
         }
     }
-    fn store_timeline(&mut self) -> bool {
+    pub(super) fn store_timeline(&mut self) -> bool {
         let mut next = self.desk.prefs.data.clone();
         if let Err(e) = next.write_timeline(&self.desk.prefs.studio) {
             self.info(format!("{e:#}"));
@@ -353,7 +353,7 @@ impl App {
             self.studio_switch(action);
         }
     }
-    fn studio_switch(&mut self, action: Intent) {
+    pub(super) fn studio_switch(&mut self, action: Intent) {
         let p = &mut self.desk.prefs;
         match action {
             Intent::Load(name) => {
@@ -366,7 +366,8 @@ impl App {
                 self.studio.load_ambient(None);
                 p.studio.load("", Timeline::default());
                 p.studio.origin = target;
-                p.studio.draft.layers[0].target = target;
+                p.studio.arrangement = p.data.studio_arrangement.clone();
+                p.studio.draft = p.studio.seed();
             }
             Intent::Delete(name) => {
                 let mut next = p.data.clone();

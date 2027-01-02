@@ -211,6 +211,9 @@ struct Preferences {
     /// Height of the Studio effects list. None fits every effect.
     #[serde(skip_serializing_if = "Option::is_none")]
     studio_effects_height: Option<u16>,
+    /// Where new timelines place the devices.
+    #[serde(skip_serializing_if = "timeline::Arrangement::is_empty")]
+    studio_arrangement: timeline::Arrangement,
 }
 // Early development builds saved only a scene name. That is not a device
 // authorization. Keep unrelated desktop settings readable without arming it.
@@ -289,6 +292,7 @@ impl Default for Preferences {
             color_swatches: Default::default(),
             studio_auto_apply: false,
             studio_effects_height: None,
+            studio_arrangement: Default::default(),
         }
     }
 }
@@ -859,6 +863,7 @@ impl App {
                 }
                 self.studio.timelines_changed();
                 self.wifi.timelines_changed(&data.timelines);
+                self.desk.prefs.studio.adopt(&data.studio_arrangement);
                 self.desk.prefs.data = data;
                 true
             }

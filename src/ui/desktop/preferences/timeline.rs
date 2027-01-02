@@ -1,9 +1,11 @@
 //! Layer controls and a draggable, time-scaled preview. Playing the timeline
 //! in the editor only repaints the swatches. Live output is an explicit action.
 use super::*;
+mod arrangement;
 mod art;
 mod canvas;
 mod colors;
+pub(super) use arrangement::Arrangement;
 pub(super) const MAX_SWATCHES: usize = colors::MAX_SWATCHES;
 
 /// The draft owns edits and undo history. Saved swatches and a live
@@ -107,6 +109,7 @@ pub(super) struct Editor {
     animation: Option<(Instant, u32)>,
     loaded: Option<String>,
     origin: Option<Output>,
+    arrangement: Arrangement,
     pending: Option<controls::Intent>,
     leave: bool,
     files: Option<Box<files::Transfer>>,
