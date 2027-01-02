@@ -931,6 +931,7 @@ impl Stream {
                 return match failed.filter(|n| **n + 1 < failures(l)) {
                     Some(n) => {
                         *n += 1;
+                        self.load.slow_down(l);
                         Ok(())
                     }
                     None => Err(e.context("The device no longer takes lighting frames")),

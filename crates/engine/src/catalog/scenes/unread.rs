@@ -273,6 +273,7 @@ impl Stream {
                         if *n >= FAILURES {
                             return Err(e.context("The device no longer takes lighting frames"));
                         }
+                        self.load.slow_down(l);
                         Ok(())
                     }
                     _ => Err(e),
