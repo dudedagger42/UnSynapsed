@@ -503,7 +503,10 @@ impl Canvas {
             // Two quick clicks on different devices are not a double click. After
             // one elsewhere, egui counts the second click here as the third.
             let again = self.tapped == Some(items[i].drawing);
+            // With a modifier, quick clicks on one light only change the selection.
+            let plain = Op::from(ui.input(|i| i.modifiers), false) == Op::Set;
             let open = again
+                && plain
                 && (response.double_clicked_by(PointerButton::Primary)
                     || response.triple_clicked_by(PointerButton::Primary));
             if response.clicked() {
