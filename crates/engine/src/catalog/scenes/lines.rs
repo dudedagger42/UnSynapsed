@@ -687,7 +687,10 @@ fn run(line: &Line, screen: &Arc<Mutex<AmbientBatch>>, beat: &Mutex<Beat>) {
         state.drawing = true;
         drop(state);
         let mut batch = AmbientBatch::shared(screen.clone());
-        let frame = || draw(lent, paint, &mut batch, beat);
+        let frame = || {
+            let _turn = bus::turn();
+            draw(lent, paint, &mut batch, beat)
+        };
         let drawn = catch_unwind(AssertUnwindSafe(|| match &lease {
             // An outdated permission ends the scene like any other failure.
             Some(lease) => with_management(lease, frame),

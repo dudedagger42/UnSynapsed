@@ -11,6 +11,7 @@ pub use ambient::{
     configured_plan as ambient_layers, monitors, plan as ambient_plan, select_display,
 };
 pub mod bench;
+mod bus;
 mod cooler;
 mod device_management;
 pub mod dock;
@@ -18,6 +19,7 @@ mod game;
 mod kraken;
 mod lines;
 mod load;
+pub(crate) use bus::sent as transfer_sent;
 pub(super) use device_management::frame_context;
 pub use device_management::{
     DeviceLighting, device_lighting_allowed, device_lighting_pending, device_lighting_routes,
@@ -1155,6 +1157,9 @@ const ARGB_QUICK_FRAME: Duration = Duration::from_millis(40);
 const SMOOTH_FRAME: Duration = Duration::from_millis(33);
 /// How often a smooth scene checks that its onboard profile is still active.
 const PROFILE_CHECK: Duration = Duration::from_millis(500);
+/// The same on a slow connection, where the check takes as long as half a
+/// picture of a keyboard.
+const SLOW_PROFILE_CHECK: Duration = Duration::from_secs(2);
 const FULL_CHECK: Duration = Duration::from_secs(1);
 /// The full check is long enough to see as a pause in a smooth animation.
 /// These models also look at a zone every [`matrix::ZONE_CHECK`], so another
@@ -1642,7 +1647,12 @@ impl Player {
         self.check_arrival()?;
         let full = self.verified.elapsed() >= self.full_check();
         // Smooth frames come more often than the profile needs to be read.
-        if full || !self.smooth() || self.checked.is_none_or(|t| t.elapsed() >= PROFILE_CHECK) {
+        let every = if bus::slow() {
+            SLOW_PROFILE_CHECK
+        } else {
+            PROFILE_CHECK
+        };
+        if full || !self.smooth() || self.checked.is_none_or(|t| t.elapsed() >= every) {
             let debug = frame_debug(self.link.pid) && self.stream.is_some();
             let result = self.key.check(&mut self.link, full);
             if debug && let Err(e) = &result {

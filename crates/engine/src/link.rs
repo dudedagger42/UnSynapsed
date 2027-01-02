@@ -222,6 +222,8 @@ pub(crate) fn final_reply(sent: &[u8; 90], b: &[u8; 90]) -> bool {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Pace {
     Row,
+    /// A row whose reply nobody reads. The next commit confirms the picture.
+    Sent,
     Commit,
     /// A single picture outside an animation.
     Still,
@@ -232,7 +234,7 @@ const BUSY_WAITS: [u64; 10] = [10; 10];
 impl Pace {
     fn waits(self) -> [u64; 3] {
         match self {
-            Self::Row => [1, 2, 4],
+            Self::Row | Self::Sent => [1, 2, 4],
             Self::Commit => [3, 5, 10],
             Self::Still => [15; 3],
         }
@@ -474,9 +476,15 @@ impl Link {
     }
     /// The same row on models that are confirmed to show one frame after
     /// another. Its reply tells a refused row from one that was shown.
-    pub(crate) fn lighting_row_read(&mut self, tx: u8, row: u8, rgb: &[u8]) -> Result<bool> {
+    pub(crate) fn lighting_row_read(
+        &mut self,
+        tx: u8,
+        row: u8,
+        rgb: &[u8],
+        pace: Pace,
+    ) -> Result<bool> {
         let (data, len) = rgb_row(row, rgb)?;
-        self.lighting_report(tx, (15, 3), len as u8, &data[..len], Pace::Row)
+        self.lighting_report(tx, (15, 3), len as u8, &data[..len], pace)
     }
     /// Send one volatile lighting report and look for its reply. Never send
     /// it again. A refusal and a transport error are [`Undelivered`], and so is
@@ -494,9 +502,15 @@ impl Link {
         let cmd = packet(tx, class, op, len, args)?;
         crate::catalog::scenes::claim(self)?;
         crate::catalog::scenes::require_device_management(self.pid)?;
+        let start = std::time::Instant::now();
         self.io
             .send(&cmd)
             .map_err(|e| Undelivered(format!("{e:#}")))?;
+        crate::catalog::scenes::transfer_sent(start.elapsed());
+        if pace == Pace::Sent {
+            thread::sleep(Duration::from_millis(1));
+            return Ok(false);
+        }
         // Rows echo their number. A different one answers an older row.
         let row = match (class, op) {
             (3, 11) => Some(1),
@@ -506,7 +520,7 @@ impl Link {
         let more = match pace {
             Pace::Row if crate::catalog::scenes::wired_load(self) => &BUSY_WAITS[..],
             Pace::Commit => &BUSY_WAITS[..],
-            Pace::Row | Pace::Still => &[],
+            Pace::Row | Pace::Sent | Pace::Still => &[],
         };
         let waits = pace.waits();
         let mut busy = false;

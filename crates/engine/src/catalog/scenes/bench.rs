@@ -18,7 +18,7 @@ const CONFIRM: &str = "--light-devices";
 const USAGE: &str = "This lights up the devices. Use --measure-lighting PID [PID...] [--seconds N] --light-devices with hexadecimal connection IDs";
 const LONGEST: u64 = 60;
 /// One transfer, or one report with its reply, on a cable.
-const LATE: Duration = Duration::from_millis(150);
+const LATE: Duration = Duration::from_millis(400);
 /// Replies over a radio take longer.
 const LATE_RADIO: Duration = Duration::from_millis(700);
 const NO_FRAME: Duration = Duration::from_millis(1500);

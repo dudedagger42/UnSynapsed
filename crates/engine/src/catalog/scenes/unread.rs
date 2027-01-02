@@ -88,6 +88,11 @@ fn send(l: &mut Link, load: &mut load::Load, image: &[u8], moving: bool) -> Resu
     } else {
         (Pace::Still, Pace::Still)
     };
+    let pace = if moving && bus::slow() {
+        Pace::Sent
+    } else {
+        pace
+    };
     for (row, colors) in (0u8..).zip(image.chunks_exact(width)) {
         // A single row has a shorter report without a row number.
         let (op, mut args) = if f.rows == 1 {
@@ -273,7 +278,7 @@ impl Stream {
                         if *n >= FAILURES {
                             return Err(e.context("The device no longer takes lighting frames"));
                         }
-                        self.load.slow_down(l);
+                        self.load.lost(l);
                         Ok(())
                     }
                     _ => Err(e),

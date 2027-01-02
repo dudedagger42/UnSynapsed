@@ -13,7 +13,7 @@
       "icon": "sparkles",
       "changes": [
         {
-          "text": "Keyboards, mats and mice that need a moment for each picture are no longer slowed down to about one picture a second or stopped.",
+          "text": "Several devices on one slow USB connection no longer hold each other up. They take turns, and a keyboard gets each picture with about half the messages.",
           "type": "bug-fix"
         }
       ]

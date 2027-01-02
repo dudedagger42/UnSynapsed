@@ -6,7 +6,7 @@ use super::*;
 /// A report that takes longer than this, including its reply, is late. Healthy
 /// keyboards, mats and mice can need well over 40 ms for a picture, so a lower
 /// limit slows them down for nothing.
-const LATE: Duration = Duration::from_millis(150);
+const LATE: Duration = Duration::from_millis(250);
 /// Two frames in a row with a report that takes this long end the scene. One
 /// alone may only mean that the PC slept.
 const STALLED: Duration = Duration::from_millis(500);
@@ -55,9 +55,14 @@ impl Load {
         self.longest = self.longest.max(start.elapsed());
         result
     }
-    pub(super) fn slow_down(&mut self, l: &Link) {
+    fn slow_down(&mut self, l: &Link) {
         let most = if wired(l) { MOST_REST } else { RADIO_REST };
         self.rest = (self.rest * 2).clamp(LEAST_REST, most);
+    }
+    /// A picture got lost. Every second one may not go on forever.
+    pub(super) fn lost(&mut self, l: &Link) {
+        self.slow_down(l);
+        self.strain = self.strain.saturating_add(3);
     }
     pub(super) fn rest(&self) -> Duration {
         self.rest

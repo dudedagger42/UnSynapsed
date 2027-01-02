@@ -408,6 +408,8 @@ fn show_report(l: &Link, tx: u8) -> Option<(u8, u8)> {
 /// How often a smooth scene looks for another controller before it selects
 /// custom mode again. Each look takes several milliseconds of a frame.
 pub(super) const ZONE_CHECK: Duration = Duration::from_millis(250);
+/// The same on a slow connection.
+const SLOW_ZONE_CHECK: Duration = Duration::from_secs(1);
 /// A lost reply, unless it says that something else changed.
 fn unread(e: anyhow::Error) -> anyhow::Error {
     if crate::live_effects::displaced(&e) {
@@ -681,7 +683,7 @@ impl Stream {
     }
     /// A short gap in the connection doesn't end a scene that already plays.
     pub(super) fn check_lost(&mut self, l: &Link, e: anyhow::Error) -> Result<()> {
-        self.load.slow_down(l);
+        self.load.lost(l);
         if self.failed.is_none() || self.unchecked + 1 >= failures(l) {
             return Err(e.context("The device no longer takes lighting frames"));
         }
@@ -931,7 +933,7 @@ impl Stream {
                 return match failed.filter(|n| **n + 1 < failures(l)) {
                     Some(n) => {
                         *n += 1;
-                        self.load.slow_down(l);
+                        self.load.lost(l);
                         Ok(())
                     }
                     None => Err(e.context("The device no longer takes lighting frames")),
@@ -970,13 +972,17 @@ impl Stream {
             if row.is_empty() || (!resend && last.get(start..start + row.len()) == Some(row)) {
                 continue;
             }
-            if guard.elapsed() >= Duration::from_millis(60) {
+            // Smooth models have a regular check of their own between pictures.
+            if latch.is_none() && guard.elapsed() >= Duration::from_millis(60) {
                 key.check(l, false).map_err(unread)?;
                 guard = Instant::now();
             }
             let result = if latch.is_some() {
                 let tx = self.tx;
-                let row = || l.lighting_row_read(tx, i as u8, row);
+                // The confirmation of the whole picture is enough on a slow
+                // connection. Every reply costs as much time as a row.
+                let pace = if bus::slow() { Pace::Sent } else { Pace::Row };
+                let row = || l.lighting_row_read(tx, i as u8, row, pace);
                 self.load.time(row).map(drop)
             } else {
                 l.lighting_row(self.tx, i as u8, row)
@@ -993,7 +999,12 @@ impl Stream {
             // Repeating the mode could take the lighting back from another
             // controller, so look first. Zones take turns, and the profile has
             // its own regular check.
-            if self.looked.is_none_or(|t| t.elapsed() >= ZONE_CHECK) {
+            let every = if bus::slow() {
+                SLOW_ZONE_CHECK
+            } else {
+                ZONE_CHECK
+            };
+            if self.looked.is_none_or(|t| t.elapsed() >= every) {
                 self.look(l, zones)?;
             }
             let commit = || l.lighting_report(tx, (15, 2), length, &[0, 0, 8], Pace::Commit);
