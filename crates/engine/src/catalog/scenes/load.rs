@@ -5,7 +5,8 @@ use super::*;
 
 /// A report that takes longer than this, including its reply, is late.
 const LATE: Duration = Duration::from_millis(40);
-/// One report that takes this long ends the scene at once.
+/// Two frames in a row with a report that takes this long end the scene. One
+/// alone may only mean that the PC slept.
 const STALLED: Duration = Duration::from_millis(500);
 const LEAST_REST: Duration = Duration::from_millis(50);
 const MOST_REST: Duration = Duration::from_secs(1);
@@ -17,7 +18,9 @@ const KEYBOARD_REST: Duration = Duration::from_millis(10);
 
 /// A keyboard or mat on its own cable. Radios are late for other reasons.
 pub(crate) fn wired(l: &Link) -> bool {
-    l.io.paired_receiver().is_none() && (keeps_colors(l.pid) || keyboard(l.pid))
+    l.io.paired_receiver().is_none()
+        && PRODUCTS.get(&l.pid).is_none_or(|p| p.variant != "Receiver")
+        && (keeps_colors(l.pid) || keyboard(l.pid))
 }
 pub(super) fn keyboard(pid: u16) -> bool {
     pid == unread::BLADE || PRODUCTS.get(&pid).is_some_and(|p| p.family == "Keyboard")
@@ -38,6 +41,8 @@ pub(super) struct Load {
     /// Additional rest after a frame.
     rest: Duration,
     strain: u8,
+    /// The last frame had a report that took far too long.
+    stalled: bool,
 }
 impl Load {
     pub(super) fn time<T>(&mut self, report: impl FnOnce() -> T) -> T {
@@ -68,7 +73,9 @@ impl Load {
             }
             self.strain = self.strain.saturating_sub(1);
         }
-        if wired(l) && (self.strain >= LIMIT || longest >= STALLED) {
+        let stalled = longest >= STALLED;
+        let again = std::mem::replace(&mut self.stalled, stalled) && stalled;
+        if wired(l) && (self.strain >= LIMIT || again) {
             let ms = longest.as_millis();
             let e = anyhow::anyhow!("One report took {ms} ms");
             return Err(e.context("The device no longer takes lighting frames"));
@@ -107,6 +114,25 @@ mod tests {
         }
         assert_eq!(load.rest(), Duration::ZERO);
         load.longest = STALLED;
+        load.finish(&keyboard).unwrap();
+        load.longest = STALLED;
         assert!(load.finish(&keyboard).is_err());
+    }
+
+    #[test]
+    fn one_very_long_report_after_sleep_does_not_end_a_scene() {
+        let (keyboard, _) = mode_tests::device(0x0226, &[3]);
+        let mut load = Load::default();
+        for longest in [Duration::from_secs(3600), Duration::from_millis(3)].repeat(3) {
+            load.longest = longest;
+            load.finish(&keyboard).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_keyboard_on_its_own_receiver_is_a_radio() {
+        for (pid, cable) in [(0x02d5, false), (0x02d7, true), (0x0226, true)] {
+            assert_eq!(wired(&mode_tests::device(pid, &[3]).0), cable, "{pid:04x}");
+        }
     }
 }
