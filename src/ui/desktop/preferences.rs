@@ -145,6 +145,8 @@ struct Preferences {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     tutorials: Vec<String>,
     start_in_tray: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    reopen_last_tab: bool,
     #[cfg(windows)]
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     desktop_composition: bool,
@@ -251,6 +253,7 @@ impl Default for Preferences {
             record: Default::default(),
             tutorials: Vec::new(),
             start_in_tray: false,
+            reopen_last_tab: false,
             #[cfg(windows)]
             desktop_composition: false,
             hide_notices: false,
@@ -491,8 +494,9 @@ enum ApiSuspension {
     Unsaved(crate::local_api::Config),
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum RoomTab {
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum RoomTab {
     #[default]
     Studio,
     Quick,
@@ -828,7 +832,7 @@ impl App {
                     self.set_device_lighting(&data.lighting_excluded);
                     self.desk.tabs.closed.clone_from(&data.closed_tabs);
                     self.desk.tabs.layout.clone_from(&data.tab_layout);
-                    if data.welcome_complete {
+                    if data.welcome_complete && data.reopen_last_tab {
                         self.restore_last_tab(data.extensions.get(tabs::last::KEY));
                     }
                     if !unsynapsed_engine::TEST_SUPPORT {
@@ -948,6 +952,10 @@ impl App {
 
     /// Unlike a choice the user made, this fails silently.
     pub(in crate::ui) fn save_last_tab(&mut self, place: &tabs::last::Place) -> bool {
+        // A delayed save can come from a different workspace after opt-out.
+        if !self.desk.prefs.data.reopen_last_tab {
+            return true;
+        }
         let Ok(place) = serde_json::to_value(place) else {
             return false;
         };
@@ -1574,6 +1582,7 @@ impl App {
         let prefs = &self.desk.prefs.data;
         WindowOptions {
             start_in_tray: prefs.start_in_tray,
+            reopen_last_tab: prefs.reopen_last_tab,
             show_changelog_after_updates: prefs.show_changelog_after_updates,
             changelog_devices_expanded: prefs.changelog_devices_expanded,
         }
@@ -1587,6 +1596,10 @@ impl App {
     pub(in crate::ui) fn save_window_options(&mut self, options: WindowOptions) -> bool {
         let mut next = self.desk.prefs.data.clone();
         next.start_in_tray = options.start_in_tray;
+        if next.reopen_last_tab && !options.reopen_last_tab {
+            next.extensions.remove(tabs::last::KEY);
+        }
+        next.reopen_last_tab = options.reopen_last_tab;
         next.show_changelog_after_updates = options.show_changelog_after_updates;
         next.changelog_devices_expanded = options.changelog_devices_expanded;
         self.store_preferences(next)
@@ -2241,6 +2254,13 @@ impl App {
                     "Open the app again or choose Show Window in the tray. If the tray is unavailable the window stays open.",
                 ),
             );
+            let mut reopen = self.window_options().reopen_last_tab;
+            if ui
+                .checkbox(&mut reopen, tr("Reopen the last tab on startup"))
+                .changed()
+            {
+                self.request_window_option(|options| options.reopen_last_tab = reopen);
+            }
             self.quit_button(ui);
         });
         card(left, |ui| {
@@ -2740,7 +2760,11 @@ impl App {
         self.go(Screen::WifiLights);
     }
 
-    fn room_tab(&self) -> RoomTab {
+    pub(super) fn restore_room_tab(&mut self, tab: RoomTab) {
+        self.desk.prefs.room_tab = tab;
+    }
+
+    pub(super) fn room_tab(&self) -> RoomTab {
         match self.page {
             Screen::LightingScenes | Screen::SyncLighting => RoomTab::Quick,
             _ => self.desk.prefs.room_tab,

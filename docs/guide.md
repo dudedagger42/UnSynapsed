@@ -10,7 +10,7 @@
 
 ## Device support
 
-Hover over a tab and click **×**, or middle-click it to close it. The dashboard stays first and always open. Closing a tab keeps the device connected. Under **Settings > Devices > Device controls**, reopen the last available closed tab, restore all closed tabs or reset the tab order. Older settings files record which tabs were closed without their order. You can also reopen a device or module from the dashboard. After a restart, the app opens the tab you used last once its device is there.
+Hover over a tab and click **×**, or middle-click it to close it. The dashboard stays first and always open. Closing a tab keeps the device connected. Under **Settings > Devices > Device controls**, reopen the last available closed tab, restore all closed tabs or reset the tab order. Older settings files record which tabs were closed without their order. You can also reopen a device or module from the dashboard. To return to your last tab, enable **Settings > General > Reopen the last tab on startup**. This waits for the selected device and remembers your Studio page. Returning to Ambient leaves screen capture off.
 
 Choose **Arrange** on the dashboard. Drag cards within Devices or Modules. With keyboard navigation enabled, press **Tab** to focus a card and use the arrow keys to move it. Choose **Done** or press **Esc** to open cards again. Click either section heading to collapse it. Order and collapsed sections are saved locally as you go. Disconnected devices keep their places when they return, and the columns adjust to the window. **Arrange > Reset** restores both sections and their original order. These choices leave the tabs, active editor and hardware alone.
 

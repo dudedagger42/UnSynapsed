@@ -61,6 +61,7 @@ impl LightingPreference {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct WindowOptions {
     pub start_in_tray: bool,
+    pub reopen_last_tab: bool,
     pub show_changelog_after_updates: bool,
     pub changelog_devices_expanded: bool,
 }
@@ -1582,6 +1583,7 @@ mod tests {
         for show in [false, true] {
             let options = WindowOptions {
                 start_in_tray: !show,
+                reopen_last_tab: show,
                 show_changelog_after_updates: show,
                 changelog_devices_expanded: show,
             };
@@ -2248,6 +2250,11 @@ mod tests {
             "tab": format!("unit-{}-{:04x}", second.folder(), PRODUCTS[&pid].model),
             "page": Screen::Product as usize, "device": [1, 0, 0]
         });
+        let mut options = window.main.window_options();
+        options.reopen_last_tab = true;
+        let dir = tempfile::tempdir().unwrap();
+        window.main.test_desktop(&dir);
+        assert!(window.main.save_window_options(options));
         window.main.restore_last_tab(Some(&place));
         // Unsaved work keeps this workspace open, without a question.
         window.main.seq.steps.push(Step::Delay(7));
@@ -2259,6 +2266,7 @@ mod tests {
         window.navigate(target);
         assert_eq!(window.active, Some(second));
         window.foreground(|app| {
+            app.devices.window = options;
             app.reopen_last_tab();
             assert_eq!(app.product.position().unwrap().place(), [1, 0, 0]);
             assert!(app.desk.message.is_none());

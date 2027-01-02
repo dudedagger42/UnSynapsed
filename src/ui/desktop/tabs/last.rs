@@ -1,5 +1,6 @@
 //! The open tab and its section, kept for the next start. They live in a key
 //! of their own, so older versions load the same file and write it back.
+use super::super::preferences::RoomTab;
 use super::*;
 use serde::{Deserialize, Serialize};
 use std::time::{Duration, Instant};
@@ -15,6 +16,8 @@ pub(in crate::ui) struct Place {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     tab: Option<String>,
     page: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    studio: Option<RoomTab>,
     /// The section, view and layer of a device page.
     #[serde(default)]
     device: [usize; 3],
@@ -54,6 +57,10 @@ impl App {
     }
 
     pub(super) fn note_tab(&mut self, items: &[Item]) {
+        if !self.window_options().reopen_last_tab {
+            self.desk.tabs.last = Last::default();
+            return;
+        }
         // A device page can be open without a tab, such as a preview.
         let Some(item) = items.iter().find(|item| item.selected) else {
             return;
@@ -61,6 +68,7 @@ impl App {
         let place = Place {
             tab: item.key.clone(),
             page: self.page as usize,
+            studio: (self.page == Screen::GamerRoom).then(|| self.room_tab()),
             device: self
                 .product
                 .position()
@@ -96,6 +104,10 @@ impl App {
     /// Open the last tab as soon as its device is there. This only navigates,
     /// like a click on the tab. Stop waiting once the user went anywhere.
     pub(in crate::ui) fn reopen_last_tab(&mut self) {
+        if !self.window_options().reopen_last_tab {
+            self.desk.tabs.last = Last::default();
+            return;
+        }
         if let Some(place) = self.desk.tabs.last.arriving.take() {
             if let Some((unit, _)) = self.devices.current {
                 self.return_to_place(unit.pid, &place);
@@ -154,6 +166,12 @@ impl App {
         match open {
             Open::Module(first) => {
                 self.go(page.filter(|p| p.group() == first.group()).unwrap_or(first));
+                if self.page == Screen::GamerRoom
+                    && let Some(tab) = place.studio
+                {
+                    // Navigate only. Ambient capture still needs an explicit start.
+                    self.restore_room_tab(tab);
+                }
             }
             Open::Device(pid) => {
                 self.open_tab(open);
@@ -199,7 +217,7 @@ mod tests {
     }
     fn desktop() -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
-        let file = serde_json::json!({"schema_version": 1, "welcome_complete": true});
+        let file = serde_json::json!({"schema_version": 1, "welcome_complete": true, "reopen_last_tab": true});
         std::fs::write(dir.path().join("desktop.json"), file.to_string()).unwrap();
         dir
     }
@@ -285,6 +303,57 @@ mod tests {
     }
 
     #[test]
+    fn studio_reopens_the_selected_page_without_starting_lighting_or_capture() {
+        let ctx = Context::default();
+        for tab in [RoomTab::Studio, RoomTab::Quick, RoomTab::Ambient] {
+            let dir = desktop();
+            let mut app = start(&ctx, &dir);
+            app.go(Screen::GamerRoom);
+            app.restore_room_tab(tab);
+            save(&ctx, &mut app);
+            let mut next = start(&ctx, &dir);
+            next.reopen_last_tab();
+            assert_eq!(next.page, Screen::GamerRoom);
+            assert_eq!(next.room_tab(), tab);
+            assert!(!next.studio.ambient_preview_open());
+            assert!(!next.studio.test_pending() && next.pending.is_none());
+        }
+    }
+
+    #[test]
+    fn reopening_is_optional_and_opt_out_cancels_a_late_save() {
+        let ctx = Context::default();
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = start(&ctx, &dir);
+        app.go(Screen::Macro);
+        draw(&ctx, &mut app);
+        assert!(app.take_last_tab(&ctx, true).is_none());
+        assert!(!app.window_options().reopen_last_tab);
+
+        let dir = desktop();
+        let mut app = start(&ctx, &dir);
+        app.go(Screen::Macro);
+        save(&ctx, &mut app);
+        app.go(Screen::Games);
+        draw(&ctx, &mut app);
+        let late = app.take_last_tab(&ctx, true).unwrap();
+        let mut options = app.window_options();
+        options.reopen_last_tab = false;
+        assert!(app.save_window_options(options));
+        assert!(app.save_last_tab(&late));
+        let mut next = start(&ctx, &dir);
+        next.reopen_last_tab();
+        assert_eq!(next.page, Screen::Dashboard);
+        let file = std::fs::read(dir.path().join("desktop.json")).unwrap();
+        assert!(
+            serde_json::from_slice::<serde_json::Value>(&file)
+                .unwrap()
+                .get(KEY)
+                .is_none()
+        );
+    }
+
+    #[test]
     fn pages_without_a_device_open_at_once_and_an_unknown_one_is_ignored() {
         let dir = desktop();
         let ctx = Context::default();
@@ -297,7 +366,7 @@ mod tests {
             next.reopen_last_tab();
             assert_eq!(next.page, page);
         }
-        let mut app = App::workspace(&ctx);
+        let mut app = start(&ctx, &desktop());
         for saved in [
             serde_json::json!("odd"),
             serde_json::json!({"page": 9999}),
