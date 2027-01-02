@@ -81,7 +81,8 @@ impl Item<'_> {
     /// The selection after a click or a box on this device.
     fn select(&self, t: &Timeline, initial: &Option<Picks>, op: Op, hits: &Set) -> Option<Picks> {
         let prior = initial.as_ref().filter(|p| self.holds(p));
-        if op == Op::Remove && prior.is_none() {
+        // Adding or removing lights never moves the selection to this device.
+        if prior.is_none() && (op == Op::Remove || op == Op::Add && initial.is_some()) {
             return initial.clone();
         }
         if self.lights().is_none() {
@@ -501,15 +502,19 @@ impl Canvas {
             // one elsewhere, egui counts the second click here as the third.
             let again = self.tapped == Some(items[i].drawing);
             let open = again
-                && items[i].shape.is_some()
                 && (response.double_clicked_by(PointerButton::Primary)
                     || response.triple_clicked_by(PointerButton::Primary));
             if response.clicked() {
                 self.tapped = Some(items[i].drawing);
             }
             let (target, name) = (items[i].drawing.target, items[i].drawing.name());
-            // A layer for all devices opens only what is connected.
-            let open = open && zones.contains_key(&target);
+            // A layer for all devices opens only what is connected. With an
+            // unknown layout the device opens on the one shown for it.
+            let drawn = || {
+                items[i].shape.is_some()
+                    || snapshot(self, t, zones, maps, target).is_some_and(|s| s.map(s.id).is_some())
+            };
+            let open = open && zones.contains_key(&target) && drawn();
             response.on_hover_text(name);
             if open {
                 self.focus_target(target);
@@ -762,6 +767,8 @@ mod tests {
         assert_eq!(r.chosen(), first);
         r.click(r.w(other).1, Modifiers::ALT);
         assert_eq!(r.chosen(), first, "nothing to remove there");
+        r.click(r.w(other).1, Modifiers::SHIFT);
+        assert_eq!(r.chosen(), first, "nothing to add to there");
         // A box over both devices, begun beside them.
         let (from, to) = (r.frame.min + Vec2::splat(4.), r.frame.max - Vec2::splat(4.));
         r.drag(from, to, Modifiers::SHIFT);
@@ -879,5 +886,27 @@ mod tests {
         assert_eq!(layer.target, Some(KEYS));
         assert!(layer.pixels.is_none() && layer.mask.is_empty());
         assert!(!layer.selection_cleared());
+    }
+
+    #[test]
+    fn a_double_click_opens_an_unknown_layout_only_with_a_drawing_to_show() {
+        // Its editions differ, so without knowing which one nothing is drawn.
+        let bare = Output::Product(0x0233);
+        for (device, opens) in [(KEYS, true), (bare, false)] {
+            let mut r = Rig::new(&[device, OTHER]);
+            let map = r.maps.get_mut(&device).unwrap();
+            map.id = None;
+            map.frames = Err(FrameIssue::UnknownLayout);
+            r.settle();
+            r.press(output_name(device));
+            assert!(!r.e.canvas.single_preview);
+            r.press(output_name(device));
+            assert_eq!(r.e.canvas.single_preview, opens, "{device:?}");
+            if opens {
+                assert_eq!(r.e.canvas.current, Some(device));
+                r.settle();
+                assert!(r.e.canvas.single_preview);
+            }
+        }
     }
 }
