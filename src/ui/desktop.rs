@@ -67,11 +67,12 @@ fn device_title(name: &str) -> String {
     format!("RAZER {}", name.to_uppercase())
 }
 
-const MODULES: [&str; 4] = [
+const MODULES: [&str; 5] = [
     "ADD WIFI DEVICE",
     "UnSynapsed PROFILE MIGRATION",
     "LINKED GAMES",
     "MACRO",
+    "CHROMA STUDIO",
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -1240,8 +1241,19 @@ impl App {
                         ("profiles", Screen::Profiles),
                         ("games", Screen::Games),
                         ("macro", Screen::Macro),
+                        ("layers", Screen::GamerRoom),
                     ][i];
-                    self.artwork.symbol(ui, icon, center, 101.);
+                    if page == Screen::GamerRoom {
+                        // Match the bundled module pictures. This symbol has
+                        // no large version on a disc of its own.
+                        let disc = Color32::from_rgb(76, 229, 55);
+                        let ink = Color32::from_rgb(11, 16, 12);
+                        ui.painter().circle_filled(center, 50.5, disc);
+                        let r = Rect::from_center_size(center, Vec2::splat(58.));
+                        self.artwork.paint_icon(ui.painter(), icon, r, ink);
+                    } else {
+                        self.artwork.symbol(ui, icon, center, 101.);
+                    }
                     response.widget_info(|| {
                         WidgetInfo::labeled(WidgetType::Button, response.enabled(), tr(MODULES[i]))
                     });
@@ -2271,7 +2283,8 @@ mod tests {
             for source in ["DEVICES", "MODULES"].into_iter().chain(MODULES) {
                 let label = tr(source);
                 assert!(visible.iter().any(|s| s == label), "{language:?}: {source}");
-                if language == Language::Japanese {
+                // The product name stays the same in every language.
+                if language == Language::Japanese && source != "CHROMA STUDIO" {
                     assert_ne!(label, source);
                 }
             }
