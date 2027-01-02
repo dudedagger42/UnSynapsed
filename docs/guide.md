@@ -4,13 +4,15 @@
 
 - **Setup** · [Build and permissions](#building) · [First launch](#first-launch) · [System tray](#opening-the-app-and-using-the-tray)
 - **Devices** · [Support](#device-support) · [Pairing](#pairing-a-mouse-or-keyboard) · [Wi-Fi](#add-wifi-device) · [Catalog controls](#editing-a-catalog-device) · [Dedicated controls](#dedicated-mouse-and-dock-controls)
-- **Profiles and macros** · [Linked Games](#linked-games) · [Synapse 3 migration](#migrating-from-synapse-3) · [Synapse 4 profiles](#moving-device-profiles-from-synapse-4) · [Import macros](#importing-macros) · [Record and edit](#editing-and-recording-macros) · [Recovery](#importing-and-recovering-local-data)
+- **Profiles and macros** · [Linked Games](#linked-games) · [Synapse 2 migration](#migrating-from-synapse-2) · [Synapse 3 migration](#migrating-from-synapse-3) · [Synapse 4 profiles](#moving-device-profiles-from-synapse-4) · [Import macros](#importing-macros) · [Record and edit](#editing-and-recording-macros) · [Recovery](#importing-and-recovering-local-data)
 - **App** · [Privacy and storage](#privacy-and-files) · [Verify a download](#verify-a-download) · [Firmware](#device-firmware) · [Updates](#manual-updates) · [Diagnostics](#diagnostics)
 - **Development** · [Testing and limitations](#validation-and-limits) · [Contributing](../CONTRIBUTING.md) · [Translations](../locales/README.md) · [References](#references)
 
 ## Device support
 
-Hover over a tab and click **×**, or middle-click it to close it. The dashboard stays first and always open. Closing a tab keeps the device connected. Under **Settings > Devices > Device controls**, reopen the last available closed tab, restore all closed tabs or reset the tab order. Older settings files record which tabs were closed without their order. You can also reopen a device or module from the dashboard.
+Click **×** on a tab, or middle-click it to close it. The dashboard stays first and always open. Closing a tab keeps the device connected. Select **+** after the last tab to reopen a closed one. Drag a tab to move it. The app remembers the closed tabs and the order. Under **Settings > Devices > Device controls**, reopen the last available closed tab, restore all closed tabs or reset the tab order. Older settings files record which tabs were closed without their order. You can also reopen a device or module from the dashboard.
+
+To return to your last tab, enable **Settings > General > Reopen the last tab on startup**. This waits for the selected device and remembers your Studio page. Returning to Ambient leaves screen capture off.
 
 Choose **Arrange** on the dashboard. Drag cards within Devices or Modules. With keyboard navigation enabled, press **Tab** to focus a card and use the arrow keys to move it. Choose **Done** or press **Esc** to open cards again. Click either section heading to collapse it. Order and collapsed sections are saved locally as you go. Disconnected devices keep their places when they return, and the columns adjust to the window. **Arrange > Reset** restores both sections and their original order. These choices leave the tabs, active editor and hardware alone.
 
@@ -209,19 +211,19 @@ The app verifies the same connection, edition, brightness and mode before attemp
 - **Blade Pro (2014) and DeathStalker Ultimate** have ten programmable [Switchblade keys and an LCD trackpad](switchblade.md). Key assignments run locally. Open **Display** to send key icons or a trackpad image.
 - **Turret** for Xbox One (0904) and Gears of War 5 (0A21) use one receiver for the mouse and keyboard. Wake each to see its own controls, battery level and charging status. Connecting one by cable leaves the other on the receiver. To check an Xbox One kit without writing settings, use `UnSynapsed --read-controls 0075 --via 0904` for the mouse and `UnSynapsed --read-controls 023E --via 0904` for the keyboard. **BlackWidow V4 Low-profile HyperSpeed** and **Joro** have battery readings over USB and their receivers. If the reading is missing, wake the device and select **Refresh**.
 - **Kraken Tournament Edition (2019)** needs its USB Audio Controller (`1532:0520`). Use **Mic** for sidetone and microphone level. Under **Sound**, select the system playback channel for Game or Chat when both are available. The physical controls adjust bass and Game/Chat balance. The analog headset alone has no USB settings. THX Spatial Audio processing requires separate software.
-- **BlackShark V3 and V3 Pro** can store EQ presets over supported wired and receiver connections. Under **Sound > Audio Equalizer**, check **Onboard EQ** if the headset reports that switch. Choosing a preset or editing a band turns the switch on. Reordering the preset list and opening a linked game leave the switch alone. If you see **Editing the local equalizer**, select **Read controls** before editing the headset. If a change fails, use **Copy device report** before another edit. The report can show which EQ step failed and whether the previous table was verified. A successful refresh alone does not confirm an edit.
+- **BlackShark V3 and V3 Pro** can store EQ presets over supported wired and receiver connections. Under **Sound > Audio Equalizer**, check **Onboard EQ** if the headset reports that switch. Selecting a different preset sends the ten gains already stored in that position, including your edits. UnSynapsed checks the active position, the two affected curves and the footstep bands. Choosing a preset or editing a band turns the switch on. Reordering the preset list and opening a linked game leave the switch alone. If you see **Editing the local equalizer**, select **Read controls** before editing the headset. If a change fails, use **Copy device report** before another edit. The report can show which EQ step failed and whether the previous table was verified. A successful refresh alone does not confirm an edit.
 - **Spatial Audio** processes the demo and audio routed through UnSynapsed. It leaves the Windows spatial sound setting, including Dolby Atmos for Headphones, alone. For other audio, select a separate playback source and choose **Start local monitoring**. On Linux, you can also choose **Start app audio** and route the application to the UnSynapsed output. UnSynapsed does not install a system-wide THX driver.
 - **BlackShark V3 X HyperSpeed**, including the PlayStation and Xbox editions, reports battery percentage and charging status over a USB cable or HyperSpeed receiver. A dash means the app could not read the charge. Wake the headset, check its connection to the receiver and select **Refresh**. Bluetooth and Xbox console mode are excluded. USB controls also include Do Not Disturb, power saving and 15, 30, 45 or 60 minute timeouts.
 - Selected **Leviathan V2, Nommo V2 and Seiren V3** connections use numbered lighting reports. **Clio, Clio X, Kraken Kitty V3 BT and Barracuda V2 X** have battery, power saving after silence and timeout controls on specific USB connections. Other connections can have different controls.
 - **[HyperBoost](hyperboost.md)** on Windows and Linux pairs a compatible Blade 16 with one powered Laptop Cooling Pad. Use **Performance > Start HyperBoost…** on AC with automatic laptop fans. Stop the session before disconnecting the pad.
 - **CPU Boost** is a separate preset on supported Blades. With the recommended adapter connected, choose **Performance > Plugged In > Custom > CPU > Boost**. You can set the GPU level independently. This preset works without a cooling pad.
 - **[Custom](blade.md#custom-processor-presets)** on controllers 02C5, 02C6 and 02E0 allows High on one processor at a time. Lower the current High preset before raising the other. **[Battery Saver](blade.md#battery-saver)** on 2025 models checks installed firmware. You can still return to Balanced if the check fails.
-- **Laptop fans** have separate plugged-in and battery settings. Check **On device** for the active mode and target speed. A mode change starts in Auto. Once the laptop reports its new limits, use **Review fan speed** to apply a saved target. **Follow power changes** runs the saved settings and curves while UnSynapsed is open. On Windows and Linux, check **Display** or **Performance** for the refresh rates the operating system reports for the built-in panel.
+- **Laptop fans** have separate plugged-in and battery settings. A filled choice is in use on the laptop. An outlined one is saved but not in use. Check **On device** for the active mode and target speed. A mode change starts in Auto. Once the laptop reports its new limits, use **Review fan speed** to apply a saved target. **Follow power changes** runs the saved settings and curves while UnSynapsed is open. On Windows and Linux, check **Display** or **Performance** for the refresh rates the operating system reports for the built-in panel.
   - Wayland display controls use Mutter on GNOME, KDE’s output management on Plasma or the compositor’s wlr-output-management protocol. Choose a listed rate at the current resolution. A preview reverts unless you keep it. Mirrored, ambiguous or unsupported outputs may need the desktop’s own display settings. Color profiles depend on the system color manager.
   - **Native Display Mode** changes a dual-mode panel’s resolution at restart. A single native mode is a valid result. The [2024 Blade 18](https://www.razer.com/newsroom/product-news/introducing-razer-blade-18-2024) has separate panel options. Use the normal refresh-rate selector on that model.
 - **Power adapter** warnings show the connected and recommended wattage when the laptop reports both. If a mode or manual speed is unavailable, reconnect the recommended adapter and refresh. Compare the requested speed with the measured RPM after the fans settle.
 - **Battery Health Optimizer** supports limits from 50% to 80% in 5% steps on compatible laptops. Where available, the one-time full charge lets you charge to 100% without changing the saved limit. If only the limit can be read on a model with this option, the limit stays visible and read-only. Choose **Read controls** to check again.
-- **Max fan** overrides normal fan speeds on some laptops. If it’s active, plug in the laptop and review **Turn off Max fan** in Custom mode. If the override status is unavailable, refresh before changing modes or fan speeds.
+- **Max fan** overrides normal fan speeds on some laptops. If **Max** is filled under **Fan control**, plug in the laptop and choose **Auto** or **Turn off Max fan** in Custom mode. If the override status is unavailable, refresh before changing modes or fan speeds.
 - **Laptop Cooling Pad** needs external power and its physical power button on. Open **Performance** and read the pad. Selecting a preset or **Fan off** takes effect immediately after a valid read. In **Fixed RPM**, drag the speed slider and release to apply, use **−** or **+** for 50 RPM steps, or choose **Reset speed** to restore the selected preset’s default. Switching between RPM and % only changes the display. Use **Refresh** after pressing the pad’s fan button.
   - The gauge shows the reported target. The pad has no tachometer readout. Some pads report a firmware preset and a separate software target. Neither tells you which is active, and an **Off preset** alone cannot tell you whether the fan is spinning. If the pad reports an unknown setting, review and confirm the first change. **Smart Fan Curve** always requires review and one verified setting to restore.
   - Switch between °C and °F for the chart, curve and session readings together. The [cooling dashboard](cooling.md) identifies where each reading comes from. See the [Razer guide](https://dl.razerzone.com/master-guides/RazerSynapse4/LaptopCoolingPad-00003907-en.pdf#page=18) for preset and curve controls.
@@ -351,7 +353,7 @@ On Windows and macOS, opening the import step checks the current user’s AppEng
 
 A `.synapse4` file can contain both profiles and standalone macros. Choose one review at a time. To import the other group after setup, open the file again from **Settings → Profiles → Import file…** or **Macro → … → Import**.
 
-For profiles from a `.synapse3` archive, finish setup and open [**Settings → Profiles → Migrate Synapse 3**](#migrating-from-synapse-3). You can import its macros alone in setup. For a `.unsynapsed-backup` file, use **Settings → Profiles → Portable backup → Preview restore** after setup.
+To import [Synapse 2 assignments](#migrating-from-synapse-2) or [Synapse 3 profiles](#migrating-from-synapse-3), finish setup and open **Settings > Profiles > Migrate Synapse 2 or 3**. You can import macros alone during setup. For a `.unsynapsed-backup` file, use **Settings → Profiles → Portable backup → Preview restore** after setup.
 
 Choose **Review import**. If a file review appears, check your selections and [conversion options](#importing-macros), then choose **Review**. **Cancel** returns to the source. In the preview, use **Back** to change the source or selections. Setup can skip unsupported records or offer one category when it cannot read the other. Check the counts, warnings and renamed entries, then choose **Import** to save locally. Your source files and devices stay unchanged. Keep Synapse and a backup until you have verified your assignments and playback.
 
@@ -401,7 +403,13 @@ On the Naga V3 Pro, the [lockable ring finger button](https://www.razer.com/gami
 
 ### Storing profiles on the device
 
-If a mouse returns the same layer number for Standard and HyperShift, UnSynapsed checks the two assignments independently. A button whose layers stay indistinguishable appears under **Kept locally** in the review. Both layers of that button stay untouched. You can still confirm other verified changes. If a reply changes during the check, the save stops.
+If a mouse returns the same layer number for Standard and HyperShift, UnSynapsed checks the assignments independently. A button listed under **Kept locally** stays untouched on both layers. You can still confirm the other changes. If any reply changes during the check, the save stops.
+
+If **Cycle up profile** is skipped on a Basilisk V4 Pro with its original receiver or a Naga V2 Pro connected directly, you can restore the factory assignment to **both** layers. Only do this if you want to replace both actions.
+
+1. Choose **Preview without switching** for the local profile. In **Customize**, select the profile button and save **Profile > Cycle up** locally on **Standard**, then on **HyperShift**.
+2. Open the memory chip and choose **Review save** on the intended slot. Check that the review explicitly lists both assignments before saving. A message that both replies already show Cycle up means the app will leave that button alone.
+3. If a save stops partway through, review the same slot again. The app checks both layers before sending any remaining change. A single-layer edit still needs independent readings.
 
 Open a supported device and choose the memory chip beside its profile menu to see the active slot. Select a linked profile to switch to that slot. Selecting an unlinked profile loads its local settings and activates compatible live controls. A one-slot model can remember a configuration but cannot cycle.
 
@@ -482,6 +490,8 @@ Shortcuts, mouse actions, media controls, disabled buttons and compatible macros
 
 On the [Naga Epic Chroma](legacy-usb.md#naga-epic-chroma), open **Customize** on the dock or wired mouse. Choose **12 buttons** for the thumb grid. The dock also has right and middle click, Back, Forward and vertical scrolling. Save the assignments locally. Keep the mouse on its factory button settings.
 
+**To assign wheel tilt**, open the top view and choose **Tilt left** (8) or **Tilt right** (9). Choose a shortcut, mouse action, media key or macro, save it locally and follow the extra action steps below. Each tilt signal counts as a tap. Holding the wheel may repeat it. If the driver sends only ordinary vertical scroll steps, tilting cannot trigger a separate action. The same [tilt controls](legacy-usb.md#wheel-tilt) are available on the Naga 2014 and Mamba RGB.
+
 **To disable scrolling**, select **Standard** in the top view. Choose **Scroll up → Disable → Save locally**. Repeat for **Scroll down** if you want both directions off. Add the program in **Linked Games**, then return to **Customize → Local button playback**. Review the directions and choose the program.
 
 - On Windows, macOS and X11, the selected directions stop working on **all mice** while that program has focus. On the dock, choose **Disable for all mice this session**. The wired mouse uses **Enable for this session** for its ordinary button and wheel assignments.
@@ -493,7 +503,7 @@ Switch away to scroll normally. Returning to the program resumes the effect. Cho
 
 These actions require an explicit start and work only while the chosen program has focus. Your ordinary keyboard stays separate. Reconnecting the USB device requires a new session. Only one manual session runs at a time.
 
-The same option is available on [specific older Naga and Mamba connections](legacy-usb.md#fixed-thumb-buttons-and-wireless-mice). For a Naga with a **123 / Num** switch underneath, select **123** before using the thumb buttons. The Naga 2012 and six-button Naga Hex need Windows for the thumb grid. The Mamba receivers support the listed pointer buttons only.
+The same option is available on [specific older Naga and Mamba connections](legacy-usb.md#fixed-thumb-buttons-and-wireless-mice). For a Naga with a **123 / Num** switch underneath, select **123** before using the thumb buttons. The Naga 2012 and six-button Naga Hex need Windows for the thumb grid. The Mamba 2012 receiver supports the listed pointer buttons. The Mamba RGB receiver also supports wheel tilt.
 
 #### Macros in games
 
@@ -847,7 +857,7 @@ Supported numbered side buttons use the mouse’s live assignments while the pro
 
 Other software mappings use standard input events. On Windows, macOS and X11, the same key on another keyboard or mouse can also trigger them. A button already playing a firmware macro may have no distinct input to remap. Some games read raw input and bypass local mappings.
 
-**Older BlackWidow keyboards** · Save key assignments in **Customize**, link the keyboard profile to a program and keep UnSynapsed running. The full-size `011A` and `011B` models also have M1–M5. On systems that need it, UnSynapsed temporarily switches the keyboard to a mode that sends F13–F17 while the linked window has focus. Fn shortcuts may change during that time. The `011C` Tournament Edition has no macro column.
+**Older BlackWidow keyboards** · Save key assignments in **Customize**, link the keyboard profile to a program and keep UnSynapsed running. The full-size `011A` and `011B` models also have M1–M5. On systems that need it, UnSynapsed temporarily switches the keyboard to a mode that sends F13–F17 while the linked window has focus. Fn shortcuts may change during that time. The `011C` Tournament Edition has no macro column. App Shortcuts avoids suggesting F13–F17 when a full-size board is connected, selected or has saved M-key assignments. If an existing shortcut uses one of those keys, choose a free key under **App Shortcuts** and update any bindings that use the old shortcut.
 
 On Linux, if `hid-razer` already exposes the M keys, UnSynapsed needs read access to the keyboard’s input event node. Otherwise, the optional [BlackWidow rule](../devices/72-unsynapsed-blackwidow.rules) grants access to the mode-control interface on full-size models. It does not grant access to keyboard events.
 
@@ -928,9 +938,19 @@ For a keypad with local maps, choose **Include entire bank** to keep all local k
 
 If **Perfect 180** uses a game file, the exact path stays private unless you select **Include Perfect 180 game paths**. Review the paths before sharing or importing. The direction and report count travel with the assignment. Choose a game on the new computer and confirm the assignment before enabling it. Reimporting matching settings preserves any approval you already granted on that computer.
 
+## Migrating from Synapse 2
+
+1. Open **Settings > Profiles > Migrate Synapse 2 or 3**. Choose a `.RazerSynapse` archive or the folder for one account. On Windows, look under `%ProgramData%\Razer\Synapse\Accounts` for the folder containing `Devices` and `Macros`. A private copy works too.
+2. Select **Preview**. Pick the profiles to keep. UnSynapsed matches the device ID and reads supported key, button, media and macro assignments from the active keymap. For devices with multiple programmable key pages, it needs a single identifiable active page.
+3. Choose **Review import** and check the names and skipped assignments. Choose **Add to this workspace** to save local copies. This keeps the source files and existing profiles intact. It does not write to the device or turn on playback.
+
+You can also open one profile XML file or a `Profiles` folder. UnSynapsed only reads what you select. For macro assignments, choose a source containing both the profiles and their matching macros. A macro with the same name in your library cannot fill a missing reference.
+
+Other device settings such as lighting and DPI stay unchanged. Recreate program launches and [Linked Games](#linked-games) associations yourself. Check the active profile on the device page and review local playback for any keys that need it. For standalone macros, use [Import macros](#importing-macros).
+
 ## Migrating from Synapse 3
 
-1. Open **Settings > Profiles > Migrate Synapse 3**. Choose a local `.synapse3` ZIP archive or one account’s `Emily3` folder and select **Preview**. Leave the archive intact. You can use a private copy on another computer.
+1. Open **Settings > Profiles > Migrate Synapse 2 or 3**. Choose a local `.synapse3` ZIP archive or one account’s `Emily3` folder and select **Preview**. Leave the archive intact. You can use a private copy on another computer.
 2. Pick supported profiles, macros and Studio scenes. The initial selection is empty. A profile brings along the macros its assignments need. **Select all** covers the matching items in the current tab, including other pages.
 3. Choose **Review import** and check the final names, skipped fields, animations and keymaps. **Change selection** uses the same copy of the source data. Cancel and start over to read more recent changes.
 4. To review a game association later, use **Choose an application** for that title and select the matching local executable. You can leave every game blank. The preview uses only filenames from Synapse. It ignores old paths and launch commands.
@@ -1227,7 +1247,7 @@ For Mouse Dock Chroma and Mouse Dock Pro, start **Battery Level** once on the Li
 
 ### Chroma Studio
 
-Choose **Chroma Studio** for **Studio**, **Quick Effects** or **Ambient**. Quick Effects keeps its own temporary draft. You can stop live sessions from any of these three tabs.
+Open the **Studio** tab in the top bar, or **Chroma Studio** under Modules on the dashboard, for **Studio**, **Quick Effects** or **Ambient**. Quick Effects keeps its own temporary draft. You can stop live sessions from any of these three views. Unsaved **Studio** changes are kept when you quit. They reopen next time without starting playback. Saving, copying or discarding the timeline clears its recovery draft.
 
 In **Quick Effects**, pick an effect and choose **Play** on one device or **Play in sync** for all compatible devices. The device card shows the running effect until you play a different one or stop it. An effect is dimmed if none of the checked devices can play it. A verified LED layout lets Studio render Wave, Dual breathing, Fire, Tidal and, where supported, Audio Meter while the app runs. Reactive uses the device’s own effect when available or follows key presses on supported per-key layouts. Battery Level needs a compatible live battery source.
 
@@ -1314,6 +1334,16 @@ For BlackWidow Chroma (`0203`), TE (`0209`), Overwatch (`0211`), X (`0216`) and 
 
 Check the result on the device. A failed transfer can leave a partial picture. After a fresh read, apply a **Quick Effect** to replace it. The picture has no automatic playback, reconnect or game control. See [layout exceptions and verification](catalog-audit.md#reviewed-studio-pictures).
 
+### Play Fire on older Chroma devices
+
+The five BlackWidow variants, three mice and Firefly listed [above](#send-one-picture-from-studio) can play **Fire** while UnSynapsed runs. The Blade Stealth here has only one shared light. Keep a note of your previous effect and close other RGB controllers first.
+
+1. Open the connected device’s **Lighting** page. Read its controls and check that all brightness levels are above zero.
+2. Expand **Fire** under **Device controls**, choose **Slow**, **Medium** or **Fast**, then **Review**. Confirm the device and speed to start. You do not need a saved timeline.
+3. Use **Stop** to end playback. The device can keep the last frame. Read the controls again and choose a **Quick Effect** to replace it.
+
+These devices cannot report their previous effect. UnSynapsed cannot restore it or check the displayed colors. After a disconnect, sleep or a failed transfer, start again manually. The effect does not run from onboard memory or start with a linked game.
+
 ### Edit a Studio effect
 
 In **Chroma Studio > Studio**, select a timeline or start a new one. Use **•••** beside the timeline selector to rename, copy, remove, import or export. Each layer has its own **•••** menu.
@@ -1322,9 +1352,10 @@ In **Chroma Studio > Studio**, select a timeline or start a new one. Use **•�
 - **Effect layers** and **Properties** show or hide the side panels. Drag a divider to resize a panel. Drag the divider above the timeline to adjust preview height. Double-click a divider to reset it. These changes leave the timeline intact.
 - Use **Selector** (S), **Pen** (P), **Paint Bucket** (B), **Move** (M) or **Clear Selection** (C). Hover over **?** for shortcuts. Press Esc to leave Move mode.
 - Drag the line above the effects to make the list taller or shorter. Double-click it to reset the size.
-- Click an effect to add it, or drag it to a place in the layer list, to a device or to the selected lights.
-- **Selector** only selects lights. The effect changes when you choose **Only here**, **Add here** or **Turn off here** above the canvas. **Everything** plays it on every light again. A new or pasted effect lands on the selected lights. While **Selector** shows a selection, Delete or Backspace turns the effect off there and Esc drops the selection. Otherwise Delete removes the layer. With **All devices**, click a device to select its lights.
+- Click an effect to add it, or drag it to a place in the layer list, to a device or to the selected lights. To cover the whole desk, drop it on **All devices** beside **Device names**. Dropping it in empty space cancels the drag.
+- **Selector** only selects lights. The effect changes when you choose **Only here**, **Add here** or **Turn off here** above the canvas. **Everything** plays it on every light again. A new or pasted effect lands on the selected lights. While **Selector** shows a selection, Delete or Backspace turns the effect off there and Esc drops the selection. Otherwise Delete removes the layer. **All devices** shows approximate relative sizes. Devices without a known size use a generic outline. Some small lights are spread out for easier selection. Click a light or drag over several to select them, or click beside the lights to select the whole device. A selection stays on one device. **Only here** limits the effect to it. Choose **All devices** in the device list to play it everywhere again. Delete does nothing in this view. Double-click a connected device to open it. Devices chosen with **Design offline** in other layers are shown too. Devices placed close together in **Move** overlap. One without a saved place is drawn beside them. Zoom and pan as on a single device. Only **Move** changes where the devices are.
 - Select a narrow edge light by clicking its colored strip or the handle just outside it. A small drag inside one button selects that button. Drag across several lights to select them together.
+- In **Move**, a dragged device lines up with the edges and centers of other devices, and white lines show where they meet. Hold Alt to place it freely. The arrow keys move the selected device in small steps, or in larger ones with Shift. A mouse centered over a mat moves with it, including when you change X or Y. A green outline identifies the mice moving with the mat. Press Esc while dragging to put a device back.
 - In **Move**, select a device and choose **Clockwise** or **Counterclockwise** to turn it 90°. The preview, pointer selection, moving colors, Audio Meter and spatial Ambient follow the orientation. Each light keeps its original device address.
 - New timelines start with the device positions, sizes and rotations from the last timeline you saved after changing them in **Move**. Timelines you saved earlier keep their own. To start new ones from the default positions and sizes again, start a new timeline, choose **Reset positions** in **Move** and save it. Rotations stay.
 - For a Wheel, Tidal or Ripple layer with an LED selection, use **Set center** and click the device. Enable **Canvas center** to give several layers the same X and Y across the desk, even outside a particular device. Coordinates run from −1000 to 1000 with 0 at the middle. **Recenter** returns to the middle of that device. Lighting backups with rotation or a canvas center require version 5 of the lighting format.
@@ -1334,7 +1365,7 @@ In **Chroma Studio > Studio**, select a timeline or start a new one. Use **•�
 - **+** saves the active color as a swatch. Click a swatch to use it or right-click to remove it. You can save up to eight swatches in your preferences.
 - To pick a color from your screen, expand **Ambient preview** in **Properties** and choose **Preview**. Once the image appears, turn on **Eyedropper** and click a pixel. The picker changes the active color. The preview closes when you leave the panel, scroll the image out of view or choose **Stop preview**.
 
-**Save** or Ctrl+S (Command+S on macOS) saves the timeline locally. **Play preview** animates the canvas. **Apply** at the top plays the current edit on every compatible connected device without saving it. Layers started by keys or mouse buttons still need their confirmation under **Devices** first. Turn on **Auto apply** beside it to send each edit as soon as you finish it. Opening a timeline sends nothing. Edits made while the devices are still changing are sent together afterwards. Auto apply leaves a device alone while a game or a power rule controls its lighting, while **Ambient** runs on it, or if a layer needs confirmation. A device you stopped stays off until you choose **Apply** or **Play**. A device the timeline no longer covers keeps its last effect until you choose **Stop**. Scroll to **Devices** to play live on one device or in sync. **Save and play on all** saves your edits and starts the timeline on all compatible devices shown. Live playback leaves the stored lighting intact. Ambient always needs a separate start.
+**Save** or Ctrl+S (Command+S on macOS) saves the timeline locally. **Play preview** animates the canvas. **Apply** at the top plays the current edit on every compatible connected device without saving it. Layers started by keys or mouse buttons still need their confirmation under **Devices** first. Turn on **Auto apply** beside it to send each edit as soon as you finish it. Opening a timeline sends nothing. Only the devices connected when you edit are eligible. If you reconnect a device, switch profiles or change receivers, make a new edit or press **Apply**. Edits made while the devices are still changing are sent together afterwards. Auto apply leaves a device alone while a game or a power rule controls its lighting, while **Ambient** runs on it, or if a layer needs confirmation. A device you stopped stays off until you choose **Apply** or **Play**. A device the timeline no longer covers keeps its last effect until you choose **Stop**. Scroll to **Devices** to play live on one device or in sync. **Save and play on all** saves your edits and starts the timeline on all compatible devices shown. Live playback leaves the stored lighting intact. Ambient always needs a separate start.
 
 <a id="ambient-in-gamer-room"></a>
 
@@ -1381,6 +1412,8 @@ Wayland capture needs a local session with logind, a desktop portal supporting S
 ### Display and idle lighting
 
 Open **Lighting → Switch Off Lighting**. On Monitor Stand Chroma, use **Customize → Switch Off Lighting**. Choose **When display is turned off** or set an idle time where available. A keypress or pointer movement resets the idle timer. If the display is still off, that rule keeps the lights dark. The desktop must report the selected condition. Use **Start saved rules** to apply all the choices in a profile. **Stop rules** ends them on this device.
+
+If you combine a sleep rule with display or idle lighting, UnSynapsed waits up to 15 seconds for missing desktop readings. It then uses the readings it has and keeps the sleep rule active. On wake, a zone that has already returned to its original brightness needs no brightness change. If the mouse stays dark, copy its device report before adjusting brightness. On a paired Mouse Dock V2 Pro, the report shows the current sleep and display rules for both devices and the last available check before suspend.
 
 Some models can only dim colors that UnSynapsed is already playing. Start a live effect first on a Kitsune in PC mode, a Nommo V2 or V2 Pro over USB, the Kraken V4 Pro control hub, or a wired Kraken V4 X Sensa HD Haptics, Kraken Kitty V3, Hammerhead V3 Chroma or Mako X. Then enable the display or idle rule. Stored brightness stays unchanged. Ending or replacing the effect, disconnecting or losing control ends the rule. Start Ambient again after waking if capture stopped.
 
@@ -1489,10 +1522,13 @@ Use **Settings > General** for sign-in launch, tray startup, language and notice
 | Close tab | Ctrl+W | Command+W |
 | Reopen most recently closed available tab | Ctrl+Shift+T | Command+Shift+T |
 | Back or forward in page history | Alt+Left / Right | Option+Left / Right |
+| Refresh the current page | F5 | F5 |
+
+The mouse's back and forward buttons also move through page history, even when keyboard navigation is off. F5 follows the keyboard navigation setting and pauses during a drag.
 
 Ctrl+Tab and Ctrl+Shift+Tab also cycle through tabs. The window remembers tab order and closures between launches. Back and forward history stays in this session. It follows the exact numbered editor, device connection and subpage you used, so reconnecting a device can make an old entry unavailable.
 
-Global shortcuts are configured separately and can run while the window is hidden. Back up `desktop.json` with your library to keep preferences, shortcuts and lighting scenes.
+Global shortcuts are configured separately and can run while the window is hidden. Back up `desktop.json` with your library to keep preferences, shortcuts and lighting scenes. If this version can’t read a saved scene, shortcut or other item, the rest still loads. The item stays in the file. A later version brings lighting back once it can read it. Set up shortcuts, game rules and other permissions again yourself.
 
 In the global shortcut editor, open the action list and type part of a device, profile or action name. Built-in action labels also match in English. Filtering keeps the current assignment until you choose another action and save.
 
@@ -1812,7 +1848,7 @@ On Windows, the portable executable opens as a desktop application. PowerShell c
 | `UnSynapsed --audit-catalog` | Emits the compiled model and connection inventory as JSON. No device access or profile reads. |
 | `UnSynapsed --read-controls PID` | Prints the build and reads controls by hexadecimal connection ID. On supported models it also checks button layers, the active slot or the special-key report format without recording input. A supported Bluetooth ID requests a scan of the paired device family. Use the desktop app for network lights. |
 | `UnSynapsed --test-polling PID` | Windows only. Use the USB ID of the connected mouse, receiver or dock from `--inventory`. Keep the test window active and move in wide, fast circles until it closes. The first second is excluded. The next ten measure reports delivered to Windows. Motion, foreground focus and Smart Polling can affect the result. |
-| `UnSynapsed --read-controls 00E3` | Checks both button layers on the original Basilisk V4 Pro receiver. Use `00E2` for the wired connection. Input 14 is the profile button. Input 57 also reports whether the app recognizes the live format for each layer of the Hypershift button. If both layers echo the same mode, the app checks them in reverse order and requires evidence that the saved slot distinguishes them. The report omits assignments. The DPI stage summary checks the active slot’s record numbering and third axis without repeating the DPI values. |
+| `UnSynapsed --read-controls 00E3` | Checks both button layers on the original Basilisk V4 Pro receiver. Use `00E2` for the wired connection. Input 14 is the profile button. Input 57 also reports whether the app recognizes the live format for each layer of the Hypershift button. If both layers echo the same mode, the receiver check repeats the reads in reverse order and reports whether the actions differ. The live bank (slot 0) and each stored slot are checked independently. The report omits assignments. The DPI stage summary checks the active slot’s record numbering and third axis without repeating the DPI values. |
 | `UnSynapsed --read-controls 0096` | Checks the Naga X scroll click and side buttons in slot 1. The layer check reports which selectors the mouse echoed without printing the assignments. |
 | `UnSynapsed --read-controls 00B7 --via 00B3` | Checks a paired DeathAdder V3 Pro through its HyperPolling Wireless Dongle. Substitute the mouse and receiver IDs for another supported pair. Reports the polling source and available rates when the receiver answers. |
 | `UnSynapsed --read-controls 0116` | Checks Switchblade key and display access separately, without sending images or reading keystrokes. Use `0114` for the DeathStalker Ultimate. |
@@ -1840,7 +1876,7 @@ The [native checks](../CONTRIBUTING.md#checks-and-test-builds) run formatting, C
 
 **The Naga V2 Pro uses experimental catalog controls.** Windows checks read DPI, polling, charge status, battery threshold, standard tracking distance and two live zones on a wired V2. A separate wired check changed, read back and restored one button on the unattached six-button plate without changing either saved slot. The physical press and the new layer checks through a receiver still need testing.
 
-Some V2 firmware reports Standard for both layers. UnSynapsed checks the replies in both orders. When you select a local profile, a matching action on the reported layer can stay untouched. If both actions match, another button with the same fixed mode in that profile must demonstrate that the layers work independently before an edit. A fixed layer reply still blocks new onboard macro allocation.
+Some V2 firmware reports Standard for both layers. UnSynapsed checks the replies in both orders. When you select a local profile, a matching action on the reported layer can stay untouched. If both actions match, another button with the same fixed mode in that profile must demonstrate that the layers work independently before a single-layer edit. A [reviewed restore of the profile switch](#storing-profiles-on-the-device) can explicitly replace both layers together. A fixed layer reply still blocks new onboard macro allocation.
 
 If the first Standard reply after HyperShift repeats the HyperShift action, or only the reported length changes on a recognized action, UnSynapsed rechecks both layers in both orders. It never retries a write to resolve that mismatch.
 

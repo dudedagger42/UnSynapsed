@@ -8,6 +8,7 @@ use crate::{
 use anyhow::{Context, Result, bail, ensure};
 use std::collections::{BTreeMap, BTreeSet};
 
+mod cycle;
 mod diagnostic;
 pub(super) mod keyboard;
 mod slot;
@@ -258,9 +259,14 @@ impl Route {
                     continue;
                 }
                 ensure!(
-                    v2 && selectors::confirm_reverse(layer, [*normal, *shifted], reverse, |i| {
-                        sample([slot, id, i])
-                    })?,
+                    v2 && selectors::confirm_reverse(
+                        self.pid,
+                        id,
+                        layer,
+                        [*normal, *shifted],
+                        reverse,
+                        |i| { sample([slot, id, i]) }
+                    )?,
                     "Unstable layer replies for input {id} in slot {slot}"
                 );
                 // The fresh pass already ended with HyperShift then Standard.
@@ -593,6 +599,7 @@ pub(crate) struct StoredKeys {
     slot: u8,
     edits: Changes,
     original: BTreeMap<u8, Vec<Record>>,
+    restore_cycle: bool,
 }
 
 // A direct edit has no exclusion list. Require the entire request.
@@ -617,6 +624,7 @@ pub(crate) fn review_profile(
     let mut original = BTreeMap::new();
     let mut bank = selectors::BankCheck::default();
     let mut lost_differences = vec![];
+    let mut restore_cycle = false;
     if !edits.is_empty() {
         let ids = route.inventory(link)?;
         for &id in edits.keys() {
@@ -624,10 +632,22 @@ pub(crate) fn review_profile(
                 ids.contains(&id),
                 "Input {id} is unavailable on this device"
             );
-            let Some(pair) = bank
-                .verified(route, link, slot, id)
-                .with_context(|| format!("Cannot read input {id} in slot {slot}"))?
-            else {
+            let checked =
+                |err: anyhow::Error| err.context(format!("Cannot read input {id} in slot {slot}"));
+            let pair = route
+                .observe_layers(link, slot, id, |_, _, _| Ok(()))
+                .map_err(checked)?;
+            let choice = if skipped.is_some() {
+                cycle::choice(link, slot, id, &pair, &edits[&id])
+            } else {
+                cycle::Choice::Ordinary
+            };
+            if choice == cycle::Choice::Restore {
+                restore_cycle = true;
+                original.insert(id, pair);
+                continue;
+            }
+            if !bank.proven(route, link, slot, id, &pair).map_err(checked)? {
                 // As on export, only a stable but unproven pair can be
                 // excluded. A stale or malformed reply above still aborts.
                 let warnings = skipped
@@ -643,7 +663,11 @@ pub(crate) fn review_profile(
                             && layers.iter().any(|layer| layer.contains_key(&input.id))
                     })
                     .context("Unknown device input")?;
-                warnings.push(selectors::skipped(&input.label));
+                match choice {
+                    cycle::Choice::AlreadySet => warnings.push("Both replies already show Cycle up. The profile button will stay unchanged.".into()),
+                    cycle::Choice::Suggest => warnings.push("To restore profile cycling on both layers, set the profile button to Cycle up on Standard and HyperShift, then review again.".into()),
+                    _ => warnings.push(selectors::skipped(&input.label)),
+                }
                 continue;
             };
             if fixed_selector(link, slot, &pair) {
@@ -674,7 +698,7 @@ pub(crate) fn review_profile(
                 // its two actions are the same. Do not approve a batch
                 // whose edits depend on each other's old differences.
                 if selectors::bank_proof(link, slot)
-                    && !matches!(actions, [Some(a), Some(b)] if selectors::different(a,b))
+                    && !matches!(actions, [Some(a), Some(b)] if selectors::different(link.pid, id, a,b))
                 {
                     lost_differences.push(id);
                 }
@@ -694,6 +718,7 @@ pub(crate) fn review_profile(
         slot,
         edits,
         original,
+        restore_cycle,
     })
 }
 
@@ -701,7 +726,9 @@ impl StoredKeys {
     /// A newly created slot has different baselines. It still needs exactly
     /// the same physical switches, layers and assignments as the review.
     pub(crate) fn same_scope(&self, other: &Self) -> bool {
-        self.route == other.route && self.edits == other.edits
+        self.route == other.route
+            && self.edits == other.edits
+            && self.restore_cycle == other.restore_cycle
     }
 
     pub(crate) fn expect_thresholds(&mut self, prior: [u8; 5], after: [u8; 2]) -> Result<()> {
@@ -760,6 +787,9 @@ impl StoredKeys {
             );
         }
         for (&id, layers) in &self.edits {
+            if self.restore_cycle && id == cycle::PROFILE_BUTTON {
+                continue;
+            }
             let mut expected = self.original[&id].clone();
             for (layer, a) in layers.iter().enumerate() {
                 let Some(a) = a else { continue };
@@ -835,6 +865,9 @@ impl StoredKeys {
                 )?;
                 expected = observed;
             }
+        }
+        if self.restore_cycle {
+            self.restore_profile_button(link, guard)?;
         }
         Ok(())
     }

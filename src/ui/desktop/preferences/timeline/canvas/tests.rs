@@ -1061,6 +1061,29 @@ fn rotating_a_board_moves_real_contours_and_the_center_picker_together() {
 }
 
 #[test]
+fn holding_an_arrow_key_in_move_is_one_edit() {
+    let ctx = Context::default();
+    let mut e = keyboard();
+    let plain = Modifiers::NONE;
+    e.canvas.tool = Tool::Move;
+    run(&ctx, &mut e, vec![], plain);
+    let before = e.draft.clone();
+    for _ in 0..3 {
+        run(&ctx, &mut e, vec![key(Key::ArrowLeft, plain)], plain);
+    }
+    assert!(e.history.is_empty());
+    let release = Event::Key {
+        key: Key::ArrowLeft,
+        physical_key: Some(Key::ArrowLeft),
+        pressed: false,
+        repeat: false,
+        modifiers: plain,
+    };
+    run(&ctx, &mut e, vec![release], plain);
+    assert_eq!(e.history, [before]);
+    assert_eq!(e.draft.positions[&Output::Product(619)][0], -15);
+}
+#[test]
 fn move_rotates_only_the_selected_device_and_undo_restores_its_dimensions() {
     use crate::studio::Orientation;
     let target = Output::Product(619);
@@ -1252,7 +1275,7 @@ fn escape_cancels_an_effect_drag() {
     assert_eq!(e.draft.layers[0].kind, Kind::Wave);
 }
 #[test]
-fn an_effect_dropped_on_a_card_lights_that_device_and_beside_them_all_devices() {
+fn dropping_an_effect_requires_a_device_or_the_all_devices_target() {
     let ctx = Context::default();
     let (keys, mat) = (Output::Product(0x226), Output::Product(0x0c00));
     let zones = Zones::from([
@@ -1293,7 +1316,25 @@ fn an_effect_dropped_on_a_card_lights_that_device_and_beside_them_all_devices() 
             _ => None,
         })
         .expect("The canvas");
-    for (to, target, kind) in [(card, Some(keys), Kind::Wave), (beside, None, Kind::Fire)] {
+    for event in crate::ui::test_input::drag(from, beside, PointerButton::Primary) {
+        frame(&mut e, vec![event]);
+    }
+    assert_eq!(e.draft, before, "a miss must leave the entire desk alone");
+    let names = label(&shown, tr("Device names"));
+    let all = shown
+        .shapes
+        .iter()
+        .find_map(|s| match &s.shape {
+            Shape::Text(t)
+                if t.galley.text() == tr("All devices")
+                    && (t.visual_bounding_rect().center().y - names.y).abs() < 6. =>
+            {
+                Some(t.visual_bounding_rect().center())
+            }
+            _ => None,
+        })
+        .expect("all-device drop area next to Device names");
+    for (to, target, kind) in [(card, Some(keys), Kind::Wave), (all, None, Kind::Fire)] {
         // The first layer covers every device, so all of them are shown.
         let count = e.draft.layers.len();
         e.selected = count - 1;
@@ -1498,6 +1539,112 @@ fn another_layout_or_device_on_the_canvas_drops_the_selection() {
     assert!(e.canvas.picks.is_none());
 }
 #[test]
+fn all_devices_show_and_select_lights_without_changing_an_old_timeline() {
+    let ctx = Context::default();
+    let (keys, other) = (Output::Product(619), Output::Product(0x226));
+    let zones = Zones::from([
+        (keys, vec![(5, "Backlight")]),
+        (other, vec![(5, "Backlight")]),
+    ]);
+    let map = || StudioMap {
+        id: Some(1),
+        frames: Ok(()),
+        ports: None,
+    };
+    let maps = Maps::from([(keys, map()), (other, map())]);
+    let mut e = Editor::default();
+    // An arrangement from before, with an Ambient area and a turned device.
+    e.draft.layers[0].change(Kind::Wave);
+    e.draft.positions = [(keys, [-420, 130]), (other, [510, -240])].into();
+    e.draft.extents.insert(keys, [300, 140]);
+    e.draft.rotate(other, crate::studio::Orientation::Right);
+    let before = e.draft.clone();
+    let frame = |e: &mut Editor, events| {
+        crate::ui::offscreen_frame(
+            &ctx,
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280., 1000.))),
+                events,
+                ..Default::default()
+            },
+            |ui| e.draw(ui, &zones, &maps, None),
+        )
+    };
+    let press = |e: &mut Editor, name: &str| {
+        frame(e, vec![]);
+        let at = label(&frame(e, vec![]), name);
+        for event in crate::ui::test_input::drag(at, at, PointerButton::Primary) {
+            frame(e, vec![event]);
+        }
+    };
+    let chosen = |e: &Editor| {
+        let picks = e.canvas.picks.as_ref().expect("selected lights");
+        (picks.target, picks.cells.clone())
+    };
+    let all = |target| layout::find(model(target), 1).unwrap().all();
+    for target in [keys, other] {
+        press(&mut e, output_name(target));
+        assert_eq!(chosen(&e), (target, all(target)));
+    }
+    press(&mut e, output_name(other));
+    assert!(e.canvas.single_preview, "a double click opens the device");
+    e.canvas.show_all();
+    // A box over everything stays on one device.
+    let canvas = frame(&mut e, vec![])
+        .shapes
+        .iter()
+        .find_map(|s| match &s.shape {
+            Shape::Rect(r) if r.fill == Color32::from_gray(11) && r.rect.width() > 300. => {
+                Some(r.rect.shrink(3.))
+            }
+            _ => None,
+        })
+        .expect("The canvas");
+    for event in crate::ui::test_input::drag(canvas.min, canvas.max, PointerButton::Primary) {
+        frame(&mut e, vec![event]);
+    }
+    let (target, cells) = chosen(&e);
+    assert_eq!(cells, all(target));
+    press(&mut e, "+");
+    assert!(e.canvas.zoom > 0. && e.canvas.picks.is_some());
+    press(&mut e, "Fit all");
+    let key = |key| Event::Key {
+        key,
+        physical_key: Some(key),
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    };
+    frame(&mut e, vec![key(Key::Delete)]);
+    assert_eq!(e.draft, before, "only buttons change the timeline");
+    press(&mut e, output_name(keys));
+    press(&mut e, "Only here");
+    let layer = &e.draft.layers[0];
+    assert_eq!(layer.target, Some(keys));
+    assert_eq!(layer.pixels.as_ref().unwrap().cells, all(keys));
+    assert_eq!(e.draft.positions, before.positions);
+    assert_eq!(e.draft.extents, before.extents);
+    assert_eq!(e.draft.orientations, before.orientations);
+}
+#[test]
+fn several_offline_devices_share_the_desk_of_a_layer_for_all_devices() {
+    let mut e = Editor::default();
+    let (keys, mouse) = (Output::Product(0x226), Output::Product(0xaa));
+    disconnected_frame(&mut e);
+    for target in [keys, mouse] {
+        let mut l = Layer::new(Kind::Static, 4000);
+        l.target = Some(target);
+        e.draft.layers.push(l);
+    }
+    let before = e.draft.clone();
+    disconnected_frame(&mut e);
+    let frame = disconnected_frame(&mut e);
+    for target in [keys, mouse] {
+        label(&frame, output_name(target));
+    }
+    assert_eq!(e.draft, before);
+}
+#[test]
 fn a_selection_keeps_its_drawing_and_follows_layers_of_that_drawing_only() {
     use crate::studio::Instance;
     let ctx = Context::default();
@@ -1595,17 +1742,6 @@ fn arrangement_is_scoped_and_survives_saving_a_timeline() {
 }
 
 #[test]
-fn gamer_room_default_overview_cards_do_not_overlap() {
-    for extent in [220., 420., 800., 1280.] {
-        for count in 1..=4 {
-            let half = overview_half_extent(extent, count, 145.);
-            let spacing = (extent - 2. * half - 12.) / count as f32;
-            assert!(spacing >= 2. * half + 5.9);
-        }
-    }
-}
-
-#[test]
 fn ambient_palette_entry_requests_the_live_editor_without_adding_a_capture_instruction() {
     let ctx = Context::default();
     let mut e = keyboard();
@@ -1640,7 +1776,7 @@ fn room_overview_shows_zone_swatches_without_guessing_a_keyboard_layout() {
     let expected = swatch(rgb).gamma_multiply(selected.level as f32 / 100.);
     let frame = crate::ui::offscreen_frame(&ctx, RawInput::default(), |ui| {
         ui.set_width(450.);
-        canvas.overview(ui, &t, &zones, &maps, (0, None));
+        canvas.desk(ui, &t, &zones, &maps, (0, None));
     });
     assert!(
         frame

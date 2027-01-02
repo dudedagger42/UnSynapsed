@@ -11,8 +11,7 @@ use serde_json::Value;
 // devices and saves. Even a future version's rotations then survive a save.
 const KEY: &str = "studio_arrangement";
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub(in super::super) struct Arrangement {
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     positions: BTreeMap<Output, [i16; 2]>,
@@ -289,6 +288,12 @@ mod tests {
         assert_eq!(t.extents, [(Output::Mouse, [40, 20])].into());
         assert_eq!(t.orientations, [(Output::Dock, Orientation::Left)].into());
         t.level = 50;
+        assert!(a.keep_draft());
+        drop(a);
+        let mut a = app(&ctx, &dir);
+        assert!(a.studio_dirty());
+        assert_eq!(draft(&mut a).level, 50);
+        assert_eq!(draft(&mut a).positions[&Output::Mouse], [200, 100]);
         save(&mut a, "Color");
         assert_eq!(read()[KEY], original);
         draft(&mut a).positions.insert(Output::Mouse, [300, 20]);
@@ -297,6 +302,32 @@ mod tests {
         assert_eq!(read()[KEY], serde_json::to_value(&moved).unwrap());
         let mut reopened = app(&ctx, &dir);
         assert_eq!(Arrangement::of(draft(&mut reopened)), moved);
+    }
+
+    #[test]
+    fn recovering_a_layout_reset_keeps_it_unsaved_until_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = Context::default();
+        let mut a = app(&ctx, &dir);
+        draft(&mut a).positions.insert(Output::Mouse, [200, 100]);
+        save(&mut a, "Placed");
+        a.studio_switch(controls::Intent::New(Some(Output::Mouse)));
+        draft(&mut a).positions.clear();
+        assert!(a.studio_dirty());
+        assert!(a.keep_draft());
+        drop(a);
+
+        let mut a = app(&ctx, &dir);
+        assert!(a.studio_dirty());
+        assert!(draft(&mut a).positions.is_empty());
+        assert_eq!(draft(&mut a).layers[0].target, Some(Output::Mouse));
+        assert_eq!(a.desk.prefs.data.arrangement().positions.len(), 1);
+        save(&mut a, "Reset");
+        a.studio_switch(controls::Intent::New(None));
+        assert!(!a.studio_dirty());
+        assert!(draft(&mut a).positions.is_empty());
+        a.studio_switch(controls::Intent::Load("Placed".into()));
+        assert_eq!(draft(&mut a).positions[&Output::Mouse], [200, 100]);
     }
 
     #[test]
