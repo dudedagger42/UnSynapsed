@@ -24,6 +24,14 @@ pub(in crate::catalog) fn supports_max_fan(pid: u16) -> bool {
     matches!(pid, 0x029d..=0x02a0 | 0x02b6..=0x02b8)
 }
 
+/// Synapse offers Battery Saver on these three only with certain installed
+/// BIOS, controller and video firmware, which this app does not check. It can
+/// be read and left, but never selected.
+pub fn unavailable(pid: u16, code: u8) -> Option<&'static str> {
+    (code == 3 && matches!(pid, 0x02c5..=0x02c7))
+        .then_some("Battery Saver is unavailable. UnSynapsed can’t check this laptop’s firmware.")
+}
+
 /// Turning the switch on was only written and read back on this Blade 16.
 pub fn can_start_max_fan(pid: u16) -> bool {
     pid == 0x029f
@@ -372,6 +380,11 @@ impl Setting {
             bail!("{reason}");
         }
         let m = mode(self.pid, next.code, self.battery)?;
+        if self.code != next.code
+            && let Some(reason) = unavailable(self.pid, next.code)
+        {
+            bail!("{reason}");
+        }
         ensure!(
             !m.pad && (self.code != hyperboost::MODE || (m.code == 0 && !next.fixed())),
             "HyperBoost requires a compatible cooling pad and its active power policy."
@@ -800,7 +813,7 @@ fn apply_targets(
         }
         ensure!(
             limits(link)? == from.limits,
-            "Fan limits changed. Refresh to see the current range."
+            "Fan limits changed. UnSynapsed reads them again by itself."
         );
         ensure!(
             read_mode(link, id)? == (to.code, true),
@@ -997,7 +1010,7 @@ fn restore(link: &mut Link, power: Power, old: Setting, new: Setting, touched: [
     })
     .len()
 }
-const CHANGED: &str = "Fan settings changed. Refresh before applying this edit.";
+const CHANGED: &str = "Fan settings changed. UnSynapsed reads them again by itself.";
 
 // Adapter negotiation and firmware checks can outlast an external mode
 // switch. Check the live selectors after those waits. Read the opposing
@@ -1067,7 +1080,7 @@ fn change_with(link: &mut Link, power: Power, old: Setting, new: Setting) -> Res
             .context("Performance preset could not be confirmed. Refresh before trying again.")?;
         ensure!(
             read_with(link, power)? == new,
-            "The system adjusted the performance preset. Refresh to see the current levels."
+            "The system adjusted the performance preset. UnSynapsed reads the current levels by itself."
         );
         return Ok(());
     }

@@ -486,6 +486,28 @@ fn a_refusal_gives_way_to_newer_states_once_it_was_readable() {
         assert!(!b.says(reason));
         b.quiet();
     });
+    // It gives way to a failed read as well.
+    Bench::run(BLADE, live, |mut b| {
+        b.click("Silent");
+        let (id, ..) = b.change();
+        b.failed(id, live, "No reply");
+        b.quiet();
+        let id = b.glance();
+        let reply = Reply::Glance(BLADE, true, Err("Unplugged".into()));
+        b.script.deliver(Some(id), reply);
+        b.app.replies();
+        b.app.hardware.laptop.age_notice();
+        assert!(b.says("Couldn’t read the laptop. USB 029F · Unplugged"));
+    });
+    // A newer click is still due. The older failure leaves nothing behind.
+    Bench::run(BLADE, live, |mut b| {
+        b.click("Silent");
+        let (id, ..) = b.change();
+        b.click("Custom");
+        b.failed(id, live, "No reply");
+        assert!(b.app.hardware.message.is_empty());
+        assert_eq!(b.change().2.code, 4);
+    });
     // Only the acknowledgement was lost.
     Bench::run(BLADE, live, |mut b| {
         b.click("Silent");
@@ -775,6 +797,95 @@ fn a_failed_read_marks_nothing_and_is_tried_again_by_itself() {
         assert!(b.marks().is_empty());
         assert!(b.says("Power source changed. Reading again."));
     });
+}
+
+#[test]
+fn a_short_read_after_a_failed_full_one_asks_for_every_control() {
+    let live = setting(BLADE, 0, |_| ());
+    Bench::run(BLADE, live, |mut b| {
+        let id = b.glance();
+        b.app.hardware.received(BLADE, Err("No reply".into()));
+        b.glanced(id, false, live);
+        assert!(b.app.hardware.pending_read(BLADE));
+        b.app.poll_controls(&b.ctx.clone());
+        let Some((id, Job::Inspect(BLADE), _)) = b.script.next_request() else {
+            panic!("Expected a full read")
+        };
+        b.reply(id, live);
+        b.settled(&["Balanced", "Auto"]);
+    });
+}
+
+#[test]
+fn battery_saver_is_greyed_where_its_firmware_is_unchecked() {
+    const PID: u16 = 0x2c6;
+    let reason = "Battery Saver is unavailable.";
+    let battery = |code: u8| {
+        setting(PID, code, |v| {
+            v["battery"] = true.into();
+            v["adapter"] = serde_json::Value::Null;
+            v["limits"] = serde_json::Value::Null;
+            v["max_fan"] = serde_json::Value::Null;
+        })
+    };
+    let live = battery(6);
+    assert!(refusal(live, &Choice::Mode(3)).unwrap().starts_with(reason));
+    assert_eq!(refusal(battery(3), &Choice::Mode(0)), None);
+    Bench::run(PID, live, |mut b| {
+        b.settled(&["Balanced"]);
+        b.click("Battery Saver");
+        b.quiet();
+        b.settled(&["Balanced"]);
+        // Saved values offer it no more than the laptop does.
+        b.app.hardware.connected.clear();
+        b.click("On Battery");
+        b.click("Battery Saver");
+        assert_eq!(b.plan().battery.mode, 0);
+    });
+    // An older save can hold it. Following does not start with that.
+    let plugged = setting(PID, 0, |v| {
+        v["adapter"] = serde_json::json!([17, 17]);
+        v["max_fan"] = serde_json::Value::Null;
+    });
+    Bench::run(PID, plugged, |mut b| {
+        assert!(!b.says(reason));
+        let mut plan = Plan::default();
+        plan.battery.mode = 3;
+        b.save(plan);
+        assert!(b.says(reason));
+        b.click("Follow power changes");
+        b.quiet();
+    });
+}
+
+#[test]
+fn leaving_the_laptop_tells_that_following_has_stopped() {
+    let live = setting(BLADE, 0, |_| ());
+    let ended = "Following power changes has stopped.";
+    for sent in [false, true] {
+        Bench::run(BLADE, live, |mut b| {
+            let rule = status(Plan::default(), live, false);
+            b.app.hardware.fan_rules.insert(BLADE, rule);
+            b.click("Silent");
+            let Some((id, Job::Cooling(_), _)) = b.script.next_request() else {
+                panic!("Expected the session to stop")
+            };
+            b.app.hardware.fan_rules.clear();
+            b.reply(id, live);
+            if sent {
+                b.app.drive_laptop();
+                assert!(b.script.next_request().is_some());
+            }
+            b.app.msg.clear();
+            b.app.hardware.select(0x237);
+            b.quiet();
+            assert_eq!(b.app.msg.ends_with(ended), !sent, "{}", b.app.msg);
+            // It is said once.
+            b.app.msg.clear();
+            b.quiet();
+            assert!(b.app.msg.is_empty());
+        });
+    }
 }
 
 fn status(plan: Plan, setting: Setting, curve: bool) -> Status {

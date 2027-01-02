@@ -59,7 +59,7 @@ impl Rule {
         );
         let plan = match &policy {
             Policy::Follow(plan) => {
-                plan.validate(pid)?;
+                plan.validate_follow(pid)?;
                 plan.clone()
             }
             Policy::HyperBoost { .. } => Plan::new(pid, Some(prev)),
@@ -146,7 +146,7 @@ impl Rule {
             bail!("{reason}");
         }
         let pid = current.pid;
-        self.status.plan.validate(pid)?;
+        self.status.plan.validate_follow(pid)?;
         let bank = self.status.plan.bank(current.battery);
         let m = bank.definition(pid, current.battery)?;
         let code = m.code(current.battery);
@@ -178,7 +178,7 @@ impl Rule {
                 self.update(|s| s.levels = Some(next))?;
                 ensure!(
                     self.status.setting.levels == Some(next),
-                    "The system adjusted the performance preset. Refresh to see the current levels."
+                    "The system adjusted the performance preset. UnSynapsed reads the current levels by itself."
                 );
             }
         }

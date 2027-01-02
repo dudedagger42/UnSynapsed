@@ -1,5 +1,5 @@
 use super::*;
-use crate::catalog::system::cooling::{Mode, Setting, modes};
+use crate::catalog::system::cooling::{Mode, Setting, modes, unavailable};
 
 fn presets(ui: &mut Ui, mode: &Mode, pair: &mut [u8; 2]) {
     if mode.standard_levels([2, 2]) && !mode.allows_levels([2, 2]) {
@@ -74,7 +74,8 @@ pub(super) fn editor(ui: &mut Ui, pid: u16, v: &mut Setting) {
         .unwrap_or(choices.len());
     let adequate = v.adequate();
     if let Some(i) = enabled_option_strip_click(ui, &labels, selected, |i| {
-        adequate || choices[i].code(false) == 0
+        let code = choices[i].code(false);
+        (adequate || code == 0) && unavailable(pid, code).is_none()
     }) {
         v.select(choices[i].code(battery));
     }

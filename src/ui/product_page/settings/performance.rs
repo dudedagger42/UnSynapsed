@@ -199,7 +199,10 @@ fn presets(
         .iter()
         .map(|m| Cell {
             name: tr(m.name),
-            blocked: live.and_then(|v| refusal(v, &Choice::Mode(m.code(false)))),
+            blocked: match live {
+                Some(v) => refusal(v, &Choice::Mode(m.code(false))),
+                None => cooling::unavailable(pid, m.code(false)).map(|text| tr(text).into()),
+            },
         })
         .collect::<Vec<_>>();
     let marked = match (shown, next) {
@@ -819,19 +822,26 @@ impl App {
         } else if let Some(v) = live
             && v.fan_warning().is_none()
             && waiting.is_empty()
-            && ui
-                .add_enabled_ui(free, |ui| command(ui, tr("Follow power changes")))
-                .inner
-                .clicked()
         {
             // Start from the state the strips show for the source in use.
             let plan = laptop::reported(&saved, v, false);
-            self.hardware.laptop.follow_requested();
-            self.confirmation = Some(Job::Cooling(Box::new(Request {
-                pid,
-                profile: profile_name,
-                plan: Some((Policy::Follow(plan), v)),
-            })));
+            let refused = plan.validate_follow(pid).err();
+            let clicked = ui
+                .add_enabled_ui(free && refused.is_none(), |ui| {
+                    command(ui, tr("Follow power changes"))
+                })
+                .inner
+                .clicked();
+            if let Some(e) = refused {
+                caption(ui, notice(e.to_string()));
+            } else if clicked {
+                self.hardware.laptop.follow_requested();
+                self.confirmation = Some(Job::Cooling(Box::new(Request {
+                    pid,
+                    profile: profile_name,
+                    plan: Some((Policy::Follow(plan), v)),
+                })));
+            }
         }
     }
 }

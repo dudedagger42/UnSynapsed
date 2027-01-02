@@ -776,6 +776,7 @@ fn declines_an_unknown_fan_an_undersized_adapter_or_a_different_power_source() {
     let mut v = old;
     v.select(1);
     assert!(change_with(&mut l, ac, old, v).is_err());
+    l.pid = 0x02e0; // Its Battery Saver has no firmware condition.
     ec.borrow_mut().mode = [[6, 0]; 2];
     let on_dc = read_with(&mut l, dc).unwrap();
     let mut saver = on_dc;
@@ -1189,8 +1190,55 @@ fn partial_curve_setup_never_leaves_one_fan_on_a_stale_target() -> Result<()> {
     Ok(())
 }
 #[test]
+fn unchecked_battery_saver_can_be_left_but_never_selected() -> Result<()> {
+    for pid in [0x02c5, 0x02c6, 0x02c7] {
+        let (mut link, ec) = mock();
+        link.pid = pid;
+        ec.borrow_mut().mode.fill([6, 0]);
+        let old = read_with(&mut link, dc)?;
+        let mut saver = old;
+        saver.select(3);
+        let plan = profile::Plan::new(pid, Some(saver));
+        plan.validate(pid)?;
+        assert!(plan.validate_follow(pid).is_err());
+        assert!(plan.next_change(old).is_err());
+        assert_eq!(
+            change_with(&mut link, dc, old, saver)
+                .unwrap_err()
+                .to_string(),
+            unavailable(pid, 3).unwrap()
+        );
+        let mut rule = session::Rule::new(link, dc, plan.clone(), "Test".into(), old);
+        assert!(rule.select().is_err());
+        // Plugged in, the saved battery mode would be due later.
+        let (mut link, plugged) = mock();
+        link.pid = pid;
+        let live = read_with(&mut link, ac)?;
+        let mut rule = session::Rule::new(link, ac, plan, "Test".into(), live);
+        assert!(rule.select().is_err());
+        assert!(plugged.borrow().writes.is_empty());
+        assert!(ec.borrow().writes.is_empty());
+
+        // The laptop itself can report it. Leaving it stays possible.
+        let (mut link, ec) = mock();
+        link.pid = pid;
+        ec.borrow_mut().mode.fill([3, 0]);
+        let reading = read_with(&mut link, dc)?;
+        assert_eq!(reading.name(), "Battery Saver");
+        change_with(&mut link, dc, reading, old)?;
+        assert_eq!(ec.borrow().writes, [vec![1, 1, 6, 0], vec![1, 2, 6, 0]]);
+    }
+    for pid in [0x02e0, 0x02e1, 0x024a] {
+        assert_eq!(unavailable(pid, 3), None);
+    }
+    assert_eq!(unavailable(0x02c5, 0), None);
+    Ok(())
+}
+
+#[test]
 fn disconnecting_power_leaves_manual_control_and_applies_the_dc_preset() -> Result<()> {
     let (mut l, ec) = mock();
+    l.pid = 0x02e0;
     let current = read_with(&mut l, ac)?;
     let mut plan = profile::Plan::default();
     plan.plugged.settings.insert(
@@ -1202,7 +1250,7 @@ fn disconnecting_power_leaves_manual_control_and_applies_the_dc_preset() -> Resu
         },
     );
     plan.battery.mode = 3;
-    plan.validate(711)?;
+    plan.validate(0x02e0)?;
     let mut rule = session::Rule::new(l, ac, plan, "Work".into(), current);
     rule.select()?;
     assert_eq!(ec.borrow().mode, [[0, 1]; 2]);

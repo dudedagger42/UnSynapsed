@@ -537,7 +537,12 @@ impl State {
     }
     /// Another device was opened.
     pub fn leave(&mut self) {
-        self.edits = None;
+        // A session that stopped for a choice would end unnoticed. Keep that
+        // for `drive_laptop` to report, unless its restart is on the way.
+        let unsaid = |e: &Edits| e.ended.is_some() && e.started.is_none();
+        if !self.edits.as_ref().is_some_and(unsaid) {
+            self.edits = None;
+        }
         self.notice = None;
         self.screen = None;
         self.glance = None;
@@ -644,9 +649,13 @@ impl App {
         }
         let state = &mut self.hardware.laptop;
         state.reads.insert(PERFORMANCE, Instant::now());
+        state.outdate_notice();
         match result {
+            // A failed full read has emptied the page in the meantime.
+            Ok(_) if !full && self.hardware.readings.is_empty() => {
+                self.hardware.queue_read(pid);
+            }
             Ok(rows) => {
-                state.outdate_notice();
                 if full {
                     // Leave the outcome of the last action in place.
                     let message = std::mem::take(&mut self.hardware.message);
@@ -680,9 +689,7 @@ impl App {
         let state = &mut self.hardware.laptop;
         if glanced {
             state.reads.insert(DISPLAY, Instant::now());
-            if value.is_ok() {
-                state.outdate_notice();
-            }
+            state.outdate_notice();
         }
         let edit = completed
             .then(|| state.screen.take_if(|e| e.pid == pid && e.id.is_some()))
@@ -798,6 +805,13 @@ impl App {
             || self.catalog_preview(pid)
             || self.laptop_profile(pid) != edits.profile
         {
+            if self.hardware.selected != Some(pid)
+                && let Some(ended) = edits.ended
+                && let Some(p) = crate::catalog::PRODUCTS.get(&pid)
+            {
+                self.msg = format!("{} · {ended}", p.name);
+                return;
+            }
             self.session_ended(pid, edits.ended);
             return;
         }
@@ -914,7 +928,7 @@ impl App {
                 plan.at(live.battery).clone_from(base.bank(live.battery));
                 choice.record(plan.at(live.battery), live);
                 if let Some(reason) = plan
-                    .validate(pid)
+                    .validate_follow(pid)
                     .err()
                     .map(|e| notice(e.to_string()))
                     .or_else(|| refusal(live, &choice))
@@ -1054,12 +1068,12 @@ impl App {
         }
         edits.session = None;
         edits.sent = None;
+        self.hardware.message.clear();
         // A newer choice for the same row still has its turn.
         if edits.queue.first().is_some_and(|w| w.choice == choice) {
             edits.pop();
             let ended = edits.ended.take();
             let battery = edits.battery;
-            self.hardware.message.clear();
             if live.is_some_and(|v| v.battery == battery && reached(v, &choice)) {
                 // Only the confirmation was lost. The marker is right, but
                 // this read does not count as one, so nothing is saved.

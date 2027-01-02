@@ -165,6 +165,15 @@ impl Plan {
             &self.plugged
         }
     }
+    /// A saved plan stays portable, but a session may need either source at
+    /// any time. Do not start one that could not apply its battery mode.
+    pub fn validate_follow(&self, pid: u16) -> Result<()> {
+        self.validate(pid)?;
+        if let Some(reason) = unavailable(pid, self.battery.mode) {
+            bail!("{reason}");
+        }
+        Ok(())
+    }
     pub fn new(pid: u16, live: Option<Setting>) -> Self {
         let mut plan = Self::default();
         if let Some(live) = live
