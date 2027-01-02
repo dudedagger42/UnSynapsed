@@ -5328,6 +5328,7 @@
   "Manage the local API from the main workspace.": "メインのワークスペースからローカルAPIを管理します。",
   "Manual": "手動",
   "Manual Calibration": "手動キャリブレーション",
+  "Manual Fan Curve": "手動ファンカーブ",
   "Manual Focus": "マニュアルフォーカス",
   "Manual exposure unavailable": "手動露出は使用できません",
   "Manual · {0}/10": "手動 · {0}/10",

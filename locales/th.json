@@ -5328,6 +5328,7 @@
   "Manage the local API from the main workspace.": "จัดการ API ภายในเครื่องจากพื้นที่ทำงานหลัก",
   "Manual": "ด้วยตนเอง",
   "Manual Calibration": "ปรับเทียบด้วยตนเอง",
+  "Manual Fan Curve": "กราฟพัดลมแบบกำหนดเอง",
   "Manual Focus": "โฟกัสด้วยตนเอง",
   "Manual exposure unavailable": "การตั้งค่าแสงด้วยตนเองไม่พร้อมใช้งาน",
   "Manual · {0}/10": "ด้วยตนเอง · {0}/10",

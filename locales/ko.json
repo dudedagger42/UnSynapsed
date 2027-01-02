@@ -5328,6 +5328,7 @@
   "Manage the local API from the main workspace.": "기본 작업 공간에서 로컬 API를 관리하세요.",
   "Manual": "수동",
   "Manual Calibration": "수동 보정",
+  "Manual Fan Curve": "수동 팬 곡선",
   "Manual Focus": "수동 초점",
   "Manual exposure unavailable": "수동 노출 사용 불가",
   "Manual · {0}/10": "수동 · {0}/10",

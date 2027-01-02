@@ -5328,6 +5328,7 @@
   "Manage the local API from the main workspace.": "Gérez l’API locale depuis l’espace de travail principal.",
   "Manual": "Manuel",
   "Manual Calibration": "Étalonnage manuel",
+  "Manual Fan Curve": "Courbe de ventilation manuelle",
   "Manual Focus": "Mise au point manuelle",
   "Manual exposure unavailable": "Exposition manuelle indisponible",
   "Manual · {0}/10": "Manuel · {0}/10",

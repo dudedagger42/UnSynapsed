@@ -5328,6 +5328,7 @@
   "Manage the local API from the main workspace.": "在主要工作區管理本機 API。",
   "Manual": "手動",
   "Manual Calibration": "手動校正",
+  "Manual Fan Curve": "手動風扇曲線",
   "Manual Focus": "手動對焦",
   "Manual exposure unavailable": "無法使用手動曝光",
   "Manual · {0}/10": "手動 · {0}/10",

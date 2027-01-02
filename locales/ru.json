@@ -5328,6 +5328,7 @@
   "Manage the local API from the main workspace.": "Управляйте локальным API в основной рабочей области.",
   "Manual": "Вручную",
   "Manual Calibration": "Ручная калибровка",
+  "Manual Fan Curve": "Ручная настройка кривой вентилятора",
   "Manual Focus": "Ручная фокусировка",
   "Manual exposure unavailable": "Недоступна ручная экспозиция",
   "Manual · {0}/10": "Вручную · {0}/10",

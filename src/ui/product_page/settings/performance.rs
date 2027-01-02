@@ -83,7 +83,11 @@ fn presets(ui: &mut Ui, pid: u16, battery: bool, bank: &mut profile::Bank, live:
 enum Running {
     Unknown,
     Fan(Fan),
-    Max { can_stop: bool },
+    /// The speed all fans share, in RPM, if they have the same one.
+    Fixed(Option<u16>),
+    Max {
+        can_stop: bool,
+    },
 }
 impl Running {
     fn new(live: Option<Setting>, following: Option<&Status>) -> Self {
@@ -99,7 +103,7 @@ impl Running {
         } else if following.is_some_and(|s| s.curve) {
             Self::Fan(Fan::Curve)
         } else if v.fixed() {
-            Self::Fan(Fan::Fixed)
+            Self::Fixed(v.target().map(|n| u16::from(n) * 100))
         } else {
             Self::Fan(Fan::Auto)
         }
@@ -152,6 +156,7 @@ fn fans(
     let filled = match running {
         Running::Unknown => None,
         Running::Fan(kind) => find(Some(kind)),
+        Running::Fixed(_) => find(Some(Fan::Fixed)),
         Running::Max { .. } => find(None),
     };
     let bounds = limits.unwrap_or(m.reference);
@@ -162,6 +167,10 @@ fn fans(
             Some(kind) => {
                 tune.control = kind;
                 if kind == Fan::Fixed {
+                    // Choosing what runs now must not review another speed.
+                    if let Running::Fixed(Some(rpm)) = running {
+                        tune.fixed = Some(rpm);
+                    }
                     tune.fixed.get_or_insert(u16::from(bounds.default) * 100);
                 }
                 if kind == Fan::Curve && tune.curve.is_none() {
@@ -1202,7 +1211,7 @@ fn a_strip_shows_the_live_choice_and_the_saved_one() {
         ..Default::default()
     };
     bank.settings.entry(4).or_default().levels = Some([1, 2]);
-    let mut draw = |bank: &mut profile::Bank, battery, live, events| {
+    let draw = |bank: &mut profile::Bank, battery, live, events| {
         crate::ui::offscreen_frame(
             &ctx,
             RawInput {
@@ -1297,5 +1306,87 @@ fn max_fan_is_shown_on_the_strip_and_auto_only_reviews_turning_it_off() {
             _ => panic!("unexpected review in mode {code}"),
         }
         assert!(form.draft.is_empty());
+    }
+}
+
+#[cfg(test)]
+fn fan_strip(
+    ctx: &Context,
+    width: f32,
+    running: Running,
+    tune: &mut Tuning,
+    events: Vec<Event>,
+) -> FullOutput {
+    const PID: u16 = 0x02e0;
+    let m = cooling::modes(PID)
+        .iter()
+        .find(|m| m.name == "Balanced")
+        .unwrap();
+    let input = RawInput {
+        events,
+        ..Default::default()
+    };
+    crate::ui::offscreen_frame(ctx, input, |ui| {
+        ui.set_width(width);
+        fans(ui, PID, m, false, None, running, tune);
+    })
+}
+
+#[test]
+fn the_fan_strip_shows_what_runs_even_when_it_is_unknown_or_a_curve() {
+    let ctx = Context::default();
+    let mut tune = Tuning::default();
+    for (running, filled, outlined) in [
+        (Running::Unknown, None, Some("Auto")),
+        (Running::Fan(Fan::Auto), Some("Auto"), None),
+        (Running::Fan(Fan::Curve), Some("Curve"), Some("Auto")),
+        (Running::Fixed(Some(4200)), Some("Fixed"), Some("Auto")),
+    ] {
+        let frame = fan_strip(&ctx, 600., running, &mut tune, vec![]);
+        for label in ["Auto", "Fixed", "Curve"] {
+            assert_eq!(
+                states(&frame, label),
+                [(filled == Some(label), outlined == Some(label))],
+                "{label}"
+            );
+        }
+    }
+}
+
+#[test]
+fn choosing_the_running_fixed_speed_keeps_that_speed() {
+    for (running, saved, expected) in [
+        (Running::Fixed(Some(4200)), None, 4200),
+        (Running::Fixed(Some(4200)), Some(3000), 4200),
+        (Running::Fan(Fan::Auto), Some(3000), 3000),
+    ] {
+        let ctx = Context::default();
+        let mut tune = Tuning {
+            fixed: saved,
+            ..Default::default()
+        };
+        super::tests::click_label(
+            &mut |events| fan_strip(&ctx, 600., running, &mut tune, events),
+            "Fixed",
+        );
+        assert_eq!(tune.control, Fan::Fixed);
+        assert_eq!(tune.fixed, Some(expected));
+    }
+}
+
+#[test]
+fn a_narrow_fan_strip_names_both_choices_in_its_menu() {
+    for (running, label) in [
+        (Running::Fan(Fan::Curve), "Curve (saved: Auto)"),
+        (Running::Unknown, "Saved: Auto"),
+        (Running::Fan(Fan::Auto), "Auto"),
+    ] {
+        let ctx = Context::default();
+        let mut tune = Tuning::default();
+        let mut draw = |events| fan_strip(&ctx, 150., running, &mut tune, events);
+        assert_eq!(states(&draw(vec![]), label).len(), 1, "{label}");
+        super::tests::click_label(&mut draw, label);
+        super::tests::click_label(&mut draw, "Fixed");
+        assert_eq!(tune.control, Fan::Fixed);
     }
 }
