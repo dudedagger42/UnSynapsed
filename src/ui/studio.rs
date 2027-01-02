@@ -212,6 +212,8 @@ pub(super) struct State {
     /// Devices the user stopped. Only a press lights them again.
     ended: BTreeSet<Output>,
     pending: Option<Pending>,
+    /// When the last lighting job came back.
+    finished: Option<Instant>,
     requested: BTreeMap<Output, Link>,
     // Only loading desktop preferences at launch can arm these outputs.
     // A cold start can wait for the saved endpoint. A resume after a game
@@ -235,6 +237,23 @@ impl State {
     #[cfg(test)]
     pub(in crate::ui) fn test_pending(&self) -> bool {
         self.pending.is_some()
+    }
+    /// Put this on a device that already plays.
+    #[cfg(test)]
+    pub(in crate::ui) fn test_play(&mut self, t: Output, program: Program) {
+        let run = self
+            .current
+            .values_mut()
+            .find_map(|r| r.targets.get_mut(&t));
+        *run.expect("a running device") = program;
+    }
+    #[cfg(test)]
+    pub(in crate::ui) fn test_rest(&mut self) {
+        self.finished = None;
+    }
+    #[cfg(test)]
+    pub(in crate::ui) fn test_program(&self, t: Output) -> Option<&Program> {
+        self.running(t).map(|(_, run)| &run.targets[&t])
     }
 
     pub(in crate::ui) fn ambient_preview_open(&self) -> bool {
@@ -865,6 +884,7 @@ impl App {
         let Some(op) = self.studio.pending.take() else {
             return;
         };
+        self.studio.finished = Some(Instant::now());
         self.battery_result(matches!(&op, Pending::Start(..)) && result.is_ok());
         match op {
             Pending::Start(token, mut run) if result.is_ok() => {
@@ -1377,7 +1397,8 @@ impl App {
     }
 
     /// Auto apply lights what Apply would, except for devices that a game, a
-    /// rule or the user's own Stop took, or whose layers need a confirmation.
+    /// rule, Ambient or the user's own Stop took, or whose layers need a
+    /// confirmation.
     fn auto_apply_outputs(&self, program: &Program, buttons: &buttons::Plan) -> Vec<Output> {
         let mut targets = self.playable_outputs(program);
         targets.retain(|&t| {
@@ -1386,7 +1407,10 @@ impl App {
             };
             buttons.enabled(t, false)
                 && !self.studio.ended.contains(&t)
-                && self.studio.running(t).is_none_or(|(_, run)| !run.game)
+                && self
+                    .studio
+                    .running(t)
+                    .is_none_or(|(_, run)| !run.game && !run.targets[&t].screen())
                 && !self.devices.reset_lighting.contains(&(pid, unit))
                 && !self.lighting_taken(t, pid, unit)
                 // A scene that already plays shares the device with a
@@ -1401,6 +1425,11 @@ impl App {
         let buttons = buttons::Plan::resolve(self, program, &all);
         let targets = self.auto_apply_outputs(program, &buttons);
         buttons.start(self, ctx, name, program, targets, false);
+    }
+    /// The devices had a moment since the last lighting job.
+    pub(super) fn scene_rested(&self, gap: Duration) -> bool {
+        let last = self.studio.finished;
+        last.is_none_or(|at| at.elapsed() >= gap)
     }
     /// A scene that no game started is playing.
     pub(super) fn scene_lit(&self) -> bool {

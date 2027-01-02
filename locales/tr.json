@@ -10305,6 +10305,7 @@
   "Turn off lighting before shutdown.": "Bilgisayarı kapatmadan önce aydınlatmayı kapat.",
   "Turn off lighting before sleep or shutdown. On wake, try to restore brightness.": "Uyku moduna geçmeden veya bilgisayarı kapatmadan önce aydınlatmayı kapat. Uyandığında parlaklığı geri yüklemeyi dene.",
   "Turn off lighting before sleep. On wake, try to restore brightness.": "Uyku moduna geçmeden önce aydınlatmayı kapat. Uyandığında parlaklığı geri yüklemeyi dene.",
+  "Turn off on the selected lights — Delete · Drop the light selection — Esc": "Seçili ışıklarda kapat — Delete · Işık seçimini kaldır — Esc",
   "Turn off sign-in launch before moving the executable.": "Yürütülebilir dosyayı taşımadan önce oturum açıldığında başlatmayı kapatın.",
   "Turn off the Gaming Mode condition before editing native Snap Tap": "Klavyedeki Snap Tap ayarlarını düzenlemeden önce Oyun Modu koşulunu kapatın",
   "Turn off the cooling pad fan": "Soğutucu standın fanını kapat",

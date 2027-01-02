@@ -13,7 +13,7 @@ mod arrange;
 #[cfg(test)]
 mod tests;
 /// Canvas shortcut rows, listed on hover over the toolbar's shortcuts icon.
-const SHORTCUTS: [&str; 11] = [
+const SHORTCUTS: [&str; 12] = [
     "Undo — Ctrl+Z · Redo — Ctrl+Shift+Z or Ctrl+Y",
     "Copy — Ctrl+C · Copy all layers — Ctrl+Shift+C",
     "Paste — Ctrl+V · Paste all layers — Ctrl+Shift+V",
@@ -23,6 +23,7 @@ const SHORTCUTS: [&str; 11] = [
     "Exit Move — Esc · Fit all — Ctrl+Shift+F · Actual size — Ctrl+F",
     "Device names — Ctrl+L · Pan — Space + drag · Zoom — Ctrl + wheel",
     "Select lights — drag or Ctrl-click · Shift-drag adds · Alt-drag removes",
+    "Turn off on the selected lights — Delete · Drop the light selection — Esc",
     "Select all or invert — All and Invert above the canvas",
     "Move device — drag the handle",
 ];
@@ -142,17 +143,25 @@ pub(super) struct Picks {
     target: Output,
     layout: u8,
     cells: Set,
+    /// Every light of a device that can play this.
+    whole: bool,
     /// A layer that covers exactly these lights.
     cover: Layer,
 }
 impl Picks {
     pub(super) fn apply(&self, l: &mut Layer) {
         l.copy_selection(&self.cover);
+        if self.whole && l.kind == Kind::Reactive {
+            // Without single lights it uses the native reactive preset.
+            l.select_all();
+        }
     }
 }
 #[derive(Default)]
 pub(super) struct Canvas {
     pub(super) picks: Option<Picks>,
+    /// The canvas shows the selected lights, so Delete and Esc mean them.
+    picks_shown: bool,
     /// Delete or Backspace was pressed for the selection.
     clear: bool,
     // Preview only the canvas pointer. No keyboard input in the editor.
@@ -349,7 +358,7 @@ impl Canvas {
         if key(ctrl, Key::D) && t.layers.len() < 32 {
             t.layers.insert(*active, t.layers[*active].clone());
         }
-        if self.picks.is_some() && self.tool != Tool::Move {
+        if self.picks_shown && self.picks.is_some() && self.tool == Tool::Select {
             self.clear = key(Modifiers::NONE, Key::Delete) || key(Modifiers::NONE, Key::Backspace);
             if !self.center && key(Modifiers::NONE, Key::Escape) {
                 self.picks = None;
@@ -509,17 +518,11 @@ impl Canvas {
                             if l.target.is_none() && zones.len() > 1 {
                                 ui.menu_button(tr("Show on canvas"), |ui| {
                                     for &t in zones.keys() {
+                                        let on = self.current == Some(t);
                                         if layout::variants(model(t)).next().is_some()
-                                            && ui
-                                                .selectable_value(
-                                                    &mut self.current,
-                                                    Some(t),
-                                                    output_name(t),
-                                                )
-                                                .clicked()
+                                            && ui.selectable_label(on, output_name(t)).clicked()
                                         {
-                                            self.single_preview = true;
-                                            self.reset_view();
+                                            self.focus_target(t);
                                             ui.close();
                                         }
                                     }
@@ -792,11 +795,13 @@ impl Board<'_> {
         if cells.is_empty() {
             return None;
         }
+        let whole = cells == all && !self.layout.preview_only();
         let mut cover = Layer::new(Kind::Static, 1);
-        if cells == all && !self.layout.preview_only() {
-            // A whole device keeps its own version of the effect.
+        if whole && !self.pixels {
             cover.target = Some(self.target);
         } else {
+            // Name every light, even all of them. Moving colors and the
+            // center of an effect need single lights.
             self.set(&mut cover, cells.clone());
         }
         if l.target == Some(self.target) {
@@ -806,6 +811,7 @@ impl Board<'_> {
             target: self.target,
             layout: self.id,
             cells,
+            whole,
             cover,
         })
     }
@@ -865,7 +871,7 @@ impl Board<'_> {
             tr("Everything"),
             tr("Play this effect on every light"),
         ) {
-            if self.layout.preview_only() {
+            if self.layout.preview_only() || self.pixels && l.target == Some(self.target) {
                 self.set(l, self.layout.all());
             } else {
                 l.select_all();
@@ -1548,6 +1554,7 @@ impl Canvas {
                 layer.selection_cleared() || layer.pixels.is_some() || !layer.mask.is_empty(),
             )
         };
+        self.picks_shown = select && !selected.is_empty();
         let scene = self.preview(ui, t.selected(b.target));
         let next = hot
             .filter(|_| enabled && scene.reactive())
@@ -1697,7 +1704,11 @@ impl Canvas {
                 1 + c.id % 256
             ));
         }
-        let hits = b.picked(&self.picks);
+        let hits = if select {
+            b.picked(&self.picks)
+        } else {
+            Set::new()
+        };
         if menu_action == Some(CanvasAction::Clear) && !hits.is_empty() {
             b.remove(&mut t.layers[active], &hits);
         } else if let Some(action) = menu_action {
@@ -1728,6 +1739,7 @@ impl Editor {
     pub(super) fn canvas(&mut self, ui: &mut Ui, zones: &Zones, maps: &Maps, battery: Option<u8>) {
         let c = &mut self.canvas;
         c.input(ui, &mut self.draft, &mut self.selected);
+        c.picks_shown = false;
         let target = c.locate(&self.draft.layers[self.selected], zones);
         c.drawn_preview_height = None;
         if target.is_none() && zones.is_empty() {
@@ -1777,6 +1789,8 @@ impl Editor {
                 }
             });
         }
+        // Another layout has other lights.
+        c.picks.take_if(|p| (p.target, p.layout) != (target, id));
         let Some(ready) = snap.ready(id) else {
             return;
         };

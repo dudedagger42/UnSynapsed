@@ -10305,6 +10305,7 @@
   "Turn off lighting before shutdown.": "Beleuchtung vor dem Herunterfahren ausschalten.",
   "Turn off lighting before sleep or shutdown. On wake, try to restore brightness.": "Beleuchtung vor dem Ruhemodus oder Herunterfahren ausschalten. Nach dem Aufwachen nach Möglichkeit die Helligkeit wiederherstellen.",
   "Turn off lighting before sleep. On wake, try to restore brightness.": "Beleuchtung vor dem Ruhemodus ausschalten. Nach dem Aufwachen nach Möglichkeit die Helligkeit wiederherstellen.",
+  "Turn off on the selected lights — Delete · Drop the light selection — Esc": "Auf den ausgewählten Lichtern ausschalten — Entf · Lichtauswahl aufheben — Esc",
   "Turn off sign-in launch before moving the executable.": "Deaktivieren Sie den Autostart bei der Anmeldung, bevor Sie die Programmdatei verschieben.",
   "Turn off the Gaming Mode condition before editing native Snap Tap": "Deaktivieren Sie die Bedingung für den Gaming-Modus, bevor Sie Snap Tap auf der Tastatur bearbeiten.",
   "Turn off the cooling pad fan": "Lüfter des Kühlpads ausschalten",

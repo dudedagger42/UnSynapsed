@@ -10305,6 +10305,7 @@
   "Turn off lighting before shutdown.": "Apaga la iluminación antes de apagar el equipo.",
   "Turn off lighting before sleep or shutdown. On wake, try to restore brightness.": "Apagar la iluminación antes de suspender o apagar el equipo. Al reanudar, intentar restaurar el brillo.",
   "Turn off lighting before sleep. On wake, try to restore brightness.": "Apagar la iluminación antes de la suspensión. Al reanudar, intentar restaurar el brillo.",
+  "Turn off on the selected lights — Delete · Drop the light selection — Esc": "Desactivar en las luces seleccionadas — Supr · Anular la selección de luces — Esc",
   "Turn off sign-in launch before moving the executable.": "Desactiva el inicio automático al iniciar sesión antes de mover el ejecutable.",
   "Turn off the Gaming Mode condition before editing native Snap Tap": "Desactiva la condición del modo de juego antes de editar Snap Tap en el teclado",
   "Turn off the cooling pad fan": "Apagar el ventilador de la base de refrigeración",

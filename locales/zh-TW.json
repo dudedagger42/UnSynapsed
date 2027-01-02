@@ -10305,6 +10305,7 @@
   "Turn off lighting before shutdown.": "在關機前關閉燈光。",
   "Turn off lighting before sleep or shutdown. On wake, try to restore brightness.": "睡眠或關機前關閉燈光，喚醒時嘗試恢復亮度。",
   "Turn off lighting before sleep. On wake, try to restore brightness.": "睡眠前關閉燈光，喚醒時嘗試恢復亮度。",
+  "Turn off on the selected lights — Delete · Drop the light selection — Esc": "在所選燈光上關閉 — Delete · 取消燈光選取 — Esc",
   "Turn off sign-in launch before moving the executable.": "移動執行檔前，請關閉登入時自動啟動。",
   "Turn off the Gaming Mode condition before editing native Snap Tap": "編輯鍵盤內建的 Snap Tap 前，請先關閉遊戲模式條件",
   "Turn off the cooling pad fan": "關閉散熱墊風扇",

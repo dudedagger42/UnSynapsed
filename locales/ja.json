@@ -10305,6 +10305,7 @@
   "Turn off lighting before shutdown.": "シャットダウン前に照明をオフにします。",
   "Turn off lighting before sleep or shutdown. On wake, try to restore brightness.": "スリープまたはシャットダウンの前にライトを消し、スリープからの復帰時に可能な場合は明るさを元に戻します。",
   "Turn off lighting before sleep. On wake, try to restore brightness.": "スリープ前にライトを消し、復帰時に可能な場合は明るさを元に戻します。",
+  "Turn off on the selected lights — Delete · Drop the light selection — Esc": "選択したライトでオフ — Delete · ライトの選択を解除 — Esc",
   "Turn off sign-in launch before moving the executable.": "実行ファイルを移動する前にログイン時の自動起動をオフにしてください。",
   "Turn off the Gaming Mode condition before editing native Snap Tap": "キーボード本体の Snap Tap を編集する前に、ゲーミングモードの条件を無効にしてください",
   "Turn off the cooling pad fan": "冷却パッドのファンをオフにする",
