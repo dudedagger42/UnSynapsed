@@ -146,6 +146,7 @@ impl Rule {
             bail!("{reason}");
         }
         let pid = current.pid;
+        self.status.plan.validate(pid)?;
         let bank = self.status.plan.bank(current.battery);
         let m = bank.definition(pid, current.battery)?;
         let code = m.code(current.battery);

@@ -478,6 +478,7 @@ fn a_refusal_gives_way_to_newer_states_once_it_was_readable() {
         b.click("Silent");
         let (id, ..) = b.change();
         b.failed(id, live, "No reply");
+        b.quiet();
         let id = b.glance();
         b.glanced(id, false, live);
         assert!(b.says(reason), "It was too short to read");

@@ -1147,7 +1147,7 @@ fn custom_cpu_and_gpu_presets_preserve_each_other_and_do_not_program_the_fans() 
     let mut new = old;
     new.levels = Some([2, 2]);
     assert!(change_with(&mut l, ac, old, new).is_err());
-    new.levels = Some([3, 1]);
+    new.levels = Some([4, 1]);
     assert!(change_with(&mut l, ac, old, new).is_err());
     new.levels = Some([1, 2]);
     change_with(&mut l, ac, old, new).unwrap();

@@ -7210,7 +7210,7 @@ mod tests {
         // Balanced: fan list, adapter, a mode per fan, limits, Max fan and
         // two measured speeds. Nothing but GETs of these two rows.
         let after = sent.take();
-        assert_eq!((before, after.len()), (28, 8));
+        assert_eq!((before, after.len()), (26, 8));
         assert!(
             after
                 .iter()
