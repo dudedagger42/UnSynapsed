@@ -5,9 +5,11 @@ use crate::ui::games::ImportedLink;
 use crate::ui::studio::{RoomEffects, Startup};
 use crate::ui::units::{LightingPreference, WindowOptions};
 mod backup;
+mod draft;
 mod lighting;
 mod migration;
 mod scene_options;
+mod set_aside;
 mod timeline;
 mod workspace;
 use anyhow::{Result, ensure};
@@ -72,6 +74,10 @@ fn shortcut_model(id: usize) -> Option<u16> {
             .any(|p| p.model == model && p.variant != "Shared" && !p.dedicated())
             .then_some(model)
     }
+}
+
+fn known_destination(id: usize) -> bool {
+    shortcut_screen(id).is_some() || shortcut_model(id).is_some()
 }
 
 fn unavailable_destination(id: usize) -> String {
@@ -145,6 +151,8 @@ struct Preferences {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     tutorials: Vec<String>,
     start_in_tray: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    reopen_last_tab: bool,
     #[cfg(windows)]
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     desktop_composition: bool,
@@ -257,6 +265,7 @@ impl Default for Preferences {
             record: Default::default(),
             tutorials: Vec::new(),
             start_in_tray: false,
+            reopen_last_tab: false,
             #[cfg(windows)]
             desktop_composition: false,
             hide_notices: false,
@@ -318,7 +327,9 @@ impl Preferences {
     // Stale links can survive an older build or a partial restore. A
     // newly created or imported effect must never inherit those triggers.
     fn scene_name_taken(&self, name: &str) -> bool {
-        self.scene_saved_or_linked(name) || self.suggested_scene(name)
+        self.scene_saved_or_linked(name)
+            || self.suggested_scene(name)
+            || self.scenes_aside().contains(name)
     }
 
     fn scene_saved_or_linked(&self, name: &str) -> bool {
@@ -352,6 +363,12 @@ impl Preferences {
         let Some(bytes) = bytes else {
             return Ok(Self::default());
         };
+        set_aside::read(bytes)
+    }
+
+    // Any error here rejects the whole file. Checks of a single item belong
+    // here too. `set_aside` then moves only that item out of the way.
+    fn parse(bytes: &[u8]) -> Result<Self> {
         let mut value: Self = serde_json::from_slice(bytes)?;
         ensure!(
             value.schema_version == 1,
@@ -382,10 +399,7 @@ impl Preferences {
             "Invalid lighting setting"
         );
         ensure!(
-            value
-                .pages
-                .iter()
-                .all(|id| shortcut_screen(*id).is_some() || shortcut_model(*id).is_some()),
+            value.pages.iter().copied().all(known_destination),
             "Unknown shortcut destination"
         );
         ensure!(
@@ -455,6 +469,12 @@ impl Preferences {
         Ok(value)
     }
     fn save(&self, path: &Path, previous: &Self) -> Result<()> {
+        // Recovery is for reading a file from another version. Never write an
+        // invalid destination of our own and depend on recovery to fix it.
+        ensure!(
+            self.pages.iter().copied().all(known_destination),
+            "Unknown shortcut destination"
+        );
         let _guard = crate::storage::lock_workspace_file(path)?;
         let original = crate::storage::read_optional(path)?;
         ensure!(
@@ -499,8 +519,9 @@ enum ApiSuspension {
     Unsaved(crate::local_api::Config),
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum RoomTab {
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum RoomTab {
     #[default]
     Studio,
     Quick,
@@ -527,6 +548,7 @@ pub(super) struct State {
     delete: bool,
     startup_name: Option<String>,
     studio: timeline::Editor,
+    draft: draft::Keeper,
     skipped: std::collections::BTreeSet<&'static str>,
 }
 
@@ -740,20 +762,34 @@ enum TargetPage {
     Tab(tabs::Command),
 }
 
+/// The mouse's back and forward buttons work beside a focused control and
+/// with the app shortcuts turned off.
 fn navigation(ui: &Ui, prefs: &Preferences) -> Option<TargetPage> {
     if !ui.is_enabled()
-        || !prefs.shortcuts
         || keyboard::listening(ui.ctx())
         || Popup::is_any_open(ui.ctx())
-        || ui.memory(|m| m.focused().is_some() || m.top_modal_layer().is_some())
+        || ui.memory(|m| m.top_modal_layer().is_some())
     {
         return None;
     }
+    let keys = prefs.shortcuts && ui.memory(|m| m.focused().is_none());
     ui.input_mut(|i| {
         if edit_cancelled(i) {
             return None;
         }
         let (index, page) = i.events.iter().enumerate().find_map(|(index, e)| {
+            if let Event::PointerButton {
+                button,
+                pressed: true,
+                ..
+            } = e
+            {
+                return match button {
+                    PointerButton::Extra1 => Some((index, TargetPage::Previous)),
+                    PointerButton::Extra2 => Some((index, TargetPage::Next)),
+                    _ => None,
+                };
+            }
             let Event::Key {
                 key,
                 pressed: true,
@@ -764,6 +800,9 @@ fn navigation(ui: &Ui, prefs: &Preferences) -> Option<TargetPage> {
             else {
                 return None;
             };
+            if !keys {
+                return None;
+            }
             let action = if *key == Key::Tab
                 && (modifiers.matches_exact(Modifiers::CTRL)
                     || modifiers.matches_exact(Modifiers::CTRL | Modifiers::SHIFT))
@@ -836,6 +875,9 @@ impl App {
                     self.set_device_lighting(&data.lighting_excluded);
                     self.desk.tabs.closed.clone_from(&data.closed_tabs);
                     self.desk.tabs.layout.clone_from(&data.tab_layout);
+                    if data.welcome_complete && data.reopen_last_tab {
+                        self.restore_last_tab(data.extensions.get(tabs::last::KEY));
+                    }
                     if !unsynapsed_engine::TEST_SUPPORT {
                         crate::foreground::gaming::replace(
                             &data.gaming_fullscreen_exceptions,
@@ -859,7 +901,11 @@ impl App {
                 }
                 self.studio.timelines_changed();
                 self.wifi.timelines_changed(&data.timelines);
+                if self.devices.current.is_none() {
+                    self.recover_draft(&data);
+                }
                 self.desk.prefs.data = data;
+                self.note_items_aside();
                 true
             }
             Err(e) => {
@@ -869,6 +915,21 @@ impl App {
                 false
             }
         }
+    }
+
+    fn note_items_aside(&mut self) {
+        let mut next = self.desk.prefs.data.clone();
+        if !next.note_items_aside() {
+            return;
+        }
+        // Keep a pending startup error. Otherwise surface a failed save as usual.
+        let dialog = self.desk.message.take();
+        self.store_preferences(next);
+        if dialog.is_some() {
+            self.desk.message = dialog;
+        }
+        self.msg =
+            "Some saved items don’t work with this version. They stay saved unchanged.".into();
     }
 
     // Only the primary window chooses a language. Keep an unfamiliar code
@@ -948,6 +1009,25 @@ impl App {
         let previous = std::mem::take(&mut self.msg);
         let saved = self.store_preferences(next);
         self.msg = previous;
+        saved
+    }
+
+    /// Unlike a choice the user made, this fails silently.
+    pub(in crate::ui) fn save_last_tab(&mut self, place: &tabs::last::Place) -> bool {
+        // A delayed save can come from a different workspace after opt-out.
+        if !self.desk.prefs.data.reopen_last_tab {
+            return true;
+        }
+        let Ok(place) = serde_json::to_value(place) else {
+            return false;
+        };
+        let mut next = self.desk.prefs.data.clone();
+        next.extensions.insert(tabs::last::KEY.into(), place);
+        let status = std::mem::take(&mut self.msg);
+        let dialog = self.desk.message.take();
+        let saved = self.store_preferences(next);
+        self.msg = status;
+        self.desk.message = dialog;
         saved
     }
 
@@ -1052,25 +1132,112 @@ impl App {
         self.has_profile_target(target).then_some(page)
     }
 
+    /// A take, a panel or a field on the page is using the keys or mouse buttons.
+    fn page_input_busy(&self, ctx: &Context) -> bool {
+        self.editor.armed.is_some()
+            || self.editor.record_at.is_some()
+            || self.editor.loading
+            || self.macro_waits_for_input(ctx)
+            || self.desk.games_open
+            || self.desk.more
+            || self.desk.assignment
+    }
+
+    pub(super) fn refresh_shortcut_enabled(&self) -> bool {
+        const F5: crate::hotkeys::Chord = crate::hotkeys::Chord { usage: 62, mods: 0 };
+        self.desk.prefs.data.shortcuts
+            && !(self.page == Screen::Macro && self.editor.record.shortcut == Some(F5))
+    }
+
+    /// Refresh can replace the values being dragged. Let the control process
+    /// the entire gesture, including a release in the same frame as F5.
+    pub(super) fn refresh_key(&self, ui: &Ui) -> bool {
+        self.refresh_shortcut_enabled()
+            && ui.is_enabled()
+            && ui.ctx().dragged_id().is_none()
+            && ui.ctx().drag_stopped_id().is_none()
+            && !self.modal_input_blocked()
+            && self.desk.guide.is_none()
+            && !self.page_input_busy(ui.ctx())
+            && !keyboard::listening(ui.ctx())
+            && !Popup::is_any_open(ui.ctx())
+            && !ui.ctx().text_edit_focused()
+            && ui.memory(|m| m.top_modal_layer().is_none())
+            && ui.input_mut(|i| {
+                let pressed = i.events.iter().any(|e| {
+                    matches!(
+                        e,
+                        Event::Key {
+                            key: Key::F5,
+                            pressed: true,
+                            repeat: false,
+                            modifiers: Modifiers::NONE,
+                            ..
+                        }
+                    )
+                });
+                pressed
+                    && !i.pointer.any_down()
+                    && !i.pointer.any_released()
+                    && !edit_cancelled(i)
+                    && i.consume_key(Modifiers::NONE, Key::F5)
+            })
+    }
+
+    /// A number field saves what was typed when it loses focus, but not while
+    /// a mouse button is held over it. Release it once the button is up, and
+    /// leave the page a frame later.
+    fn leave_field(&mut self, ui: &Ui, forward: bool, released: bool) {
+        let (stop, busy) = ui.input(|i| {
+            let p = &i.pointer;
+            (
+                edit_cancelled(i) || p.primary_pressed(),
+                p.any_down() || p.any_pressed() || p.any_released(),
+            )
+        });
+        if stop {
+            return;
+        }
+        if released {
+            self.jump(forward);
+            return;
+        }
+        if !busy {
+            ui.memory_mut(|m| {
+                if let Some(id) = m.focused() {
+                    m.surrender_focus(id);
+                }
+            });
+        }
+        self.desk.leaving_field = Some((forward, !busy));
+        ui.ctx().request_repaint();
+    }
+
     pub(super) fn desktop_input(&mut self, ui: &Ui) {
+        let leaving = self.desk.leaving_field.take();
         if self.modal_input_blocked() || self.desk.guide.is_some() {
             return;
         }
         if self.page != Screen::Settings {
             self.desk.prefs.launch = None;
         }
-        if self.editor.armed.is_some()
-            || self.editor.record_at.is_some()
-            || self.editor.loading
-            || self.desk.games_open
-            || self.desk.more
-            || self.desk.assignment
-        {
+        if self.page_input_busy(ui.ctx()) {
+            return;
+        }
+        if let Some((forward, released)) = leaving {
+            self.leave_field(ui, forward, released);
             return;
         }
         match navigation(ui, &self.desk.prefs.data) {
-            Some(TargetPage::Previous) => self.jump(false),
-            Some(TargetPage::Next) => self.jump(true),
+            Some(page @ (TargetPage::Previous | TargetPage::Next)) => {
+                let forward = matches!(page, TargetPage::Next);
+                if ui.memory(|m| m.focused().is_some()) {
+                    self.desk.leaving_field = Some((forward, false));
+                    ui.ctx().request_repaint();
+                } else {
+                    self.jump(forward);
+                }
+            }
             Some(TargetPage::Tab(command)) => self.tab_command(command),
             Some(TargetPage::Page(id)) => match self.shortcut_page(id) {
                 Some(Screen::Product) => {
@@ -1384,6 +1551,7 @@ impl App {
         // A failed save also cancels any pending attempt on this device.
         self.studio.startup.remove(&target);
         let mut next = self.desk.prefs.data.clone();
+        next.forget_startup_aside(target);
         match approval {
             Some(approval) => next.startup_lighting.insert(target, approval),
             None => next.startup_lighting.remove(&target),
@@ -1564,6 +1732,7 @@ impl App {
         let prefs = &self.desk.prefs.data;
         WindowOptions {
             start_in_tray: prefs.start_in_tray,
+            reopen_last_tab: prefs.reopen_last_tab,
             show_changelog_after_updates: prefs.show_changelog_after_updates,
             changelog_devices_expanded: prefs.changelog_devices_expanded,
         }
@@ -1577,6 +1746,10 @@ impl App {
     pub(in crate::ui) fn save_window_options(&mut self, options: WindowOptions) -> bool {
         let mut next = self.desk.prefs.data.clone();
         next.start_in_tray = options.start_in_tray;
+        if next.reopen_last_tab && !options.reopen_last_tab {
+            next.extensions.remove(tabs::last::KEY);
+        }
+        next.reopen_last_tab = options.reopen_last_tab;
         next.show_changelog_after_updates = options.show_changelog_after_updates;
         next.changelog_devices_expanded = options.changelog_devices_expanded;
         self.store_preferences(next)
@@ -2231,6 +2404,13 @@ impl App {
                     "Open the app again or choose Show Window in the tray. If the tray is unavailable the window stays open.",
                 ),
             );
+            let mut reopen = self.window_options().reopen_last_tab;
+            if ui
+                .checkbox(&mut reopen, tr("Reopen the last tab on startup"))
+                .changed()
+            {
+                self.request_window_option(|options| options.reopen_last_tab = reopen);
+            }
             self.quit_button(ui);
         });
         card(left, |ui| {
@@ -2730,7 +2910,11 @@ impl App {
         self.go(Screen::WifiLights);
     }
 
-    fn room_tab(&self) -> RoomTab {
+    pub(super) fn restore_room_tab(&mut self, tab: RoomTab) {
+        self.desk.prefs.room_tab = tab;
+    }
+
+    pub(super) fn room_tab(&self) -> RoomTab {
         match self.page {
             Screen::LightingScenes | Screen::SyncLighting => RoomTab::Quick,
             _ => self.desk.prefs.room_tab,
@@ -4799,9 +4983,18 @@ mod tests {
         next.save(&file, &old).unwrap();
         assert!(Preferences::read(&file).unwrap() == next);
         assert!(old.save(&file, &old).is_err());
+        let saved = next.clone();
         next.pages[2] = 42;
-        fs::write(&file, serde_json::to_vec(&next).unwrap()).unwrap();
-        assert!(Preferences::read(&file).is_err());
+        assert!(next.save(&file, &saved).is_err());
+        assert!(Preferences::read(&file).unwrap() == saved);
+        let bytes = serde_json::to_vec(&next).unwrap();
+        assert!(Preferences::parse(&bytes).is_err());
+        fs::write(&file, bytes).unwrap();
+        let recovered = Preferences::read(&file).unwrap();
+        assert_eq!(recovered.pages[2], old.pages[2]);
+        assert_eq!(recovered.pages[1], saved.pages[1]);
+        assert!(!recovered.manage_lighting && recovered.hide_notices);
+        assert!(saved.save(&file, &saved).is_err());
     }
     #[test]
     fn sign_in_file_is_opt_in_and_keeps_other_files() {
@@ -4916,6 +5109,261 @@ mod tests {
             assert_eq!(matched, focused && enabled && !interrupted);
         }
     }
+    #[test]
+    fn mouse_history_buttons_ignore_focus_and_shortcut_preference_but_not_captures() {
+        let button = |button, pressed| Event::PointerButton {
+            pos: pos2(500., 100.),
+            button,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        for (focused, shortcuts) in [(false, true), (true, true), (false, false)] {
+            let ctx = Context::default();
+            let mut app = App::workspace(&ctx);
+            app.desk.prefs.data.shortcuts = shortcuts;
+            app.go(Screen::Settings);
+            let mut text = String::new();
+            let mut press = |app: &mut App, events| {
+                let input = RawInput {
+                    events,
+                    ..Default::default()
+                };
+                crate::ui::offscreen_frame(&ctx, input, |ui| {
+                    app.desktop_input(ui);
+                    let field = ui.text_edit_singleline(&mut text);
+                    if focused {
+                        field.request_focus();
+                    }
+                });
+            };
+            press(&mut app, vec![]);
+            let back = || {
+                vec![
+                    button(PointerButton::Extra1, true),
+                    button(PointerButton::Extra1, false),
+                ]
+            };
+            // A field waiting for a key keeps the page open.
+            app.editor.listening = true;
+            press(&mut app, back());
+            assert_eq!(app.page, Screen::Settings);
+            app.editor.listening = false;
+            // So does a drag with the main button.
+            press(&mut app, vec![button(PointerButton::Primary, true)]);
+            press(&mut app, back());
+            assert_eq!(app.page, Screen::Settings);
+            press(&mut app, vec![button(PointerButton::Primary, false)]);
+            press(&mut app, vec![]);
+
+            // A focused field is released first.
+            let settle = if focused { 2 } else { 0 };
+            press(&mut app, back());
+            for _ in 0..settle {
+                assert_eq!(app.page, Screen::Settings);
+                press(&mut app, vec![]);
+            }
+            assert_eq!(app.page, Screen::Dashboard);
+            press(
+                &mut app,
+                vec![
+                    button(PointerButton::Extra2, true),
+                    button(PointerButton::Extra2, false),
+                ],
+            );
+            for _ in 0..settle {
+                press(&mut app, vec![]);
+            }
+            assert_eq!(app.page, Screen::Settings);
+        }
+    }
+
+    #[test]
+    fn a_typed_number_is_kept_when_the_mouse_goes_back() {
+        for held in [false, true] {
+            let ctx = Context::default();
+            let mut app = App::workspace(&ctx);
+            app.go(Screen::Settings);
+            let mut value = 800_u16;
+            let mut at = Pos2::ZERO;
+            let mut frame = |app: &mut App, events| {
+                let input = RawInput {
+                    events,
+                    ..Default::default()
+                };
+                crate::ui::offscreen_frame(&ctx, input, |ui| {
+                    app.desktop_input(ui);
+                    // Like a real page, the field is gone after leaving.
+                    if app.page == Screen::Settings {
+                        let field = ui.add(numeric_drag(&mut value, 100..=30000, |f| {
+                            f.update_while_editing(false)
+                        }));
+                        at = field.rect.center();
+                    }
+                });
+                (at, value)
+            };
+            let (pos, _) = frame(&mut app, vec![]);
+            let button = |button, pressed| Event::PointerButton {
+                pos,
+                button,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            frame(
+                &mut app,
+                vec![
+                    Event::PointerMoved(pos),
+                    button(PointerButton::Primary, true),
+                ],
+            );
+            frame(&mut app, vec![button(PointerButton::Primary, false)]);
+            frame(&mut app, vec![]);
+            frame(
+                &mut app,
+                vec![
+                    Event::Key {
+                        key: Key::A,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: Modifiers::COMMAND,
+                    },
+                    Event::Text("1200".into()),
+                ],
+            );
+            assert_eq!(frame(&mut app, vec![]).1, 800);
+            // The pointer is still over the field.
+            if held {
+                frame(&mut app, vec![button(PointerButton::Extra1, true)]);
+                frame(&mut app, vec![]);
+                frame(&mut app, vec![button(PointerButton::Extra1, false)]);
+            } else {
+                frame(
+                    &mut app,
+                    vec![
+                        button(PointerButton::Extra1, true),
+                        button(PointerButton::Extra1, false),
+                    ],
+                );
+            }
+            frame(&mut app, vec![]);
+            let (_, typed) = frame(&mut app, vec![]);
+            assert_eq!(app.page, Screen::Dashboard);
+            assert_eq!(typed, 1200);
+        }
+    }
+
+    #[test]
+    fn refresh_respects_disabled_navigation_and_waits_for_drag_release() {
+        let ctx = Context::default();
+        let mut app = App::workspace(&ctx);
+        let f5 = |pressed| Event::Key {
+            key: Key::F5,
+            physical_key: Some(Key::F5),
+            pressed,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        let click = |pressed, pos| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        let tick = |app: &App, events| {
+            let mut refresh = false;
+            let input = RawInput {
+                events,
+                ..Default::default()
+            };
+            crate::ui::offscreen_frame(&ctx, input, |ui| {
+                ui.allocate_exact_size(vec2(500., 500.), Sense::click_and_drag());
+                refresh |= app.refresh_key(ui);
+            });
+            refresh
+        };
+        let from = pos2(140., 100.);
+        let to = pos2(210., 100.);
+        app.desk.prefs.data.shortcuts = false;
+        assert!(!tick(&app, vec![f5(true)]));
+        app.desk.prefs.data.shortcuts = true;
+        tick(
+            &app,
+            vec![f5(false), Event::PointerMoved(from), click(true, from)],
+        );
+        tick(&app, vec![Event::PointerMoved(to)]);
+        assert!(ctx.dragged_id().is_some());
+        assert!(!tick(&app, vec![f5(true)]));
+        tick(&app, vec![f5(false)]);
+        assert!(!tick(&app, vec![click(false, to), f5(true)]));
+        tick(&app, vec![f5(false)]);
+        assert!(tick(&app, vec![f5(true)]));
+    }
+
+    #[test]
+    fn f5_refreshes_unless_text_or_a_recording_shortcut_needs_it() {
+        let f5 = |pressed, modifiers| Event::Key {
+            key: Key::F5,
+            physical_key: Some(Key::F5),
+            pressed,
+            repeat: false,
+            modifiers,
+        };
+        let own = Some(crate::hotkeys::Chord { usage: 62, mods: 0 });
+        for (page, field, listening, shortcut, modifiers, expected) in [
+            (Screen::Dashboard, None, false, None, Modifiers::NONE, true),
+            (Screen::Settings, None, false, None, Modifiers::NONE, true),
+            (
+                Screen::Settings,
+                Some(false),
+                false,
+                None,
+                Modifiers::NONE,
+                true,
+            ),
+            (
+                Screen::Settings,
+                Some(true),
+                false,
+                None,
+                Modifiers::NONE,
+                false,
+            ),
+            (Screen::Settings, None, false, None, Modifiers::CTRL, false),
+            (Screen::Macro, None, false, None, Modifiers::NONE, true),
+            (Screen::Macro, None, true, None, Modifiers::NONE, false),
+            (Screen::Macro, None, false, own, Modifiers::NONE, false),
+            (Screen::Settings, None, false, own, Modifiers::NONE, true),
+        ] {
+            let ctx = Context::default();
+            let mut app = App::workspace(&ctx);
+            app.page = page;
+            app.editor.listening = listening;
+            app.editor.record.shortcut = shortcut;
+            let mut text = String::new();
+            let mut frame = |events| {
+                let mut refresh = false;
+                let input = RawInput {
+                    events,
+                    ..Default::default()
+                };
+                crate::ui::offscreen_frame(&ctx, input, |ui| {
+                    refresh |= app.refresh_key(ui);
+                    match field {
+                        Some(true) => ui.text_edit_singleline(&mut text).request_focus(),
+                        Some(false) => ui.button("Button").request_focus(),
+                        None => (),
+                    }
+                });
+                refresh
+            };
+            frame(vec![]);
+            assert!(!frame(vec![]));
+            assert_eq!(frame(vec![f5(true, modifiers)]), expected, "{field:?}");
+            assert!(!frame(vec![f5(false, modifiers)]));
+        }
+    }
+
     #[test]
     fn fullscreen_exceptions_are_available_in_device_settings_without_hardware() {
         for width in [390., 1200.] {

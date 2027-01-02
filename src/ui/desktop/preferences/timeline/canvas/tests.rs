@@ -1275,7 +1275,7 @@ fn escape_cancels_an_effect_drag() {
     assert_eq!(e.draft.layers[0].kind, Kind::Wave);
 }
 #[test]
-fn an_effect_dropped_on_a_card_lights_that_device_and_beside_them_all_devices() {
+fn dropping_an_effect_requires_a_device_or_the_all_devices_target() {
     let ctx = Context::default();
     let (keys, mat) = (Output::Product(0x226), Output::Product(0x0c00));
     let zones = Zones::from([
@@ -1316,7 +1316,25 @@ fn an_effect_dropped_on_a_card_lights_that_device_and_beside_them_all_devices() 
             _ => None,
         })
         .expect("The canvas");
-    for (to, target, kind) in [(card, Some(keys), Kind::Wave), (beside, None, Kind::Fire)] {
+    for event in crate::ui::test_input::drag(from, beside, PointerButton::Primary) {
+        frame(&mut e, vec![event]);
+    }
+    assert_eq!(e.draft, before, "a miss must leave the entire desk alone");
+    let names = label(&shown, tr("Device names"));
+    let all = shown
+        .shapes
+        .iter()
+        .find_map(|s| match &s.shape {
+            Shape::Text(t)
+                if t.galley.text() == tr("All devices")
+                    && (t.visual_bounding_rect().center().y - names.y).abs() < 6. =>
+            {
+                Some(t.visual_bounding_rect().center())
+            }
+            _ => None,
+        })
+        .expect("all-device drop area next to Device names");
+    for (to, target, kind) in [(card, Some(keys), Kind::Wave), (all, None, Kind::Fire)] {
         // The first layer covers every device, so all of them are shown.
         let count = e.draft.layers.len();
         e.selected = count - 1;
