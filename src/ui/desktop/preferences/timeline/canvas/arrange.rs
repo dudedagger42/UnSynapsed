@@ -893,12 +893,11 @@ mod tests {
     fn a_mouse_moves_with_its_mat_and_alone() {
         let t = arranged();
         let all = |t: &Timeline| {
-            let origins = Canvas::default().origins(t, &Zones::new());
             [KEYS, MAT, MOUSE]
                 .map(Drawing::primary)
                 .map(|id| {
                     let place = Placement {
-                        center: id.center(t, &origins),
+                        center: id.center(t, &t.positions),
                         extent: id.extent(t).unwrap(),
                     };
                     (id, place)
