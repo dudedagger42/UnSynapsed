@@ -622,7 +622,8 @@ impl Canvas {
         }
         if self.current != target {
             self.current = target;
-            self.picks = None;
+            // A selection made among all devices can belong to the new one.
+            self.picks.take_if(|p| target != Some(p.target));
             self.reset_view();
         }
         target
@@ -686,7 +687,7 @@ impl Canvas {
             let zoom = if self.zoom > 0. {
                 self.zoom
             } else {
-                self.fit.max(0.1)
+                self.fit.max(0.01)
             };
             let steps = [0.1, 0.25, 0.5, 1., 2., 3., 4.];
             if small(ui, "−").clicked() {
@@ -694,7 +695,7 @@ impl Canvas {
                     .into_iter()
                     .rev()
                     .find(|&s| s < zoom - 0.001)
-                    .unwrap_or(0.1);
+                    .unwrap_or(zoom.min(0.1));
             }
             if ui
                 .small_button(format!("{:.0}%", zoom * 100.))
@@ -1268,7 +1269,7 @@ impl Canvas {
             if (delta - 1.).abs() > 0.00001
                 && let Some(p) = response.hover_pos()
             {
-                self.zoom = (zoom * delta).clamp(0.1, 4.);
+                self.zoom = (zoom * delta).clamp(self.fit.min(0.1), 4.);
                 let relative = p - frame.center();
                 self.pan = relative - (relative - self.pan) * (self.zoom / zoom);
                 zoom = self.zoom;
@@ -1746,7 +1747,8 @@ impl Editor {
             });
         }
         // Another layout has other lights.
-        c.picks.take_if(|p| (p.target, p.layout) != (target, id));
+        c.picks
+            .take_if(|p| (p.target, p.layout) != (target, id) || p.cells.is_empty());
         let Some(ready) = snap.ready(id) else {
             return;
         };
