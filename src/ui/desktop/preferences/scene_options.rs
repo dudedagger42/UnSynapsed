@@ -589,7 +589,7 @@ mod tests {
             // loads, and the second one stays saved.
             let restored = Preferences::decode(Some(&serde_json::to_vec(&old)?))?;
             assert_eq!(restored.timelines["Arcade (2)"], t);
-            assert!(restored.has_items_aside());
+            assert!(restored.extensions.contains_key("set_aside_v1"));
         }
         Ok(())
     }

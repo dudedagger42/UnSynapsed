@@ -860,12 +860,8 @@ impl App {
                 }
                 self.studio.timelines_changed();
                 self.wifi.timelines_changed(&data.timelines);
-                if data.has_items_aside() {
-                    self.msg =
-                        "Some saved items don’t work with this version. They stay saved unchanged."
-                            .into();
-                }
                 self.desk.prefs.data = data;
+                self.note_items_aside();
                 true
             }
             Err(e) => {
@@ -875,6 +871,19 @@ impl App {
                 false
             }
         }
+    }
+
+    fn note_items_aside(&mut self) {
+        let mut next = self.desk.prefs.data.clone();
+        if !next.note_items_aside() {
+            return;
+        }
+        // If this can't be saved, the notice only shows again.
+        let dialog = self.desk.message.take();
+        self.store_preferences(next);
+        self.desk.message = dialog;
+        self.msg =
+            "Some saved items don’t work with this version. They stay saved unchanged.".into();
     }
 
     // Only the primary window chooses a language. Keep an unfamiliar code
@@ -1390,6 +1399,7 @@ impl App {
         // A failed save also cancels any pending attempt on this device.
         self.studio.startup.remove(&target);
         let mut next = self.desk.prefs.data.clone();
+        next.forget_startup_aside(target);
         match approval {
             Some(approval) => next.startup_lighting.insert(target, approval),
             None => next.startup_lighting.remove(&target),

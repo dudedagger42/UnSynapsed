@@ -1,12 +1,17 @@
 //! A saved item this version can't read must not take the whole file down.
 //! It moves to a key of its own, out of every list a device, game or shortcut
 //! reads from. Unknown keys survive every save, restore and older version, so
-//! nothing is lost. Each new version tries to put the items back once.
+//! nothing is lost. Each new version tries to put the lighting back once.
+//! Everything else can allow input, playback or device access, so it waits for
+//! the user to set it up again.
 use super::scene_options::{EXTENSION, LAYOUTS, PREVIEWS};
 use super::*;
 use serde_json::{Map, Value};
+use std::collections::BTreeSet;
 
 const KEY: &str = "set_aside_v1";
+const STARTUP: &str = "startup_lighting";
+const LIGHTING: &[&str] = &["scenes", "timelines", EXTENSION, PREVIEWS, LAYOUTS];
 
 // Scenes come before everything that belongs to one. Permissions, opt-outs
 // and audio settings are missing on purpose. Without them the app could do
@@ -17,7 +22,7 @@ const MAPS: &[&str] = &[
     EXTENSION,
     PREVIEWS,
     LAYOUTS,
-    "startup_lighting",
+    STARTUP,
     "games",
     "local_playback",
     "media_rows",
@@ -37,6 +42,8 @@ struct Item {
     key: Option<String>,
     /// The version that could not use it.
     version: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    seen: bool,
     value: Value,
 }
 
@@ -51,34 +58,42 @@ impl Item {
             .into(),
             key,
             version: crate::update::CURRENT.into(),
+            seen: false,
             value,
         }
     }
-    fn known(&self) -> bool {
-        match self.key {
-            Some(_) => MAPS.contains(&self.section.as_str()),
-            None => LISTS.contains(&self.section.as_str()),
-        }
+    fn is(&self, section: &str, key: &str) -> bool {
+        self.section == section && self.key.as_deref() == Some(key)
+    }
+    /// Lets this scene start with the app.
+    fn approves(&self, scene: &str) -> bool {
+        self.section == STARTUP && self.value["name"] == scene
     }
 }
 
-fn items(saved: Option<&Value>) -> Vec<Item> {
-    saved
-        .and_then(|v| Vec::deserialize(v).ok())
-        .unwrap_or_default()
+/// None if another version saved them in a way this one can't read.
+fn items(saved: Option<&Value>) -> Option<Vec<Item>> {
+    saved.map_or(Some(Vec::new()), |v| Vec::deserialize(v).ok())
 }
 
 impl Preferences {
     fn set_aside(&self) -> Vec<Item> {
-        items(self.extensions.get(KEY))
+        items(self.extensions.get(KEY)).unwrap_or_default()
     }
 
-    pub(super) fn has_items_aside(&self) -> bool {
-        self.extensions.contains_key(KEY)
+    /// Tell the user about each item once, not at every start.
+    pub(super) fn note_items_aside(&mut self) -> bool {
+        let mut new = false;
+        self.edit_aside(|aside| {
+            for item in aside.iter_mut() {
+                new |= !std::mem::replace(&mut item.seen, true);
+            }
+        });
+        new
     }
 
     /// Lighting names stay taken, so a later version can put the scene back.
-    pub(super) fn scenes_aside(&self) -> std::collections::BTreeSet<String> {
+    pub(super) fn scenes_aside(&self) -> BTreeSet<String> {
         self.set_aside()
             .into_iter()
             .filter(|i| {
@@ -89,6 +104,50 @@ impl Preferences {
             })
             .filter_map(|i| i.key)
             .collect()
+    }
+
+    /// A new choice for this device also replaces the approval that waits for
+    /// its scene. It must not come back after the user turned it off.
+    pub(super) fn forget_startup_aside(&mut self, target: crate::studio::Output) {
+        let target = serde_json::to_value(target).ok();
+        let target = target.as_ref().and_then(Value::as_str);
+        self.edit_aside(|aside| {
+            aside.retain(|i| i.section != STARTUP || i.key.as_deref() != target);
+        });
+    }
+
+    /// The parts of a playable scene that wait follow its new name. Removing
+    /// the scene removes them too.
+    pub(super) fn retarget_aside(&mut self, old: &str, new: Option<&str>) {
+        self.edit_aside(|aside| {
+            // A different scene waits under this name, with its own approval.
+            if aside.iter().any(|i| i.is("timelines", old)) {
+                return;
+            }
+            aside.retain_mut(|i| {
+                if [EXTENSION, PREVIEWS, LAYOUTS].iter().any(|s| i.is(s, old)) {
+                    i.key = new.map(str::to_owned);
+                    new.is_some()
+                } else if i.approves(old) {
+                    i.value["name"] = new.into();
+                    new.is_some()
+                } else {
+                    true
+                }
+            });
+        });
+    }
+
+    fn edit_aside(&mut self, edit: impl FnOnce(&mut Vec<Item>)) {
+        let Some(mut aside) = self.extensions.get(KEY).and_then(|v| items(Some(v))) else {
+            return;
+        };
+        edit(&mut aside);
+        if aside.is_empty() {
+            self.extensions.remove(KEY);
+        } else if let Ok(value) = serde_json::to_value(aside) {
+            self.extensions.insert(KEY.into(), value);
+        }
     }
 }
 
@@ -119,7 +178,7 @@ fn sort(bytes: &[u8]) -> Option<Vec<u8>> {
     {
         return None;
     }
-    let waiting = items(file.get(KEY));
+    let mut waiting = items(file.get(KEY))?;
     let mut aside = Vec::new();
     for &section in MAPS {
         sort_map(&mut file, section, &mut aside);
@@ -127,11 +186,28 @@ fn sort(bytes: &[u8]) -> Option<Vec<u8>> {
     for &section in LISTS {
         sort_list(&mut file, section, &mut aside);
     }
-    for mut item in waiting {
-        if item.version == crate::update::CURRENT || !put_back(&mut file, &item) {
-            item.version = crate::update::CURRENT.into();
-            aside.push(item);
+    hold_approvals(&mut file, &mut aside);
+    let before = held_scenes(waiting.iter());
+    for &section in LIGHTING {
+        waiting.retain(|item| {
+            item.section != section
+                || item.version == crate::update::CURRENT
+                || !put_back(&mut file, item)
+        });
+    }
+    // An approval belongs to one exact scene. It returns with that scene, or
+    // not at all. `Preferences::parse` checks that the scene is unchanged.
+    let held = held_scenes(aside.iter().chain(&waiting));
+    waiting.retain(|item| {
+        let returned = before.difference(&held).any(|scene| item.approves(scene));
+        if returned {
+            put_back(&mut file, item);
         }
+        !returned
+    });
+    for mut item in waiting {
+        item.version = crate::update::CURRENT.into();
+        aside.push(item);
     }
     if aside.is_empty() {
         file.remove(KEY);
@@ -139,6 +215,32 @@ fn sort(bytes: &[u8]) -> Option<Vec<u8>> {
         file.insert(KEY.into(), serde_json::to_value(aside).ok()?);
     }
     serde_json::to_vec(&file).ok()
+}
+
+/// Scenes that are not complete without an item that waits.
+fn held_scenes<'a>(aside: impl Iterator<Item = &'a Item>) -> BTreeSet<String> {
+    aside
+        .filter(|i| LIGHTING[1..].contains(&i.section.as_str()))
+        .filter_map(|i| i.key.clone())
+        .collect()
+}
+
+/// The approval of a scene that waits would count as an orphan and be dropped.
+fn hold_approvals(file: &mut Map<String, Value>, aside: &mut Vec<Item>) {
+    let held = held_scenes(aside.iter());
+    let Some(Value::Object(all)) = file.get_mut(STARTUP) else {
+        return;
+    };
+    for (key, value) in std::mem::take(all) {
+        if value["name"]
+            .as_str()
+            .is_some_and(|name| held.contains(name))
+        {
+            aside.push(Item::new(STARTUP, Some(key), value));
+        } else {
+            all.insert(key, value);
+        }
+    }
 }
 
 fn sort_map(file: &mut Map<String, Value>, section: &str, aside: &mut Vec<Item>) {
@@ -189,44 +291,29 @@ fn sort_list(file: &mut Map<String, Value>, section: &str, aside: &mut Vec<Item>
 
 /// Anything saved since under the same name wins.
 fn put_back(file: &mut Map<String, Value>, item: &Item) -> bool {
-    if !item.known() {
+    let section = item.section.as_str();
+    let Some(key) = &item.key else {
+        return false;
+    };
+    if section == EXTENSION
+        && file
+            .get("timelines")
+            .is_none_or(|scenes| scenes.get(key).is_none())
+    {
         return false;
     }
-    let section = item.section.as_str();
-    let next = match &item.key {
-        Some(key) => {
-            if section == EXTENSION
-                && file
-                    .get("timelines")
-                    .is_none_or(|scenes| scenes.get(key).is_none())
-            {
-                return false;
-            }
-            let Value::Object(mut all) = file
-                .get(section)
-                .cloned()
-                .unwrap_or_else(|| Map::new().into())
-            else {
-                return false;
-            };
-            if all.contains_key(key) {
-                return false;
-            }
-            all.insert(key.clone(), item.value.clone());
-            Value::Object(all)
-        }
-        None => {
-            let Value::Array(mut all) = file
-                .get(section)
-                .cloned()
-                .unwrap_or_else(|| Vec::<Value>::new().into())
-            else {
-                return false;
-            };
-            all.push(item.value.clone());
-            Value::Array(all)
-        }
+    let Value::Object(mut all) = file
+        .get(section)
+        .cloned()
+        .unwrap_or_else(|| Map::new().into())
+    else {
+        return false;
     };
+    if all.contains_key(key) {
+        return false;
+    }
+    all.insert(key.clone(), item.value.clone());
+    let next = Value::Object(all);
     let fits = usable(file, section, next.clone());
     if fits {
         file.insert(section.into(), next);
@@ -381,6 +468,153 @@ mod tests {
             ["Keys"]
         );
         assert!(decode(&serde_json::to_value(&prefs)?)? == prefs);
+        Ok(())
+    }
+
+    fn approval(scene: &str, t: &Value) -> Result<Value> {
+        let t: crate::studio::Timeline = serde_json::from_value(t.clone())?;
+        let target = crate::studio::Output::Mouse;
+        Ok(serde_json::to_value(Startup {
+            name: scene.into(),
+            scope: crate::ui::studio::StartupScope {
+                endpoint: "test".into(),
+                profile: None,
+                local: false,
+                slot: None,
+            },
+            content: Startup::fingerprint(target, &crate::studio::Program::Layers(t)).unwrap(),
+        })?)
+    }
+
+    #[test]
+    fn a_startup_approval_waits_for_its_exact_scene() -> Result<()> {
+        let target = crate::studio::Output::Mouse;
+        let mut file = saved()?;
+        let good = file["timelines"]["Mouse"].clone();
+        file[STARTUP] = json!({"Mouse": approval("Keys", &good)?});
+        let prefs = decode(&file)?;
+        assert!(prefs.startup_lighting.is_empty());
+        assert!(
+            prefs
+                .set_aside()
+                .iter()
+                .any(|i| i.is(STARTUP, "Mouse") && i.value == file[STARTUP]["Mouse"])
+        );
+        let stored = serde_json::to_value(&prefs)?;
+        assert!(decode(&stored)? == prefs);
+
+        // A later version reads the scene, or a changed scene of that name.
+        let later = |prefs: &Preferences, scene: &Value| -> Result<Preferences> {
+            let mut file = serde_json::to_value(prefs)?;
+            for item in file[KEY].as_array_mut().unwrap() {
+                item["version"] = json!("0.0.1");
+                if item["section"] == "timelines" {
+                    item["value"] = scene.clone();
+                }
+            }
+            decode(&file)
+        };
+        let back = later(&prefs, &good)?;
+        assert_eq!(back.startup_lighting[&target].name, "Keys");
+        assert!(back.set_aside().is_empty());
+        let mut changed = good.clone();
+        changed["level"] = json!(99);
+        let back = later(&prefs, &changed)?;
+        assert!(back.timelines.contains_key("Keys"));
+        assert!(back.startup_lighting.is_empty() && back.set_aside().is_empty());
+
+        // Turning startup off also ends the approval that waits.
+        let mut off = prefs.clone();
+        off.forget_startup_aside(target);
+        let back = later(&off, &good)?;
+        assert!(back.timelines.contains_key("Keys"));
+        assert!(back.startup_lighting.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn what_waits_for_a_scene_follows_its_rename_and_removal() -> Result<()> {
+        for section in [PREVIEWS, LAYOUTS] {
+            let mut file = saved()?;
+            let t = file["timelines"]["Mouse"].clone();
+            file["timelines"].as_object_mut().unwrap().remove("Keys");
+            file[section] = json!({"Mouse": {"future": true}});
+            file[STARTUP] = json!({"Mouse": approval("Mouse", &t)?});
+            let mut prefs = decode(&file)?;
+            // The part that older versions show is still there.
+            assert!(prefs.timelines.contains_key("Mouse"));
+            assert!(prefs.startup_lighting.is_empty());
+            assert_eq!(prefs.set_aside().len(), 2);
+            prefs.retarget_aside("Other", None);
+            prefs.retarget_aside("Mouse", Some("Desk"));
+            let aside = prefs.set_aside();
+            assert!(aside.iter().any(|i| i.is(section, "Desk")));
+            assert!(aside.iter().any(|i| i.approves("Desk")));
+            prefs.retarget_aside("Desk", None);
+            assert!(!prefs.extensions.contains_key(KEY));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn only_lighting_returns_without_the_user() -> Result<()> {
+        let playback = json!({"buttons": {}, "paused": true});
+        let link =
+            json!({"chord": {"usage": 4, "mods": 1}, "action": {"Room": "Up"}, "enabled": true});
+        let item = |section: &str, key: Option<&str>, value: &Value| {
+            let mut item = json!({"section": section, "version": "0.0.1", "value": value});
+            if let Some(key) = key {
+                item["key"] = json!(key);
+            }
+            item
+        };
+        let mut file = serde_json::to_value(Preferences::default())?;
+        file[KEY] = json!([
+            item(
+                "scenes",
+                Some("Day"),
+                &serde_json::to_value(Light::default())?
+            ),
+            item("local_playback", Some("555"), &playback),
+            item("room", Some("light"), &json!({})),
+            item("games", Some("game.exe"), &json!({})),
+            item("global", None, &link)
+        ]);
+        let prefs = decode(&file)?;
+        assert!(prefs.scenes.contains_key("Day"));
+        assert!(prefs.local_playback.is_empty() && prefs.room.is_empty());
+        assert!(prefs.games.is_empty() && prefs.global.is_empty());
+        assert_eq!(prefs.set_aside().len(), 4);
+        Ok(())
+    }
+
+    #[test]
+    fn the_notice_shows_once() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        std::fs::write(
+            dir.path().join("desktop.json"),
+            serde_json::to_vec(&saved()?)?,
+        )?;
+        let ctx = Context::default();
+        let start = || {
+            let mut app = App::workspace(&ctx);
+            app.test_desktop(&dir);
+            assert!(app.desk.message.is_none());
+            assert!(app.desk.prefs.data.scenes_aside().contains("Keys"));
+            app.msg.contains("saved items")
+        };
+        assert!(start());
+        assert!(!start());
+        Ok(())
+    }
+
+    #[test]
+    fn an_unknown_list_of_set_aside_items_is_never_overwritten() -> Result<()> {
+        let mut file = serde_json::to_value(Preferences::default())?;
+        file[KEY] = json!({"future": []});
+        assert_eq!(decode(&file)?.extensions[KEY], file[KEY]);
+        file["games"] = json!({"broken.exe": {"title": 5}});
+        assert!(decode(&file).is_err());
         Ok(())
     }
 
