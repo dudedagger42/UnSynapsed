@@ -1701,7 +1701,9 @@ impl Editor {
         c.drawn_preview_height = None;
         let all = c.covers_several(&self.draft, self.selected, zones);
         let overview = c.overview_visible(all);
-        if target.is_none() && zones.is_empty() && !overview {
+        // Move places the devices that other layers were designed for, too.
+        let placing = c.tool == Tool::Move && !c.origins(&self.draft, zones).is_empty();
+        if target.is_none() && zones.is_empty() && !overview && !placing {
             caption(
                 ui,
                 tr("Use Design offline to choose a lighting layout, or connect a device."),
