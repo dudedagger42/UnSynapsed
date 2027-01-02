@@ -1246,6 +1246,7 @@ fn another_layout_or_device_on_the_canvas_drops_the_selection() {
             ports: None,
         };
         let zones = [(target, vec![(5, "Backlight")])].into();
+        let maps = [(target, map)].into();
         crate::ui::offscreen_frame(
             &ctx,
             RawInput {
@@ -1253,7 +1254,7 @@ fn another_layout_or_device_on_the_canvas_drops_the_selection() {
                 events,
                 ..Default::default()
             },
-            |ui| e.draw(ui, &zones, &[(target, map)].into(), None),
+            |ui| e.draw(ui, &zones, &maps, None),
         )
     };
     let select = |e: &mut Editor| {
