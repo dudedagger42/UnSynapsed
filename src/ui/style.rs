@@ -1141,21 +1141,11 @@ pub(super) fn enabled_option_strip_click(
     )
 }
 
-#[derive(Clone)]
 pub(super) struct Segment<'a> {
     pub name: &'a str,
     pub enabled: bool,
     /// Why the segment is there but cannot be chosen.
     pub tip: Option<&'a str>,
-}
-impl<'a> Segment<'a> {
-    pub fn new(name: &'a str) -> Self {
-        Self {
-            name,
-            enabled: true,
-            tip: None,
-        }
-    }
 }
 /// A strip for a device setting, with one marker. It is dimmed while a change
 /// is on its way. Reports a click on any enabled segment.
