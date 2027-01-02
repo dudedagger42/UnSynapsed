@@ -3503,16 +3503,24 @@ impl Session {
             }
             Job::Cooling(r) => {
                 let pid = r.pid;
-                let result = self
-                    .extra
-                    .cooling_edit(*r)
-                    .and_then(|()| self.read_base_controls(pid))
-                    .map_err(|e| {
-                        format!(
-                            "Check the current performance settings. {}",
-                            device_error(e, status)
-                        )
+                let describe = |e, status: &mut _| {
+                    format!(
+                        "Check the current performance settings. {}",
+                        device_error(e, status)
+                    )
+                };
+                // As for the fans, a failed session has used the reading it
+                // was based on. Read once more and never repeat the request.
+                if let Err(e) = self.extra.cooling_edit(*r) {
+                    let message = describe(e, status);
+                    return Ok(match self.read_base_controls(pid) {
+                        Ok(rows) => Reply::RefreshedAfterError(pid, rows, message),
+                        Err(_) => Reply::Controls(pid, Err(message)),
                     });
+                }
+                let result = self
+                    .read_base_controls(pid)
+                    .map_err(|e| describe(e, status));
                 return Ok(Reply::Controls(pid, result));
             }
             Job::PowerLight(r) => {

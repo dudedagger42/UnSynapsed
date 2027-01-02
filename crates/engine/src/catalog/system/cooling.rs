@@ -135,6 +135,9 @@ pub struct Setting {
     max_fan: Option<bool>,
 }
 impl Setting {
+    pub fn pid(self) -> u16 {
+        self.pid
+    }
     pub fn adequate(self) -> bool {
         !needs_rating(self.pid, self.battery) || self.adapter.is_some_and(enough_power)
     }

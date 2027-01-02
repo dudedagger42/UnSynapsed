@@ -119,19 +119,18 @@ impl App {
             && self.hardware.connected.contains(&p.pid)
             && !self.product.preview
             && !self.catalog_preview(p.pid);
-        let may_change = online && self.pending.is_none();
-        if laptop
-            && online
-            && !self.hardware.readings.is_empty()
-            && ui
-                .add_enabled_ui(may_change && !self.hardware.pending_read(p.pid), |ui| {
-                    small(ui, tr("Refresh display modes"))
-                })
-                .inner
-                .clicked()
-        {
-            self.hardware.queue_read(p.pid);
-            return;
+        let may_change = online && (self.pending.is_none() || self.hardware.quiet);
+        let screen = self
+            .hardware
+            .screen
+            .as_ref()
+            .filter(|_| self.hardware.selected == Some(p.pid));
+        // The worker reports the end of a test by itself. Leave it alone.
+        let testing = matches!(screen, Some(Ok(v)) if v.testing.is_some());
+        let readable = matches!(screen, Some(Ok(v)) if v.pid == p.pid);
+        if laptop && online && !testing {
+            let source = super::power_sources::supply(ui).source;
+            self.keep_fresh(ui, p.pid, "Display", source, readable);
         }
         let v = match self
             .hardware
@@ -148,7 +147,14 @@ impl App {
                 return;
             }
             _ => {
-                caption(ui, tr("Read controls to check this display."));
+                caption(
+                    ui,
+                    if laptop && online {
+                        tr("Reading the laptop…")
+                    } else {
+                        tr("Read controls to check this display.")
+                    },
+                );
                 return;
             }
         };
@@ -162,12 +168,28 @@ impl App {
             self.open_display_settings(ui);
             return;
         }
-        if let Some(action) = choice {
+        // A choice made during a background read waits for its reply.
+        let held = self
+            .hardware
+            .laptop
+            .screen
+            .take()
+            .filter(|(pid, _, at)| *pid == p.pid && at.elapsed() < Duration::from_secs(5));
+        let choice = choice
+            .map(|action| (p.pid, action, std::time::Instant::now()))
+            .or(held)
+            .filter(|(_, action, _)| *action != Action::Try(v.panel.rate));
+        if let Some((_, action, _)) = choice {
+            let ask = matches!(action, Action::Profile(_) | Action::Battery(true));
+            if !ask && self.pending.is_some() {
+                self.hardware.laptop.screen = choice;
+                return;
+            }
             let job = Job::Screen(Box::new(Request {
                 action,
                 before: *v.clone(),
             }));
-            if matches!(action, Action::Profile(_) | Action::Battery(true)) {
+            if ask {
                 self.confirmation = Some(job);
             } else {
                 self.send(job);

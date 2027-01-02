@@ -1012,7 +1012,7 @@ impl App {
             && let Some(power) = self.hardware.catalog_charge(p.pid)
         {
             Self::draw_charge(ui, edge - vec2(49., 0.), Some(power));
-        } else if !online || self.stopped || self.hardware.reading == Some(p.pid) {
+        } else if !online || self.stopped || self.hardware.shows_read(p.pid) {
             let state = if !online || self.stopped {
                 tr("Offline")
             } else {

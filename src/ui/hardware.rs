@@ -91,6 +91,13 @@ pub(super) struct Browser {
     reading_from: Connection,
     /// `readings` holds a remembered reading while the cards are drawn.
     recalled: bool,
+    pub(super) laptop: super::laptop::State,
+    /// The end of the last read of the selected device.
+    pub(super) read_at: Option<std::time::Instant>,
+    /// The queued read, or the one in flight, was not asked for by the user.
+    /// It shows no progress.
+    pub(super) quiet_next: bool,
+    pub(super) quiet: bool,
 }
 /// The physical unit, and the receiver it was reached through. A new arrival
 /// at the same port is a different unit.
@@ -571,8 +578,12 @@ impl Browser {
     }
     pub fn received(&mut self, pid: u16, result: Result<Readings, String>) {
         let asked = self.reading == Some(pid);
+        let quiet = asked && std::mem::take(&mut self.quiet);
         if asked {
             self.reading = None;
+        }
+        if self.selected == Some(pid) {
+            self.read_at = Some(std::time::Instant::now());
         }
         if self.connected.contains(&pid)
             && let Ok(readings) = &result
@@ -594,7 +605,10 @@ impl Browser {
             return;
         }
         self.forget_reading(pid);
-        self.message.clear();
+        // A background read leaves the outcome of the last action in place.
+        if !quiet || self.readings.is_empty() {
+            self.message.clear();
+        }
         self.refresh_preview = true;
         let drafts = std::mem::take(&mut self.readings);
         self.readings = result
@@ -666,6 +680,7 @@ impl Browser {
     pub(super) fn discard_read(&mut self, pid: u16) {
         if self.reading == Some(pid) {
             self.reading = None;
+            self.quiet = false;
             if self.selected == Some(pid) && self.message == "Waiting for the device…" {
                 self.message = "The device or profile changed. Read controls again.".into();
             }
@@ -675,7 +690,17 @@ impl Browser {
     pub(super) fn pending_read(&self, pid: u16) -> bool {
         self.queued == Some(pid) || self.reading.is_some()
     }
+    /// Refresh an open page without showing progress.
+    pub(super) fn queue_quiet_read(&mut self, pid: u16) {
+        self.queue_read(pid);
+        self.quiet_next = self.queued == Some(pid);
+    }
+    /// A read that the page should show as in progress.
+    pub(super) fn shows_read(&self, pid: u16) -> bool {
+        self.reading == Some(pid) && !self.quiet
+    }
     pub(super) fn queue_read(&mut self, pid: u16) {
+        self.quiet_next = false;
         if self.selected == Some(pid) {
             self.rates = Default::default();
         }
@@ -694,6 +719,7 @@ impl Browser {
     }
     pub(super) fn started(&mut self, pid: u16) {
         self.reading = Some(pid);
+        self.quiet = false;
         self.reading_from = self.connection(pid);
         if self.queued == Some(pid) {
             self.queued = None;
@@ -717,6 +743,10 @@ impl Browser {
         self.discovered_selection = None;
         if self.selected != Some(pid) {
             self.queued = None;
+            self.quiet_next = false;
+            self.quiet = false;
+            self.read_at = None;
+            self.laptop.leave();
             self.message.clear();
             self.screen = None;
             let rows = std::mem::take(&mut self.readings);
@@ -1061,7 +1091,15 @@ impl App {
             self.hardware.message = "Stop local replacement to refresh hardware settings.".into();
             return;
         }
+        let quiet = std::mem::take(&mut self.hardware.quiet_next);
+        let message = quiet.then(|| self.hardware.message.clone());
         self.send(Job::Inspect(pid));
+        if let Some(message) = message
+            && self.hardware.reading == Some(pid)
+        {
+            self.hardware.message = message;
+            self.hardware.quiet = true;
+        }
     }
     pub(super) fn refresh_devices(&mut self) {
         self.studio.retry();

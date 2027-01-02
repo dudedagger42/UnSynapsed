@@ -239,6 +239,7 @@ impl App {
         self.poll_mouse_settings(ctx);
         self.poll_restores(ctx);
         self.flush_polling_edits(ctx);
+        self.drive_laptop();
         self.poll_controls(ctx);
         if allow_startup {
             self.poll_studio_lighting(ctx, self.holding_wheel());

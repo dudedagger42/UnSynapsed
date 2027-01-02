@@ -30,6 +30,7 @@ mod guides;
 pub(crate) mod hardware;
 mod imports;
 mod keyboard;
+mod laptop;
 mod levels;
 mod macros;
 mod matcher;
@@ -1606,15 +1607,20 @@ impl App {
                 Reply::RefreshedAfterError(pid, rows, message) => {
                     self.hardware.received(pid, Ok(rows));
                     if self.hardware.selected == Some(pid) {
-                        self.hardware.message = message;
+                        self.hardware.message.clone_from(&message);
                     }
+                    self.performance_failed(event.completed, &message);
                 }
                 Reply::Controls(pid, result) => {
                     self.verify_keyboard_blocks(pid, result.as_ref().ok());
                     if crate::catalog::strips::spec(pid).is_some() {
                         self.studio.refresh_panel(pid);
                     }
+                    let failed = result.as_ref().err().cloned();
                     self.hardware.received(pid, result);
+                    if let Some(message) = failed {
+                        self.performance_failed(event.completed, &message);
+                    }
                 }
                 Reply::MapStatus(pid, id, held) => {
                     self.msg = if held {
@@ -2850,20 +2856,6 @@ impl App {
                         notice(v.title(*part)),
                         notice(n.title(*part)),
                         detail
-                    )
-                }
-                Job::Change(c)
-                    if matches!(
-                        (c.previous, c.next),
-                        (
-                            crate::catalog::Value::PerformanceMode(was),
-                            crate::catalog::Value::PerformanceMode(now),
-                        ) if was.start_max_fan() == Some(now)
-                    ) =>
-                {
-                    trf!(
-                        "Turn on Max fan on {0}? The fans run at full speed until you turn it off, even after you unplug the laptop or close UnSynapsed.",
-                        crate::catalog::PRODUCTS[&c.pid].name
                     )
                 }
                 Job::Change(c) if c.control == crate::catalog::Control::PerformanceMode => trf!(

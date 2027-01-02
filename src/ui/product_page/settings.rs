@@ -2002,7 +2002,10 @@ impl App {
                         && self.hardware.reading != Some(p.pid)
                     {
                         let changed = self.failed_report_control(p.pid)
-                            .filter(|c| c.tab_for(p.pid) == section);
+                            .filter(|c| c.tab_for(p.pid) == section)
+                            // The performance card says itself what went wrong.
+                            .filter(|c| *c != crate::catalog::Control::PerformanceMode
+                                || self.hardware.laptop.notice(p.pid).is_none());
                         if let Some(control) = changed.or(unread)
                             && let Some(card) = groups.iter()
                                 .find(|g| g.hardware == Some(hardware::control_group(control)))
@@ -2032,7 +2035,7 @@ impl App {
                 }
                 let retry_in_footer = needs_read && form.report.is_none();
                 let live_notice = live && (preview || retry_in_footer || tutorial
-                    || self.hardware.reading == Some(p.pid)
+                    || self.hardware.shows_read(p.pid)
                     || p.bluetooth && !self.hardware.connected.contains(&p.pid) && !p.controls.is_empty());
                 let local_notice = !live && has_local
                     && (section != "Customize" || crate::catalog::onboard::analog::fields(p.pid).next().is_none());
@@ -2053,7 +2056,7 @@ impl App {
                 let online = self.hardware.connected.contains(&p.pid);
                 let has_device_actions = live && (
                     (p.bluetooth && !online && !p.controls.is_empty())
-                    || (retry_in_footer && online && self.hardware.reading != Some(p.pid))
+                    || (retry_in_footer && online && !self.hardware.shows_read(p.pid))
                     || tutorial
                 );
                 let has_actions = compact_keyboard || draft_actions || has_device_actions
@@ -2063,7 +2066,7 @@ impl App {
                         if has_actions {
                             heading(ui, tr("Device controls"));
                         }
-                        let report_action = form.report.is_none() && self.hardware.reading != Some(p.pid)
+                        let report_action = form.report.is_none() && !self.hardware.shows_read(p.pid)
                             && (needs_read || !self.hardware.message.is_empty());
                         if general_controls || report_action {
                             ui.horizontal_wrapped(|ui| {
@@ -2075,7 +2078,7 @@ impl App {
                                         }
                                         if retry_in_footer
                                             && online
-                                            && self.hardware.reading != Some(p.pid)
+                                            && !self.hardware.shows_read(p.pid)
                                             && primary(ui, tr("Read controls"), self.pending.is_none())
                                         {
                                             self.send(Job::Inspect(p.pid));
@@ -2088,7 +2091,7 @@ impl App {
                                                 ui,
                                                 tr("Preview · Changes stay in the local profile. Select its onboard slot to edit the device."),
                                             );
-                                        } else if self.hardware.reading == Some(p.pid) {
+                                        } else if self.hardware.shows_read(p.pid) {
                                             ui.spinner();
                                         } else if self.hardware.readings.is_empty() {
                                             caption(

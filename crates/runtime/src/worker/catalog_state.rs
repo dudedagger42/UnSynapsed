@@ -104,6 +104,7 @@ pub(super) fn change_reply(
                 | Control::Haptics
                 | Control::HapticProfile
                 | Control::HapticGain
+                | Control::PerformanceMode
         ))
             // Reading a legacy receiver can switch it to remote mode. After
             // a failed restore, wait for an explicit read from the user.
@@ -222,6 +223,7 @@ fn failed_audio_edit_recovers_fresh_controls_without_confirming_the_change() {
         Control::Haptics,
         Control::HapticProfile,
         Control::HapticGain,
+        Control::PerformanceMode,
     ] {
         let error = || Err(anyhow::anyhow!("Original error"));
         let Reply::RefreshedAfterError(id, rows, message) =
