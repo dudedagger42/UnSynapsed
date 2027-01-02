@@ -40,7 +40,16 @@ foreach ($build in $plan) {
   $n = 1
   foreach ($step in $build.steps) {
     [W]::SetCursorPos($step.x, $step.y) | Out-Null; Start-Sleep -Milliseconds 300
-    [W]::mouse_event(2, 0, 0, 0, [UIntPtr]::Zero); Start-Sleep -Milliseconds 80; [W]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero)
+    [W]::mouse_event(2, 0, 0, 0, [UIntPtr]::Zero); Start-Sleep -Milliseconds 80
+    # A step with tox and toy drags there, with one picture before the release.
+    if ($step.tox) {
+      1..20 | ForEach-Object {
+        [W]::SetCursorPos($step.x + ($step.tox - $step.x) * $_ / 20, $step.y + ($step.toy - $step.y) * $_ / 20) | Out-Null
+        Start-Sleep -Milliseconds 60
+      }
+      Start-Sleep 2; Shot "$($build.name)-$n-$($step.name)-held"
+    }
+    [W]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero)
     if ($step.type) { Start-Sleep -Milliseconds 500; [Windows.Forms.SendKeys]::SendWait($step.type) }
     Start-Sleep $(if ($step.quick) { 1 } else { 3 }); Shot "$($build.name)-$n-$($step.name)"; $n++
   }
