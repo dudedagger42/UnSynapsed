@@ -10305,6 +10305,7 @@
   "Turn off lighting before shutdown.": "ปิดไฟก่อนปิดเครื่อง",
   "Turn off lighting before sleep or shutdown. On wake, try to restore brightness.": "ปิดไฟก่อนเข้าสู่โหมดสลีปหรือปิดเครื่อง และลองคืนค่าความสว่างเมื่อออกจากโหมดสลีป",
   "Turn off lighting before sleep. On wake, try to restore brightness.": "ปิดไฟก่อนเข้าสู่โหมดสลีป และลองคืนค่าความสว่างเมื่อออกจากโหมดสลีป",
+  "Turn off on the selected lights — Delete · Drop the light selection — Esc": "ปิดบนไฟที่เลือก — Delete · ยกเลิกการเลือกไฟ — Esc",
   "Turn off sign-in launch before moving the executable.": "ปิดการเริ่มโปรแกรมเมื่อลงชื่อเข้าใช้ก่อนย้ายไฟล์โปรแกรม",
   "Turn off the Gaming Mode condition before editing native Snap Tap": "ปิดเงื่อนไขโหมดเกมก่อนแก้ไข Snap Tap บนแป้นพิมพ์",
   "Turn off the cooling pad fan": "ปิดพัดลมแท่นระบายความร้อน",

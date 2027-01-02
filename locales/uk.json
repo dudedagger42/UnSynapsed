@@ -10305,6 +10305,7 @@
   "Turn off lighting before shutdown.": "Вимикати підсвічування перед вимкненням комп’ютера.",
   "Turn off lighting before sleep or shutdown. On wake, try to restore brightness.": "Вимкнути підсвічування перед сном або вимкненням комп’ютера. Після пробудження за можливості відновити яскравість.",
   "Turn off lighting before sleep. On wake, try to restore brightness.": "Вимкнути підсвічування перед переходом у режим сну. Після пробудження за можливості відновити яскравість.",
+  "Turn off on the selected lights — Delete · Drop the light selection — Esc": "Вимкнути на вибраних світлодіодах — Delete · Скасувати вибір світлодіодів — Esc",
   "Turn off sign-in launch before moving the executable.": "Перш ніж перемістити виконуваний файл, вимкніть автозапуск під час входу в систему.",
   "Turn off the Gaming Mode condition before editing native Snap Tap": "Вимкніть умову ігрового режиму, перш ніж редагувати Snap Tap на клавіатурі",
   "Turn off the cooling pad fan": "Вимкнути вентилятор охолоджувальної підставки",

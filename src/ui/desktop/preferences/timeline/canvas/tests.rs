@@ -1203,7 +1203,8 @@ fn effects_can_be_dragged_to_the_selection_the_device_or_a_layer() {
     let layer = &e.draft.layers[0];
     assert_eq!(layer.kind, Kind::Fire);
     assert_eq!(layer.target, Some(Output::Product(619)));
-    assert!(layer.pixels.is_none() && !layer.selection_cleared());
+    let all = layout::find(619, 1).unwrap().all();
+    assert_eq!(layer.pixels.as_ref().unwrap().cells, all);
     assert_eq!(picked(&e), [26], "the selection stays");
     // On a layer it takes that place in the list.
     let f = run(&ctx, &mut e, vec![], plain);
@@ -1275,6 +1276,112 @@ fn an_effect_dropped_on_a_card_lights_that_device_and_beside_them_all_devices() 
         assert_eq!(e.draft.layers[0].kind, kind);
         assert_eq!(e.draft.layers[0].target, target);
     }
+}
+#[test]
+fn a_whole_keyboard_keeps_its_single_lights_for_moving_effects() {
+    let ctx = Context::default();
+    let plain = Modifiers::NONE;
+    let all = layout::find(619, 1).unwrap().all();
+    for kind in [Kind::Wave, Kind::Wheel] {
+        let mut e = keyboard();
+        e.draft.layers[0].change(kind);
+        let ready = |e: &mut Editor| {
+            let frame = run(&ctx, e, vec![], plain);
+            let found = |name| {
+                frame
+                    .shapes
+                    .iter()
+                    .any(|s| matches!(&s.shape, Shape::Text(t) if t.galley.text() == name))
+            };
+            let cells = e.draft.layers[e.selected].pixels.as_ref().map(|p| &p.cells);
+            assert_eq!(cells, Some(&all), "{kind:?}");
+            assert_eq!(found("Set center"), kind.has_center());
+            assert_eq!(found("Canvas center"), kind.has_center());
+        };
+        run(&ctx, &mut e, vec![], plain);
+        press(&ctx, &mut e, "All");
+        press(&ctx, &mut e, "Only here");
+        ready(&mut e);
+        // A part of it, and back to everything in two ways.
+        for name in ["Everything", "Add here"] {
+            let w = label(&run(&ctx, &mut e, vec![], plain), "W");
+            click(&ctx, &mut e, w, plain);
+            press(&ctx, &mut e, "Only here");
+            assert_eq!(selected(&e), [26]);
+            press(&ctx, &mut e, "All");
+            press(&ctx, &mut e, name);
+            ready(&mut e);
+        }
+        // A new effect on the same selection.
+        press(&ctx, &mut e, "Fire");
+        let cells = e.draft.layers[e.selected].pixels.as_ref().map(|p| &p.cells);
+        assert_eq!(cells, Some(&all));
+        // The native reactive preset covers the whole keyboard by itself.
+        press(&ctx, &mut e, "Reactive");
+        let layer = &e.draft.layers[e.selected];
+        assert_eq!(layer.target, Some(Output::Product(619)));
+        assert!(layer.pixels.is_none() && !layer.selection_cleared());
+        e.draft.validate().unwrap();
+    }
+}
+#[test]
+fn delete_means_the_selection_only_while_selector_shows_it() {
+    let ctx = Context::default();
+    let mut e = keyboard();
+    let plain = Modifiers::NONE;
+    e.draft.layers.push(Layer::new(Kind::Static, 4000));
+    run(&ctx, &mut e, vec![], plain);
+    let w = label(&run(&ctx, &mut e, vec![], plain), "W");
+    click(&ctx, &mut e, w, plain);
+    run(&ctx, &mut e, vec![key(Key::Delete, plain)], plain);
+    assert_eq!(e.draft.layers.len(), 2);
+    assert!(!e.draft.layers[0].pixels.as_ref().unwrap().cells.is_empty());
+    // The pen shows what the effect covers, so Delete is for the layer.
+    run(&ctx, &mut e, vec![key(Key::P, plain)], plain);
+    run(&ctx, &mut e, vec![key(Key::Escape, plain)], plain);
+    assert!(e.canvas.picks.is_some());
+    run(&ctx, &mut e, vec![key(Key::Delete, plain)], plain);
+    assert_eq!(e.draft.layers.len(), 1);
+}
+#[test]
+fn another_layout_or_device_on_the_canvas_drops_the_selection() {
+    let ctx = Context::default();
+    let target = Output::Product(0x226);
+    let mut e = Editor::default();
+    e.draft.layers[0].target = Some(target);
+    let draw = |e: &mut Editor, events, id| {
+        let map = StudioMap {
+            id: Some(id),
+            frames: Ok(()),
+            ports: None,
+        };
+        let zones = [(target, vec![(5, "Backlight")])].into();
+        crate::ui::offscreen_frame(
+            &ctx,
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1030., 1200.))),
+                events,
+                ..Default::default()
+            },
+            |ui| e.draw(ui, &zones, &[(target, map)].into(), None),
+        )
+    };
+    let select = |e: &mut Editor| {
+        draw(e, vec![], 1);
+        let at = label(&draw(e, vec![], 1), "All");
+        for pressed in [true, false] {
+            let press = pointer(at, pressed, Modifiers::NONE);
+            draw(e, vec![Event::PointerMoved(at), press], 1);
+        }
+        assert!(e.canvas.picks.is_some());
+    };
+    select(&mut e);
+    draw(&mut e, vec![], 3);
+    assert!(e.canvas.picks.is_none());
+    select(&mut e);
+    // "Show on canvas" goes through this.
+    e.canvas.focus_target(Output::Product(619));
+    assert!(e.canvas.picks.is_none());
 }
 #[test]
 fn a_selection_keeps_its_drawing_and_follows_layers_of_that_drawing_only() {

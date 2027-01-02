@@ -98,6 +98,9 @@ pub(super) fn auto_apply(ui: &mut Ui, on: &mut bool) {
 
 /// How long an edit rests before Auto apply sends it.
 const SETTLE: Duration = Duration::from_millis(200);
+/// The least time between the end of one lighting job and the next one that
+/// Auto apply starts. Edits made meanwhile are sent together.
+const GAP: Duration = Duration::from_millis(500);
 
 /// What Auto apply has seen. Only an edit in the open Studio counts.
 #[derive(Default)]
@@ -480,7 +483,7 @@ impl App {
         if state.follow.edit.is_none() {
             return;
         }
-        if !due || self.studio_modal_open() || !self.scene_ready() {
+        if !due || self.studio_modal_open() || !self.scene_ready() || !self.scene_rested(GAP) {
             ui.ctx().request_repaint_after(Duration::from_millis(60));
             return;
         }
@@ -1266,6 +1269,7 @@ mod tests {
             assert!(app.studio.test_pending());
             app.pending = None;
             app.scene_result(Ok(()));
+            app.studio.test_rest();
         };
         settle(&mut app);
         app.desk.prefs.studio.draft.level = 60;
@@ -1334,9 +1338,83 @@ mod tests {
         settle(&mut app);
         finish(&mut app);
         assert!(app.playing_on(target));
+        // Ambient keeps its device until another press.
+        let mut layer = Layer::new(Kind::Static, 4000);
+        layer.quick = Some(crate::studio::quick::Live {
+            screen: Some(crate::studio::quick::Area([0, 0, 100, 100])),
+            ..Default::default()
+        });
+        let capture = crate::studio::Program::Layers(Timeline {
+            layers: vec![layer],
+            ..Default::default()
+        });
+        app.studio.test_play(target, capture);
+        app.desk.prefs.studio.draft.level = 95;
+        settle(&mut app);
+        assert!(!app.studio.test_pending(), "Ambient is running");
         // Opening other lighting is not an edit.
         app.studio_switch(Intent::New(Some(target)));
         settle(&mut app);
+        assert!(!app.studio.test_pending());
+    }
+
+    #[test]
+    fn edits_made_during_a_lighting_job_are_sent_together_after_a_pause() {
+        use crate::catalog::{scenes::Panel, units::Unit};
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = Context::default();
+        let mut app = App::workspace(&ctx);
+        app.test_desktop(&dir);
+        let pid = 0x28d;
+        let target = Output::Product(pid);
+        let unit = Unit::new(pid, b"keyboard", 1);
+        app.hardware.connected = vec![pid];
+        app.hardware.arrivals.insert(pid, unit);
+        app.studio
+            .test_panel(pid, unit, Panel::static_sample(pid, 5));
+        app.open_studio(target);
+        app.desk.prefs.data.studio_auto_apply = true;
+        let frame = |app: &mut App| {
+            crate::ui::offscreen_frame(
+                &ctx,
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280., 740.))),
+                    ..Default::default()
+                },
+                |ui| app.gamer_room(ui),
+            )
+        };
+        let edit = |app: &mut App, level, wait: Duration| {
+            app.desk.prefs.studio.draft.level = level;
+            frame(app);
+            std::thread::sleep(wait + Duration::from_millis(30));
+            frame(app);
+        };
+        let level = |app: &App| match app.studio.test_program(target) {
+            Some(crate::studio::Program::Layers(t)) => t.level,
+            _ => panic!("No timeline is playing"),
+        };
+        let finish = |app: &mut App| {
+            assert!(app.studio.test_pending());
+            app.pending = None;
+            app.scene_result(Ok(()));
+        };
+        let start = app.desk.prefs.studio.draft.level;
+        edit(&mut app, start, SETTLE);
+        edit(&mut app, 70, SETTLE);
+        assert!(app.studio.test_pending());
+        // The running job keeps what it was sent.
+        edit(&mut app, 60, SETTLE);
+        edit(&mut app, 50, SETTLE);
+        finish(&mut app);
+        assert_eq!(level(&app), 70);
+        // The device rests first, then gets only the latest edit.
+        frame(&mut app);
+        assert!(!app.studio.test_pending());
+        edit(&mut app, 50, GAP);
+        finish(&mut app);
+        assert_eq!(level(&app), 50);
+        edit(&mut app, 50, GAP);
         assert!(!app.studio.test_pending());
     }
 
