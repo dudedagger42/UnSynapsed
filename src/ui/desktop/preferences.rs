@@ -212,7 +212,10 @@ struct Preferences {
     #[serde(skip_serializing_if = "Option::is_none")]
     studio_effects_height: Option<u16>,
     /// Where new timelines place the devices.
-    #[serde(skip_serializing_if = "timeline::Arrangement::is_empty")]
+    #[serde(
+        deserialize_with = "timeline::Arrangement::read",
+        skip_serializing_if = "timeline::Arrangement::is_empty"
+    )]
     studio_arrangement: timeline::Arrangement,
 }
 // Early development builds saved only a scene name. That is not a device

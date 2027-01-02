@@ -17,6 +17,13 @@ impl Arrangement {
     pub(in super::super) fn is_empty(&self) -> bool {
         *self == Self::default()
     }
+    /// Places that can't be read must not cost all the other settings.
+    pub(in super::super) fn read<'de, D: serde::Deserializer<'de>>(
+        d: D,
+    ) -> std::result::Result<Self, D::Error> {
+        let saved = serde_json::Value::deserialize(d)?;
+        Ok(serde_json::from_value(saved).unwrap_or_default())
+    }
     pub(super) fn of(t: &Timeline) -> Self {
         Self {
             positions: t.positions.clone(),
@@ -166,6 +173,37 @@ mod tests {
         assert_eq!(draft(&mut a), &Timeline::default());
         let text = std::fs::read_to_string(dir.path().join("desktop.json")).unwrap();
         assert!(!text.contains("studio_arrangement"));
+    }
+
+    #[test]
+    fn unreadable_places_leave_the_other_settings_alone() {
+        let mut saved = Arrangement::default();
+        saved.positions.insert(Output::Mouse, [200, 100]);
+        saved.orientations.insert(Output::Mouse, Orientation::Left);
+        let good = serde_json::to_value(&saved).unwrap();
+        let mut far = good.clone();
+        for place in far["positions"].as_object_mut().unwrap().values_mut() {
+            place[0] = 40000.into();
+        }
+        let mut turned = good.clone();
+        for turn in turned["orientations"].as_object_mut().unwrap().values_mut() {
+            *turn = "Diagonal".into();
+        }
+        for (places, expected) in [
+            (good, saved),
+            (far, Arrangement::default()),
+            (turned, Arrangement::default()),
+            (serde_json::Value::Null, Arrangement::default()),
+        ] {
+            let file = serde_json::json!({
+                "schema_version": 1,
+                "studio_auto_apply": true,
+                "studio_arrangement": places,
+            });
+            let p = Preferences::decode(Some(file.to_string().as_bytes())).unwrap();
+            assert!(p.studio_auto_apply);
+            assert_eq!(p.studio_arrangement, expected);
+        }
     }
 
     #[test]
