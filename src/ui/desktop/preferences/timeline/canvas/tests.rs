@@ -207,6 +207,7 @@ fn legacy_visual_maps_stay_editable_without_offering_live_checks() {
             id,
             layout: map,
             pixels: true,
+            guessed: false,
             zones: Vec::new(),
         };
         board.set(layer, map.all());
@@ -605,6 +606,7 @@ fn disconnected_zone_previews_keep_the_two_speaker_rings_and_the_dock_separate()
         id: 0,
         layout: layout::find(0x0517, 0).unwrap(),
         pixels: false,
+        guessed: false,
         zones: zones.clone(),
     };
     let mut editor = Editor::default();
@@ -754,6 +756,7 @@ fn simulated_audio_preview_uses_the_timeline_clock_for_keys_and_zones() {
         id: 12,
         layout: map,
         pixels: true,
+        guessed: false,
         zones: Vec::new(),
     };
     let mut audio = Layer::new(Kind::Audio, editor.draft.length);
@@ -789,6 +792,7 @@ fn simulated_audio_preview_uses_the_timeline_clock_for_keys_and_zones() {
         id: 0,
         layout: layout::find(0x007e, 0).unwrap(),
         pixels: false,
+        guessed: false,
         zones: labels.clone(),
     };
     let cell = board.layout.visible().next().unwrap();
@@ -1222,6 +1226,32 @@ fn effects_can_be_dragged_to_the_selection_the_device_or_a_layer() {
     e.draft.validate().unwrap();
 }
 #[test]
+fn escape_cancels_an_effect_drag() {
+    let ctx = Context::default();
+    let mut e = keyboard();
+    let plain = Modifiers::NONE;
+    run(&ctx, &mut e, vec![], plain);
+    let f = run(&ctx, &mut e, vec![], plain);
+    let (from, to) = (label(&f, "Wave"), label(&f, "W"));
+    let before = e.draft.clone();
+    for cancel in [true, false] {
+        let mut steps = vec![
+            vec![Event::PointerMoved(from), pointer(from, true, plain)],
+            vec![Event::PointerMoved(from.lerp(to, 0.5))],
+            vec![Event::PointerMoved(to)],
+        ];
+        if cancel {
+            steps.push(vec![key(Key::Escape, plain)]);
+        }
+        steps.extend([vec![pointer(to, false, plain)], vec![]]);
+        for events in steps {
+            run(&ctx, &mut e, events, plain);
+        }
+        assert_eq!(e.draft == before, cancel);
+    }
+    assert_eq!(e.draft.layers[0].kind, Kind::Wave);
+}
+#[test]
 fn an_effect_dropped_on_a_card_lights_that_device_and_beside_them_all_devices() {
     let ctx = Context::default();
     let (keys, mat) = (Output::Product(0x226), Output::Product(0x0c00));
@@ -1322,6 +1352,89 @@ fn a_whole_keyboard_keeps_its_single_lights_for_moving_effects() {
         assert_eq!(layer.target, Some(Output::Product(619)));
         assert!(layer.pixels.is_none() && !layer.selection_cleared());
         e.draft.validate().unwrap();
+    }
+}
+#[test]
+fn a_keyboard_with_an_unknown_layout_plays_as_a_whole() {
+    let ctx = Context::default();
+    let target = Output::Product(619);
+    let zones = Zones::from([(target, vec![(5, "Backlight")])]);
+    let mut maps = Maps::new();
+    let map = StudioMap {
+        id: None,
+        frames: Err(FrameIssue::UnknownLayout),
+        ports: None,
+    };
+    maps.insert(target, map);
+    let mut e = keyboard();
+    let frame = |e: &mut Editor, events| {
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1030., 1200.))),
+            events,
+            ..Default::default()
+        };
+        crate::ui::offscreen_frame(&ctx, input, |ui| e.draw(ui, &zones, &maps, None))
+    };
+    let press = |e: &mut Editor, name: &str| {
+        let at = label(&frame(e, vec![]), name);
+        for down in [true, false] {
+            let event = pointer(at, down, Modifiers::NONE);
+            frame(e, vec![Event::PointerMoved(at), event]);
+        }
+    };
+    frame(&mut e, vec![]);
+    for name in ["Only here", "Fire"] {
+        press(&mut e, "All");
+        press(&mut e, name);
+        let layer = &e.draft.layers[e.selected];
+        assert_eq!(layer.target, Some(target), "{name}");
+        assert!(layer.pixels.is_none() && layer.mask.is_empty(), "{name}");
+        assert!(!layer.selection_cleared(), "{name}");
+        assert_eq!(e.draft.matrix_layout(), None);
+    }
+}
+#[test]
+fn an_effect_dropped_on_a_keyboard_with_an_unknown_layout_covers_it_whole() {
+    let ctx = Context::default();
+    let (keys, mat) = (Output::Product(619), Output::Product(0x0c00));
+    let zones = Zones::from([
+        (keys, vec![(5, "Backlight")]),
+        (mat, vec![(0, "All zones")]),
+    ]);
+    let mut maps = Maps::new();
+    let map = StudioMap {
+        id: None,
+        frames: Err(FrameIssue::UnknownLayout),
+        ports: None,
+    };
+    maps.insert(keys, map);
+    // On its card among all devices, and on the open device.
+    for target in [None, Some(keys)] {
+        let mut e = Editor::default();
+        e.draft.layers[0].target = target;
+        let frame = |e: &mut Editor, events| {
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280., 1000.))),
+                events,
+                ..Default::default()
+            };
+            crate::ui::offscreen_frame(&ctx, input, |ui| e.draw(ui, &zones, &maps, None))
+        };
+        frame(&mut e, vec![]);
+        let shown = frame(&mut e, vec![]);
+        let to = match target {
+            None => label(&shown, output_name(keys)),
+            Some(_) => label(&shown, "W"),
+        };
+        let from = label(&shown, "Wave");
+        for event in crate::ui::test_input::drag(from, to, PointerButton::Primary) {
+            frame(&mut e, vec![event]);
+        }
+        let layer = &e.draft.layers[0];
+        assert_eq!((layer.kind, layer.target), (Kind::Wave, Some(keys)));
+        assert!(layer.pixels.is_none() && layer.mask.is_empty());
+        assert!(!layer.selection_cleared());
+        assert_eq!(e.draft.matrix_layout(), None);
     }
 }
 #[test]
@@ -1888,6 +2001,7 @@ fn clear_is_distinct_from_a_real_zone_zero_in_the_editor_and_saved_scenes() {
         id: 0,
         layout: layout::find(0x007e, 0).unwrap(),
         pixels: false,
+        guessed: false,
         zones: zones.clone(),
     };
     let mut t = Editor::default().draft;

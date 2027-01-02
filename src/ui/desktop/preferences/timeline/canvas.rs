@@ -727,6 +727,9 @@ pub(super) struct Board<'a> {
     pub(super) id: u8,
     pub(super) layout: &'a Layout,
     pub(super) pixels: bool,
+    /// Connected, but its layout isn't confirmed. Lights named on a guessed
+    /// layout would keep the whole lighting from playing there.
+    guessed: bool,
     pub(super) zones: Vec<(u8, &'static str)>,
 }
 impl Board<'_> {
@@ -775,6 +778,10 @@ impl Board<'_> {
             return;
         }
         l.select_all();
+        if self.pixels && self.guessed && !self.layout.preview_only() && cells == self.layout.all()
+        {
+            return;
+        }
         if self.pixels {
             // Selecting All should restore the native reactive preset path.
             if self.layout.preview_only() || l.kind != Kind::Reactive || cells != self.layout.all()
@@ -975,6 +982,9 @@ impl<'a> Snapshot<'a> {
             .and_then(|m| m.ports.as_ref().filter(|_| m.id == Some(id)))
             .or_else(|| layout::design::find(self.pid, id))
     }
+    fn guessed(&self) -> bool {
+        self.connected.is_some() && !matches!(self.live, Some((_, true)))
+    }
     fn ready(&self, id: u8) -> Option<Ready<'a>> {
         let map = self.map(id)?;
         Some(Ready {
@@ -995,6 +1005,7 @@ impl<'a> Snapshot<'a> {
             id: ready.id,
             layout: ready.map,
             pixels,
+            guessed: self.guessed(),
             zones: self.items.clone(),
         })
     }
@@ -1675,7 +1686,7 @@ impl Editor {
     pub(super) fn canvas(&mut self, ui: &mut Ui, zones: &Zones, maps: &Maps, battery: Option<u8>) {
         self.stage(ui, zones, maps, battery);
         if let Some((kind, cover)) = self.canvas.dropped.take() {
-            self.place(kind, 0, None, Some(&cover));
+            self.place(kind, 0, None, &cover);
         }
     }
     fn stage(&mut self, ui: &mut Ui, zones: &Zones, maps: &Maps, battery: Option<u8>) {
@@ -1803,6 +1814,7 @@ impl Editor {
             id,
             layout: ready.map,
             pixels,
+            guessed: snap.guessed(),
             zones: items.clone(),
         };
         c.view(

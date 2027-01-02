@@ -118,6 +118,7 @@ impl Canvas {
                             id: saved_layout(t, target).unwrap_or(0),
                             layout,
                             pixels: layout.individual_lights(),
+                            guessed: false,
                             zones: device_zones(target, zones),
                         }),
                         art,
