@@ -17,7 +17,7 @@ const SLOW: Duration = Duration::from_millis(5);
 const ENOUGH: u8 = 10;
 /// Longer than one picture with its checks. A device that hangs or sleeps
 /// must not stop the others.
-const PATIENCE: Duration = Duration::from_millis(250);
+const PATIENCE: Duration = Duration::from_millis(400);
 
 /// Counts slow transfers up and quick ones down.
 struct Pulse(AtomicU8);
@@ -70,13 +70,18 @@ impl Queue {
         let mut until = Instant::now() + patience;
         let mut waiting = self.lock();
         waiting.push_back(id);
-        while waiting.front() != Some(&id) {
+        let mut first = waiting.front().copied();
+        while waiting.contains(&id) && waiting.front() != Some(&id) {
+            // Everybody who gets to the front has the full time.
+            if first != waiting.front().copied() {
+                first = waiting.front().copied();
+                until = Instant::now() + patience;
+            }
             let left = until.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 // It hangs or sleeps. Nobody waits for it again.
                 waiting.pop_front();
                 self.moved.notify_all();
-                until = Instant::now() + patience;
                 continue;
             }
             waiting = self
@@ -164,6 +169,25 @@ mod tests {
         let start = Instant::now();
         drop(queue.turn(Duration::from_secs(60)));
         assert!(start.elapsed() < Duration::from_secs(30));
+        drop(hangs);
+        assert!(queue.lock().is_empty());
+    }
+
+    #[test]
+    fn everybody_behind_a_device_that_hangs_gets_a_turn() {
+        let queue = Queue::new();
+        let hangs = queue.turn(Duration::ZERO);
+        thread::scope(|s| {
+            for _ in 0..3 {
+                s.spawn(|| {
+                    for _ in 0..20 {
+                        let _turn = queue.turn(Duration::from_millis(5));
+                        // Longer than the others wait, so places get lost.
+                        thread::sleep(Duration::from_millis(6));
+                    }
+                });
+            }
+        });
         drop(hangs);
         assert!(queue.lock().is_empty());
     }
