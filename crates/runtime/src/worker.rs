@@ -3296,6 +3296,7 @@ impl Session {
                 ));
             }
             Job::Discover => {
+                crate::link::forget_devices();
                 let result = self.inventory().map_err(|e| e.to_string());
                 return Ok(Reply::Products(result, true));
             }

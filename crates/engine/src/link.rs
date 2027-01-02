@@ -134,7 +134,7 @@ pub fn open_interface(
     interface: i32,
     fallback: Option<(u16, u16)>,
 ) -> Result<Box<dyn Transport>> {
-    let api = hidapi::HidApi::new()?;
+    let api = devices()?;
     let found = api
         .device_list()
         .filter(|d| crate::catalog::units::hid(d))
@@ -950,56 +950,75 @@ fn paired(a: &[u8], expected: u16) -> bool {
 /// a second on a slow connection, and the lighting stands still meanwhile.
 /// Windows knows without asking any device whether the list is still the same.
 #[cfg(any(windows, test))]
-#[derive(Default)]
-struct Listed {
-    nodes: Vec<String>,
-    pids: Vec<u16>,
-    /// A device that just arrived may not open yet, so the same list has to
-    /// give the same answer twice.
-    sure: bool,
+struct Listed<T> {
+    present: Vec<String>,
+    found: Vec<String>,
+    /// A device that just arrived may not open yet, so this is only kept when
+    /// the same list gave the same answer twice.
+    kept: Option<T>,
 }
 #[cfg(any(windows, test))]
-impl Listed {
+impl<T: Clone> Listed<T> {
+    const fn new() -> Self {
+        Self {
+            present: Vec::new(),
+            found: Vec::new(),
+            kept: None,
+        }
+    }
+    /// `read` also returns what it found, to compare it.
     fn get(
         &mut self,
-        mut nodes: Vec<String>,
-        read: impl FnOnce() -> Result<Vec<u16>>,
-    ) -> Result<Vec<u16>> {
-        nodes.sort_unstable();
-        if self.sure && self.nodes == nodes {
-            return Ok(self.pids.clone());
+        mut present: Vec<String>,
+        read: impl FnOnce() -> Result<(T, Vec<String>)>,
+    ) -> Result<T> {
+        present.sort_unstable();
+        if self.present == present
+            && let Some(kept) = &self.kept
+        {
+            return Ok(kept.clone());
         }
-        let mut pids = read()?;
-        pids.sort_unstable();
-        pids.dedup();
-        self.sure = self.nodes == nodes && self.pids == pids;
-        self.nodes = nodes;
-        self.pids.clone_from(&pids);
-        Ok(pids)
+        self.kept = None;
+        let (list, mut found) = read()?;
+        found.sort_unstable();
+        if self.present == present && self.found == found {
+            self.kept = Some(list.clone());
+        }
+        (self.present, self.found) = (present, found);
+        Ok(list)
     }
 }
-/// [`connected`] for the regular look at all devices.
-pub(crate) fn present() -> Result<Vec<u16>> {
+#[cfg(windows)]
+static LISTED: std::sync::Mutex<Listed<std::sync::Arc<hidapi::HidApi>>> =
+    std::sync::Mutex::new(Listed::new());
+/// All HID devices. Only reads them again after something was connected or
+/// removed.
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn devices() -> Result<std::sync::Arc<hidapi::HidApi>> {
+    #[cfg(windows)]
+    if let Ok(present) = crate::catalog::hid_interfaces() {
+        let mut listed = LISTED.lock().unwrap_or_else(|e| e.into_inner());
+        return listed.get(present, || {
+            let api = hidapi::HidApi::new()?;
+            let found = api
+                .device_list()
+                .map(|d| d.path().to_string_lossy().into_owned())
+                .collect();
+            Ok((std::sync::Arc::new(api), found))
+        });
+    }
+    Ok(std::sync::Arc::new(hidapi::HidApi::new()?))
+}
+/// Ask every device again when somebody refreshes the list.
+pub fn forget_devices() {
     #[cfg(windows)]
     {
-        static LISTED: std::sync::Mutex<Listed> = std::sync::Mutex::new(Listed {
-            nodes: Vec::new(),
-            pids: Vec::new(),
-            sure: false,
-        });
-        if let Ok(nodes) = crate::catalog::hid_nodes() {
-            let mut listed = LISTED.lock().unwrap_or_else(|e| e.into_inner());
-            return Ok(with_others(listed.get(nodes, hid_connected)?));
-        }
+        *LISTED.lock().unwrap_or_else(|e| e.into_inner()) = Listed::new();
     }
-    connected()
 }
 pub fn connected() -> Result<Vec<u16>> {
-    hid_connected().map(with_others)
-}
-fn hid_connected() -> Result<Vec<u16>> {
     #[cfg(not(target_os = "macos"))]
-    let api = hidapi::HidApi::new()?;
+    let api = devices()?;
     #[cfg(not(target_os = "macos"))]
     let mut pids = api
         .device_list()
@@ -1021,10 +1040,6 @@ fn hid_connected() -> Result<Vec<u16>> {
     if crate::catalog::asrock::present(&api) {
         pids.push(0x30a);
     }
-    Ok(pids)
-}
-/// Add the devices that are not found through HID.
-fn with_others(mut pids: Vec<u16>) -> Vec<u16> {
     pids.extend(crate::catalog::ble::connected());
     pids.extend(crate::catalog::serial::connected());
     pids.extend(crate::catalog::camera::connected());
@@ -1032,7 +1047,7 @@ fn with_others(mut pids: Vec<u16>) -> Vec<u16> {
     pids.extend(crate::catalog::microphone::connected());
     pids.sort_unstable();
     pids.dedup();
-    pids
+    Ok(pids)
 }
 /// Only for unclassified products and ambiguous receiver IDs. Descriptors
 /// can help identify a device but cannot select a child or grant a route.
@@ -1107,23 +1122,29 @@ mod tests {
     #[test]
     fn devices_are_only_asked_again_after_the_list_changed() {
         let list = |ids: &[&str]| ids.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        let never = || -> Result<Vec<u16>> { panic!("asked the devices") };
-        let mut listed = Listed::default();
+        let answer = |n: u8, ids: &[&str]| Ok((n, list(ids)));
+        let never = || -> Result<(u8, Vec<String>)> { panic!("asked the devices") };
+        let mut listed = Listed::new();
         let both = list(&["mouse", "keyboard"]);
         // The keyboard doesn't open yet.
-        assert_eq!(listed.get(both.clone(), || Ok(vec![2])).unwrap(), [2]);
-        assert_eq!(listed.get(both.clone(), || Ok(vec![2, 1])).unwrap(), [1, 2]);
-        assert_eq!(listed.get(both, || Ok(vec![1, 2, 1])).unwrap(), [1, 2]);
+        let mut get = |present: &Vec<String>, read: Result<(u8, Vec<String>)>| {
+            listed.get(present.clone(), || read)
+        };
+        assert_eq!(get(&both, answer(1, &["mouse"])).unwrap(), 1);
+        assert_eq!(get(&both, answer(2, &["mouse", "keyboard"])).unwrap(), 2);
+        assert_eq!(get(&both, answer(3, &["keyboard", "mouse"])).unwrap(), 3);
         // The order means nothing.
         let same = list(&["keyboard", "mouse"]);
-        assert_eq!(listed.get(same.clone(), never).unwrap(), [1, 2]);
+        assert_eq!(listed.get(same.clone(), never).unwrap(), 3);
         // Unplugged, and back again.
         let one = list(&["mouse"]);
-        assert_eq!(listed.get(one.clone(), || Ok(vec![2])).unwrap(), [2]);
+        let mouse = || Ok((4, list(&["mouse"])));
+        assert_eq!(listed.get(one.clone(), mouse).unwrap(), 4);
         assert!(listed.get(one.clone(), || bail!("busy")).is_err());
-        assert_eq!(listed.get(one.clone(), || Ok(vec![2])).unwrap(), [2]);
-        assert_eq!(listed.get(one, never).unwrap(), [2]);
-        assert_eq!(listed.get(same, || Ok(vec![1, 2])).unwrap(), [1, 2]);
+        assert_eq!(listed.get(one.clone(), mouse).unwrap(), 4);
+        assert_eq!(listed.get(one, never).unwrap(), 4);
+        let back = || Ok((5, list(&["mouse", "keyboard"])));
+        assert_eq!(listed.get(same, back).unwrap(), 5);
     }
     #[cfg(not(target_os = "macos"))]
     #[test]

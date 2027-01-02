@@ -141,7 +141,7 @@ fn status(unit: Unit) -> Option<Access> {
         return None;
     }
     units::Scope::Device(unit).run(|| {
-        let api = HidApi::new().ok()?;
+        let api = crate::link::devices().ok()?;
         Some(source(&api, unit.pid).ok()??.1.access)
     })
 }
@@ -158,7 +158,7 @@ pub(crate) fn permission_check(unit: Unit) -> Option<impl FnOnce() -> bool> {
 pub(super) fn open(pid: u16) -> Result<Vec<(HidDevice, Vec<u8>)>> {
     let unit = units::unique_usb(pid)?;
     let devices = units::Scope::Device(unit).run(|| -> Result<_> {
-        let api = HidApi::new()?;
+        let api = crate::link::devices()?;
         let Some((d, input)) = source(&api, pid)? else {
             return Ok(Vec::new());
         };

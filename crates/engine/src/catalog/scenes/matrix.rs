@@ -1053,7 +1053,11 @@ impl Stream {
             if !silent {
                 // After pictures without replies, an old one could confirm this.
                 if !shown || bus::slow() {
+                    // Our own commit can hide another controller from this
+                    // look, so the one before a commit stays due.
+                    let due = self.looked;
                     self.look(l, zones)?;
+                    self.looked = due;
                 }
                 self.confirmed = Some(Instant::now());
             }

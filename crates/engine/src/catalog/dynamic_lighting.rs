@@ -322,7 +322,7 @@ fn identify(pid: u16, arrival: Option<Unit>, lamps: &[Lamp]) -> Lamps {
 
 #[cfg(windows)]
 fn lamps() -> Result<Vec<Lamp>> {
-    let api = hidapi::HidApi::new()?;
+    let api = crate::link::devices()?;
     let mut paths = std::collections::BTreeSet::new();
     let selected = super::units::selected();
     Ok(api

@@ -188,7 +188,7 @@ fn device(pid: u16, token: [u8; 24]) -> Result<HANDLE> {
         ensure!(selected.is_none(), "Ambiguous keyboard wheel");
         // HIDAPI can query the descriptor through a metadata-only handle
         // even when Windows reserves read access for the mouse stack.
-        let api = hidapi::HidApi::new()?;
+        let api = crate::link::devices()?;
         let info = api
             .device_list()
             .filter(|d| crate::catalog::units::hid(d))

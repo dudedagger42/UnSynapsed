@@ -101,6 +101,25 @@ pub(super) fn interfaces(class: &GUID, known: fn(u16) -> bool) -> Result<Vec<(u1
     Ok(found)
 }
 
+/// Every present interface of this class, on any bus.
+pub(super) fn paths(class: &GUID) -> Result<Vec<String>> {
+    let flags = CM_GET_DEVICE_INTERFACE_LIST_PRESENT;
+    // SAFETY: a null instance ID asks for all devices. The size reported to
+    // the OS is the allocated buffer length in WCHARs.
+    strings(
+        |len| unsafe { CM_Get_Device_Interface_List_SizeW(len, class, std::ptr::null(), flags) },
+        |buf| unsafe {
+            CM_Get_Device_Interface_ListW(
+                class,
+                std::ptr::null(),
+                buf.as_mut_ptr(),
+                buf.len() as u32,
+                flags,
+            )
+        },
+    )
+}
+
 pub(super) fn paths_for(class: &GUID, id: &str) -> Result<Vec<String>> {
     let flags = CM_GET_DEVICE_INTERFACE_LIST_PRESENT;
     let name: Vec<_> = id.encode_utf16().chain([0]).collect();
