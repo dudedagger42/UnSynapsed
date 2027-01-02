@@ -981,12 +981,12 @@ mod tests {
     #[test]
     fn the_title_and_buttons_stay_in_view_while_the_layers_scroll() {
         use crate::i18n::Language;
-        let ctx = Context::default();
         let saved = Language::current();
         for &language in Language::ALL {
             language.activate();
-            crate::ui::configure_fonts(&ctx);
             for (width, height) in [(230., 344.), (430., 720.)] {
+                let ctx = Context::default();
+                crate::ui::configure_fonts(&ctx);
                 let mut e = Editor::default();
                 e.draft.layers = (0..32)
                     .map(|i| {
