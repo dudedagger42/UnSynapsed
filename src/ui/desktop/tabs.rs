@@ -34,6 +34,8 @@ pub(in crate::ui) struct Visibility {
     pub(super) layout: Layout,
     changed: bool,
     drag: Option<Drag>,
+    // Keep the tab just dropped visible without reordering the overflow.
+    last_moved: Option<String>,
 }
 
 /// The tab being dragged and how far from its left edge it was grabbed.
@@ -76,6 +78,7 @@ impl Visibility {
         !self.layout.order.is_empty()
     }
     pub(super) fn reset_order(&mut self) {
+        self.last_moved = None;
         self.changed |= self.custom_order();
         self.layout.order.clear();
     }
@@ -84,6 +87,9 @@ impl Visibility {
         (self.drag.is_none() && std::mem::take(&mut self.changed)).then(|| self.clone())
     }
     fn close(&mut self, key: String) {
+        if self.last_moved.as_ref() == Some(&key) {
+            self.last_moved = None;
+        }
         if self.closed.insert(key.clone()) {
             self.layout.recent.retain(|k| k != &key);
             self.layout.recent.push(key);
@@ -153,9 +159,8 @@ impl Visibility {
         }
     }
 
-    /// Put a tab right after another one, or first. Tabs in the overflow go
-    /// last. Otherwise one could take the place of the moved tab.
-    fn move_after(&mut self, key: &str, after: Option<&str>, hidden: &[Item], all: &[Item]) {
+    /// Only move the dragged tab. Overflow is a property of the window width.
+    fn move_after(&mut self, key: &str, after: Option<&str>, all: &[Item]) {
         self.place_all(all);
         let order = &mut self.layout.order;
         order.retain(|k| k != key);
@@ -163,12 +168,12 @@ impl Visibility {
             .and_then(|after| order.iter().position(|k| k == after))
             .map_or(0, |i| i + 1);
         order.insert(at, key.into());
-        order.sort_by_key(|k| hidden.iter().any(|item| item.key.as_ref() == Some(k)));
     }
 
     fn end_drag(&mut self, keep: bool) {
         if let Some(drag) = self.drag.take() {
             if keep {
+                self.last_moved = Some(drag.key);
                 self.changed |= self.layout.order != drag.before;
             } else {
                 self.layout.order = drag.before;
@@ -245,7 +250,7 @@ impl Item {
 /// Room for the button after the last tab.
 const PLUS: f32 = 36.;
 
-fn split(items: Vec<Item>, available: f32) -> (Vec<Item>, Vec<Item>) {
+fn split(items: Vec<Item>, available: f32, moved: Option<&str>) -> (Vec<Item>, Vec<Item>) {
     const MORE: f32 = 42.;
     const COMPACT: f32 = 250.;
     let total = items.iter().map(|t| t.width.min(COMPACT) + 3.).sum::<f32>();
@@ -255,19 +260,24 @@ fn split(items: Vec<Item>, available: f32) -> (Vec<Item>, Vec<Item>) {
         available
     };
     let limit = COMPACT.min((room - 3.).max(1.));
-    // Reserve a visible place for the selected tab wherever it sits.
-    let mut left = room
-        - items
-            .iter()
-            .filter(|t| t.selected)
-            .map(|t| t.width.min(limit) + 3.)
-            .sum::<f32>();
+    // Reserve room for Home and the active tab first. A recently dropped
+    // tab can stay visible only if it fits alongside both.
+    let required = |t: &Item| t.selected || t.key.is_none();
+    let width = |t: &Item| t.width.min(limit) + 3.;
+    let mut left = room - items.iter().filter(|t| required(t)).map(width).sum::<f32>();
+    let keep = items
+        .iter()
+        .position(|t| !required(t) && t.key.as_deref() == moved && width(t) <= left);
+    if let Some(i) = keep {
+        left -= width(&items[i]);
+    }
     let mut visible = vec![];
     let mut hidden = vec![];
-    for item in items {
-        let needed = item.width.min(limit) + 3.;
-        if item.selected || needed <= left {
-            if !item.selected {
+    for (i, item) in items.into_iter().enumerate() {
+        let needed = width(&item);
+        let reserved = required(&item) || Some(i) == keep;
+        if reserved || needed <= left {
+            if !reserved {
                 left -= needed;
             }
             visible.push(item);
@@ -484,13 +494,7 @@ impl App {
 
     /// Move the dragged tab as soon as it passes the middle of a neighbor.
     /// Returns its key and left edge while it follows the pointer.
-    fn drag_tab(
-        &mut self,
-        ui: &Ui,
-        tabs: &mut Vec<Item>,
-        hidden: &[Item],
-        start: f32,
-    ) -> Option<(String, f32)> {
+    fn drag_tab(&mut self, ui: &Ui, tabs: &mut Vec<Item>, start: f32) -> Option<(String, f32)> {
         let drag = self.desk.tabs.drag.as_mut()?;
         let from = tabs.iter().position(|t| t.key.as_ref() == Some(&drag.key));
         let Some(from) = from else {
@@ -521,7 +525,7 @@ impl App {
         if to != from {
             let all = self.all_window_items();
             let after = to.checked_sub(1).and_then(|i| tabs[i].key.as_deref());
-            self.desk.tabs.move_after(&key, after, hidden, &all);
+            self.desk.tabs.move_after(&key, after, &all);
         }
         Some((key, left))
     }
@@ -598,9 +602,13 @@ impl App {
         let mut x = 7.;
         let (mut visible, hidden) = match &self.desk.tabs.drag {
             Some(drag) => drag.split(items),
-            None => split(items, (w - x - 182. - PLUS).max(0.)),
+            None => split(
+                items,
+                (w - x - 182. - PLUS).max(0.),
+                self.desk.tabs.last_moved.as_deref(),
+            ),
         };
-        let dragged = self.drag_tab(ui, &mut visible, &hidden, o.x + x);
+        let dragged = self.drag_tab(ui, &mut visible, o.x + x);
         let shown: Vec<_> = visible.iter().map(|t| (t.key.clone(), t.width)).collect();
         let mut action = None;
         let mut closing = None;
@@ -1201,6 +1209,14 @@ mod tests {
         for (key, _) in &start[1..start.len() - 1] {
             let ctx = Context::default();
             let mut app = crowded(&ctx);
+            let others = |app: &mut App| {
+                app.window_items()
+                    .into_iter()
+                    .filter_map(|item| item.key)
+                    .filter(|k| k != key)
+                    .collect::<Vec<_>>()
+            };
+            let original = others(&mut app);
             let before = settled(&ctx, &mut app, W);
             assert!(before.len() < app.window_items().len(), "nothing overflows");
             app.desk.tabs.take_changes();
@@ -1221,6 +1237,9 @@ mod tests {
             assert_eq!(names(&after), names(&before), "{key}");
             assert_eq!(&after.last().unwrap().0, key);
             assert!(app.desk.tabs.take_changes().is_some());
+            let wide = settled(&ctx, &mut app, 2400.);
+            assert!(wide.len() > after.len());
+            assert_eq!(others(&mut app), original);
         }
     }
 
@@ -1330,7 +1349,7 @@ mod tests {
             let mut b = Item::device(0x57d, false);
             a.width = 290.;
             b.width = 250.;
-            let (visible, hidden) = split(vec![a, b], available);
+            let (visible, hidden) = split(vec![a, b], available, None);
             assert_eq!(visible[0].width, width);
             assert_eq!(hidden.len(), more);
             assert!(
@@ -1351,7 +1370,7 @@ mod tests {
             item.width = 140.;
             item.selected = item.destination == Open::Device(0xc4);
         }
-        let (shown, hidden) = split(items, 770.);
+        let (shown, hidden) = split(items, 770., None);
         assert!(shown.iter().any(|i| i.selected));
         assert_eq!(shown.len() + hidden.len(), 9);
         assert!(shown.iter().map(|v| v.width + 3.).sum::<f32>() + 42. <= 770.);
