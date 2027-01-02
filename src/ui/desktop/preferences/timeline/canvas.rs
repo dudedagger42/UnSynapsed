@@ -200,6 +200,7 @@ pub(super) struct Canvas {
     /// A device that Move holds right now.
     carry: Option<arrange::Carry>,
     nudged: bool,
+    push: Option<arrange::Push>,
     active_drawing: Option<arrange::Drawing>,
     pub(super) rename: bool,
     clipboard: Vec<Layer>,
@@ -344,6 +345,7 @@ impl Canvas {
     fn input(&mut self, ui: &mut Ui, t: &mut Timeline, active: &mut usize) {
         self.save = false;
         self.clear = false;
+        self.put_back(ui, t);
         if !ui.is_enabled()
             || ui.ctx().memory(|m| m.focused().is_some())
             || ui.input(|i| i.pointer.any_down())
@@ -353,7 +355,21 @@ impl Canvas {
         let ctrl = Modifiers::COMMAND;
         let both = ctrl | Modifiers::SHIFT;
         let key = |m, k| ui.input_mut(|i| i.consume_key(m, k));
-        if self.tool == Tool::Move && key(Modifiers::NONE, Key::Escape) {
+        // Esc that is still held after it ended a drag doesn't leave Move.
+        let fresh = ui.input(|i| {
+            i.events.iter().any(|e| {
+                matches!(
+                    e,
+                    Event::Key {
+                        key: Key::Escape,
+                        pressed: true,
+                        repeat: false,
+                        ..
+                    }
+                )
+            })
+        });
+        if self.tool == Tool::Move && key(Modifiers::NONE, Key::Escape) && fresh {
             self.tool = Tool::Select;
         }
         if key(both, Key::F) {
