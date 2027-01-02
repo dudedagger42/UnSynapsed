@@ -197,6 +197,9 @@ pub(super) struct Canvas {
     no_names: bool,
     single_preview: bool,
     placement: Option<arrange::Drawing>,
+    /// A device that Move holds right now.
+    carry: Option<arrange::Carry>,
+    nudged: bool,
     active_drawing: Option<arrange::Drawing>,
     pub(super) rename: bool,
     clipboard: Vec<Layer>,

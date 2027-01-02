@@ -205,6 +205,124 @@ fn record(
     }
 }
 
+/// How close, in points on screen, a moving device snaps to a neighbor.
+const SNAP: f32 = 8.;
+/// Canvas units for one press of an arrow key, and with Shift.
+const STEPS: [f32; 2] = [5., 50.];
+const ARROWS: [(Key, Vec2); 4] = [
+    (Key::ArrowLeft, vec2(-1., 0.)),
+    (Key::ArrowRight, vec2(1., 0.)),
+    (Key::ArrowUp, vec2(0., -1.)),
+    (Key::ArrowDown, vec2(0., 1.)),
+];
+
+/// A device being moved or resized, from the press to the release.
+pub(super) struct Carry {
+    handle: Id,
+    before: Timeline,
+    start: Placement,
+    press: Pos2,
+    board: Vec2,
+    /// What lies on it, and where that was.
+    riders: Vec<(Drawing, Placement)>,
+}
+
+/// A line where two devices meet: its place on one axis and its ends.
+type Guides = [Option<(f32, Rangef)>; 2];
+
+fn footprint(place: Placement) -> Rect {
+    bounds(
+        Rect::from_center_size(Pos2::ZERO, Vec2::splat(2000.)),
+        place,
+    )
+}
+
+/// Line a moving device up with the edges and centers of the others.
+fn snap(place: Placement, sized: bool, others: &[Rect], within: Vec2) -> (Placement, Guides) {
+    let moving = footprint(place);
+    let mut shift = Vec2::ZERO;
+    let mut guides: Guides = [None; 2];
+    for axis in 0..2 {
+        let sides = |r: Rect| [r.min[axis], r.center()[axis], r.max[axis]];
+        let across = |r: Rect| Rangef::new(r.min[1 - axis], r.max[1 - axis]);
+        let [low, middle, high] = sides(moving);
+        let own = across(moving);
+        let mut best = f32::INFINITY;
+        for &other in others {
+            let [l, m, h] = sides(other);
+            let span = across(other);
+            let mut pairs = vec![(low, l), (high, h), (middle, m)];
+            // Only neighbors can touch.
+            if own.intersection(span).span() >= 0. {
+                pairs.extend([(low, h), (high, l)]);
+            }
+            for (from, to) in pairs {
+                let by = to - from;
+                if by.abs() <= within[axis] && by.abs() < best {
+                    best = by.abs();
+                    shift[axis] = by;
+                    let ends = Rangef::new(own.min.min(span.min), own.max.max(span.max));
+                    guides[axis] = Some((to, ends));
+                }
+            }
+        }
+    }
+    let mut to = moved(place, shift, false);
+    if sized {
+        to = to.constrained();
+    }
+    // The edge of the canvas can be in the way.
+    for axis in 0..2 {
+        let by = f32::from(to.center[axis]) - f32::from(place.center[axis]);
+        if (by - shift[axis]).abs() > 0.5 {
+            guides[axis] = None;
+        }
+    }
+    (to, guides)
+}
+
+fn family(target: Output) -> &'static str {
+    match target {
+        Output::Mouse => "Mouse",
+        Output::Dock => "",
+        Output::Product(model) => crate::catalog::PRODUCTS
+            .get(&model)
+            .map_or("", |p| p.family),
+    }
+}
+
+/// The mice that lie on this device, if it is a mat. They move with it.
+fn riders(mat: Drawing, all: &[(Drawing, Placement)]) -> Vec<(Drawing, Placement)> {
+    let Some((_, place)) = all.iter().find(|(id, _)| *id == mat) else {
+        return Vec::new();
+    };
+    if family(mat.target) != "Mouse mat" {
+        return Vec::new();
+    }
+    let area = footprint(*place);
+    all.iter()
+        .filter(|(id, p)| {
+            let [x, y] = p.center.map(f32::from);
+            family(id.target) == "Mouse" && area.contains(pos2(x, y))
+        })
+        .copied()
+        .collect()
+}
+
+fn bring(
+    t: &mut Timeline,
+    origins: &BTreeMap<Output, [i16; 2]>,
+    riders: &[(Drawing, Placement)],
+    from: Placement,
+    to: Placement,
+) {
+    let [x, y] = [0, 1].map(|k| f32::from(to.center[k]) - f32::from(from.center[k]));
+    for &(id, start) in riders {
+        let sized = id.extent(t).is_some();
+        id.store(t, origins, moved(start, vec2(x, y), false), sized);
+    }
+}
+
 fn field<T: eframe::egui::emath::Numeric>(
     ui: &mut Ui,
     name: &str,
@@ -225,6 +343,32 @@ fn field<T: eframe::egui::emath::Numeric>(
 }
 
 impl Canvas {
+    /// An arrow key that moves a device is still down. All its steps are
+    /// one edit.
+    pub(in super::super) fn nudging(&self, ui: &Ui) -> bool {
+        self.nudged
+            && self.tool == Tool::Move
+            && ui.input(|i| ARROWS.iter().any(|(key, _)| i.key_down(*key)))
+    }
+    /// How far the arrow keys move the selected device now.
+    fn nudge(&mut self, ui: &Ui) -> Vec2 {
+        let mut by = Vec2::ZERO;
+        if ui.is_enabled()
+            && ui.ctx().memory(|m| m.focused().is_none())
+            && !ui.input(|i| i.pointer.any_down())
+        {
+            let [step, large] = STEPS;
+            for (key, way) in ARROWS {
+                for (m, size) in [(Modifiers::SHIFT, large), (Modifiers::NONE, step)] {
+                    let count = ui.input_mut(|i| i.count_and_consume_key(m, key));
+                    by += way * size * count as f32;
+                }
+            }
+        }
+        self.nudged = by != Vec2::ZERO || self.nudging(ui);
+        by
+    }
+
     pub(super) fn arrange(&mut self, ui: &mut Ui, t: &mut Timeline, zones: &Zones, maps: &Maps) {
         let mut origins = self.origins(t, zones);
         let drawings = Drawing::all(t, &origins);
@@ -277,6 +421,8 @@ impl Canvas {
             }
             ui.weak(format!("{}°", focus.orientation(t).degrees()));
         });
+        let nudge = self.nudge(ui);
+        let mut carry = self.carry.take();
         let extent = |drawing: Drawing, t: &Timeline| {
             default_extent(
                 self.arrangement_map(drawing.target, maps, t)
@@ -288,9 +434,17 @@ impl Canvas {
             center: drawing.center(t, origins),
             extent: drawing.extent(t).unwrap_or_else(|| extent(drawing, t)),
         };
+        let places = |t: &Timeline, origins: &BTreeMap<_, _>| {
+            let all = drawings.iter().map(|&id| (id, placement(id, t, origins)));
+            all.collect::<Vec<_>>()
+        };
         let mut current = placement(focus, t, &origins);
+        let before = current;
+        if nudge != Vec2::ZERO {
+            current = moved(current, nudge, false);
+        }
         ui.horizontal_wrapped(|ui| {
-            let mut adjust = false;
+            let mut adjust = current != before;
             let mut size = false;
             for (i, key) in ["X", "Y"].into_iter().enumerate() {
                 adjust |= field(ui, key, &mut current.center[i], -1000..=1000);
@@ -300,9 +454,20 @@ impl Canvas {
             }
             if size || adjust {
                 let sized = size || focus.extent(t).is_some();
+                if sized {
+                    current = current.constrained();
+                }
+                let with = if size {
+                    Vec::new()
+                } else {
+                    riders(focus, &places(t, &origins))
+                };
                 focus.store(t, &origins, current, sized);
-                if let Some(&center) = t.positions.get(&focus.target) {
-                    origins.insert(focus.target, center);
+                bring(t, &origins, &with, before, current);
+                for (target, center) in &mut origins {
+                    if let Some(saved) = t.positions.get(target) {
+                        *center = *saved;
+                    }
                 }
             }
             if focus.extent(t).is_some() && small(ui, tr("Reset size")).clicked() {
@@ -319,6 +484,12 @@ impl Canvas {
             ui,
             tr("Drag a device to move it. Drag its lower-right corner to resize its Ambient area."),
         );
+        caption(
+            ui,
+            tr(
+                "Devices snap to their neighbors. Hold Alt to place them freely. The arrow keys move the selected device.",
+            ),
+        );
         let width = ui.available_width().max(1.);
         let height = self.display_height(ui);
         let (canvas, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
@@ -329,10 +500,15 @@ impl Canvas {
             area.center(),
             vec2(area.width().min(area.height() * 1.65), area.height()),
         );
-        let board = board(
-            available,
-            drawings.iter().map(|&id| placement(id, t, &origins)),
-        );
+        if carry.is_some()
+            && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
+            && let Some(carry) = carry.take()
+        {
+            *t = carry.before;
+            origins = self.origins(t, zones);
+        }
+        let all = places(t, &origins);
+        let board = board(available, all.iter().map(|(_, place)| *place));
         for i in 0..=10 {
             let frac = i as f32 / 10.;
             let x = board.left() + board.width() * frac;
@@ -343,8 +519,17 @@ impl Canvas {
         }
         // Draw the selected device last. Overlapping or narrow strips can
         // always be selected with the menu, including at high DPI.
-        let mut order: Vec<_> = drawings.into_iter().filter(|&id| id != focus).collect();
+        // A mouse stays in front of its mat.
+        let above = riders(focus, &all);
+        let above = || above.iter().map(|(id, _)| *id);
+        let mut order: Vec<_> = drawings
+            .iter()
+            .copied()
+            .filter(|&id| id != focus && !above().any(|a| a == id))
+            .collect();
         order.push(focus);
+        order.extend(above());
+        let mut guides: Guides = [None; 2];
         let mut next = focus;
         let mut names = Vec::new();
         let mut taken = Vec::new();
@@ -354,6 +539,8 @@ impl Canvas {
             // Very thin strips and older scenes with an edge at the canvas
             // border need a reachable hit area, independent of LED geometry.
             let (body, grip) = handles(rect, canvas);
+            #[cfg(test)]
+            ui.data_mut(|m| m.insert_temp(Id::new(("device-rect", id.target)), rect));
             let name = id.name();
             let handle = ui
                 .interact(
@@ -377,29 +564,50 @@ impl Canvas {
                 if response.clicked() || dragging {
                     next = id;
                 }
-                let key = response.id.with("drag-origin");
                 if primary
                     && response.drag_started()
-                    && let Some(origin) = ui.input(|i| i.pointer.press_origin())
+                    && let Some(press) = ui.input(|i| i.pointer.press_origin())
                 {
-                    ui.data_mut(|m| m.insert_temp(key, (place, origin, board.size())));
+                    carry = Some(Carry {
+                        handle: response.id,
+                        before: t.clone(),
+                        start: place,
+                        press,
+                        board: board.size(),
+                        riders: if resizing {
+                            Vec::new()
+                        } else {
+                            riders(id, &all)
+                        },
+                    });
                 }
                 if primary
                     && (response.dragged() || response.drag_stopped())
-                    && let Some((start, origin, scale)) =
-                        ui.data(|m| m.get_temp::<(Placement, Pos2, Vec2)>(key))
+                    && let Some(carry) = carry.as_ref().filter(|c| c.handle == response.id)
                     && let Some(at) =
                         edit_position(response).or_else(|| ui.ctx().pointer_interact_pos())
                 {
-                    let delta = (at - origin) * 2000. / scale;
+                    let units = Vec2::splat(2000.) / carry.board;
                     let sized = id.extent(t).is_some();
-                    let changed = moved(start, delta, resizing);
+                    let mut changed = moved(carry.start, (at - carry.press) * units, resizing);
+                    if !resizing && !ui.input(|i| i.modifiers.alt) {
+                        let others = all
+                            .iter()
+                            .filter(|(o, _)| *o != id && carry.riders.iter().all(|r| r.0 != *o))
+                            .map(|(_, place)| footprint(*place))
+                            .collect::<Vec<_>>();
+                        (changed, guides) = snap(changed, sized, &others, units * SNAP);
+                        if response.drag_stopped() {
+                            guides = [None; 2];
+                        }
+                    }
                     if changed != place {
                         id.store(t, &origins, changed, sized || resizing);
+                        bring(t, &origins, &carry.riders, carry.start, changed);
                     }
                 }
                 if response.drag_stopped() {
-                    ui.data_mut(|m| m.remove::<(Placement, Pos2, Vec2)>(key));
+                    carry.take_if(|c| c.handle == response.id);
                 }
             }
             let on = id == focus || handle.hovered() || resize.hovered();
@@ -432,6 +640,17 @@ impl Canvas {
             painter.rect_filled(grip.shrink(5.), 1., edge);
             painter.rect_stroke(grip.shrink(5.), 1., Stroke::new(1., BG), StrokeKind::Inside);
         }
+        for (axis, guide) in guides.into_iter().enumerate() {
+            let Some((line, ends)) = guide else { continue };
+            let on = |k: usize, v: f32| board.center()[k] + v * board.size()[k] / 2000.;
+            let ends = Rangef::new(on(1 - axis, ends.min), on(1 - axis, ends.max)).expand(6.);
+            let stroke = Stroke::new(1., Color32::WHITE);
+            if axis == 0 {
+                painter.vline(on(0, line), ends, stroke);
+            } else {
+                painter.hline(ends, on(1, line), stroke);
+            }
+        }
         // Place the selected name first. If a device is too crowded for
         // text, its tooltip and the device selector still show its full name.
         for (rect, name) in names.into_iter().rev() {
@@ -445,6 +664,7 @@ impl Canvas {
         }
         self.drawn_preview_height = Some(height);
         self.placement = Some(next);
+        self.carry = carry.filter(|_| ui.input(|i| i.pointer.primary_down()));
     }
 }
 
@@ -606,6 +826,157 @@ mod tests {
         assert_eq!(t.positions[&b], [500, 0]);
         assert!(!t.extents.contains_key(&b));
         t.validate().unwrap();
+    }
+
+    const KEYS: Output = Output::Product(0x226);
+    const MAT: Output = Output::Product(0xc00);
+    const MOUSE: Output = Output::Product(0xaa);
+
+    fn desk(ctx: &Context, e: &mut Canvas, t: &mut Timeline, events: Vec<Event>, m: Modifiers) {
+        e.tool = Tool::Move;
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900., 900.))),
+            events: [Event::ModifiersChanged(m)]
+                .into_iter()
+                .chain(events)
+                .collect(),
+            ..Default::default()
+        };
+        let zones = [KEYS, MAT, MOUSE].map(|d| (d, Vec::new())).into();
+        crate::ui::offscreen_frame(ctx, input, |ui| e.arrange(ui, t, &zones, &Maps::new()));
+    }
+    fn arranged() -> Timeline {
+        Timeline {
+            positions: [(KEYS, [-600, 0]), (MAT, [300, 0]), (MOUSE, [320, 20])].into(),
+            extents: [(KEYS, [600, 200]), (MAT, [500, 400]), (MOUSE, [60, 100])].into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn snapping_lines_up_edges_and_centers_only_when_close() {
+        let fixed = [footprint(Placement {
+            center: [0, 0],
+            extent: [100, 40],
+        })];
+        let at = |x, y| Placement {
+            center: [x, y],
+            extent: [100, 40],
+        };
+        let near = Vec2::splat(8.);
+        let (to, guides) = snap(at(105, 3), false, &fixed, near);
+        assert_eq!(to, at(100, 0));
+        assert_eq!(guides[0].unwrap().0, 50.);
+        assert!(guides[1].is_some());
+        let (to, guides) = snap(at(300, 90), false, &fixed, near);
+        assert_eq!((to, guides), (at(300, 90), [None, None]));
+        // Lined up already: nothing moves, but the line still shows it.
+        let (to, guides) = snap(at(0, 200), false, &fixed, near);
+        assert_eq!(to, at(0, 200));
+        assert!(guides[0].is_some() && guides[1].is_none());
+        // An Ambient area never leaves the canvas to line up with a neighbor.
+        let outside = [Rect::from_center_size(pos2(1000., 0.), vec2(100., 40.))];
+        let (to, guides) = snap(at(950, 500), true, &outside, Vec2::splat(60.));
+        assert_eq!(to, at(950, 500));
+        assert_eq!(guides, [None, None]);
+    }
+
+    #[test]
+    fn a_mouse_moves_with_its_mat_and_alone() {
+        let t = arranged();
+        let all = |t: &Timeline| {
+            let origins = Canvas::default().origins(t, &Zones::new());
+            [KEYS, MAT, MOUSE]
+                .map(Drawing::primary)
+                .map(|id| {
+                    let place = Placement {
+                        center: id.center(t, &origins),
+                        extent: id.extent(t).unwrap(),
+                    };
+                    (id, place)
+                })
+                .to_vec()
+        };
+        let places = all(&t);
+        let with = riders(Drawing::primary(MAT), &places);
+        assert_eq!(with, [places[2]]);
+        assert!(riders(Drawing::primary(MOUSE), &places).is_empty());
+        assert!(riders(Drawing::primary(KEYS), &places).is_empty());
+        let mut away = places.clone();
+        away[2].1.center = [-600, 0];
+        assert!(riders(Drawing::primary(MAT), &away).is_empty());
+    }
+
+    #[test]
+    fn arrow_keys_move_the_selected_device_and_what_lies_on_it() {
+        let ctx = Context::default();
+        let mut e = Canvas::default();
+        let mut t = arranged();
+        e.placement = Some(Drawing::primary(MAT));
+        desk(&ctx, &mut e, &mut t, vec![], Modifiers::NONE);
+        assert_eq!(t, arranged());
+        let key = |key| vec![crate::ui::test_input::key(key)];
+        desk(&ctx, &mut e, &mut t, key(Key::ArrowDown), Modifiers::NONE);
+        assert_eq!(t.positions[&MAT], [300, 5]);
+        assert_eq!(t.positions[&MOUSE], [320, 25]);
+        assert_eq!(t.positions[&KEYS], [-600, 0]);
+        let shift = vec![Event::Key {
+            key: Key::ArrowLeft,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::SHIFT,
+        }];
+        desk(&ctx, &mut e, &mut t, shift, Modifiers::SHIFT);
+        assert_eq!(t.positions[&MAT], [250, 5]);
+        assert_eq!(t.positions[&MOUSE], [270, 25]);
+        // The selected mouse moves alone.
+        e.placement = Some(Drawing::primary(MOUSE));
+        desk(&ctx, &mut e, &mut t, key(Key::ArrowUp), Modifiers::NONE);
+        assert_eq!(t.positions[&MAT], [250, 5]);
+        assert_eq!(t.positions[&MOUSE], [270, 20]);
+        t.validate().unwrap();
+    }
+
+    #[test]
+    fn a_dragged_mat_takes_its_mouse_along_and_escape_puts_both_back() {
+        let ctx = Context::default();
+        let mut e = Canvas::default();
+        let mut t = arranged();
+        e.placement = Some(Drawing::primary(MAT));
+        desk(&ctx, &mut e, &mut t, vec![], Modifiers::ALT);
+        desk(&ctx, &mut e, &mut t, vec![], Modifiers::ALT);
+        // Hold the mat near its corner, beside the mouse.
+        let rect = ctx.data(|m| m.get_temp::<Rect>(Id::new(("device-rect", MAT))));
+        let hold = rect.unwrap().left_top() + Vec2::splat(6.);
+        let [hover, press, movement, release] =
+            crate::ui::test_input::drag(hold, hold + vec2(-30., 20.), PointerButton::Primary);
+        let escape = crate::ui::test_input::key(Key::Escape);
+        for cancel in [true, false] {
+            let start = t.clone();
+            let mut step = |events| desk(&ctx, &mut e, &mut t, events, Modifiers::ALT);
+            step(vec![hover.clone()]);
+            step(vec![press.clone()]);
+            step(vec![movement.clone()]);
+            step(vec![]);
+            if cancel {
+                step(vec![escape.clone()]);
+            }
+            step(vec![release.clone()]);
+            step(vec![]);
+            if cancel {
+                assert_eq!(t, start);
+                continue;
+            }
+            let by = |id| {
+                let (to, from): ([i16; 2], [i16; 2]) = (t.positions[&id], start.positions[&id]);
+                [to[0] - from[0], to[1] - from[1]]
+            };
+            assert!(by(MAT)[0] < -20 && by(MAT)[1] > 20, "{:?}", by(MAT));
+            assert_eq!(by(MOUSE), by(MAT));
+            assert_eq!(by(KEYS), [0, 0]);
+            t.validate().unwrap();
+        }
     }
 
     #[test]
