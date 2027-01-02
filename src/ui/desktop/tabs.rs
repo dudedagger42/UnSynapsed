@@ -246,7 +246,7 @@ impl App {
             Item::module(
                 Screen::GamerRoom,
                 tr("STUDIO"),
-                "layers",
+                "studio",
                 104.,
                 group == Workspace::Studio,
             ),
@@ -767,6 +767,7 @@ mod tests {
         app.go(Screen::LightingScenes);
         let open = app.window_items().into_iter().find(|i| i.selected).unwrap();
         assert_eq!(open.destination, Open::Module(Screen::GamerRoom));
+        assert_eq!(open.icon, "studio");
         let studio = |app: &mut App| {
             app.window_items()
                 .iter()
