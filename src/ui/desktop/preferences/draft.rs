@@ -13,6 +13,8 @@ const RETRY: Duration = Duration::from_secs(10);
 #[derive(Default)]
 pub(super) struct Keeper {
     kept: Option<Draft>,
+    /// Only replace or clear a draft we recovered or wrote ourselves.
+    on_disk: bool,
     /// When to write it, if it changed.
     due: Option<Instant>,
 }
@@ -26,6 +28,7 @@ impl App {
         {
             self.studio.load_ambient(prefs.studio.ambient());
             prefs.draft.kept = Some(draft);
+            prefs.draft.on_disk = true;
         }
     }
 
@@ -48,8 +51,14 @@ impl App {
 
     /// Unlike a choice the user made, this fails silently.
     fn store_draft(&mut self) -> bool {
+        if !self.desk.prefs.draft.on_disk && self.desk.prefs.data.extensions.contains_key(KEY) {
+            // A draft saved by a newer version may not be readable here.
+            self.desk.prefs.draft.due = Some(Instant::now() + RETRY);
+            return false;
+        }
         let kept = self.desk.prefs.draft.kept.as_ref();
         let Ok(kept) = kept.map(serde_json::to_value).transpose() else {
+            self.desk.prefs.draft.due = Some(Instant::now() + RETRY);
             return false;
         };
         let mut next = self.desk.prefs.data.clone();
@@ -62,6 +71,9 @@ impl App {
         let saved = self.store_preferences(next);
         self.msg = status;
         self.desk.message = dialog;
+        if saved {
+            self.desk.prefs.draft.on_disk = self.desk.prefs.draft.kept.is_some();
+        }
         self.desk.prefs.draft.due = (!saved).then(|| Instant::now() + RETRY);
         saved
     }
@@ -87,13 +99,33 @@ impl App {
             return !dirty;
         }
         self.note_draft();
-        self.desk.prefs.draft.due.is_none() || self.store_draft() || !dirty
+        self.desk.prefs.draft.due.is_none()
+            || self.store_draft()
+            || (!dirty && !self.desk.prefs.draft.on_disk)
     }
 
-    pub(super) fn discard_draft(&mut self) {
-        if self.desk.prefs.draft.kept.take().is_some() {
-            self.store_draft();
+    /// Commit the timeline and removal of its recovery copy together. A crash
+    /// between frames must never reopen an older draft over a successful save.
+    pub(super) fn commit_studio_edit(&mut self, mut next: Preferences) -> bool {
+        if self.desk.prefs.draft.on_disk {
+            next.extensions.remove(KEY);
         }
+        if !self.store_preferences(next) {
+            return false;
+        }
+        self.desk.prefs.draft = Keeper::default();
+        true
+    }
+
+    pub(super) fn discard_draft(&mut self) -> bool {
+        if !self.desk.prefs.draft.on_disk {
+            self.desk.prefs.draft = Keeper::default();
+            return true;
+        }
+        let status = self.msg.clone();
+        let saved = self.commit_studio_edit(self.desk.prefs.data.clone());
+        self.msg = status;
+        saved
     }
 }
 
@@ -190,6 +222,10 @@ mod tests {
         fs::write(&path, file.to_string()).unwrap();
         let mut app = start(&ctx, &dir);
         assert!(!app.devices.desktop_unavailable && !app.studio_dirty());
+        edit(&mut app, true);
+        assert!(!app.keep_draft());
+        assert!(app.discard_draft());
+        app.edit_ambient_preset(None, false);
         app.request_exit(&ctx);
         assert!(app.closing);
         assert_eq!(read(&dir)[KEY], file[KEY]);
