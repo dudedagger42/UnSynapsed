@@ -1103,7 +1103,37 @@ impl App {
             })
     }
 
+    /// A number field saves what was typed when it loses focus, but not while
+    /// a mouse button is held over it. Release it once the button is up, and
+    /// leave the page a frame later.
+    fn leave_field(&mut self, ui: &Ui, forward: bool, released: bool) {
+        let (stop, busy) = ui.input(|i| {
+            let p = &i.pointer;
+            (
+                edit_cancelled(i) || p.primary_pressed(),
+                p.any_down() || p.any_pressed() || p.any_released(),
+            )
+        });
+        if stop {
+            return;
+        }
+        if released {
+            self.jump(forward);
+            return;
+        }
+        if !busy {
+            ui.memory_mut(|m| {
+                if let Some(id) = m.focused() {
+                    m.surrender_focus(id);
+                }
+            });
+        }
+        self.desk.leaving_field = Some((forward, !busy));
+        ui.ctx().request_repaint();
+    }
+
     pub(super) fn desktop_input(&mut self, ui: &Ui) {
+        let leaving = self.desk.leaving_field.take();
         if self.modal_input_blocked() || self.desk.guide.is_some() {
             return;
         }
@@ -1113,9 +1143,20 @@ impl App {
         if self.page_input_busy(ui.ctx()) {
             return;
         }
+        if let Some((forward, released)) = leaving {
+            self.leave_field(ui, forward, released);
+            return;
+        }
         match navigation(ui, &self.desk.prefs.data) {
-            Some(TargetPage::Previous) => self.jump(false),
-            Some(TargetPage::Next) => self.jump(true),
+            Some(page @ (TargetPage::Previous | TargetPage::Next)) => {
+                let forward = matches!(page, TargetPage::Next);
+                if ui.memory(|m| m.focused().is_some()) {
+                    self.desk.leaving_field = Some((forward, false));
+                    ui.ctx().request_repaint();
+                } else {
+                    self.jump(forward);
+                }
+            }
             Some(TargetPage::Tab(command)) => self.tab_command(command),
             Some(TargetPage::Page(id)) => match self.shortcut_page(id) {
                 Some(Screen::Product) => {
@@ -5007,7 +5048,13 @@ mod tests {
             press(&mut app, vec![button(PointerButton::Primary, false)]);
             press(&mut app, vec![]);
 
+            // A focused field is released first.
+            let settle = if focused { 2 } else { 0 };
             press(&mut app, back());
+            for _ in 0..settle {
+                assert_eq!(app.page, Screen::Settings);
+                press(&mut app, vec![]);
+            }
             assert_eq!(app.page, Screen::Dashboard);
             press(
                 &mut app,
@@ -5016,7 +5063,86 @@ mod tests {
                     button(PointerButton::Extra2, false),
                 ],
             );
+            for _ in 0..settle {
+                press(&mut app, vec![]);
+            }
             assert_eq!(app.page, Screen::Settings);
+        }
+    }
+
+    #[test]
+    fn a_typed_number_is_kept_when_the_mouse_goes_back() {
+        for held in [false, true] {
+            let ctx = Context::default();
+            let mut app = App::workspace(&ctx);
+            app.go(Screen::Settings);
+            let mut value = 800_u16;
+            let mut at = Pos2::ZERO;
+            let mut frame = |app: &mut App, events| {
+                let input = RawInput {
+                    events,
+                    ..Default::default()
+                };
+                crate::ui::offscreen_frame(&ctx, input, |ui| {
+                    app.desktop_input(ui);
+                    // Like a real page, the field is gone after leaving.
+                    if app.page == Screen::Settings {
+                        let field = ui.add(numeric_drag(&mut value, 100..=30000, |f| {
+                            f.update_while_editing(false)
+                        }));
+                        at = field.rect.center();
+                    }
+                });
+                (at, value)
+            };
+            let (pos, _) = frame(&mut app, vec![]);
+            let button = |button, pressed| Event::PointerButton {
+                pos,
+                button,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            frame(
+                &mut app,
+                vec![
+                    Event::PointerMoved(pos),
+                    button(PointerButton::Primary, true),
+                ],
+            );
+            frame(&mut app, vec![button(PointerButton::Primary, false)]);
+            frame(&mut app, vec![]);
+            frame(
+                &mut app,
+                vec![
+                    Event::Key {
+                        key: Key::A,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: Modifiers::COMMAND,
+                    },
+                    Event::Text("1200".into()),
+                ],
+            );
+            assert_eq!(frame(&mut app, vec![]).1, 800);
+            // The pointer is still over the field.
+            if held {
+                frame(&mut app, vec![button(PointerButton::Extra1, true)]);
+                frame(&mut app, vec![]);
+                frame(&mut app, vec![button(PointerButton::Extra1, false)]);
+            } else {
+                frame(
+                    &mut app,
+                    vec![
+                        button(PointerButton::Extra1, true),
+                        button(PointerButton::Extra1, false),
+                    ],
+                );
+            }
+            frame(&mut app, vec![]);
+            let (_, typed) = frame(&mut app, vec![]);
+            assert_eq!(app.page, Screen::Dashboard);
+            assert_eq!(typed, 1200);
         }
     }
 

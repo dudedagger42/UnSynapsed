@@ -26,6 +26,8 @@ pub(super) struct Desktop {
     wayland_setup: wayland::Setup,
     back: Vec<Location>,
     forward: Vec<Location>,
+    /// Going back or forward, and whether the focused field was released.
+    leaving_field: Option<(bool, bool)>,
     arriving: bool,
     pub(super) positions: std::collections::BTreeMap<u16, product_page::Position>,
     arranging: bool,
