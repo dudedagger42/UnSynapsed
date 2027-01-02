@@ -1938,7 +1938,11 @@ impl App {
                 let mut unread = None;
                 if live && self.hardware.selected == Some(p.pid) {
                     unread = self.hardware.readings.iter().find_map(|(control, value, _)| {
-                        (value.is_err() && control.tab_for(p.pid) == section
+                        // The laptop's performance card names its own problems.
+                        let own = performance::panel(p.pid, "Performance Modes")
+                            && matches!(control, crate::catalog::Control::PerformanceMode
+                                | crate::catalog::Control::SystemFans);
+                        (value.is_err() && !own && control.tab_for(p.pid) == section
                             && groups.iter().any(|g| g.hardware == Some(hardware::control_group(*control))))
                             .then_some(*control)
                     });
@@ -2003,9 +2007,7 @@ impl App {
                     {
                         let changed = self.failed_report_control(p.pid)
                             .filter(|c| c.tab_for(p.pid) == section)
-                            // The performance card says itself what went wrong.
-                            .filter(|c| *c != crate::catalog::Control::PerformanceMode
-                                || self.hardware.laptop.notice(p.pid).is_none());
+                            .filter(|c| *c != crate::catalog::Control::PerformanceMode);
                         if let Some(control) = changed.or(unread)
                             && let Some(card) = groups.iter()
                                 .find(|g| g.hardware == Some(hardware::control_group(control)))
@@ -2035,7 +2037,7 @@ impl App {
                 }
                 let retry_in_footer = needs_read && form.report.is_none();
                 let live_notice = live && (preview || retry_in_footer || tutorial
-                    || self.hardware.shows_read(p.pid)
+                    || self.hardware.reading == Some(p.pid)
                     || p.bluetooth && !self.hardware.connected.contains(&p.pid) && !p.controls.is_empty());
                 let local_notice = !live && has_local
                     && (section != "Customize" || crate::catalog::onboard::analog::fields(p.pid).next().is_none());
@@ -2056,7 +2058,7 @@ impl App {
                 let online = self.hardware.connected.contains(&p.pid);
                 let has_device_actions = live && (
                     (p.bluetooth && !online && !p.controls.is_empty())
-                    || (retry_in_footer && online && !self.hardware.shows_read(p.pid))
+                    || (retry_in_footer && online && self.hardware.reading != Some(p.pid))
                     || tutorial
                 );
                 let has_actions = compact_keyboard || draft_actions || has_device_actions
@@ -2066,7 +2068,7 @@ impl App {
                         if has_actions {
                             heading(ui, tr("Device controls"));
                         }
-                        let report_action = form.report.is_none() && !self.hardware.shows_read(p.pid)
+                        let report_action = form.report.is_none() && self.hardware.reading != Some(p.pid)
                             && (needs_read || !self.hardware.message.is_empty());
                         if general_controls || report_action {
                             ui.horizontal_wrapped(|ui| {
@@ -2078,7 +2080,7 @@ impl App {
                                         }
                                         if retry_in_footer
                                             && online
-                                            && !self.hardware.shows_read(p.pid)
+                                            && self.hardware.reading != Some(p.pid)
                                             && primary(ui, tr("Read controls"), self.pending.is_none())
                                         {
                                             self.send(Job::Inspect(p.pid));
@@ -2091,7 +2093,7 @@ impl App {
                                                 ui,
                                                 tr("Preview · Changes stay in the local profile. Select its onboard slot to edit the device."),
                                             );
-                                        } else if self.hardware.shows_read(p.pid) {
+                                        } else if self.hardware.reading == Some(p.pid) {
                                             ui.spinner();
                                         } else if self.hardware.readings.is_empty() {
                                             caption(

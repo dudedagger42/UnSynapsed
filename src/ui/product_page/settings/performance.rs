@@ -66,6 +66,16 @@ impl View<'_> {
     }
 }
 
+fn max_stays() -> String {
+    format!(
+        "{} {}",
+        tr("Max fan is on."),
+        tr(
+            "The fans run at full speed until you turn it off, even after you unplug the laptop or close UnSynapsed."
+        )
+    )
+}
+
 /// The one line under the controls. The first state that applies wins.
 fn note(view: &View) -> Option<String> {
     let View {
@@ -79,7 +89,7 @@ fn note(view: &View) -> Option<String> {
         // starts the session again with it.
         let other = !s.setting.battery;
         let newer = s.profile != view.profile || s.plan.bank(other) != view.saved.bank(other);
-        return full.then(|| {
+        let text = full.then(|| {
             if newer {
                 trf!(
                     "Following power changes with “{0}”. Stop, then start again to use your changes.",
@@ -89,6 +99,10 @@ fn note(view: &View) -> Option<String> {
                 trf!("Following power changes with “{0}”.", s.profile)
             }
         });
+        if s.setting.max_fan_on() && s.setting.battery == battery && view.fans() {
+            return Some(text.map_or_else(max_stays, |text| format!("{} {text}", max_stays())));
+        }
+        return text;
     }
     let live = match &view.reading {
         Reading::Ready(v) => *v,
@@ -111,6 +125,9 @@ fn note(view: &View) -> Option<String> {
     if let Some(reason) = laptop::override_warning(live) {
         return Some(reason.into());
     }
+    if live.max_fan_on() && view.fans() {
+        return Some(max_stays());
+    }
     if let Some(reason) = live.adapter_warning() {
         return Some(format!(
             "{}. {}",
@@ -123,8 +140,8 @@ fn note(view: &View) -> Option<String> {
         if live.levels.is_none() {
             return Some(tr("Couldn’t read CPU and GPU levels.").into());
         }
-        if let Some(reason) = laptop::boost(live) {
-            return Some(reason);
+        if let Some(reason) = laptop::overridden(live) {
+            return Some(reason.into());
         }
     }
     if !view.fans() {
@@ -213,25 +230,36 @@ fn presets(
                 Choice::Level(i, level) if *i == idx => Some(*level),
                 _ => None,
             });
-            let mut cells = Vec::from([0_u8, 1, 2].map(|level| {
-                Cell {
-                    name: tr(cooling::level_name(level)),
+            let names = m.level_names(idx);
+            let single_high = |level: u8| {
+                let mut pair = starting_levels(m, tune.levels, None);
+                pair[idx] = level;
+                (live.is_none() && !m.allows_levels(pair))
+                    .then(|| tr("Only one processor can use High at a time.").to_owned())
+            };
+            let mut cells = names
+                .iter()
+                .zip(0..)
+                .map(|(name, level)| Cell {
+                    name: tr(name),
                     blocked: live
                         .filter(|_| next.is_none())
-                        .and_then(|v| refusal(v, &Choice::Level(idx, level))),
-                }
-            }));
-            // Boost is set elsewhere. Show it, but never offer it.
-            if let Some(level) = reported.map(|v| v[idx]).filter(|n| *n > 2) {
+                        .and_then(|v| refusal(v, &Choice::Level(idx, level)))
+                        .or_else(|| single_high(level)),
+                })
+                .collect::<Vec<_>>();
+            // Another program can set a level that this laptop does not offer.
+            let last = names.len() as u8;
+            if reported.is_some_and(|v| v[idx] >= last) {
                 cells.push(Cell {
-                    name: tr(cooling::level_name(level)),
+                    name: tr("Other"),
                     blocked: Some(String::new()),
                 });
             }
             let marked = match shown {
                 Shown::Unknown => None,
                 Shown::Live(_) if next.is_none() => {
-                    wanted.or_else(|| reported.map(|v| v[idx].min(3)))
+                    wanted.or_else(|| reported.map(|v| v[idx].min(last)))
                 }
                 _ => tune.levels.map(|v| v[idx]),
             }
@@ -242,7 +270,7 @@ fn presets(
                 if live.is_some() {
                     chosen = Some(Choice::Level(idx, i as u8));
                 } else {
-                    let mut pair = starting_levels(tune.levels, None);
+                    let mut pair = starting_levels(m, tune.levels, None);
                     pair[idx] = i as u8;
                     tune.levels = Some(pair);
                 }
@@ -526,7 +554,9 @@ impl App {
         let live = live.filter(|_| !stale);
         // A running session reports by itself.
         if connected && controller.is_none() && full {
-            self.keep_fresh(ui, pid, "Performance", supply, live.is_some());
+            self.keep_fresh(ui, pid, laptop::PERFORMANCE, supply, live.is_some());
+        } else if controller.is_some() {
+            self.hardware.laptop.outdate_notice();
         }
         let value = controller.as_ref().map(|s| s.setting).or(live);
         let key = profile::key();
@@ -742,7 +772,10 @@ impl App {
             Reading::Stale
         } else if let Some(failed) = failure() {
             failed
-        } else if self.hardware.message.is_empty() || self.hardware.pending_read(pid) {
+        } else if self.hardware.message.is_empty()
+            || self.hardware.pending_read(pid)
+            || self.hardware.laptop.glancing()
+        {
             Reading::Busy
         } else {
             Reading::Failed(self.hardware.message.clone())
@@ -758,7 +791,7 @@ impl App {
             refused: self
                 .hardware
                 .laptop
-                .notice(pid)
+                .notice(pid, laptop::PERFORMANCE)
                 .filter(|_| connected && shown != Shown::Saved),
         });
         if let Some(text) = note {

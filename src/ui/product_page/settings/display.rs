@@ -1,14 +1,19 @@
 use super::*;
 use screens::{Action, Request, View, hz};
 
-fn rates(ui: &mut Ui, v: &View) -> Option<Action> {
+/// `wanted` is a choice that has not been confirmed yet.
+fn rates(ui: &mut Ui, v: &View, wanted: Option<Action>) -> Option<Action> {
     let screen = &v.panel;
     let mut action = None;
+    let marked = match wanted {
+        Some(Action::Try(rate)) => rate,
+        _ => screen.rate,
+    };
     ui.label(format!(
         "{} × {}  ·  {}",
         screen.size.0,
         screen.size.1,
-        hz(screen.rate)
+        hz(marked)
     ));
     if let Some(until) = v.testing {
         ui.ctx()
@@ -30,8 +35,12 @@ fn rates(ui: &mut Ui, v: &View) -> Option<Action> {
     }
     ui.add_enabled_ui(!v.battery, |ui| {
         ui.horizontal_wrapped(|ui| {
+            if marked != screen.rate {
+                let fill = &mut ui.visuals_mut().selection.bg_fill;
+                *fill = pending_fill(*fill);
+            }
             for &n in &screen.rates {
-                if ui.selectable_label(n == screen.rate, hz(n)).clicked() && n != screen.rate {
+                if ui.selectable_label(n == marked, hz(n)).clicked() && n != marked {
                     action = Some(Action::Try(n));
                 }
             }
@@ -43,7 +52,10 @@ fn rates(ui: &mut Ui, v: &View) -> Option<Action> {
     if screens::handles(v.pid, screens::DISPLAY)
         && let Some(low) = screen.battery()
     {
-        let mut battery = v.battery;
+        let mut battery = match wanted {
+            Some(Action::Battery(on)) => on,
+            _ => v.battery,
+        };
         ui.add_enabled_ui(screen.rate > low || v.battery, |ui| {
             if check_option(ui, &mut battery, trf!("Use {0} on battery", hz(low))).changed() {
                 action = Some(Action::Battery(battery));
@@ -119,7 +131,9 @@ impl App {
             && self.hardware.connected.contains(&p.pid)
             && !self.product.preview
             && !self.catalog_preview(p.pid);
-        let may_change = online && (self.pending.is_none() || self.hardware.quiet);
+        let wanted = self.hardware.laptop.screen(p.pid).filter(|_| online);
+        // A click waits for other operations. Only its own one blocks it.
+        let may_change = online && wanted.is_none_or(|(_, sent)| !sent);
         let screen = self
             .hardware
             .screen
@@ -130,7 +144,7 @@ impl App {
         let readable = matches!(screen, Some(Ok(v)) if v.pid == p.pid);
         if laptop && online && !testing {
             let source = super::power_sources::supply(ui).source;
-            self.keep_fresh(ui, p.pid, "Display", source, readable);
+            self.keep_fresh(ui, p.pid, crate::ui::laptop::DISPLAY, source, readable);
         }
         let v = match self
             .hardware
@@ -160,7 +174,9 @@ impl App {
         };
         let choice = ui
             .add_enabled_ui(may_change, |ui| match name {
-                screens::DISPLAY | screens::RATE | screens::MONITOR_RATE => rates(ui, v),
+                screens::DISPLAY | screens::RATE | screens::MONITOR_RATE => {
+                    rates(ui, v, wanted.map(|(action, _)| action))
+                }
                 _ => colors(ui, v),
             })
             .inner;
@@ -168,32 +184,29 @@ impl App {
             self.open_display_settings(ui);
             return;
         }
-        // A choice made during a background read waits for its reply.
-        let held = self
+        if let Some(text) = self
             .hardware
             .laptop
-            .screen
-            .take()
-            .filter(|(pid, _, at)| *pid == p.pid && at.elapsed() < Duration::from_secs(5));
-        let choice = choice
-            .map(|action| (p.pid, action, std::time::Instant::now()))
-            .or(held)
-            .filter(|(_, action, _)| *action != Action::Try(v.panel.rate));
-        if let Some((_, action, _)) = choice {
-            let ask = matches!(action, Action::Profile(_) | Action::Battery(true));
-            if !ask && self.pending.is_some() {
-                self.hardware.laptop.screen = choice;
-                return;
-            }
-            let job = Job::Screen(Box::new(Request {
+            .notice(p.pid, crate::ui::laptop::DISPLAY)
+            .filter(|_| online && name != screens::ICC && name != screens::COLOR)
+        {
+            caption(ui, text);
+        }
+        let Some(action) = choice else { return };
+        if matches!(action, Action::Profile(_) | Action::Battery(true)) {
+            self.confirmation = Some(Job::Screen(Box::new(Request {
                 action,
                 before: *v.clone(),
-            }));
-            if ask {
-                self.confirmation = Some(job);
-            } else {
-                self.send(job);
-            }
+            })));
+        } else {
+            self.hardware.laptop.choose_screen(p.pid, action);
+            self.drive_laptop();
+            ui.ctx().request_repaint();
         }
     }
+}
+
+/// Weaker than a confirmed choice, but in the same place.
+fn pending_fill(fill: Color32) -> Color32 {
+    fill.gamma_multiply(0.5)
 }

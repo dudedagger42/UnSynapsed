@@ -979,6 +979,7 @@ impl App {
                 }
             };
             let completed = event.finish(&mut self.pending);
+            let glanced = event.finish(&mut self.hardware.laptop.glance);
             // A late reply must finish its bookkeeping but can never approve
             // startup replay or a shortcut on a replacement endpoint.
             let expired = completed && self.recheck_saves();
@@ -1105,14 +1106,23 @@ impl App {
                 Reply::PowerRules(status) => self.hardware.power_rules = status,
                 Reply::Cooling(status) => self.hardware.fan_rules = status,
                 Reply::Fans(status) => self.hardware.fan_sessions = status,
+                Reply::Glance(pid, full, result) => {
+                    if glanced {
+                        self.laptop_glanced(pid, full, result);
+                    }
+                }
                 Reply::ScreenStatus(pid, value) => {
-                    if self.hardware.selected == Some(pid) {
-                        self.hardware.screen = Some(value);
-                        if self.hardware.message == "Waiting for the device…" {
-                            self.hardware.message.clear();
+                    // The last known state can stand after a refused change.
+                    let value = self.screen_reported(pid, value, completed, glanced);
+                    if let Some(value) = value {
+                        if self.hardware.selected == Some(pid) {
+                            self.hardware.screen = Some(value);
+                            if self.hardware.message == "Waiting for the device…" {
+                                self.hardware.message.clear();
+                            }
+                        } else if let Err(message) = value {
+                            self.msg = message;
                         }
-                    } else if let Err(message) = value {
-                        self.msg = message;
                     }
                 }
                 Reply::PowerChanged(pid, changes) => {

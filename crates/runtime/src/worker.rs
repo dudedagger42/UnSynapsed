@@ -108,6 +108,11 @@ pub enum Job {
     ScanBluetooth,
     Pod(crate::catalog::ble::pod::Destination, std::time::Instant),
     Inspect(u16),
+    /// Refresh the performance rows of an open laptop page. Falls back to one
+    /// full read if the connection is gone. Never writes.
+    Glance(u16),
+    /// Refresh the laptop panel through the OS. Sends nothing over USB.
+    GlanceScreen(u16),
     DefaultAudio(crate::catalog::levels::outputs::pages::Request),
     MicSource(crate::catalog::levels::outputs::routing::MicRequest),
     SystemAudio(crate::catalog::levels::Request),
@@ -367,6 +372,8 @@ pub enum Reply {
     Controls(u16, Result<crate::catalog::Readings, String>),
     UnconfirmedRate(u16, String),
     RefreshedAfterError(u16, crate::catalog::Readings, String),
+    /// Background rows for an open page, and whether they are all controls.
+    Glance(u16, bool, Result<crate::catalog::Readings, String>),
     Mic(Result<String, String>),
     Pod(Result<&'static str, String>),
     SpeakerPreset(u16, Result<crate::catalog::Value, String>),
@@ -490,6 +497,11 @@ impl Job {
             // Raptor's panel is a separate video endpoint. Its existing
             // workspace (or Linux stand selector) owns the USB correlation.
             Self::Inspect(pid) if !crate::catalog::display::supported(*pid) => Some(*pid),
+            Self::Glance(pid) | Self::GlanceScreen(pid)
+                if !crate::catalog::display::supported(*pid) =>
+            {
+                Some(*pid)
+            }
             Self::Change(c) | Self::ManualRate(c, _) => Some(c.pid),
             Self::Button(t, ..) => Some(t.pid),
             Self::StoreButton(plan) => Some(plan.target().pid),
@@ -2265,6 +2277,8 @@ fn aborted(job: Job, reason: String) -> Reply {
         Job::Button(t, write, _) => Reply::Button(t, Err(reason), write.is_some(), None),
         Job::StoreButton(review) => Reply::ButtonStored(review.target(), Err(reason)),
         Job::Inspect(pid) => Reply::Controls(pid, Err(reason)),
+        Job::Glance(pid) => Reply::Glance(pid, false, Err(reason)),
+        Job::GlanceScreen(pid) => Reply::ScreenStatus(pid, Err(reason)),
         Job::Mic(_) => Reply::Mic(Err(reason)),
         Job::SpeakerPreset(a) => Reply::SpeakerPreset(a.target.pid, Err(reason)),
         Job::Speakers(a) => Reply::Speakers(a.is_some(), Err(reason)),
@@ -3386,6 +3400,25 @@ impl Session {
                     pid,
                     crate::catalog::onboard::local::windows_support(pid),
                 ));
+            }
+            Job::Glance(pid) => {
+                if let Ok(rows) = self.extra.get(pid).glance(pid) {
+                    return Ok(Reply::Glance(pid, false, Ok(rows)));
+                }
+                return Ok(Reply::Glance(
+                    pid,
+                    true,
+                    self.inspect_controls(pid, status)
+                        .map_err(|e| device_error(e, status)),
+                ));
+            }
+            Job::GlanceScreen(pid) => {
+                let result = if self.usb.contains(&pid) {
+                    self.extra.screens.entry(pid).or_default().inspect(pid)
+                } else {
+                    Err("The display is disconnected.".into())
+                };
+                return Ok(Reply::ScreenStatus(pid, result.map(Box::new)));
             }
             Job::Inspect(pid) => {
                 return Ok(Reply::Controls(

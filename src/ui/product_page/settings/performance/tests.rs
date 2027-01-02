@@ -1,6 +1,10 @@
 //! Click the real card against a scripted worker. No device is opened.
 use super::*;
-use crate::catalog::{Change, system::banks::Supply, units::Unit};
+use crate::catalog::{
+    Change,
+    system::{banks::Supply, screen},
+    units::Unit,
+};
 use crate::ui::{navigation::Screen, reconnect::workflows::editor, style};
 use crate::worker::{Reply, RequestId, script::Script};
 use std::time::Instant;
@@ -95,23 +99,58 @@ impl Bench {
         };
         let (source, width, app) = (self.source, self.width, &mut self.app);
         let frame = crate::ui::offscreen_frame(&self.ctx, input, |ui| {
-            ui.data_mut(|d| {
-                d.insert_temp(
-                    Id::new("current system supply"),
-                    (
-                        Instant::now(),
-                        Supply {
-                            source: Some(source),
-                            percent: None,
-                        },
-                    ),
-                )
-            });
+            supply(ui, source);
             ui.set_width(width);
             app.cooling_card(ui, p, &group, &mut form);
         });
         self.draft = form.draft;
         frame
+    }
+    /// The whole page, with every notice around the cards.
+    fn page(&mut self) -> Vec<String> {
+        let (source, app) = (self.source, &mut self.app);
+        let p = &PRODUCTS[&self.pid];
+        let mut frame = FullOutput::default();
+        for _ in 0..3 {
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280., 1800.))),
+                ..Default::default()
+            };
+            frame = crate::ui::offscreen_frame(&self.ctx, input, |ui| {
+                supply(ui, source);
+                app.setting_cards(ui, p, "Performance", false);
+            });
+        }
+        labels(&frame).into_iter().map(|(t, _)| t).collect()
+    }
+    /// Let the open page read the laptop, as it does after a while.
+    fn glance(&mut self) -> RequestId {
+        self.app.hardware.read_at = Instant::now().checked_sub(Duration::from_secs(25));
+        self.app.hardware.laptop.reads.clear();
+        self.draw(vec![]);
+        self.glancing()
+    }
+    fn glancing(&mut self) -> RequestId {
+        let Some((id, Job::Glance(pid), _)) = self.script.next_request() else {
+            panic!("Expected a short read")
+        };
+        assert_eq!(pid, self.pid);
+        assert!(self.app.pending.is_none());
+        id
+    }
+    fn glanced(&mut self, id: RequestId, full: bool, live: Setting) {
+        let rows = self.rows(live);
+        self.script
+            .deliver(Some(id), Reply::Glance(self.pid, full, rows));
+        self.app.replies();
+    }
+    fn failed(&mut self, id: RequestId, live: Setting, message: &str) {
+        let rows = self.rows(live).unwrap();
+        self.script.deliver(
+            Some(id),
+            Reply::RefreshedAfterError(self.pid, rows, message.into()),
+        );
+        self.app.replies();
     }
     fn texts(&mut self) -> Vec<(String, Rect)> {
         self.draw(vec![]);
@@ -216,6 +255,20 @@ impl Bench {
             .insert(profile::key(), Preference::Cooling(Box::new(plan)));
         assert!(self.app.update_library(next));
     }
+}
+fn supply(ui: &Ui, source: Source) {
+    ui.data_mut(|d| {
+        d.insert_temp(
+            Id::new("current system supply"),
+            (
+                Instant::now(),
+                Supply {
+                    source: Some(source),
+                    percent: None,
+                },
+            ),
+        )
+    });
 }
 fn labels(frame: &FullOutput) -> Vec<(String, Rect)> {
     frame
@@ -344,23 +397,160 @@ fn the_latest_click_wins_and_other_rows_keep_their_turn() {
 }
 
 #[test]
-fn a_click_during_a_background_read_waits_for_it() {
+fn a_successful_mode_change_leaves_no_warning_on_the_page() {
     let live = setting(BLADE, 0, |_| ());
     Bench::run(BLADE, live, |mut b| {
-        b.app.hardware.queue_quiet_read(BLADE);
-        b.app.poll_controls(&b.ctx.clone());
-        let Some((id, Job::Inspect(BLADE), _)) = b.script.next_request() else {
-            panic!("Expected a read")
+        let clean = |b: &mut Bench| {
+            let page = b.page();
+            assert!(page.iter().any(|t| t == "Custom"), "{page:?}");
+            for text in &page {
+                for bad in ["verified", "Could not", "Couldn’t", "go through"] {
+                    assert!(!text.contains(bad), "{text}");
+                }
+            }
+            assert!(b.app.confirmation.is_none());
+            assert!(b.app.failed_report_control(BLADE).is_none());
+            assert!(b.app.hardware.message.is_empty());
         };
-        assert!(!b.app.hardware.shows_read(BLADE));
+        clean(&mut b);
+        b.click("Custom");
+        let (id, _, new) = b.change();
+        // The laptop reports the levels of the new mode and no limits.
+        let custom = custom([3, 2], Some(false));
+        assert_ne!(new, custom);
+        b.reply(id, custom);
+        b.quiet();
+        clean(&mut b);
+        b.settled(&["Custom", "Boost", "High", "Auto"]);
+        b.click("Balanced");
+        let (id, ..) = b.change();
+        b.reply(id, live);
+        b.quiet();
+        clean(&mut b);
+    });
+}
+
+#[test]
+fn a_background_read_holds_nothing_up() {
+    let live = setting(BLADE, 0, |_| ());
+    Bench::run(BLADE, live, |mut b| {
+        let id = b.glance();
         assert!(b.app.hardware.message.is_empty());
         b.settled(&["Balanced", "Auto"]);
+        // A click here waits for the reading.
         b.click("Silent");
         assert_eq!(b.marks()[0], ("Silent".to_owned(), true));
         b.quiet();
-        b.reply(id, live);
+        // Another control is sent and not refused. The worker takes turns.
+        let control = Control::Brightness {
+            tx: 31,
+            extended: true,
+            zone: 5,
+        };
+        b.app.send(Job::Change(Change {
+            pid: BLADE,
+            control,
+            previous: Value::Brightness(255),
+            next: Value::Brightness(56),
+        }));
+        let Some((other, Job::Change(sent), _)) = b.script.next_request() else {
+            panic!("The other control was refused")
+        };
+        assert_eq!(sent.control, control);
+        b.glanced(id, false, live);
+        b.quiet();
+        b.reply(other, live);
         assert_eq!(b.change().2.code, 5);
     });
+}
+
+#[test]
+fn a_refusal_gives_way_to_newer_states_once_it_was_readable() {
+    let live = setting(BLADE, 0, |_| ());
+    let reason = "That change didn’t go through. No reply";
+    Bench::run(BLADE, live, |mut b| {
+        b.click("Silent");
+        let (id, ..) = b.change();
+        b.failed(id, live, "No reply");
+        b.app.hardware.laptop.age_notice();
+        assert!(b.says(reason), "Nothing newer is known yet");
+
+        b.click("Silent");
+        let (id, ..) = b.change();
+        b.failed(id, live, "No reply");
+        let id = b.glance();
+        b.glanced(id, false, live);
+        assert!(b.says(reason), "It was too short to read");
+        b.app.hardware.laptop.age_notice();
+        assert!(!b.says(reason));
+        b.quiet();
+    });
+    // Only the acknowledgement was lost.
+    Bench::run(BLADE, live, |mut b| {
+        b.click("Silent");
+        let (id, ..) = b.change();
+        b.failed(id, setting(BLADE, 5, |_| ()), "No reply");
+        b.quiet();
+        b.settled(&["Silent", "Auto"]);
+        assert!(!b.says("didn’t go through"));
+        assert!(b.app.hardware.message.is_empty());
+        assert_eq!(b.plan().plugged.mode, 0, "A recovery read is no save");
+    });
+}
+
+#[test]
+fn cpu_boost_is_an_ordinary_level_and_leaves_the_gpu_free() {
+    Bench::run(BLADE, custom([3, 2], Some(false)), |mut b| {
+        b.settled(&["Custom", "Boost", "High", "Auto"]);
+        let boosts = b.texts().iter().filter(|(t, _)| t == "Boost").count();
+        assert_eq!(boosts, 1, "The GPU has no Boost");
+        for (name, nth, levels) in [
+            ("Medium", 1, [3, 1]),
+            ("High", 0, [2, 1]),
+            ("Boost", 0, [3, 1]),
+        ] {
+            b.click_at(name, nth);
+            let (id, _, next) = b.change();
+            assert_eq!(next.levels, Some(levels));
+            b.reply(id, next);
+            b.quiet();
+            assert_eq!(b.plan().plugged.tuning().levels, Some(levels));
+        }
+        b.settled(&["Custom", "Boost", "Medium", "Auto"]);
+    });
+    for (max, reason) in [(Some(true), "Turn off Max fan"), (None, "Couldn’t check")] {
+        let live = custom([1, 1], max);
+        assert!(
+            refusal(live, &Choice::Level(0, 0))
+                .unwrap()
+                .starts_with(reason)
+        );
+        Bench::run(BLADE, live, |mut b| {
+            for (name, nth) in [("Low", 0), ("High", 1), ("Boost", 0)] {
+                b.click_at(name, nth);
+                b.quiet();
+            }
+        });
+    }
+    // These models take High on one side only.
+    let live = setting(0x2e0, 4, |v| {
+        v["levels"] = serde_json::json!([2, 1]);
+        v["max_fan"] = serde_json::Value::Null;
+    });
+    assert_eq!(
+        refusal(live, &Choice::Level(1, 2)).as_deref(),
+        Some("Only one processor can use High at a time.")
+    );
+    // An older save with both keeps the rest of its settings.
+    let mut old = Plan::default();
+    let tune = old.plugged.settings.entry(4).or_default();
+    tune.levels = Some([2, 2]);
+    old.plugged.settings.entry(5).or_default().fixed = Some(3000);
+    assert!(old.validate(0x2e0).is_err());
+    let old = Preference::Cooling(Box::new(old));
+    let plan = laptop::saved_plan(0x2e0, None, |_| Some(&old));
+    assert_eq!(plan.plugged.settings[&4].levels, None);
+    assert_eq!(plan.plugged.settings[&5].fixed, Some(3000));
 }
 
 #[test]
@@ -421,15 +611,14 @@ fn the_reported_state_has_one_marker_per_row_and_no_extra_buttons() {
         plan.plugged.settings.entry(4).or_default().levels = Some([2, 2]);
         b.save(plan);
         b.settled(&["Custom", "Boost", "High", "Max"]);
-        // Boost has no verified way back, so these stay greyed with a reason.
+        // These stay greyed with a reason while Max fan is on.
         for (name, nth) in [("Medium", 0), ("Low", 1), ("Boost", 0), ("Fixed", 0)] {
             b.click_at(name, nth);
             b.quiet();
         }
         b.settled(&["Custom", "Boost", "High", "Max"]);
         let all = b.texts();
-        let boost = "CPU is in Boost. Levels can’t be changed here while Boost is on.";
-        assert_eq!(all.iter().filter(|(t, _)| t == boost).count(), 1);
+        assert_eq!(all.iter().filter(|(t, _)| *t == max_stays()).count(), 1);
         for (text, r) in &all {
             assert!(r.right() <= b.width + 8., "{text} ends at {}", r.right());
             for old in ["Refresh", "Turn o", "Review", "refresh rate", "saved but"] {
@@ -565,20 +754,23 @@ fn a_failed_read_marks_nothing_and_is_tried_again_by_itself() {
         b.click("Silent");
         b.quiet();
         assert!(!b.app.hardware.pending_read(BLADE));
-        b.app.hardware.read_at = Instant::now().checked_sub(Duration::from_secs(25));
-        b.draw(vec![]);
-        assert!(b.app.hardware.pending_read(BLADE));
-        b.app.poll_controls(&b.ctx.clone());
-        let Some((id, Job::Inspect(BLADE), _)) = b.script.next_request() else {
-            panic!("Expected a read")
-        };
-        b.reply(id, live);
+        let id = b.glance();
+        b.glanced(id, true, live);
         b.settled(&["Balanced", "Auto"]);
-        assert!(!b.app.hardware.pending_read(BLADE));
+        // A later read fails.
+        let id = b.glance();
+        let reply = Reply::Glance(BLADE, true, Err("No reply".into()));
+        b.script.deliver(Some(id), reply);
+        b.app.replies();
+        assert!(b.marks().is_empty());
+        assert!(b.says("Couldn’t read the laptop. USB 029F · No reply"));
+        let id = b.glance();
+        b.glanced(id, false, live);
+        b.settled(&["Balanced", "Auto"]);
         // A new power source is read at once.
         b.source = Source::Battery;
         b.draw(vec![]);
-        assert!(b.app.hardware.pending_read(BLADE));
+        b.glancing();
         assert!(b.marks().is_empty());
         assert!(b.says("Power source changed. Reading again."));
     });
@@ -633,6 +825,70 @@ fn a_choice_while_following_restarts_the_session_with_it() {
 }
 
 #[test]
+fn a_session_that_cannot_start_again_says_so_and_stays_off() {
+    let live = setting(BLADE, 0, |_| ());
+    let ended = "Following power changes has stopped.";
+    let restart = |b: &mut Bench| {
+        let rule = status(Plan::default(), live, false);
+        b.app.hardware.fan_rules.insert(BLADE, rule);
+        b.click("Silent");
+        let Some((id, Job::Cooling(_), _)) = b.script.next_request() else {
+            panic!("Expected the session to stop")
+        };
+        b.app.hardware.fan_rules.clear();
+        b.reply(id, live);
+        b.app.drive_laptop();
+        let Some((id, Job::Cooling(_), _)) = b.script.next_request() else {
+            panic!("Expected the session to start again")
+        };
+        id
+    };
+    Bench::run(BLADE, live, |mut b| {
+        let id = restart(&mut b);
+        b.failed(id, live, "No reply");
+        b.quiet();
+        b.settled(&["Balanced", "Auto"]);
+        assert!(b.says(&format!("That change didn’t go through. No reply. {ended}")));
+        b.quiet();
+    });
+    // A slow start is not a failure. Its time counts from the reply.
+    Bench::run(BLADE, live, |mut b| {
+        let id = restart(&mut b);
+        b.app.drive_laptop();
+        std::thread::sleep(Duration::from_millis(2100));
+        b.app.drive_laptop();
+        b.reply(id, live);
+        b.quiet();
+        assert_eq!(b.marks()[0], ("Silent".to_owned(), true));
+        assert!(!b.says("didn’t go through"));
+        // The session never shows up.
+        std::thread::sleep(Duration::from_millis(2100));
+        b.quiet();
+        assert!(b.says(ended));
+        b.settled(&["Balanced", "Auto"]);
+    });
+    // Max fan ends it for good. That is a success, but not a silent one.
+    let live = custom([1, 1], Some(false));
+    Bench::run(BLADE, live, |mut b| {
+        let mut plan = Plan::default();
+        plan.plugged.mode = 4;
+        let rule = status(plan, live, false);
+        b.app.hardware.fan_rules.insert(BLADE, rule);
+        b.click("Max");
+        let Some((id, Job::Cooling(_), _)) = b.script.next_request() else {
+            panic!("Expected the session to stop")
+        };
+        b.app.hardware.fan_rules.clear();
+        b.reply(id, live);
+        let (id, _, on) = b.change();
+        b.reply(id, on);
+        b.quiet();
+        assert!(b.says(ended));
+        assert!(!b.says("didn’t go through"));
+    });
+}
+
+#[test]
 fn a_curve_runs_from_the_strip_until_another_choice() {
     const PID: u16 = 0x2e0;
     let live = setting(PID, 0, |v| {
@@ -670,27 +926,120 @@ fn a_curve_runs_from_the_strip_until_another_choice() {
     });
 }
 
+fn display(b: &mut Bench, events: Vec<Event>) -> Vec<(String, Rect)> {
+    let p = &PRODUCTS[&BLADE];
+    let (source, app) = (b.source, &mut b.app);
+    let input = RawInput {
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800., 600.))),
+        events,
+        ..Default::default()
+    };
+    labels(&crate::ui::offscreen_frame(&b.ctx, input, |ui| {
+        supply(ui, source);
+        app.display_card(ui, p, screens::DISPLAY);
+    }))
+}
 #[test]
 fn the_display_page_reads_by_itself() {
-    let p = &PRODUCTS[&BLADE];
     Bench::run(BLADE, setting(BLADE, 0, |_| ()), |mut b| {
-        let draw = |b: &mut Bench| {
-            let app = &mut b.app;
-            let frame = crate::ui::offscreen_frame(&b.ctx, RawInput::default(), |ui| {
-                app.display_card(ui, p, screens::DISPLAY);
-            });
-            labels(&frame)
-                .into_iter()
-                .map(|(t, _)| t)
-                .collect::<Vec<_>>()
-        };
-        draw(&mut b);
-        let shown = draw(&mut b).join("\n");
-        assert!(shown.contains("Reading the laptop…"));
-        assert!(!shown.contains("Refresh"));
+        display(&mut b, vec![]);
+        let shown = display(&mut b, vec![]);
+        assert!(shown.iter().any(|(t, _)| t == "Reading the laptop…"));
+        assert!(!shown.iter().any(|(t, _)| t.contains("Refresh")));
         b.app.hardware.read_at = Instant::now().checked_sub(Duration::from_secs(25));
-        draw(&mut b);
-        assert!(b.app.hardware.pending_read(BLADE));
+        display(&mut b, vec![]);
+        let Some((_, Job::GlanceScreen(BLADE), _)) = b.script.next_request() else {
+            panic!("Expected a display read")
+        };
+        assert!(b.app.pending.is_none());
+    });
+}
+
+#[test]
+fn a_refresh_rate_shows_at_once_and_waits_for_its_turn() {
+    Bench::run(BLADE, setting(BLADE, 0, |_| ()), |mut b| {
+        let view = |rate| {
+            Ok(Box::new(screen::View {
+                pid: BLADE,
+                panel: screen::Panel::simulated(&[60_000, 120_000, 240_000], rate),
+                battery: false,
+                testing: None,
+            }))
+        };
+        let rate = |b: &mut Bench| {
+            display(b, vec![]);
+            let all = display(b, vec![]);
+            let line = all.iter().find(|(t, _)| t.starts_with("2560 × 1600"));
+            line.unwrap().0.rsplit("  ·  ").next().unwrap().to_owned()
+        };
+        let pick = |b: &mut Bench, name: &str| {
+            let all = display(b, vec![]);
+            let pos = all.iter().find(|(t, _)| t == name).unwrap().1.center();
+            display(b, vec![Event::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                let click = Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                };
+                display(b, vec![click]);
+            }
+        };
+        let sent = |b: &mut Bench| {
+            b.app.drive_laptop();
+            let Some((id, Job::Screen(request), _)) = b.script.next_request() else {
+                panic!("Expected a display change")
+            };
+            (id, request.action)
+        };
+        let read = |b: &mut Bench| {
+            let Some((id, Job::GlanceScreen(BLADE), _)) = b.script.next_request() else {
+                panic!("Expected a display read")
+            };
+            id
+        };
+        b.app.hardware.screen = Some(view(240_000));
+        assert_eq!(rate(&mut b), "240 Hz");
+        b.app.hardware.read_at = Instant::now().checked_sub(Duration::from_secs(25));
+        display(&mut b, vec![]);
+        let id = read(&mut b);
+        pick(&mut b, "120 Hz");
+        assert_eq!(rate(&mut b), "120 Hz");
+        b.quiet();
+        // However long the read takes, the click is not lost.
+        b.script
+            .deliver(Some(id), Reply::ScreenStatus(BLADE, view(240_000)));
+        b.app.replies();
+        assert_eq!(rate(&mut b), "120 Hz");
+        let (id, action) = sent(&mut b);
+        assert_eq!(action, screen::Action::Try(120_000));
+        assert_eq!(rate(&mut b), "120 Hz");
+        let refused = Reply::ScreenStatus(BLADE, Err("Mode refused".into()));
+        b.script.deliver(Some(id), refused);
+        b.app.replies();
+        assert_eq!(rate(&mut b), "240 Hz");
+        let says = |b: &mut Bench, text: &str| {
+            let all = display(b, vec![]);
+            all.iter().any(|(t, _)| t == text)
+        };
+        let reason = "That change didn’t go through. Mode refused";
+        assert!(says(&mut b, reason));
+        let id = read(&mut b);
+        b.script
+            .deliver(Some(id), Reply::ScreenStatus(BLADE, view(240_000)));
+        b.app.replies();
+        assert!(says(&mut b, reason));
+        b.app.hardware.laptop.age_notice();
+        assert!(!says(&mut b, reason));
+        // A confirmed choice stays without a message.
+        pick(&mut b, "60 Hz");
+        let (id, _) = sent(&mut b);
+        b.script
+            .deliver(Some(id), Reply::ScreenStatus(BLADE, view(60_000)));
+        b.app.replies();
+        assert_eq!(rate(&mut b), "60 Hz");
+        b.quiet();
     });
 }
 
@@ -723,10 +1072,16 @@ fn manual_speed_hint_names_the_reason_that_applies() {
 
 #[test]
 fn editing_one_level_keeps_the_level_the_laptop_reports_for_the_other() {
-    assert_eq!(starting_levels(Some([0, 1]), Some([2, 2])), [0, 1]);
-    assert_eq!(starting_levels(None, Some([0, 2])), [0, 2]);
-    assert_eq!(starting_levels(None, Some([3, 2])), [2, 2]);
-    assert_eq!(starting_levels(None, None), [1, 1]);
+    let m = cooling::modes(BLADE).iter().find(|m| m.levels).unwrap();
+    for (saved, live, pair) in [
+        (Some([0, 1]), Some([2, 2]), [0, 1]),
+        (None, Some([0, 2]), [0, 2]),
+        (None, Some([3, 2]), [3, 2]),
+        (None, Some([2, 3]), [1, 1]),
+        (None, None, [1, 1]),
+    ] {
+        assert_eq!(starting_levels(m, saved, live), pair);
+    }
     let mut plan = Plan::default();
     plan.plugged.settings.entry(4).or_default().levels = Some([1, 1]);
     Choice::Level(0, 1).record(&mut plan.plugged, custom([0, 2], Some(false)));
@@ -778,22 +1133,22 @@ fn one_line_describes_the_connection_and_then_the_laptop() {
     }
     assert!(says(Reading::Ready(custom([2, 2], None))).starts_with("Couldn’t check Max fan"));
     // This Blade accepts off in any mode. Others need Custom mode.
-    for (pid, text) in [(0x29f, ""), (0x2b7, "Max fan is on. To turn it off")] {
+    for (pid, text) in [
+        (0x29f, "Max fan is on. The fans run at full speed"),
+        (0x2b7, "Max fan is on. To turn it off"),
+    ] {
         let live = setting(pid, 0, |v| v["max_fan"] = true.into());
         let mut view = view(&plan, Reading::Ready(live));
         view.pid = pid;
         let line = note(&view).unwrap_or_default();
-        assert!(line.starts_with(text) && line.is_empty() == text.is_empty());
+        assert!(line.starts_with(text), "{line}");
     }
     for (levels, text) in [
-        ([3, 2], "CPU is"),
-        ([2, 3], "GPU is"),
-        ([3, 3], "CPU and GPU are"),
+        ([3, 2], "Fixed fan speed works in"),
+        ([2, 3], "A custom power override is active."),
+        ([3, 3], "A custom power override is active."),
     ] {
-        assert_eq!(
-            says(Reading::Ready(custom(levels, Some(false)))),
-            format!("{text} in Boost. Levels can’t be changed here while Boost is on.")
-        );
+        assert!(says(Reading::Ready(custom(levels, Some(false)))).starts_with(text));
     }
     let mut other = view(&plan, Reading::Ready(custom([1, 1], Some(true))));
     other.battery = true;
@@ -824,7 +1179,7 @@ fn following_mentions_saved_values_that_it_does_not_use() {
         v.following = Some(&status);
         assert!(note(&v).unwrap().ends_with(text));
         v.full = false;
-        assert_eq!(note(&v), None);
+        assert_eq!(note(&v), Some(max_stays()));
     }
     let now = custom([1, 1], Some(false));
     let curve = Status {

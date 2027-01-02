@@ -3065,6 +3065,20 @@ impl Session {
         self.read_via_observed(pid, routes, &mut ReadFailure::default())
     }
 
+    /// Refresh the performance rows of a laptop over the connection that the
+    /// last full read left open. Other controls and lighting stay untouched.
+    pub fn glance(&mut self, pid: u16) -> Result<Readings> {
+        let (link, allowed) = self.0.as_mut().context("Read controls first")?;
+        ensure!(link.pid == pid, "Read controls first");
+        let (setting, rpm) = system::cooling::glance(link)?;
+        let rows = [
+            (Control::PerformanceMode, Value::PerformanceMode(setting)),
+            (Control::SystemFans, Value::SystemFans(rpm)),
+        ];
+        allowed.retain(|(c, _)| rows.iter().all(|(fresh, _)| c != fresh));
+        allowed.extend(rows);
+        Ok(rows.map(|(c, v)| (c, Ok(v))).into())
+    }
     pub fn read_via_observed(
         &mut self,
         pid: u16,
@@ -7164,6 +7178,50 @@ mod tests {
             Control::Laptop(field) => field.simulated(l),
             _ => c.read(l),
         })
+    }
+
+    #[test]
+    fn a_glance_reads_only_the_performance_rows_of_a_laptop() {
+        struct Counted(Simulated, std::rc::Rc<std::cell::RefCell<Vec<(u8, u8)>>>);
+        impl crate::link::Transport for Counted {
+            fn send(&mut self, b: &[u8; 90]) -> Result<()> {
+                self.1.borrow_mut().push((b[6], b[7]));
+                self.0.send(b)
+            }
+            fn recv(&mut self) -> Result<[u8; 90]> {
+                self.0.recv()
+            }
+        }
+        let p = &PRODUCTS[&0x29f];
+        let sent = std::rc::Rc::<std::cell::RefCell<Vec<_>>>::default();
+        let mut link = Link {
+            pid: p.pid,
+            io: Box::new(Counted(Simulated::default(), sent.clone())),
+        };
+        let (slot, full, dimming) =
+            verified_controls_observed(p, &mut link, &mut ReadFailure::default()).unwrap();
+        let before = sent.take().len();
+        let allowed = full
+            .iter()
+            .filter_map(|(c, v)| v.as_ref().ok().map(|&v| (*c, v)))
+            .collect();
+        let mut session = Session(Some((link, allowed)), None, slot, dimming);
+        let rows = session.glance(p.pid).unwrap();
+        // Balanced: fan list, adapter, a mode per fan, limits, Max fan and
+        // two measured speeds. Nothing but GETs of these two rows.
+        let after = sent.take();
+        assert_eq!((before, after.len()), (28, 8));
+        assert!(
+            after
+                .iter()
+                .all(|(class, op)| matches!(class, 7 | 13) && *op >= 0x80)
+        );
+        assert_eq!(rows.len(), 2);
+        for row in &rows {
+            assert!(full.contains(row), "{row:?}");
+        }
+        assert!(session.glance(0x2b7).is_err());
+        assert!(Session::default().glance(p.pid).is_err());
     }
 
     #[test]
