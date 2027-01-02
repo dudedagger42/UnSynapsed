@@ -681,7 +681,7 @@ impl Stream {
     }
     /// A short gap in the connection doesn't end a scene that already plays.
     pub(super) fn check_lost(&mut self, l: &Link, e: anyhow::Error) -> Result<()> {
-        self.load.slow_down();
+        self.load.slow_down(l);
         if self.failed.is_none() || self.unchecked + 1 >= failures(l) {
             return Err(e.context("The device no longer takes lighting frames"));
         }

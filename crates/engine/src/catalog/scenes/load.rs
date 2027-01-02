@@ -3,13 +3,17 @@
 //! that answers late gets more rest, and its scene ends if that doesn't help.
 use super::*;
 
-/// A report that takes longer than this, including its reply, is late.
-const LATE: Duration = Duration::from_millis(40);
+/// A report that takes longer than this, including its reply, is late. Healthy
+/// keyboards, mats and mice can need well over 40 ms for a picture, so a lower
+/// limit slows them down for nothing.
+const LATE: Duration = Duration::from_millis(150);
 /// Two frames in a row with a report that takes this long end the scene. One
 /// alone may only mean that the PC slept.
 const STALLED: Duration = Duration::from_millis(500);
 const LEAST_REST: Duration = Duration::from_millis(50);
-const MOST_REST: Duration = Duration::from_secs(1);
+const MOST_REST: Duration = Duration::from_millis(400);
+/// Resting doesn't make a radio answer sooner. It only makes the motion stop.
+const RADIO_REST: Duration = Duration::from_millis(100);
 /// Late frames count two, and every one in time takes one off again.
 const LIMIT: u8 = 10;
 /// Every keyboard rests at least this long after a frame, and longer after a
@@ -51,8 +55,9 @@ impl Load {
         self.longest = self.longest.max(start.elapsed());
         result
     }
-    pub(super) fn slow_down(&mut self) {
-        self.rest = (self.rest * 2).clamp(LEAST_REST, MOST_REST);
+    pub(super) fn slow_down(&mut self, l: &Link) {
+        let most = if wired(l) { MOST_REST } else { RADIO_REST };
+        self.rest = (self.rest * 2).clamp(LEAST_REST, most);
     }
     pub(super) fn rest(&self) -> Duration {
         self.rest
@@ -64,7 +69,7 @@ impl Load {
             return Ok(());
         }
         if longest > LATE {
-            self.slow_down();
+            self.slow_down(l);
             self.strain = self.strain.saturating_add(2);
         } else {
             self.rest = self.rest * 3 / 4;
@@ -107,7 +112,7 @@ mod tests {
             load.longest = late;
             load.finish(&mouse).unwrap();
         }
-        assert_eq!(load.rest(), MOST_REST);
+        assert_eq!(load.rest(), RADIO_REST);
         for _ in 0..30 {
             load.longest = Duration::from_millis(3);
             load.finish(&mouse).unwrap();
@@ -120,6 +125,19 @@ mod tests {
         load.finish(&keyboard).unwrap();
         load.longest = STALLED;
         assert!(load.finish(&keyboard).is_err());
+    }
+
+    #[test]
+    fn a_device_that_needs_a_while_for_each_picture_keeps_its_pace() {
+        for pid in [0x0226, 0x0c00, 0x00ab] {
+            let (device, _) = mode_tests::device(pid, &[3]);
+            let mut load = Load::default();
+            for ms in [45, 90, 120].repeat(50) {
+                load.longest = Duration::from_millis(ms);
+                load.finish(&device).unwrap();
+                assert_eq!(load.rest(), Duration::ZERO, "{pid:04x}");
+            }
+        }
     }
 
     #[test]

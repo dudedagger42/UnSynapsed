@@ -1,12 +1,23 @@
 {
   "schema_version": 1,
-  "version": "0.7.104",
-  "published_at": "2027-01-01",
+  "version": "0.7.105",
+  "published_at": "2027-01-02",
   "contributors": [
     "remesis",
     "dudedagger42"
   ],
   "sections": [
+    {
+      "id": "our-lighting-pace",
+      "title": "Smoother lighting",
+      "icon": "sparkles",
+      "changes": [
+        {
+          "text": "Keyboards, mats and mice that need a moment for each picture are no longer slowed down to about one picture a second or stopped.",
+          "type": "bug-fix"
+        }
+      ]
+    },
     {
       "id": "our-laptop-performance",
       "title": "Blade Performance page",
