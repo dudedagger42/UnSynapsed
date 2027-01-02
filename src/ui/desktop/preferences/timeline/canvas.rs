@@ -1234,6 +1234,32 @@ impl Canvas {
         }
         scene
     }
+    /// Give a desk-wide drop its own target. A miss between two devices
+    /// must never turn into an edit of every light with Auto apply on.
+    fn all_devices_drop(&mut self, ui: &mut Ui) {
+        let dragging = eframe::egui::DragAndDrop::has_payload_of_type::<Kind>(ui.ctx());
+        let target = Frame::new()
+            .inner_margin(eframe::egui::Margin::symmetric(8, 3))
+            .show(ui, |ui| ui.weak(tr("All devices")))
+            .response;
+        if !dragging {
+            return;
+        }
+        let over = target.dnd_hover_payload::<Kind>().is_some();
+        let stroke = if over {
+            Stroke::new(2., GREEN)
+        } else {
+            Stroke::new(1., SOFT)
+        };
+        ui.painter()
+            .rect_stroke(target.rect, 4, stroke, StrokeKind::Inside);
+        if over
+            && primary_drop(ui)
+            && let Some(kind) = target.dnd_release_payload::<Kind>()
+        {
+            self.dropped = Some((*kind, whole_device(None)));
+        }
+    }
     fn overview(
         &mut self,
         ui: &mut Ui,
@@ -1252,7 +1278,7 @@ impl Canvas {
             if ui.checkbox(&mut show, tr("Device names")).changed() {
                 self.no_names = !show;
             }
-            ui.weak(tr("All devices"));
+            self.all_devices_drop(ui);
         });
         let drawings = arrange::Drawing::all(t, &origins);
         let n = drawings.len();
@@ -1372,18 +1398,11 @@ impl Canvas {
             }
             handle.on_hover_text(drawing.name());
         }
-        // An effect lands on the device under the pointer, or on all of them.
-        if room.dnd_hover_payload::<Kind>().is_some() {
-            if landing.is_none() {
-                ui.painter()
-                    .rect_stroke(r, 5, Stroke::new(2., GREEN), StrokeKind::Inside);
-            }
-            if primary_drop(ui)
-                && let Some(kind) = room.dnd_release_payload::<Kind>()
-            {
-                let cover = landing.unwrap_or_else(|| whole_device(None));
-                self.dropped = Some((*kind, cover));
-            }
+        if let Some(cover) = landing
+            && primary_drop(ui)
+            && let Some(kind) = room.dnd_release_payload::<Kind>()
+        {
+            self.dropped = Some((*kind, cover));
         }
     }
 

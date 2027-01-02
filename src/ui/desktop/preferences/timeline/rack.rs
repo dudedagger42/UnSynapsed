@@ -504,12 +504,13 @@ impl Editor {
     /// between them, or double-click it to start over.
     fn divide(&mut self, ui: &Ui, all: Rect) -> (Rect, Rect) {
         const GRIP: f32 = 13.;
-        const LEAST: f32 = 64.;
         // The title, the buttons and at least one layer always fit above.
         let rename = if self.rack.rename.is_some() { 85. } else { 0. };
         let above = (80. + self.rack.buttons + rename).max(110.);
-        let most = (all.height() - GRIP - above).max(LEAST);
-        let fit = |height: f32| height.min(most).max(LEAST);
+        let most = (all.height() - GRIP - above).max(64.);
+        // Leave the heading and two rows accessible when the panel is tall enough.
+        let least = (32. + 2. * (31. + ui.spacing().item_spacing.y)).min(most);
+        let fit = |height: f32| height.clamp(least, most);
         let place = |height: f32| {
             let line = all.bottom() - height;
             Rect::from_x_y_ranges(all.x_range(), line - GRIP..=line)
