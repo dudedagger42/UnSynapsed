@@ -683,7 +683,7 @@ impl Stream {
     }
     /// A short gap in the connection doesn't end a scene that already plays.
     pub(super) fn check_lost(&mut self, l: &Link, e: anyhow::Error) -> Result<()> {
-        self.load.lost(l);
+        self.load.slow_down(l);
         if self.failed.is_none() || self.unchecked + 1 >= failures(l) {
             return Err(e.context("The device no longer takes lighting frames"));
         }
@@ -933,7 +933,7 @@ impl Stream {
                 return match failed.filter(|n| **n + 1 < failures(l)) {
                     Some(n) => {
                         *n += 1;
-                        self.load.lost(l);
+                        self.load.slow_down(l);
                         Ok(())
                     }
                     None => Err(e.context("The device no longer takes lighting frames")),
@@ -963,15 +963,21 @@ impl Stream {
         let mut changed = false;
         // After an interrupted picture, the next one starts over.
         let last = std::mem::take(&mut self.last);
-        for (i, row) in image.chunks_exact(stride).enumerate() {
-            let start = i * stride;
+        let rows = image.chunks_exact(stride).enumerate().map(|(i, row)| {
             let row = match self.coverage {
                 Coverage::Full => row,
                 Coverage::Hdk(lengths) => &row[..3 * usize::from(lengths[i])],
             };
-            if row.is_empty() || (!resend && last.get(start..start + row.len()) == Some(row)) {
-                continue;
-            }
+            (i, row)
+        });
+        let rows: Vec<_> = rows
+            .filter(|&(i, row)| {
+                let start = i * stride;
+                !row.is_empty() && (resend || last.get(start..start + row.len()) != Some(row))
+            })
+            .collect();
+        let final_row = rows.last().map(|r| r.0);
+        for (i, row) in rows {
             // Smooth models have a regular check of their own between pictures.
             if latch.is_none() && guard.elapsed() >= Duration::from_millis(60) {
                 key.check(l, false).map_err(unread)?;
@@ -979,9 +985,14 @@ impl Stream {
             }
             let result = if latch.is_some() {
                 let tx = self.tx;
-                // The confirmation of the whole picture is enough on a slow
-                // connection. Every reply costs as much time as a row.
-                let pace = if bus::slow() { Pace::Sent } else { Pace::Row };
+                // On a slow connection every reply costs as much time as a row.
+                // The last one is still read: it carries its row number, so
+                // that no older reply can confirm this picture.
+                let pace = if bus::slow() && Some(i) != final_row {
+                    Pace::Sent
+                } else {
+                    Pace::Row
+                };
                 let row = || l.lighting_row_read(tx, i as u8, row, pace);
                 self.load.time(row).map(drop)
             } else {

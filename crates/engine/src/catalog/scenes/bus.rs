@@ -66,13 +66,17 @@ impl Queue {
     }
     fn turn(&self, patience: Duration) -> Turn<'_> {
         let id = self.next.fetch_add(1, Relaxed);
-        let until = Instant::now() + patience;
+        let mut until = Instant::now() + patience;
         let mut waiting = self.lock();
         waiting.push_back(id);
         while waiting.front() != Some(&id) {
             let left = until.saturating_duration_since(Instant::now());
             if left.is_zero() {
-                break;
+                // It hangs or sleeps. Nobody waits for it again.
+                waiting.pop_front();
+                self.moved.notify_all();
+                until = Instant::now() + patience;
+                continue;
             }
             waiting = self
                 .moved
@@ -155,6 +159,10 @@ mod tests {
         let start = Instant::now();
         drop(queue.turn(Duration::from_millis(20)));
         assert!(start.elapsed() >= Duration::from_millis(20));
+        // It lost its place, so the next one doesn't wait at all.
+        let start = Instant::now();
+        drop(queue.turn(Duration::from_secs(60)));
+        assert!(start.elapsed() < Duration::from_secs(30));
         drop(hangs);
         assert!(queue.lock().is_empty());
     }

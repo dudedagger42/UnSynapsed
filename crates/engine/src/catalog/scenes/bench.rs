@@ -398,7 +398,7 @@ mod tests {
         let frames = log.lock().unwrap().frames.len();
         assert!(frames > 2 || ended.is_some(), "{frames}");
         assert!(report(unread::MAT, &log.lock().unwrap()).contains("03/0A"));
-        lines::tests::slow(&fake, Duration::from_millis(300));
+        lines::tests::slow(&fake, Duration::from_millis(500));
         let begin = Instant::now();
         let ended = watch_playing(&mut bank, &logs, &wired, Duration::from_secs(30));
         assert!(ended.unwrap().contains("0C00"));

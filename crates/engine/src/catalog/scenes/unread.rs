@@ -88,11 +88,6 @@ fn send(l: &mut Link, load: &mut load::Load, image: &[u8], moving: bool) -> Resu
     } else {
         (Pace::Still, Pace::Still)
     };
-    let pace = if moving && bus::slow() {
-        Pace::Sent
-    } else {
-        pace
-    };
     for (row, colors) in (0u8..).zip(image.chunks_exact(width)) {
         // A single row has a shorter report without a row number.
         let (op, mut args) = if f.rows == 1 {
@@ -103,6 +98,12 @@ fn send(l: &mut Link, load: &mut load::Load, image: &[u8], moving: bool) -> Resu
         args.extend_from_slice(colors);
         // Its length covers three more bytes than the 15 colors need.
         let len = if f.rows == 1 { 0x32 } else { args.len() as u8 };
+        // The last row is always read, as for the other models.
+        let pace = if moving && bus::slow() && row + 1 < f.rows {
+            Pace::Sent
+        } else {
+            pace
+        };
         let mut report = || l.lighting_report(f.tx, (3, op), len, &args, pace);
         if moving {
             load.time(report)?;
@@ -278,7 +279,7 @@ impl Stream {
                         if *n >= FAILURES {
                             return Err(e.context("The device no longer takes lighting frames"));
                         }
-                        self.load.lost(l);
+                        self.load.slow_down(l);
                         Ok(())
                     }
                     _ => Err(e),

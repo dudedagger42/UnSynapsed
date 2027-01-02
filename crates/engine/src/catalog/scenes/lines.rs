@@ -687,10 +687,7 @@ fn run(line: &Line, screen: &Arc<Mutex<AmbientBatch>>, beat: &Mutex<Beat>) {
         state.drawing = true;
         drop(state);
         let mut batch = AmbientBatch::shared(screen.clone());
-        let frame = || {
-            let _turn = bus::turn();
-            draw(lent, paint, &mut batch, beat)
-        };
+        let frame = || draw(lent, paint, &mut batch, beat);
         let drawn = catch_unwind(AssertUnwindSafe(|| match &lease {
             // An outdated permission ends the scene like any other failure.
             Some(lease) => with_management(lease, frame),
@@ -748,17 +745,20 @@ fn draw(
     batch: &mut AmbientBatch,
     beat: &Mutex<Beat>,
 ) -> Drawn {
-    let start = Instant::now();
     let beat = || beat.lock().unwrap_or_else(|e| e.into_inner());
     match work {
         Work::Play(mut player) => {
             if let (Some(paint), Some(game)) = (paint, &mut player.game) {
                 game.show(paint);
             }
+            let turn = bus::turn();
+            let start = Instant::now();
             if load::keyboard(player.link.pid) && player.load().is_some() {
                 beat().started(start);
             }
-            match player.frame_in(batch) {
+            let drawn = player.frame_in(batch);
+            drop(turn);
+            match drawn {
                 Ok(()) => {
                     let mut due = player.due(start, Instant::now());
                     if player.link.pid == unread::MAT && player.animated() {

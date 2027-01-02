@@ -3,9 +3,8 @@
 //! that answers late gets more rest, and its scene ends if that doesn't help.
 use super::*;
 
-/// A report that takes longer than this, including its reply, is late. Healthy
-/// keyboards, mats and mice can need well over 40 ms for a picture, so a lower
-/// limit slows them down for nothing.
+/// A report that takes longer than this, including its reply, is late. On a
+/// USB connection that several devices share, even a healthy one can wait.
 const LATE: Duration = Duration::from_millis(250);
 /// Two frames in a row with a report that takes this long end the scene. One
 /// alone may only mean that the PC slept.
@@ -55,14 +54,10 @@ impl Load {
         self.longest = self.longest.max(start.elapsed());
         result
     }
-    fn slow_down(&mut self, l: &Link) {
+    /// Also after a lost picture.
+    pub(super) fn slow_down(&mut self, l: &Link) {
         let most = if wired(l) { MOST_REST } else { RADIO_REST };
         self.rest = (self.rest * 2).clamp(LEAST_REST, most);
-    }
-    /// A picture got lost. Every second one may not go on forever.
-    pub(super) fn lost(&mut self, l: &Link) {
-        self.slow_down(l);
-        self.strain = self.strain.saturating_add(3);
     }
     pub(super) fn rest(&self) -> Duration {
         self.rest
@@ -85,7 +80,8 @@ impl Load {
         }
         let stalled = longest >= STALLED;
         let again = std::mem::replace(&mut self.stalled, stalled) && stalled;
-        if wired(l) && (self.strain >= LIMIT || again) {
+        // A picture in time never ends a scene.
+        if wired(l) && ((longest > LATE && self.strain >= LIMIT) || again) {
             let ms = longest.as_millis();
             let e = anyhow::anyhow!("One report took {ms} ms");
             return Err(e.context("The device no longer takes lighting frames"));
