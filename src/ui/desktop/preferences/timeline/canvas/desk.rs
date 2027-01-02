@@ -363,7 +363,8 @@ impl Canvas {
                 }
                 continue;
             };
-            shape.art.outline(&p, view);
+            paint::body(&p, &shape.art, view, shape.bounds);
+            let lights = paint::Lights::new(shape.board.layout);
             let board = &shape.board;
             let picks = self.picks.as_ref().filter(|p| item.holds(p));
             let per_cell = selected.matrix_layout().is_some()
@@ -389,10 +390,7 @@ impl Canvas {
                 } else {
                     Stroke::NONE
                 };
-                if !shape.art.draw(&p, c.id, view, color, stroke) {
-                    p.rect_filled(*r, 1, color);
-                    p.rect_stroke(*r, 1, stroke, StrokeKind::Inside);
-                }
+                lights.draw(&p, &shape.art, view, (*c, *r), color, stroke);
             }
         }
         if let Some(area) = marquee {

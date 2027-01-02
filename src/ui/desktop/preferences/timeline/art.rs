@@ -8,6 +8,8 @@ type Path = Vec<Pos2>;
 #[derive(Default)]
 struct Art {
     shell: Vec<Path>,
+    /// The parts of the shell that enclose the device.
+    body: Vec<Area>,
     light: BTreeMap<u16, Area>,
     hits: BTreeMap<u16, Area>,
     pub bounds: Option<Rect>,
@@ -18,6 +20,17 @@ struct Area {
     bounds: Rect,
 }
 impl Area {
+    fn fill(&self, p: &Painter, v: View, color: Color32) {
+        let mut mesh = Mesh::default();
+        for strip in &self.strips {
+            let n = mesh.vertices.len() as u32;
+            for &q in strip {
+                mesh.colored_vertex(v.point(q), color);
+            }
+            mesh.indices.extend([n, n + 1, n + 2, n, n + 2, n + 3]);
+        }
+        p.add(Shape::mesh(mesh));
+    }
     fn contains(&self, p: Pos2) -> bool {
         if !self.bounds.contains(p) {
             return false;
@@ -139,6 +152,18 @@ impl Art {
         if bounds.is_positive() {
             a.bounds = Some(bounds)
         }
+        // Closed paths that span the device make up its silhouette. The others
+        // are seams, buttons and logos.
+        a.body = a
+            .shell
+            .iter()
+            .filter(|path| {
+                path.len() > 3
+                    && path[0].distance(path[path.len() - 1]) < 24.
+                    && Rect::from_points(path).width() > bounds.width() * 0.6
+            })
+            .map(|path| Area::new(vec![path.clone()], true))
+            .collect();
         a
     }
     // One shell can serve ANSI, ISO and JIS boards with different Enter
@@ -277,6 +302,13 @@ impl Drawing<'_> {
     pub fn bounds(&self) -> Option<Rect> {
         self.base.bounds
     }
+    /// Fill the silhouette. False when the outline doesn't enclose the device.
+    pub fn fill(&self, p: &Painter, v: View, color: Color32) -> bool {
+        for area in &self.base.body {
+            area.fill(p, v, color);
+        }
+        !self.base.body.is_empty()
+    }
     pub fn outline(&self, p: &Painter, v: View) {
         for path in &self.base.shell {
             p.add(Shape::line(
@@ -289,15 +321,7 @@ impl Drawing<'_> {
         let Some(shape) = self.light(id) else {
             return false;
         };
-        let mut mesh = Mesh::default();
-        for strip in &shape.strips {
-            let n = mesh.vertices.len() as u32;
-            for &q in strip {
-                mesh.colored_vertex(v.point(q), color);
-            }
-            mesh.indices.extend([n, n + 1, n + 2, n, n + 2, n + 3]);
-        }
-        p.add(Shape::mesh(mesh));
+        shape.fill(p, v, color);
         let stroke = if stroke == Stroke::NONE {
             Stroke::new(0.68, color)
         } else {
@@ -402,6 +426,14 @@ mod tests {
                     assert!(map.cells.iter().any(|p| p.id == *n));
                 }
             }
+        }
+    }
+    #[test]
+    fn a_device_is_filled_only_inside_its_own_outline() {
+        // The first Firefly has no outline.
+        for (model, filled) in [(0x226, true), (0xaa, true), (0xc08, true), (0xc00, false)] {
+            let (_, map) = layout::design::variants(model).next().unwrap();
+            assert_eq!(!get(map.outline).body.is_empty(), filled, "{model:04X}");
         }
     }
     #[test]
