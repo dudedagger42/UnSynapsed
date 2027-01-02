@@ -1,1 +1,1 @@
-[{"name": "after", "release": "", "run": "53218081351", "steps": [{"name": "t205", "x": 205, "y": 24}, {"name": "t330", "x": 330, "y": 24}, {"name": "t450", "x": 450, "y": 24}, {"name": "t560", "x": 560, "y": 24}]}]
+[{"name": "after", "release": "", "run": "53218081351", "steps": [{"name": "studio", "x": 546, "y": 102}, {"name": "sub1", "x": 421, "y": 102}, {"name": "back", "x": 546, "y": 102}, {"name": "left", "x": 90, "y": 200}, {"name": "left2", "x": 90, "y": 560}]}]
