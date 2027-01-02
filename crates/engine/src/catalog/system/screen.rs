@@ -68,6 +68,16 @@ pub struct Panel {
     pub colors: Result<Profiles, String>,
 }
 impl Panel {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn simulated(rates: &[u32], rate: u32) -> Self {
+        Self {
+            key: "simulated".into(),
+            size: (2560, 1600),
+            rates: rates.into(),
+            rate,
+            colors: Err("No color profiles".into()),
+        }
+    }
     pub fn battery(&self) -> Option<u32> {
         self.rates
             .iter()

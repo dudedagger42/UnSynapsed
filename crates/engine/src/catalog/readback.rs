@@ -112,6 +112,11 @@ impl Change {
         // reviewed setting. Use the same tests as the device's write path.
         let confirmed = match (self.previous, self.next, actual) {
             (Value::Vent(old), Value::Vent(want), Value::Vent(have)) => have.confirms(want, old),
+            (
+                Value::PerformanceMode(old),
+                Value::PerformanceMode(want),
+                Value::PerformanceMode(have),
+            ) => have.confirms(old, want),
             (_, Value::Picture(want), Value::Picture(have)) => have.same(want),
             (_, Value::Optics(want), Value::Optics(have)) if let Control::Camera(p) = fresh => {
                 p.confirms(have, want)
@@ -174,6 +179,70 @@ impl Change {
 mod tests {
     use super::*;
     use crate::catalog::vent::Reading;
+
+    #[test]
+    fn only_a_mode_change_may_bring_other_limits_and_levels() {
+        use crate::catalog::system::cooling::Setting;
+        let setting = |edit: &dyn Fn(&mut serde_json::Value)| {
+            let mut v = serde_json::json!({
+                "pid": 0x29f, "battery": false, "adapter": [18, 14], "code": 0,
+                "fans": [{"id":1,"target":0},{"id":2,"target":0},{"id":0,"target":0},{"id":0,"target":0}],
+                "limits": {"min": 34, "default": 41, "max": 52}, "levels": null, "max_fan": false
+            });
+            edit(&mut v);
+            serde_json::from_value::<Setting>(v).unwrap()
+        };
+        let confirmed = |old, want, have| {
+            let change = Change {
+                pid: 0x29f,
+                control: Control::PerformanceMode,
+                previous: Value::PerformanceMode(old),
+                next: Value::PerformanceMode(want),
+            };
+            change.readback(&vec![(
+                Control::PerformanceMode,
+                Ok(Value::PerformanceMode(have)),
+            )]) == Readback::Confirmed
+        };
+        let old = setting(&|_| ());
+        let mut want = old;
+        want.select(4);
+        let custom = |v: &mut serde_json::Value| {
+            v["code"] = 4.into();
+            v["limits"] = serde_json::Value::Null;
+            v["levels"] = serde_json::json!([3, 2]);
+        };
+        let have = setting(&custom);
+        assert_ne!(want, have);
+        assert!(confirmed(old, want, have));
+        for (key, value) in [
+            ("code", serde_json::json!(5)),
+            ("battery", serde_json::json!(true)),
+            ("max_fan", serde_json::json!(true)),
+            ("max_fan", serde_json::Value::Null),
+        ] {
+            let other = setting(&|v| {
+                custom(v);
+                v[key] = value.clone();
+            });
+            assert!(!confirmed(old, want, other), "{key}");
+        }
+        let fixed = setting(&|v| {
+            custom(v);
+            v["fans"][0]["target"] = 41.into();
+        });
+        assert!(!confirmed(old, want, fixed));
+        // Every other change still has to read back in full.
+        let mut level = have;
+        level.levels = Some([3, 1]);
+        assert!(confirmed(have, level, level));
+        assert!(!confirmed(have, level, have));
+        let limits = setting(&|v| v["limits"]["max"] = 50.into());
+        let mut speed = old;
+        speed.set_rpm(41);
+        assert!(confirmed(old, speed, speed));
+        assert!(!confirmed(old, old, limits));
+    }
 
     #[test]
     fn only_one_successful_read_of_the_reviewed_zone_can_confirm_brightness() {

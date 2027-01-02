@@ -1,5 +1,28 @@
 use super::*;
-use crate::catalog::system::cooling::{Setting, level_name, modes};
+use crate::catalog::system::cooling::{Mode, Setting, modes};
+
+fn presets(ui: &mut Ui, mode: &Mode, pair: &mut [u8; 2]) {
+    if mode.standard_levels([2, 2]) && !mode.allows_levels([2, 2]) {
+        caption(ui, tr("Only one processor can use High at a time."));
+    }
+    for (idx, kind) in ["CPU", "GPU"].into_iter().enumerate() {
+        ui.push_id(kind, |ui| {
+            ui.label(kind);
+            let labels = mode
+                .level_names(idx)
+                .iter()
+                .map(|s| tr(s))
+                .collect::<Vec<_>>();
+            if let Some(i) = enabled_option_strip_click(ui, &labels, usize::from(pair[idx]), |i| {
+                let mut next = *pair;
+                next[idx] = i as u8;
+                mode.allows_levels(next)
+            }) {
+                pair[idx] = i as u8;
+            }
+        });
+    }
+}
 
 pub(super) fn editor(ui: &mut Ui, pid: u16, v: &mut Setting) {
     let current = modes(pid)
@@ -60,18 +83,8 @@ pub(super) fn editor(ui: &mut Ui, pid: u16, v: &mut Setting) {
     }
     let adequate = v.adequate();
     if let Some(levels) = v.levels.as_mut() {
-        if levels.iter().all(|n| *n <= 2) {
-            ui.add_enabled_ui(adequate, |ui| {
-                for (n, kind) in levels.iter_mut().zip(["CPU", "GPU"]) {
-                    ui.push_id(kind, |ui| {
-                        ui.label(kind);
-                        let labels = [0, 1, 2].map(|x| tr(level_name(x)));
-                        if let Some(i) = option_strip(ui, &labels, usize::from(*n)) {
-                            *n = i as u8;
-                        }
-                    });
-                }
-            });
+        if current.standard_levels(*levels) {
+            ui.add_enabled_ui(adequate, |ui| presets(ui, current, levels));
         } else {
             caption(
                 ui,

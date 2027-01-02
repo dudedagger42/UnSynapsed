@@ -2,6 +2,8 @@
 
 On Windows and Linux, HyperBoost runs for one session with one powered Razer Laptop Cooling Pad. It changes both devices. It cannot start from a saved profile, at sign-in or when a game gains focus.
 
+For the laptop’s own CPU Boost preset, choose **Performance > Plugged In > Custom > CPU > Boost** on models that offer it. That preset works without a pad.
+
 ## Start and stop
 
 1. Connect the recommended laptop adapter. Connect one pad to external power and directly to the laptop by USB. Turn the pad on and keep its air path clear. Close other fan controllers.

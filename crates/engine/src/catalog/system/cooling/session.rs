@@ -164,16 +164,21 @@ impl Rule {
         }
         self.update(|v| v.select(code))?;
         if let Some(pair) = tune.levels {
-            for (idx, v) in pair.into_iter().enumerate() {
+            for _ in 0..2 {
+                let current = self
+                    .status
+                    .setting
+                    .levels
+                    .context("System did not return the current CPU and GPU levels")?;
+                if current == pair {
+                    break;
+                }
+                let next = m.next_levels(current, pair)?;
+                self.update(|s| s.levels = Some(next))?;
                 ensure!(
-                    self.status.setting.levels.is_some(),
-                    "System did not return the current CPU and GPU levels"
+                    self.status.setting.levels == Some(next),
+                    "The system adjusted the performance preset. Refresh to see the current levels."
                 );
-                self.update(|s| {
-                    if let Some(levels) = &mut s.levels {
-                        levels[idx] = v;
-                    }
-                })?;
             }
         }
         self.status.temps = temps;
@@ -391,9 +396,8 @@ impl Request {
         };
         let summary = |battery| {
             let bank = plan.bank(battery);
-            let mode = bank
-                .definition(self.pid, battery)
-                .map_or("Unavailable", |v| v.name);
+            let definition = bank.definition(self.pid, battery).ok();
+            let mode = definition.map_or("Unavailable", |v| v.name);
             let tuning = bank.tuning();
             let speed = match tuning.control {
                 FanControl::Auto => "Auto".to_owned(),
@@ -403,7 +407,12 @@ impl Request {
                     tuning.curve.as_ref().map_or("Manual", |v| v.source.name())
                 ),
             };
-            format!("{mode} · {speed}")
+            let mut summary = format!("{mode} · {speed}");
+            if let Some(pair) = tuning.levels {
+                summary.push_str(" · ");
+                summary.push_str(&describe_levels(definition, pair));
+            }
+            summary
         };
         format!(
             "Use “{}” on {} and follow power changes?\n\nPlugged In    {}\nOn Battery    {}\n\nThe current preset applies now. Manual curves use local sensors while UnSynapsed runs. Slower speeds can increase temperatures. Stopping returns managed fans to Auto. The performance mode may persist.",

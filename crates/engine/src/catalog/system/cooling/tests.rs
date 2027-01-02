@@ -7,6 +7,7 @@ fn ac() -> Result<bool> {
 fn dc() -> Result<bool> {
     Ok(true)
 }
+type Drift = fn(&mut Fans);
 struct Fans {
     mode: [[u8; 2]; 2],
     speeds: [u8; 2],
@@ -28,6 +29,7 @@ struct Fans {
     adapter_after_manual_limits: Option<[u8; 2]>,
     override_mode: Option<[u8; 2]>,
     levels: [u8; 2],
+    after_levels: Option<(u8, Drift)>,
     ids: [u8; 2],
     writes: Vec<Vec<u8>>,
     fail: usize,
@@ -60,6 +62,7 @@ impl Default for Fans {
             adapter_after_manual_limits: None,
             override_mode: None,
             levels: [1, 1],
+            after_levels: None,
             ids: [1, 2],
             writes: vec![],
             fail: 0,
@@ -134,7 +137,16 @@ impl Transport for Ec {
                     ec.adapter = rating;
                 }
             }
-            (13, 135, 3) => r[10] = ec.levels[idx],
+            (13, 135, 3) => {
+                r[10] = ec.levels[idx];
+                if let Some((left, change)) = ec.after_levels.take() {
+                    if left == 1 {
+                        change(&mut ec);
+                    } else {
+                        ec.after_levels = Some((left - 1, change));
+                    }
+                }
+            }
             (13, 136, 3) => r[10] = [32, 37][idx],
             (13, 2, 4) if ec.paired => {
                 let requested = [b[10], b[11]];
@@ -773,6 +785,357 @@ fn declines_an_unknown_fan_an_undersized_adapter_or_a_different_power_source() {
     change_with(&mut l, dc, on_dc, saver).unwrap();
     assert_eq!(read_with(&mut l, dc).unwrap(), saver);
 }
+#[test]
+fn custom_validates_single_high_and_max_at_every_step_in_both_directions() -> Result<()> {
+    // Some Custom selectors restrict one processor while the other is
+    // High. Older ones allow High/High. Max is a fourth level on two.
+    for pid in [
+        0x02c5, 0x02c6, 0x02e0, 0x0234, 0x0245, 0x024c, 0x02c7, 0x02e1,
+    ] {
+        let single = matches!(pid, 0x02c5 | 0x02c6 | 0x02e0);
+        let width = if matches!(pid, 0x02c7 | 0x02e1) { 4 } else { 3 };
+        let m = mode(pid, 4, false)?;
+        assert!(!m.shown(true));
+        for i in 0..2 {
+            assert_eq!(
+                m.level_names(i),
+                &["Low", "Medium", "High", "Max"][..usize::from(width)]
+            );
+        }
+        assert!(m.level_names(2).is_empty());
+        for source in 0..width * width {
+            for target in 0..width * width {
+                let (mut link, ec) = mock();
+                link.pid = pid;
+                ec.borrow_mut().mode.fill([4, 0]);
+                let initial = [source / width, source % width];
+                let goal = [target / width, target % width];
+                ec.borrow_mut().levels = initial;
+                let live = read_with(&mut link, ac)?;
+                let mut plan = profile::Plan::new(pid, Some(live));
+                plan.validate(pid)?;
+                plan.plugged.settings.get_mut(&4).unwrap().levels = Some(goal);
+                if single && goal == [2, 2] {
+                    assert!(plan.validate(pid).is_err());
+                    assert!(plan.next_change(live).is_err());
+                    let next = Setting {
+                        levels: Some(goal),
+                        ..live
+                    };
+                    assert!(change_with(&mut link, ac, live, next).is_err());
+                    let mut rule = session::Rule::new(link, ac, plan, "Test".into(), live);
+                    assert!(rule.select().is_err());
+                    assert!(ec.borrow().writes.is_empty());
+                    continue;
+                }
+                let mut reviewed = live;
+                let mut expected = vec![];
+                for _ in 0..2 {
+                    let Some(next) = plan.next_change(reviewed)? else {
+                        break;
+                    };
+                    let pair = next.levels.unwrap();
+                    if single {
+                        assert_ne!(pair, [2, 2]);
+                    }
+                    let idx = usize::from(pair[0] == reviewed.levels.unwrap()[0]);
+                    expected.push(vec![1, idx as u8 + 1, pair[idx]]);
+                    reviewed = next;
+                }
+                assert_eq!(reviewed.levels, Some(goal));
+                assert_eq!(plan.next_change(reviewed)?, None);
+                let mut rule = session::Rule::new(link, ac, plan, "Test".into(), live);
+                rule.select()?;
+                assert_eq!(ec.borrow().writes, expected);
+                assert_eq!(ec.borrow().levels, goal);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn custom_rechecks_the_other_level_last_after_slow_adapter_or_firmware_checks() -> Result<()> {
+    // The first two level reads still match the reviewed pair. Simulate
+    // another controller changing the board before our edit is sent.
+    let faults: [(u16, usize, u8, Drift); 7] = [
+        (0x02c5, 0, 3, |ec| ec.levels[1] = 2),
+        (0x02c6, 1, 3, |ec| ec.levels[0] = 2),
+        (0x02e0, 0, 2, |ec| ec.mode.fill([0, 0])),
+        (0x02b7, 0, 2, |ec| ec.power |= MAX_FAN),
+        (0x02c7, 1, 2, |ec| ec.levels[1] = 4),
+        (0x02e1, 0, 2, |ec| ec.ids.swap(0, 1)),
+        (0x0245, 1, 2, |ec| ec.unsupported = Some(0x87)),
+    ];
+    for (pid, edited, reads, change) in faults {
+        let (mut link, ec) = mock();
+        link.pid = pid;
+        ec.borrow_mut().mode.fill([4, 0]);
+        let old = read_with(&mut link, ac)?;
+        let mut new = old;
+        new.levels.as_mut().unwrap()[edited] = 2;
+        old.validate_change(new)?;
+        ec.borrow_mut().after_levels = Some((reads, change));
+        assert!(change_with(&mut link, ac, old, new).is_err(), "{pid:04X}");
+        assert!(ec.borrow().after_levels.is_none());
+        assert!(ec.borrow().writes.is_empty(), "{pid:04X}");
+    }
+    Ok(())
+}
+
+#[test]
+fn single_high_stops_before_a_raise_if_the_lower_level_is_uncertain() -> Result<()> {
+    for fault in [0, 1, 2] {
+        let (mut link, ec) = mock();
+        link.pid = 0x02c6;
+        ec.borrow_mut().mode.fill([4, 0]);
+        ec.borrow_mut().levels = [1, 2];
+        let live = read_with(&mut link, ac)?;
+        let mut plan = profile::Plan::new(link.pid, Some(live));
+        plan.plugged.settings.get_mut(&4).unwrap().levels = Some([2, 1]);
+        match fault {
+            0 => ec.borrow_mut().unsupported = Some(0x87),
+            1 => ec.borrow_mut().fail = 1,
+            _ => ec.borrow_mut().lost_ack = 1,
+        }
+        let mut rule = session::Rule::new(link, ac, plan, "Test".into(), live);
+        assert!(rule.select().is_err());
+        assert_eq!(
+            ec.borrow().writes,
+            [vec![1, 2, 1]][..usize::from(fault != 0)]
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn custom_legacy_profiles_never_guess_the_new_processors_or_unreadable_levels() -> Result<()> {
+    for pid in [0x0234, 0x0245, 0x024c, 0x02c7, 0x02e1] {
+        let (mut link, ec) = mock();
+        link.pid = pid;
+        ec.borrow_mut().mode.fill([4, 0]);
+        ec.borrow_mut().levels = [0, 2];
+        let current = read_with(&mut link, ac)?;
+        let mut old: profile::Plan = serde_json::from_str(
+            r#"{
+            "plugged":{"mode":4,"settings":{"4":{"control":"Auto"}}},
+            "battery":{"mode":0,"settings":{}}
+        }"#,
+        )?;
+        assert!(old.next_change(current)?.is_none());
+        let limit = if matches!(pid, 0x02c7 | 0x02e1) { 3 } else { 2 };
+        old.plugged.settings.get_mut(&4).unwrap().levels = Some([limit, limit]);
+        let selected = old.next_change(current)?.unwrap();
+        assert_eq!(selected.levels, Some([limit, 2]));
+        assert!(change_with(&mut link, dc, current, selected).is_err());
+        ec.borrow_mut().unsupported = Some(0x87);
+        assert!(change_with(&mut link, ac, current, selected).is_err());
+        let unread = read_with(&mut link, ac)?;
+        assert!(unread.levels.is_none());
+        assert!(old.next_change(unread).is_err());
+        assert!(ec.borrow().writes.is_empty());
+        ec.borrow_mut().unsupported = None;
+        ec.borrow_mut().lost_ack = 1;
+        assert!(change_with(&mut link, ac, current, selected).is_err());
+        assert!(change_with(&mut link, ac, current, selected).is_err());
+        assert_eq!(ec.borrow().writes, [vec![1, 1, limit]]);
+        let observed = read_with(&mut link, ac)?;
+        assert_eq!(observed, selected);
+        old.plugged.mode = 0;
+        let balanced = old.next_change(observed)?.unwrap();
+        assert!(balanced.levels.is_none());
+        change_with(&mut link, ac, observed, balanced)?;
+        let fresh = read_with(&mut link, ac)?;
+        assert!(old.next_change(fresh)?.is_none());
+        old.plugged.mode = 4;
+        let custom = old.next_change(fresh)?.unwrap();
+        assert!(custom.levels.is_none());
+        change_with(&mut link, ac, fresh, custom)?;
+        let restored = read_with(&mut link, ac)?;
+        assert_eq!(restored, selected);
+        if limit == 3 {
+            assert!(restored.display().contains("CPU Max / GPU High"));
+            let next = old.next_change(restored)?.unwrap();
+            assert!(next.display().contains("CPU Max / GPU Max"));
+            change_with(&mut link, ac, restored, next)?;
+            assert_eq!(read_with(&mut link, ac)?, next);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn custom_cpu_boost_is_a_model_specific_ac_preset() -> Result<()> {
+    // Synapse's plugged-in selector: isCPUBoost with a Boost option,
+    // or 026E's specificCustomModeValue slider with CPU max 3. The
+    // 024B/024D toggles, 0256 default slider, unsupportedCpuBoostOption
+    // and newer Max buttons do not select this preset.
+    for (&pid, modes) in MODES.iter() {
+        for m in modes {
+            let supported = m.code == 4
+                && matches!(pid, 0x0253 | 0x026d | 0x026e | 0x0270 | 0x0276 | 0x0279 |
+                    0x028a..=0x028c | 0x029d..=0x02a0 | 0x02b6..=0x02b8);
+            let max = m.code == 4 && matches!(pid, 0x02c7 | 0x02e1);
+            assert_eq!(
+                m.allows_levels([3, 2]),
+                supported || max,
+                "{pid:04X} {}",
+                m.name
+            );
+            assert_eq!(m.allows_levels([2, 3]), max);
+            assert_eq!(m.allows_levels([3, 3]), max);
+            assert_eq!(m.level_names(0).get(3) == Some(&"Boost"), supported);
+            assert_eq!(m.level_names(1).get(3) == Some(&"Max"), max);
+            assert!(!m.allows_levels([4, 1]));
+            if !supported {
+                continue;
+            }
+            assert!(!m.shown(true) && m.adapter && !m.pad);
+            let (mut link, ec) = mock();
+            link.pid = pid;
+            ec.borrow_mut().mode.fill([4, 0]);
+            ec.borrow_mut().levels = [2, 2];
+            let old = read_with(&mut link, ac)?;
+            let mut boost = old;
+            boost.levels = Some([3, 2]);
+            change_with(&mut link, ac, old, boost)?;
+            let now = read_with(&mut link, ac)?;
+            assert_eq!(now, boost);
+            assert!(now.display().contains("CPU Boost / GPU High"));
+            let plan = profile::Plan::new(pid, Some(now));
+            plan.validate(pid)?;
+            assert_eq!(plan.plugged.tuning().levels, Some([3, 2]));
+            assert!(plan.next_change(now)?.is_none());
+            assert_eq!(plan.next_change(old)?, Some(boost));
+            let mut lower_gpu = boost;
+            lower_gpu.levels = Some([3, 1]);
+            change_with(&mut link, ac, now, lower_gpu)?;
+            change_with(&mut link, ac, lower_gpu, boost)?;
+            change_with(&mut link, ac, boost, old)?;
+            assert_eq!(read_with(&mut link, ac)?, old);
+            assert_eq!(
+                ec.borrow().writes,
+                [vec![1, 1, 3], vec![1, 2, 1], vec![1, 2, 2], vec![1, 1, 2]]
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn custom_cpu_boost_requires_fresh_supported_levels_and_power() -> Result<()> {
+    for pid in [0x024b, 0x0256, 0x02b7, 0x02c6, 0x02c7, 0x02e0] {
+        let (mut link, ec) = mock();
+        link.pid = pid;
+        ec.borrow_mut().mode.fill([4, 0]);
+        let old = read_with(&mut link, ac)?;
+        for levels in [[3, 1], [1, 3], [4, 1], [3, 2]] {
+            if (pid == 0x02b7 && levels == [3, 1])
+                || pid == 0x02c7 && matches!(levels, [3, 1] | [1, 3])
+            {
+                continue;
+            }
+            let new = Setting {
+                levels: Some(levels),
+                ..old
+            };
+            assert!(change_with(&mut link, ac, old, new).is_err());
+        }
+        ec.borrow_mut().levels = [4, 1];
+        let external = read_with(&mut link, ac)?;
+        assert!(!external.display().contains("Boost"));
+        assert!(
+            profile::Plan::new(pid, Some(external))
+                .plugged
+                .tuning()
+                .levels
+                .is_none()
+        );
+        assert!(change_with(&mut link, ac, external, old).is_err());
+        assert!(ec.borrow().writes.is_empty());
+    }
+    let (mut link, ec) = mock();
+    link.pid = 0x02b7;
+    ec.borrow_mut().mode.fill([4, 0]);
+    let old = read_with(&mut link, ac)?;
+    let boost = Setting {
+        levels: Some([3, 1]),
+        ..old
+    };
+    assert!(change_with(&mut link, dc, old, boost).is_err());
+    ec.borrow_mut().levels = [2, 1];
+    assert!(change_with(&mut link, ac, old, boost).is_err());
+    ec.borrow_mut().levels = [1, 1];
+    for (rating, max_fan, unavailable) in [(7, 0, None), (18, MAX_FAN, None), (18, 0, Some(143))] {
+        ec.borrow_mut().adapter[0] = rating;
+        ec.borrow_mut().power = max_fan;
+        ec.borrow_mut().unsupported = unavailable;
+        let changed = read_with(&mut link, ac)?;
+        let mut target = changed;
+        target.levels = boost.levels;
+        assert!(change_with(&mut link, ac, changed, target).is_err());
+    }
+    assert!(ec.borrow().writes.is_empty());
+    Ok(())
+}
+
+#[test]
+fn outside_power_overrides_are_never_migrated_selected_or_replayed() -> Result<()> {
+    let mut count = 0;
+    for (&pid, modes) in MODES.iter() {
+        let Some(m) = modes.iter().find(|m| m.levels) else {
+            continue;
+        };
+        count += 1;
+        for pair in [[4, 1], [1, 4], [255, 255]] {
+            let (mut link, ec) = mock();
+            link.pid = pid;
+            ec.borrow_mut().mode.fill([m.code(false), 0]);
+            ec.borrow_mut().levels = pair;
+            let current = read_with(&mut link, ac)?;
+            assert!(!m.standard_levels(pair));
+            let mut plan = profile::Plan::new(pid, Some(current));
+            assert_eq!(plan.plugged.tuning().levels, None);
+            assert!(plan.next_change(current)?.is_none());
+            plan.plugged
+                .settings
+                .get_mut(&m.code(false))
+                .unwrap()
+                .levels = Some(pair);
+            assert!(plan.validate(pid).is_err());
+            plan.plugged
+                .settings
+                .get_mut(&m.code(false))
+                .unwrap()
+                .levels = Some([1, 1]);
+            assert!(plan.next_change(current).is_err());
+            let mut rule = session::Rule::new(link, ac, plan, "Test".into(), current);
+            assert!(rule.select().is_err());
+            assert!(ec.borrow().writes.is_empty());
+        }
+    }
+    assert_eq!(count, 27);
+    Ok(())
+}
+
+#[test]
+fn unconfirmed_cpu_boost_is_never_replayed() -> Result<()> {
+    let (mut link, ec) = mock();
+    link.pid = 0x02b7;
+    ec.borrow_mut().mode.fill([4, 0]);
+    let old = read_with(&mut link, ac)?;
+    let boost = Setting {
+        levels: Some([3, 1]),
+        ..old
+    };
+    ec.borrow_mut().lost_ack = 1;
+    assert!(change_with(&mut link, ac, old, boost).is_err());
+    assert_eq!(read_with(&mut link, ac)?, boost);
+    assert!(change_with(&mut link, ac, old, boost).is_err());
+    assert_eq!(ec.borrow().writes, [vec![1, 1, 3]]);
+    Ok(())
+}
+
 #[test]
 fn custom_cpu_and_gpu_presets_preserve_each_other_and_do_not_program_the_fans() {
     let (mut l, ec) = mock();

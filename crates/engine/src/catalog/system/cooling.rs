@@ -50,6 +50,8 @@ pub struct Mode {
     supply: &'static str,
     pub reference: Limits,
     pub levels: bool,
+    presets: [&'static [&'static str]; 2],
+    single_high: bool,
     pub fixed: bool,
     pub pad: bool,
     adapter: bool,
@@ -65,6 +67,39 @@ impl Mode {
     pub fn shown(&self, battery: bool) -> bool {
         !matches!((self.supply, battery), ("DC", false) | ("AC", true))
     }
+    /// The indices are both the profile values and the 0D/07 wire values.
+    /// Custom CPU Boost is distinct from selector 4 (an external power
+    /// override), battery boost in 07/8F and the paired HyperBoost mode.
+    pub fn level_names(&self, index: usize) -> &'static [&'static str] {
+        self.presets.get(index).copied().unwrap_or_default()
+    }
+    // The EC may already report High/High. Keep that pair readable and
+    // allow lowering either level. External overrides remain read-only.
+    pub fn standard_levels(&self, pair: [u8; 2]) -> bool {
+        pair.into_iter()
+            .enumerate()
+            .all(|(i, v)| usize::from(v) < self.level_names(i).len())
+    }
+    pub fn allows_levels(&self, pair: [u8; 2]) -> bool {
+        self.standard_levels(pair) && !(self.single_high && pair == [2, 2])
+    }
+
+    /// Both the single-change review and the power follower must use a
+    /// permitted intermediate pair. For example, lower GPU before raising
+    /// CPU from `[1,2]` to `[2,1]` on a single-High controller.
+    fn next_levels(&self, current: [u8; 2], target: [u8; 2]) -> Result<[u8; 2]> {
+        ensure!(
+            self.standard_levels(current) && self.allows_levels(target),
+            "Invalid CPU or GPU preset"
+        );
+        if current[0] != target[0] && self.allows_levels([target[0], current[1]]) {
+            Ok([target[0], current[1]])
+        } else {
+            let next = [current[0], target[1]];
+            ensure!(self.allows_levels(next), "Invalid CPU or GPU preset");
+            Ok(next)
+        }
+    }
 }
 static MODES: LazyLock<BTreeMap<u16, Vec<Mode>>> = LazyLock::new(|| {
     let mut map = BTreeMap::<u16, Vec<Mode>>::new();
@@ -78,6 +113,24 @@ static MODES: LazyLock<BTreeMap<u16, Vec<Mode>>> = LazyLock::new(|| {
         };
         let flag = |x: &str| flags.split(',').any(|f| f == x);
         let pid = u16::from_str_radix(id, 16).expect("Cooling PID");
+        // The same 0D/07 value 3 means different things across models.
+        // Read, save and review it against the active processor and mode.
+        let levels = flag("levels");
+        let presets = [
+            (flag("cpu-max"), flag("cpu-boost")),
+            (flag("gpu-max"), false),
+        ]
+        .map(|(max, boost)| -> &'static [&'static str] {
+            if !levels {
+                &[]
+            } else if max {
+                &["Low", "Medium", "High", "Max"]
+            } else if boost {
+                &["Low", "Medium", "High", "Boost"]
+            } else {
+                &["Low", "Medium", "High"]
+            }
+        });
         map.entry(pid).or_default().push(Mode {
             name: match name {
                 "BatterySaver" => "Battery Saver",
@@ -92,7 +145,9 @@ static MODES: LazyLock<BTreeMap<u16, Vec<Mode>>> = LazyLock::new(|| {
                 default: default.parse().unwrap(),
                 max: max.parse().unwrap(),
             },
-            levels: flag("levels"),
+            levels,
+            presets,
+            single_high: flag("single-high"),
             fixed: flag("fixed"),
             pad: flag("pad"),
             adapter: flag("adapter"),
@@ -181,6 +236,19 @@ impl Setting {
     pub fn name(self) -> &'static str {
         mode_name(self.pid, self.code)
     }
+    /// Whether a fresh reading confirms a change. A new mode brings its own
+    /// limits and levels, which nobody could know before. Every other change
+    /// must read back in full.
+    pub(in crate::catalog) fn confirms(self, before: Self, want: Self) -> bool {
+        if before.code == want.code {
+            return self == want;
+        }
+        self.pid == want.pid
+            && self.code == want.code
+            && self.fans == want.fans
+            && self.battery == want.battery
+            && self.max_fan == want.max_fan
+    }
     /// Whether the firmware confirmed that Max fan is on. See `fan_warning`
     /// for a laptop that has the override but did not report it.
     pub fn max_fan_on(self) -> bool {
@@ -247,12 +315,12 @@ impl Setting {
         } else {
             "Auto".into()
         };
-        let levels = self.levels.map_or_else(String::new, |[a, b]| {
-            format!(" · CPU {} / GPU {}", level_name(a), level_name(b))
-        });
         let missing = mode(self.pid, self.code, self.battery)
             .ok()
             .filter(|_| !self.battery);
+        let levels = self.levels.map_or_else(String::new, |pair| {
+            format!(" · {}", describe_levels(missing, pair))
+        });
         let bounds = if missing.is_some_and(|m| m.fixed) {
             self.limits.map_or_else(
                 || " · Fan limits unavailable".into(),
@@ -300,9 +368,7 @@ impl Setting {
             }
             return Ok(());
         }
-        if (self.code != next.code || self.fans != next.fans)
-            && let Some(reason) = self.fan_warning()
-        {
+        if let Some(reason) = self.fan_warning() {
             bail!("{reason}");
         }
         let m = mode(self.pid, next.code, self.battery)?;
@@ -335,8 +401,8 @@ impl Setting {
             let pair = next.levels.context("Choose CPU and GPU settings")?;
             ensure!(
                 !self.battery
-                    && m.levels
-                    && current.into_iter().chain(pair).all(|x| x <= 2)
+                    && m.standard_levels(current)
+                    && m.allows_levels(pair)
                     && (current[0] == pair[0] || current[1] == pair[1]),
                 "Change one standard CPU or GPU preset at a time"
             );
@@ -349,14 +415,13 @@ impl Setting {
         Ok(())
     }
 }
-pub fn level_name(v: u8) -> &'static str {
-    match v {
-        0 => "Low",
-        1 => "Medium",
-        2 => "High",
-        3 => "Boost",
-        _ => "Other",
-    }
+fn describe_levels(mode: Option<&Mode>, [cpu, gpu]: [u8; 2]) -> String {
+    let label = |i, v: u8| {
+        mode.and_then(|m| m.level_names(i).get(usize::from(v)))
+            .copied()
+            .unwrap_or("Other")
+    };
+    format!("CPU {} / GPU {}", label(0, cpu), label(1, gpu))
 }
 pub fn fan_name(id: u8) -> &'static str {
     match id {
@@ -481,6 +546,16 @@ pub fn current_rpm(l: &mut Link) -> Result<[u16; 4]> {
         result[id as usize - 1] = u16::from(read_byte(l, 0x88, id)?) * 100;
     }
     Ok(result)
+}
+/// Only what the performance page shows, over the open connection. This is
+/// less than half of the full read and leaves the other controls alone.
+pub(in crate::catalog) fn glance(link: &mut Link) -> Result<(Setting, [u16; 4])> {
+    let setting = read(link)?;
+    let mut rpm = [u16::MAX; 4];
+    for fan in setting.fans.iter().filter(|f| f.id != 0) {
+        rpm[usize::from(fan.id) - 1] = u16::from(read_byte(link, 0x88, fan.id)?) * 100;
+    }
+    Ok((setting, rpm))
 }
 pub fn rpms(rpm: [u16; 4]) -> String {
     rpm.into_iter()
@@ -922,11 +997,31 @@ fn restore(link: &mut Link, power: Power, old: Setting, new: Setting, touched: [
     })
     .len()
 }
+const CHANGED: &str = "Fan settings changed. Refresh before applying this edit.";
+
+// Adapter negotiation and firmware checks can outlast an external mode
+// switch. Check the live selectors after those waits. Read the opposing
+// level last so a switch to High cannot rely on a stale lower value.
+fn confirm_levels(link: &mut Link, old: Setting, pair: [u8; 2], edited: usize) -> Result<()> {
+    let ids = read_ids(link)?;
+    ensure!(ids == old.fans.map(|f| f.id), CHANGED);
+    for id in ids.into_iter().filter(|id| *id != 0) {
+        ensure!(read_mode(link, id)? == (old.code, old.fixed()), CHANGED);
+    }
+    if supports_max_fan(old.pid) {
+        ensure!(super::get_byte(link, 15)? & MAX_FAN == 0, CHANGED);
+    }
+    for i in [edited, 1 - edited] {
+        ensure!(read_byte(link, 0x87, i as u8 + 1)? == pair[i], CHANGED);
+    }
+    Ok(())
+}
+
 fn change_with(link: &mut Link, power: Power, old: Setting, new: Setting) -> Result<()> {
     old.validate_change(new)?;
     ensure!(
         old.pid == link.pid && read_with(link, power)? == old,
-        "Fan settings changed. Refresh before applying this edit."
+        CHANGED
     );
     if old.max_fan != new.max_fan {
         // Read the whole shared byte on both sides of the final AC check.
@@ -966,6 +1061,8 @@ fn change_with(link: &mut Link, power: Power, old: Setting, new: Setting) -> Res
         let b = new.levels.context("Select CPU or GPU level")?;
         let idx = usize::from(a[0] == b[0]);
         ensure_power(link, power, new)?;
+        confirm_levels(link, old, a, idx)?;
+        ensure!(!power()?, "Power source changed");
         set_byte(link, 7, idx as u8 + 1, b[idx])
             .context("Performance preset could not be confirmed. Refresh before trying again.")?;
         ensure!(
