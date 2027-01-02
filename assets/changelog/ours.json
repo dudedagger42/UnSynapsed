@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "version": "0.7.103",
+  "version": "0.7.104",
   "published_at": "2027-01-01",
   "contributors": [
     "remesis",
@@ -8,20 +8,47 @@
   ],
   "sections": [
     {
-      "id": "our-playback",
-      "title": "Lighting",
-      "icon": "lighting",
+      "id": "our-laptop-performance",
+      "title": "Blade Performance page",
+      "icon": "sparkles",
       "changes": [
         {
-          "text": "The app waits until a wired keyboard has finished one lighting frame before it sends the next, so frames no longer pile up.",
+          "text": "Click a mode, a CPU or GPU level or a fan setting and the marker moves at once. If the laptop refuses the change, the marker goes back and one line says why.",
           "type": "bug-fix"
         },
         {
-          "text": "Lighting on a wired device stops by itself when the device can't keep up.",
+          "text": "Max fan is a normal choice next to Auto and Fixed. A line says that it stays on until you turn it off.",
+          "type": "improvement"
+        },
+        {
+          "text": "CPU Boost can be chosen on Blades that offer it, and the GPU level can change while the CPU stays in Boost.",
+          "type": "improvement"
+        },
+        {
+          "text": "The extra buttons for Max fan and for refreshing fan settings are gone. The page reads the laptop by itself and no longer holds up other controls.",
+          "type": "improvement"
+        },
+        {
+          "text": "The page says so if following power changes has stopped.",
           "type": "bug-fix"
         },
         {
-          "text": "Studio devices move only in Arrange.",
+          "text": "Battery Saver can't be chosen on the 2025 Blades whose firmware the app can't check.",
+          "type": "bug-fix"
+        }
+      ]
+    },
+    {
+      "id": "our-laptop-display",
+      "title": "Blade Display page",
+      "icon": "sparkles",
+      "changes": [
+        {
+          "text": "A new refresh rate is marked at once, and a click is no longer lost while the page reads the display.",
+          "type": "bug-fix"
+        },
+        {
+          "text": "The Refresh display modes button is gone. The page reads the display by itself.",
           "type": "improvement"
         }
       ]
