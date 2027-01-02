@@ -509,14 +509,14 @@ impl Editor {
         let above = (80. + self.rack.buttons + rename).max(110.);
         let most = (all.height() - GRIP - above).max(64.);
         // Leave the heading and two rows accessible when the panel is tall enough.
-        let least = (32. + 2. * (31. + ui.spacing().item_spacing.y)).min(most);
+        let least = (HEADING_INSET + 32. + 2. * (31. + ui.spacing().item_spacing.y)).min(most);
         let fit = |height: f32| height.clamp(least, most);
         let place = |height: f32| {
             let line = all.bottom() - height;
             Rect::from_x_y_ranges(all.x_range(), line - GRIP..=line)
         };
         let rows = TILES.len().div_ceil(2) as f32;
-        let every = rows * (31. + ui.spacing().item_spacing.y) + 64.;
+        let every = HEADING_INSET + rows * (31. + ui.spacing().item_spacing.y) + 64.;
         let mut grip = place(fit(self.rack.effects.map_or(every, f32::from)));
         let hit = ui
             .interact(grip, ui.id().with("effects-grip"), Sense::click_and_drag())
@@ -634,7 +634,7 @@ impl Editor {
         }
     }
     fn effects(&mut self, ui: &mut Ui) {
-        overline(ui, tr("ADD EFFECT"));
+        panel_heading(ui, tr("ADD EFFECT"));
         ui.horizontal_wrapped(|ui| {
             for kind in TILES {
                 if kind.is_none_or(|kind| choices().any(|k| k == kind)) {
@@ -869,6 +869,17 @@ mod tests {
                     },
                 );
                 let mut found = 0;
+                let title = frame.shapes.iter().find_map(|s| match &s.shape {
+                    Shape::Text(t) if t.galley.text() == tr("ADD EFFECT") => {
+                        Some((t.visual_bounding_rect(), s.clip_rect))
+                    }
+                    _ => None,
+                });
+                let (bounds, clip) = title.expect("Effects heading");
+                assert!(
+                    clip.expand(0.5).contains_rect(bounds),
+                    "{language:?} at {width}: {bounds:?} outside {clip:?}"
+                );
                 for s in &frame.shapes {
                     if let Shape::Text(t) = &s.shape
                         && GUIDE_TILES.iter().any(|k| t.galley.text() == tr(k))
